@@ -7,8 +7,8 @@
 //!     MUTATION_SHARD=<k>/<n> avra-tools mutations ...   # only the breaks numbered k mod n
 //!
 //! The objects are the runtime's, the scheduler's own left out. Each break builds and runs apart,
-//! WORKERS at once; a test that outlives BOUND is a kill, since a hang is a failure too.
-use @std.cli.{CliResult, Runnable, arg, command}
+//! `--workers` at once; a test that outlives BOUND is a kill, since a hang is a failure too.
+use @std.cli.{CliResult, Runnable, arg, command, option}
 use @std.io.{read_text, write_text, make_dirs, env_or}
 use @std.process.{Command, Exit, ProcessError, cmd, inherited, tool}
 use @std.text.{parse_int}
@@ -39,8 +39,9 @@ const TEST_AS_KB: int = 4194304
 const LOG_CAP_BLOCKS: int = 32768
 /// A test's words are read back up to this many bytes.
 const HEAD_BYTES: int = 65536
-/// Workers at once, on every machine: each runs a compiler and then a test.
-const WORKERS: int = 4
+/// Workers at once unless `--workers` says, on every machine: each runs a compiler and then a test.
+// AWAITS avra-8sb5.139: tasks reading child processes at once trap on the runtime's shared fd scratch
+const WORKERS: int = 1
 
 enum Verdict {
     Killed(string)
@@ -63,13 +64,14 @@ impl Runnable for MutationsCmd {
                 eprintln("runtime-mutations: ${said}")
                 1
             },
-            .Ok(b) -> judged(b),
+            .Ok(b) -> judged(b, parse_int(args.option("workers")) ?? WORKERS),
         }
     }
 }
 
 export command mutations {
     description: "Break each scheduler line in turn; some runtime test must fail for every break"
+    option workers { description: "breaks tried at once" }
     arg build_dir {
         description: "the build directory the breaks are written under"
         required: true
@@ -86,16 +88,17 @@ export command mutations {
 }
 
 /// Every break this part owns tried, the verdicts printed, the run's status answered.
-fn judged(b: Bench) -> int {
+fn judged(b: Bench, asked: int) -> int {
+    let workers = if asked < 1 { 1 } else { asked }
     let s = shard()
     let part = s.part
     let parts = s.parts
     let all = breaks()
     let mine = [i for i in 0..all.length if i % parts == part]
     eprintln(
-        "runtime-mutations: ${WORKERS} workers over ${mine.length} of ${all.length} breaks (part ${part + 1} of ${parts})",
+        "runtime-mutations: ${workers} workers over ${mine.length} of ${all.length} breaks (part ${part + 1} of ${parts})",
     )
-    let results = flatten_tried([waves(b, all, chunk) for chunk in chunks(mine, WORKERS)])
+    let results = flatten_tried([waves(b, all, chunk) for chunk in chunks(mine, workers)])
     for t in results { println("  ${t.name}: ${said(t.verdict)}") }
     let killed = results.filter(it.verdict is .Killed).length
     let bound = results.filter(outlived(it.verdict)).length
@@ -109,7 +112,7 @@ fn judged(b: Bench) -> int {
     if alive > 0 || rotten > 0 { 1 } else { 0 }
 }
 
-/// One wave: up to WORKERS breaks tried at once, answered in order.
+/// One wave: up to the worker count of breaks tried at once, answered in order.
 fn waves(b: Bench, all: List<Break>, chunk: List<int>) -> List<Tried> {
     let ts = [spawn tried(b, i, all[i]) for i in chunk]
     [t.await for t in ts]
@@ -148,6 +151,7 @@ fn shard() -> Shard {
 /// The sources read, the tests and the whole scheduler built, and what each unit links beside it.
 fn benched(out: string, flag_words: string, objects: List<string>) -> Result<Bench, string> {
     let flags = [w for w in flag_words.split(" ") if w != ""]
+    // AWAITS avra-8sb5.138: `catch { return }` here fails LLVM verification natively
     match make_dirs(out) { .Err(_) -> { return .Err("cannot make ${out}") }, .Ok(_) -> {} }
     for test in TESTS {
         built(
@@ -189,6 +193,7 @@ fn built(words: List<string>) -> Result<int, string> {
 
 /// A `cc` run: ok, or its first line of complaint.
 fn compiled(words: List<string>) -> Result<int, string> {
+    // AWAITS avra-8sb5.138: `catch { return }` here fails LLVM verification natively
     let cc = match tool("cc") { .Err(_) -> { return .Err("no cc on PATH") }, .Ok(t) -> t }
     let c = cmd(cc, words) with { env: inherited() }
     match c.outcome() {
@@ -235,6 +240,7 @@ fn verdict_of(b: Bench, at: int, br: Break) -> Verdict {
         .Ok(t) -> t,
     }
     let here = "${b.out}/${at}"
+    // AWAITS avra-8sb5.138: `catch { return }` here fails LLVM verification natively
     match make_dirs(here) { .Err(_) -> { return .Rotten("cannot make ${here}") }, .Ok(_) -> {} }
     let unit = match br.file {
         .Door or .Fiber -> "avra_fiber",
@@ -243,6 +249,7 @@ fn verdict_of(b: Bench, at: int, br: Break) -> Verdict {
     }
     let body = match br.file {
         .Door -> {
+            // AWAITS avra-8sb5.138: `catch { return }` here fails LLVM verification natively
             match write_text("${here}/avra_door.h", text) {
                 .Err(_) -> { return .Rotten("cannot write the header") },
                 .Ok(_) -> {},
@@ -251,6 +258,7 @@ fn verdict_of(b: Bench, at: int, br: Break) -> Verdict {
         },
         .Fiber or .Clock or .Host -> text,
     }
+    // AWAITS avra-8sb5.138: `catch { return }` here fails LLVM verification natively
     match write_text("${here}/${unit}.c", body) {
         .Err(_) -> { return .Rotten("cannot write the source") },
         .Ok(_) -> {},
@@ -273,6 +281,7 @@ fn verdict_of(b: Bench, at: int, br: Break) -> Verdict {
 
 /// A mutated test run under its ceilings: null when it passed, else the kill.
 fn ran(exe: string, test: string) -> Verdict? {
+    // AWAITS avra-8sb5.138: `catch { return }` here fails LLVM verification natively
     let sh = match tool("sh") { .Err(_) -> { return .Killed("${test} (no sh)") }, .Ok(t) -> t }
     let limiter = "ulimit -f ${LOG_CAP_BLOCKS}; ulimit -u ${TEST_PROCS}; ulimit -v ${TEST_AS_KB}; exec \"\$0\" 2>&1"
     let c = cmd(sh, ["-c", limiter, exe]) with { env: inherited(), timeout: secs(BOUND), max_capture: HEAD_BYTES }
@@ -302,6 +311,7 @@ fn failing(test: string, said: string, how: string) -> Verdict {
 }
 
 fn on_arm() -> bool {
+    // AWAITS avra-8sb5.138: `catch { return }` here fails LLVM verification natively
     match tool("uname") {
         .Err(_) -> false,
         .Ok(u) -> {
