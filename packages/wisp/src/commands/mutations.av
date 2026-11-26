@@ -40,8 +40,7 @@ const LOG_CAP_BLOCKS: int = 32768
 /// A test's words are read back up to this many bytes.
 const HEAD_BYTES: int = 65536
 /// Workers at once unless `--workers` says, on every machine: each runs a compiler and then a test.
-// AWAITS avra-8sb5.139: tasks reading child processes at once trap on the runtime's shared fd scratch
-const WORKERS: int = 1
+const WORKERS: int = 4
 
 enum Verdict {
     Killed(string)
@@ -151,8 +150,7 @@ fn shard() -> Shard {
 /// The sources read, the tests and the whole scheduler built, and what each unit links beside it.
 fn benched(out: string, flag_words: string, objects: List<string>) -> Result<Bench, string> {
     let flags = [w for w in flag_words.split(" ") if w != ""]
-    // AWAITS avra-8sb5.138: `catch { return }` here fails LLVM verification natively
-    match make_dirs(out) { .Err(_) -> { return .Err("cannot make ${out}") }, .Ok(_) -> {} }
+    let _ = make_dirs(out) catch { return .Err("cannot make ${out}") }
     for test in TESTS {
         built(
             ["-c", "-O2"]
@@ -193,8 +191,7 @@ fn built(words: List<string>) -> Result<int, string> {
 
 /// A `cc` run: ok, or its first line of complaint.
 fn compiled(words: List<string>) -> Result<int, string> {
-    // AWAITS avra-8sb5.138: `catch { return }` here fails LLVM verification natively
-    let cc = match tool("cc") { .Err(_) -> { return .Err("no cc on PATH") }, .Ok(t) -> t }
+    let cc = tool("cc") catch { return .Err("no cc on PATH") }
     let c = cmd(cc, words) with { env: inherited() }
     match c.outcome() {
         .Err(e) -> .Err(e.describe().message),
@@ -216,7 +213,7 @@ fn unit_key(u: Unit) -> string {
 }
 
 /// The source with every edit applied, or why the break no longer stands.
-fn edited(text: string, edits: List<Edit>) -> Result<string, string> {
+fn broken_text(text: string, edits: List<Edit>) -> Result<string, string> {
     let seed: Result<string, string> = .Ok(text)
     edits.fold(seed, (acc, e) -> stepped(acc, e))
 }
@@ -235,13 +232,12 @@ fn tried(b: Bench, at: int, br: Break) -> Tried {
 
 fn verdict_of(b: Bench, at: int, br: Break) -> Verdict {
     let key = unit_key(br.file)
-    let text = match edited(b.sources.get(key) ?? "", br.edits) {
+    let text = match broken_text(b.sources.get(key) ?? "", br.edits) {
         .Err(why) -> { return .Rotten(why) },
         .Ok(t) -> t,
     }
     let here = "${b.out}/${at}"
-    // AWAITS avra-8sb5.138: `catch { return }` here fails LLVM verification natively
-    match make_dirs(here) { .Err(_) -> { return .Rotten("cannot make ${here}") }, .Ok(_) -> {} }
+    let _ = make_dirs(here) catch { return .Rotten("cannot make ${here}") }
     let unit = match br.file {
         .Door or .Fiber -> "avra_fiber",
         .Clock -> "avra_runtime",
@@ -249,20 +245,12 @@ fn verdict_of(b: Bench, at: int, br: Break) -> Verdict {
     }
     let body = match br.file {
         .Door -> {
-            // AWAITS avra-8sb5.138: `catch { return }` here fails LLVM verification natively
-            match write_text("${here}/avra_door.h", text) {
-                .Err(_) -> { return .Rotten("cannot write the header") },
-                .Ok(_) -> {},
-            }
+            let _ = write_text("${here}/avra_door.h", text) catch { return .Rotten("cannot write the header") }
             b.sources.get("Fiber") ?? ""
         },
         .Fiber or .Clock or .Host -> text,
     }
-    // AWAITS avra-8sb5.138: `catch { return }` here fails LLVM verification natively
-    match write_text("${here}/${unit}.c", body) {
-        .Err(_) -> { return .Rotten("cannot write the source") },
-        .Ok(_) -> {},
-    }
+    let _ = write_text("${here}/${unit}.c", body) catch { return .Rotten("cannot write the source") }
     let obj = "${here}/${key}.o"
     match compiled(
         ["-c", "-O2"].concat(b.flags).concat(["-Iruntime", "-o", obj, "${here}/${unit}.c"]),
@@ -281,8 +269,7 @@ fn verdict_of(b: Bench, at: int, br: Break) -> Verdict {
 
 /// A mutated test run under its ceilings: null when it passed, else the kill.
 fn ran(exe: string, test: string) -> Verdict? {
-    // AWAITS avra-8sb5.138: `catch { return }` here fails LLVM verification natively
-    let sh = match tool("sh") { .Err(_) -> { return .Killed("${test} (no sh)") }, .Ok(t) -> t }
+    let sh = tool("sh") catch { return .Killed("${test} (no sh)") }
     let limiter = "ulimit -f ${LOG_CAP_BLOCKS}; ulimit -u ${TEST_PROCS}; ulimit -v ${TEST_AS_KB}; exec \"\$0\" 2>&1"
     let c = cmd(sh, ["-c", limiter, exe]) with { env: inherited(), timeout: secs(BOUND), max_capture: HEAD_BYTES }
     match c.outcome() {
@@ -311,16 +298,9 @@ fn failing(test: string, said: string, how: string) -> Verdict {
 }
 
 fn on_arm() -> bool {
-    // AWAITS avra-8sb5.138: `catch { return }` here fails LLVM verification natively
-    match tool("uname") {
-        .Err(_) -> false,
-        .Ok(u) -> {
-            match cmd(u, ["-m"]).run() {
-                .Err(_) -> false,
-                .Ok(o) -> o.stdout.trim() == "arm64" || o.stdout.trim() == "aarch64",
-            }
-        },
-    }
+    let u = tool("uname") catch { return false }
+    let m = (cmd(u, ["-m"]).run() catch { return false }).stdout.trim()
+    m == "arm64" || m == "aarch64"
 }
 
 fn clipped(text: string, n: int) -> string {
