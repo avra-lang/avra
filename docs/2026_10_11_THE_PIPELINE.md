@@ -401,7 +401,7 @@ by nobody.
 
 | target | what it is | who runs it |
 |---|---|---|
-| `make keepers-static` | the keepers that need no compiler, ~half a minute | a PR before it builds anything; a lane before pushing |
+| `make keepers-static` | the keepers that need no compiler build: they run the published wisp | a PR before it builds anything; a lane before pushing |
 | `make keepers-pr` | the keepers a PR can break alone | a lane before pushing |
 | `make keepers-a` / `make keepers-b` | the two halves a gate run splits onto separate runners | the PR's `test` check |
 | `make keepers` | every keeper, union of the above | `tools/gate_changed.sh` when not told `--no-keepers` |
@@ -696,7 +696,7 @@ auto-merge (§0). None of these is a command to run.
 | `sh tools/work done --remove-worktree` | remove this lane too, only with the owner's say-so |
 | `sh tools/work command <stage> …` | the hand-off's words: stage word then link plans |
 | `sh tools/gate_changed.sh --refs origin/main HEAD --no-keepers` | the changed-file gate |
-| `make keepers-static` | the compiler-free keepers |
+| `make keepers-static` | the keepers that need no compiler build: they run the published wisp |
 | `make keepers-pr` | the keepers a PR can break alone |
 | `make try` | build `build/avra-try` with the standing compiler |
 | `make bootstrap` | the cold path: recover the seed, then build twice |
