@@ -392,8 +392,9 @@ that make "nothing is landing" hard.
 
 A **keeper** is a mechanical refusal: a script that reads the tree (or
 runs the compiler over it) and refuses a shape the project decided is
-wrong. Keepers are declared in the Makefile, in **one list**, and that
-list is what decides where each runs. A keeper not in the list is held
+wrong. Keepers are declared in **one registry**
+(packages/wisp/src/commands/keepers.av, `./wisp keepers --sets`), and that
+registry decides where each runs. A keeper not in the list is held
 by nobody.
 
 ### The three keeper layers
@@ -406,9 +407,8 @@ by nobody.
 | `make keepers` | every keeper, union of the above | `tools/gate_changed.sh` when not told `--no-keepers` |
 | `make gate` | the full local gate: keepers plus suites plus the vocabulary proofs | a lane proving a whole tree |
 
-`KEEPERS_STATIC` and `KEEPERS_PR` are quoted in `make keepers-static` and
-`make keepers-pr`, so a keeper named there but absent from the one
-`KEEPERS` list is refused by the target itself.
+Every set is asked of the registry's rows, so a keeper cannot sit in
+`static` or `pr` and be missing from the train.
 
 ### What each keeper protects
 
