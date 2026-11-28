@@ -866,11 +866,47 @@ fn reached_by(bodies: List<Body>, world: List<string>, reach: List<Reach>, n: st
     reach.concat([Reach { name: n, path: "${hit} -> ${reach.find(it.name == hit)!.path}" }])
 }
 
+/// A code line with each string literal's text blanked and its holes kept: a name a text spells is
+/// no call, and one a hole calls is.
+fn unquoted(line: string) -> string {
+    mut out: List<string> = []
+    mut quoted = false
+    mut holes: List<int> = []
+    mut at = 0
+    while at < line.length {
+        let c = line.char_code(at)
+        let opens = at + 1 < line.length && line.char_code(at + 1) == 123
+        if quoted && c == 92 {
+            out.push(if at + 1 < line.length { "  " } else { " " })
+            at = at + 2
+            continue
+        }
+        if quoted && c == 36 && opens {
+            out.push("\${")
+            holes.push(0)
+            quoted = false
+            at = at + 2
+            continue
+        }
+        if c == 34 { quoted = !quoted }
+        if !quoted && holes.length > 0 && c == 123 { holes = holes.take(holes.length - 1).concat([holes.last()! + 1]) }
+        if !quoted && holes.length > 0 && c == 125 && holes.last()! == 0 {
+            holes = holes.take(holes.length - 1)
+            quoted = true
+        } else if !quoted && holes.length > 0 && c == 125 {
+            holes = holes.take(holes.length - 1).concat([holes.last()! - 1])
+        }
+        out.push(if quoted && c != 34 { " " } else { line.substring(at, at + 1) })
+        at = at + 1
+    }
+    out.join("")
+}
+
 /// How a WORLD package's own source breaks a `pure` claim: the fn reaches a world row or a counted
 /// name of its package, itself or through the package's free fns.
 export fn pure_faults(t: Tables, pkg: string, sources: List<Source>) -> List<string> {
     let names_of = t.world.get(pkg) ?? {}
-    let codes = sources.map(lines_of(it.text).map(code_line(it)).join("\n"))
+    let codes = sources.map(lines_of(it.text).map(unquoted(code_line(it))).join("\n"))
     let counted = [n for n, k in names_of if COUNTED.contains(k)]
     let rows = flatten_texts(codes.map(externs(it))).filter((r) -> ROWS.has(r) || !inert_row(r))
     let world = joined(counted, rows)
