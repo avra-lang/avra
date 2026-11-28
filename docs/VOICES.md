@@ -28,7 +28,7 @@ which only shrinks.
 | const | 6 | 6 | 6 | 0 |
 | shape | 1 | 0 | 0 | 0 |
 | loop | 2 | 2 | 2 | 0 |
-| **all** | 310 | 275 | 274 | 12 |
+| **all** | 311 | 276 | 275 | 12 |
 
 ## Rules
 
