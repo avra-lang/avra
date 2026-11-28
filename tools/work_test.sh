@@ -695,11 +695,14 @@ STUB
     check "$?|$(grep -c '^only$' "$scratch/out")|$(quiet 10)" "5|1|0" "end to end: a connection that dropped after the command ended still delivers its output and its status" "$scratch/err"
 
     # The follower killed outright: the run goes on, a second run is BUSY, attach has it whole.
-    setsid timeout 90 sh "$work" run --sprite "$lines; exit 9" > "$scratch/out" 2> "$scratch/err" &
+    # a SIGKILL runs no cleanup, so the follower makes its scratch under this test's own, which goes with it
+    mkdir -p "$scratch/killed"
+    TMPDIR="$scratch/killed" setsid timeout 90 sh "$work" run --sprite "$lines; exit 9" > "$scratch/out" 2> "$scratch/err" &
     job=$!
     i=0; while [ "$i" -lt 30 ] && ! grep -q '^line 2' "$scratch/out" 2>/dev/null; do sleep 1; i=$((i + 1)); done
     kill -KILL "-$job" 2>/dev/null
     wait "$job" 2>/dev/null
+    check "$(ls "$scratch/killed" | grep -c '^avra-scratch')" "1" "end to end: the follower killed outright left its scratch where this test removes it, and nowhere else" "$scratch/err"
     sleep 1
     going=$(marked)
     timeout 60 sh "$work" run --sprite true > "$scratch/out2" 2> "$scratch/busy"
