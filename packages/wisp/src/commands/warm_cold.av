@@ -1,0 +1,254 @@
+//! `wisp warm_cold [--avra <compiler>] [--edits <kind,…>] [--kept <dir>]` — A WARM CHECK WORKS OUT
+//! EXACTLY WHAT ITS EDIT REACHED (docs/2026_11_28_WARM_COLD.md). One compiler checks the cli cold in
+//! a fresh export of this tree's HEAD, held to one process, and keeps its frontier F0. For each of the
+//! cost harness's warm edits, the tree is edited and checked warm over F0's store (`--worked`, W), then
+//! checked cold again (F1). What the edit reached, R, is every question F1's record of differs from
+//! F0's, inputs aside; W must equal R as sets, the warm check's findings the cold one's, and the
+//! frontier it keeps F1. A question on one side only is named with its query. Exit 0 every edit
+//! holds, 1 one does not, 2 usage.
+use @std.cli.{CliResult, Runnable, command, option}
+use @std.io.{exists, make_dirs, read_text, write_text}
+use @std.path.{joined_path}
+use @std.process.{cmd, tool_at}
+use @std.time.{mins}
+
+/// Where every check stands, apart from the determinism keeper's.
+const WARM_PLACE: string = "/tmp/avra-warm-cold"
+
+/// The kept answers a check of the cli writes, under the tree: its store.
+const CLI_STORE: string = "packages/cli/.avra-cache"
+
+/// Every check runs in one process, so what the warm one worked out is that process's.
+const ONE: WitnessLeg = WitnessLeg { name: "warm-cold", spread: Spread.Serial, longer: false }
+
+/// The most a frontier's digests may say: a record a line, a package's every record.
+const FRONTIER_BYTES: int = 268435456
+
+/// How many differing lines an edit that does not hold is shown by.
+const NAMED: int = 20
+
+/// What one edit said: its kind, and each way it did not hold, or why it said nothing.
+type EditSaid = { kind: string, faults: List<string>, failed: string }
+
+type WarmColdCmd = {}
+
+impl Runnable for WarmColdCmd {
+    fn run(args: CliResult) -> int {
+        let avra = args.option("avra")
+        if !exists(avra) { return no_warm_compiler(avra) }
+        let kinds? = edits_named(args.option("edits")) else { return edits_unnamed(args.option("edits")) }
+        let src = joined_path(WARM_PLACE, "src")
+        let readied = tree_readied(avra, WARM_PLACE, src, false)
+        if !readied.is_empty() { return said_nothing("the tree", readied) }
+        let cold = leg_checked(WARM_PLACE, src, ONE, check_words_worked(src, ""))
+        if !cold.failed.is_empty() { return said_nothing("the cold check", cold.failed) }
+        let f0 = frontier_said(src)
+        if f0.is_empty() { return said_nothing("the cold check", "it kept no frontier") }
+        let kept = kept_saved(src)
+        if !kept.is_empty() { return said_nothing("its kept answers", kept) }
+        let original = read_text(joined_path(src, WARM_EDITED)) catch ""
+        let dir = args.option("kept")
+        if !dir.is_empty() { lines_kept(dir, "f0", f0) }
+        let said = [edit_said(src, original, f0, e, dir) for e in kinds]
+        for s in said { println(edit_line(s)) }
+        for s in said.filter(!it.failed.is_empty()) { eprintln(edit_failed(s)) }
+        for s in said.filter(!it.faults.is_empty()) { eprintln(edit_differs(s)) }
+        if said.all(it.failed.is_empty() && it.faults.is_empty()) { 0 } else { 1 }
+    }
+}
+
+export command warm_cold {
+    description: "Check the cli cold, then warm after each of the cost harness's edits and cold again, and refuse a warm check that worked out more or less than the edit reached"
+    option avra {
+        description: "the compiler under test"
+        default: "build/avra"
+    }
+    option edits {
+        description: "the warm edits to make, comma-separated kinds of `wisp cost edits`; every one where none is named"
+    }
+    option kept {
+        description: "a directory each edit's frontiers and worked questions are written to, to read a disagreement whole"
+    }
+    run: WarmColdCmd {}
+}
+
+/// The warm edits `word` names, comma-separated; every one for an empty word, absent where one names
+/// no edit.
+fn edits_named(word: string) -> List<WarmEdit>? {
+    if word.is_empty() { return WARM_EDITS }
+    let named = [warm_edit(w.trim()) for w in word.split(",")]
+    if named.any(it == null) { return null }
+    [e! for e in named]
+}
+
+/// What edit `e` said of the tree at `src`, whose edited file read `original` and whose cold frontier
+/// is `f0`: the warm check over F0's kept answers, then the cold one, held to each other.
+fn edit_said(src: string, original: string, f0: List<string>, e: WarmEdit, dir: string) -> EditSaid {
+    let restored = kept_restored(src)
+    if !restored.is_empty() { return EditSaid { kind: e.kind, faults: [], failed: restored } }
+    let at = joined_path(src, WARM_EDITED)
+    let text = if e.text.is_empty() {
+        original
+    } else {
+        match edited(original, e.kind, e.text, e.becomes) {
+            .Ok(t) -> t,
+            .Err(why) -> { return EditSaid { kind: e.kind, faults: [], failed: "the edit: ${why}" } },
+        }
+    }
+    let _ = write_text(at, text)
+    let list = joined_path(WARM_PLACE, "worked")
+    let warm = leg_checked(WARM_PLACE, src, ONE, check_words_worked(src, list))
+    if !warm.failed.is_empty() { return EditSaid { kind: e.kind, faults: [], failed: "warm: ${warm.failed}" } }
+    let worked = (read_text(list) catch "").split("\n").filter(!it.trim().is_empty())
+    let fw = frontier_said(src)
+    let gone = kept_gone(src)
+    if !gone.is_empty() { return EditSaid { kind: e.kind, faults: [], failed: gone } }
+    let cold = leg_checked(WARM_PLACE, src, ONE, check_words_worked(src, ""))
+    if !cold.failed.is_empty() { return EditSaid { kind: e.kind, faults: [], failed: "cold: ${cold.failed}" } }
+    let f1 = frontier_said(src)
+    if !dir.is_empty() {
+        lines_kept(dir, "${e.kind}.worked", worked)
+        lines_kept(dir, "${e.kind}.warm", fw)
+        lines_kept(dir, "${e.kind}.f1", f1)
+    }
+    EditSaid {
+        kind: e.kind,
+        faults: worked_faults(worked, reached(f0, f1))
+            .concat(said_faults(shared_lines(warm.lines), shared_lines(cold.lines), "findings"))
+            .concat(said_faults(fw, f1, "frontier")),
+        failed: "",
+    }
+}
+
+/// The words a check of the cli at `src` is made with, the questions it works out written to `list`
+/// where one is named.
+fn check_words_worked(src: string, list: string) -> List<string> {
+    let worked = if list.is_empty() { [] } else { ["--worked", list] }
+    ["check", "--counts"].concat(worked).concat([joined_path(src, CHECKED)])
+}
+
+/// The frontier the cli's store at `src` keeps, a record's digest a line; none where it keeps none.
+fn frontier_said(src: string) -> List<string> {
+    let c = cmd(
+        tool_at("avra", joined_path(src, "build/avra")),
+        ["cache", "frontier", "--digests", joined_path(src, "${CLI_STORE}/tapes")],
+    ) with { cwd: src, env: leg_env(ONE, WARM_PLACE, src), timeout: mins(CHECK_MINUTES), max_capture: FRONTIER_BYTES }
+    match c.outcome() {
+        .Ok(o) -> o.out.stdout.split("\n").filter(!it.trim().is_empty()),
+        .Err(_) -> [],
+    }
+}
+
+/// `lines` written to the file `name` under `dir`, one a line.
+fn lines_kept(dir: string, name: string, lines: List<string>) {
+    let _ = make_dirs(dir)
+    let _ = write_text(joined_path(dir, name), lines.map("${it}\n").join(""))
+}
+
+// THE KEPT ANSWERS
+
+/// The answers the cold check of the unedited tree kept, saved aside: empty where they were, else why
+/// not.
+fn kept_saved(src: string) -> string {
+    let saved = copied_where(joined_path(src, CLI_STORE), joined_path(WARM_PLACE, "kept-store"))
+    if !saved.is_empty() { return saved }
+    copied_where(joined_path(WARM_PLACE, "cache"), joined_path(WARM_PLACE, "kept-cache"))
+}
+
+/// The answers the cold check of the unedited tree kept, standing again in place of whatever an edit's
+/// checks kept since.
+fn kept_restored(src: string) -> string {
+    let gone = kept_gone(src)
+    if !gone.is_empty() { return gone }
+    let store = copied_where(joined_path(WARM_PLACE, "kept-store"), joined_path(src, CLI_STORE))
+    if !store.is_empty() { return store }
+    copied_where(joined_path(WARM_PLACE, "kept-cache"), joined_path(WARM_PLACE, "cache"))
+}
+
+/// The directory `from` copied whole to `to` where it stands: empty where it was, or stands nowhere,
+/// else why not.
+fn copied_where(from: string, to: string) -> string { if exists(from) { ran_quietly("cp", ["-a", from, to]) } else { "" } }
+
+/// No kept answer standing, so the next check is cold.
+fn kept_gone(src: string) -> string {
+    let store = if exists(joined_path(src, CLI_STORE)) { ran_quietly("find", [joined_path(src, CLI_STORE), "-delete"]) } else { "" }
+    if !store.is_empty() { return store }
+    if exists(joined_path(WARM_PLACE, "cache")) { ran_quietly("find", [joined_path(WARM_PLACE, "cache"), "-delete"]) } else { "" }
+}
+
+// THE ORACLE
+
+/// A frontier line's question, the word it begins with.
+fn question_of(line: string) -> string { line.split(" ").first() ?? "" }
+
+/// A frontier line's query, its second word.
+fn query_of(line: string) -> string { line.split(" ").drop(1).first() ?? "?" }
+
+/// Whether a frontier line is an input's: read afresh, never worked out.
+fn input_line(line: string) -> bool { line.split(" ").drop(2).first() == "input" }
+
+/// WHAT THE EDIT REACHED: each question `f1` holds whose record `f0` does not hold alike, as its
+/// question and its query — inputs aside.
+export fn reached(f0: List<string>, f1: List<string>) -> List<string> {
+    mut before: Map<string, string> = {}
+    for l in f0 { before.set(question_of(l), l) }
+    ["${question_of(l)} ${query_of(l)}" for l in f1 if !input_line(l) && before.get(question_of(l)) != l]
+}
+
+/// How what a warm check worked out, `worked`, is not what its edit reached, `reached`: a question
+/// worked out the edit never reached, and one it reached left standing.
+export fn worked_faults(worked: List<string>, reached: List<string>) -> List<string> {
+    let more = [w for w in worked if !reached.any(question_of(it) == question_of(w))]
+    let less = [r for r in reached if !worked.any(question_of(it) == question_of(r))]
+    more.map(worked_unreached(it)).concat(less.map(reached_unworked(it)))
+}
+
+/// How a warm check's lines `warm` are not a cold one's, `cold`, of the same tree.
+export fn said_faults(warm: List<string>, cold: List<string>, what: string) -> List<string> {
+    let differing = differing_lines(cold, warm)
+    if differing.is_empty() { [] } else { [said_otherwise(what, differing)] }
+}
+
+// VOICES
+
+fn edits_unnamed(word: string) -> int {
+    eprintln(
+        "warm_cold: `--edits` names kinds of `wisp cost edits`, comma-separated, not `${word}`",
+    )
+    2
+}
+
+fn no_warm_compiler(avra: string) -> int {
+    eprintln("warm_cold: no compiler at ${avra}")
+    2
+}
+
+fn said_nothing(what: string, why: string) -> int {
+    eprintln("warm_cold: ${what} said nothing to hold: ${why}")
+    1
+}
+
+fn worked_unreached(line: string) -> string { "worked out, though the edit never reached it: ${line}" }
+
+fn reached_unworked(line: string) -> string { "reached by the edit, and left standing: ${line}" }
+
+fn said_otherwise(what: string, differing: List<string>) -> string {
+    "the warm check's ${what} are not the cold one's:\n${differing.take(NAMED).join("\n")}"
+}
+
+fn edit_line(s: EditSaid) -> string { "warm_cold: ${s.kind}: ${edit_state(s)}" }
+
+/// How an edit stood: said nothing, held, or how many ways it did not.
+fn edit_state(s: EditSaid) -> string {
+    when {
+        !s.failed.is_empty() -> "said nothing"
+        s.faults.is_empty() -> "holds"
+        _ -> "${s.faults.length} fault(s)"
+    }
+}
+
+fn edit_failed(s: EditSaid) -> string { "warm_cold: the ${s.kind} edit said nothing to hold: ${s.failed}" }
+
+fn edit_differs(s: EditSaid) -> string {
+    "warm_cold: the ${s.kind} edit does not hold:\n${s.faults.take(NAMED).join("\n")}"
+}
