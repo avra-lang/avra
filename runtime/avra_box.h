@@ -122,7 +122,7 @@ static inline uint8_t avra_mark_at(const AvraArray* a, int64_t i) {
 // control bytes, a head before either.
 typedef struct {
     AvraArray* keys;
-    AvraArray* vals;
+    AvraArray* vals;  // the values in key order; absent for a set, which keeps none
     int64_t* index;   // the block past its head: a table's words, or a small map's tags
     int64_t icap;     // 0 unbuilt, -1 small, else the table's size
     int64_t key_class; // AVRA_KEYS_TEXT, AVRA_KEYS_WORDS, or a descriptor's address

@@ -3718,6 +3718,9 @@ static inline uint64_t key_hash(int keyed, const char* key) {
 // the map holds words. These three read it by the map's class.
 typedef int64_t MapKey;
 
+// Whether a map keeps a value under each key: a set keeps none.
+static inline int map_valued(const AvraMap* m) { return m->vals != NULL; }
+
 // Whether a map's keys are machine words.
 static inline int map_words(const AvraMap* m) { return m->key_class == AVRA_KEYS_WORDS; }
 
@@ -3902,10 +3905,10 @@ static void index_grown(AvraMap* m, uint32_t h32, int64_t s) {
     index_filed(m, h32, s);
 }
 
-static AvraMap* map_made(int64_t n, int64_t key_class) {
+static AvraMap* map_made(int64_t n, int64_t key_class, int valued) {
     AvraMap* m = (AvraMap*)box_alloc(sizeof(AvraMap), KIND_MAP);
     m->keys = (AvraArray*)(n > 0 ? avra_array_sized(n) : avra_array_new());
-    m->vals = (AvraArray*)(n > 0 ? avra_array_sized(n) : avra_array_new());
+    m->vals = !valued ? NULL : (AvraArray*)(n > 0 ? avra_array_sized(n) : avra_array_new());
     m->index = NULL;
     m->icap = 0;
     m->key_class = key_class;
@@ -3913,23 +3916,29 @@ static AvraMap* map_made(int64_t n, int64_t key_class) {
     return m;
 }
 
-void* avra_map_new(void) { return map_made(0, AVRA_KEYS_TEXT); }
+void* avra_map_new(void) { return map_made(0, AVRA_KEYS_TEXT, 1); }
 
 // A map keyed by machine words: an int, a bool, a payload-free enum.
-void* avra_map_w_new(void) { return map_made(0, AVRA_KEYS_WORDS); }
+void* avra_map_w_new(void) { return map_made(0, AVRA_KEYS_WORDS, 1); }
 
 // A map that will hold `n` keys — a literal of `n` pairs: its arrays reserved for them, and past
 // a SMALL map's count its table made at the size they need, so the writes that fill it grow
 // nothing.
-void* avra_map_sized(int64_t n) { return map_made(n, AVRA_KEYS_TEXT); }
+void* avra_map_sized(int64_t n) { return map_made(n, AVRA_KEYS_TEXT, 1); }
 
-void* avra_map_w_sized(int64_t n) { return map_made(n, AVRA_KEYS_WORDS); }
+void* avra_map_w_sized(int64_t n) { return map_made(n, AVRA_KEYS_WORDS, 1); }
 
 // A map keyed by a composite key type, hashed and compared by the descriptor `ops` its type's
 // derivation laid out.
-void* avra_map_g_new(const void* ops) { return map_made(0, (int64_t)(uintptr_t)ops); }
+void* avra_map_g_new(const void* ops) { return map_made(0, (int64_t)(uintptr_t)ops, 1); }
 
-void* avra_map_g_sized(int64_t n, const void* ops) { return map_made(n, (int64_t)(uintptr_t)ops); }
+void* avra_map_g_sized(int64_t n, const void* ops) { return map_made(n, (int64_t)(uintptr_t)ops, 1); }
+
+// A set: a map of keys alone, keeping no value under any — its value column absent — under each
+// key class a map has.
+void* avra_set_new(void) { return map_made(0, AVRA_KEYS_TEXT, 0); }
+void* avra_set_w_new(void) { return map_made(0, AVRA_KEYS_WORDS, 0); }
+void* avra_set_g_new(const void* ops) { return map_made(0, (int64_t)(uintptr_t)ops, 0); }
 
 // Releases both arrays (their owned slots follow), then the map.
 __attribute__((noinline))
@@ -4247,24 +4256,28 @@ void* avra_map_walk_vals(void* map) {
 // their order and their references, then every key filed again.
 static void map_closed_up(AvraMap* m) {
     AvraArray* keys = map_keys_owned(m);
-    AvraArray* vals = map_vals_owned(m);
+    AvraArray* vals = map_valued(m) ? map_vals_owned(m) : NULL;
     int64_t j = 0;
     for (int64_t i = 0; i < keys->len; i++) {
         if (!map_entry_live(m, keys, i)) continue;
         keys->data[j] = keys->data[i];
         if (keys->marks) keys->marks[j] = keys->marks[i];
-        vals->data[j] = vals->data[i];
-        if (vals->marks) vals->marks[j] = vals->marks[i];
+        if (vals) {
+            vals->data[j] = vals->data[i];
+            if (vals->marks) vals->marks[j] = vals->marks[i];
+        }
         j++;
     }
     for (int64_t i = j; i < keys->len; i++) {
         keys->data[i] = 0;
         if (keys->marks) keys->marks[i] = 0;
-        vals->data[i] = 0;
-        if (vals->marks) vals->marks[i] = 0;
+        if (vals) {
+            vals->data[i] = 0;
+            if (vals->marks) vals->marks[i] = 0;
+        }
     }
     keys->len = j;
-    vals->len = j;
+    if (vals) vals->len = j;
     int keyed = map_keyed(m);
     index_head(m)->holes = 0;
     index_rehashed(m, table_for(j), keyed);
@@ -4290,23 +4303,27 @@ static void map_removed(AvraMap* m, int64_t s, uint64_t h, uint64_t at, int64_t 
     if (m->icap < 0) {
         // eight cells at most, moved down in one loop: the calls a memmove each would cost more
         AvraArray* keys = map_keys_owned(m);
-        AvraArray* vals = map_vals_owned(m);
+        AvraArray* vals = map_valued(m) ? map_vals_owned(m) : NULL;
         if (avra_mark_at(keys, s) & MARK_OWNED) avra_rc_release((void*)(uintptr_t)keys->data[s]);
-        if (avra_mark_at(vals, s) & MARK_OWNED) avra_rc_release((void*)(uintptr_t)vals->data[s]);
+        if (vals && (avra_mark_at(vals, s) & MARK_OWNED)) avra_rc_release((void*)(uintptr_t)vals->data[s]);
         SmallIndex* x = index_small(m);
         int64_t n = keys->len - 1;
         for (int64_t i = s; i < n; i++) {
             keys->data[i] = keys->data[i + 1];
-            vals->data[i] = vals->data[i + 1];
             if (keys->marks) keys->marks[i] = keys->marks[i + 1];
-            if (vals->marks) vals->marks[i] = vals->marks[i + 1];
+            if (vals) {
+                vals->data[i] = vals->data[i + 1];
+                if (vals->marks) vals->marks[i] = vals->marks[i + 1];
+            }
             x->tag[i] = x->tag[i + 1];
             x->h32[i] = x->h32[i + 1];
         }
         keys->len = n;
-        vals->len = n;
         mark_put(keys, n, 0);
-        mark_put(vals, n, 0);
+        if (vals) {
+            vals->len = n;
+            mark_put(vals, n, 0);
+        }
         x->tag[n] = 0;
         x->h32[n] = 0;
         return;
@@ -4321,7 +4338,7 @@ static void map_removed(AvraMap* m, int64_t s, uint64_t h, uint64_t at, int64_t 
     index_head(m)->filed--;
     hole_left(map_keys_owned(m), s);
     if (map_words(m)) mark_put(m->keys, s, MARK_ABSENT);
-    hole_left(map_vals_owned(m), s);
+    if (map_valued(m)) hole_left(map_vals_owned(m), s);
     IndexHead* hd = index_head(m);
     hd->holes++;
     index_regenerated(m);
@@ -4542,6 +4559,31 @@ void avra_map_g_set_at(void* map, void* key, int64_t token, int64_t v) { keyed_s
 void avra_map_g_set_at_maybe(void* map, void* key, int64_t token, int64_t present, int64_t v) { keyed_set_at_maybe(map, (MapKey)(uintptr_t)key, token, present, v); }
 void avra_map_g_set_at_owned(void* map, void* key, int64_t token, void* v) { keyed_set_at_owned(map, (MapKey)(uintptr_t)key, token, v); }
 void avra_map_g_set_at_maybe_owned(void* map, void* key, int64_t token, int64_t present, void* v) { keyed_set_at_maybe_owned(map, (MapKey)(uintptr_t)key, token, present, v); }
+
+// A key added to a set, which answers whether it was new: a key it holds stays where it stands.
+static inline int64_t keyed_add(void* set, MapKey key) {
+    int fresh = 0;
+    (void)map_claim((AvraMap*)set, key, &fresh);
+    return fresh;
+}
+
+// A key taken out of a set, which answers whether it held it.
+static inline int64_t keyed_taken(void* set, MapKey key) {
+    AvraMap* m = (AvraMap*)set;
+    Probe p = map_probed(m, key, 0);
+    if (p.slot < 0) return 0;
+    map_removed(m, p.slot, p.hash, p.at, p.walked);
+    return 1;
+}
+
+// THE SET ROWS, under a text key, a word key, and a composite key's box; a set asks whether it holds a
+// key, counts and walks its keys through the map's own rows.
+int64_t avra_set_add(void* set, const char* key) { return keyed_add(set, (MapKey)(uintptr_t)key); }
+int64_t avra_set_w_add(void* set, int64_t key) { return keyed_add(set, key); }
+int64_t avra_set_g_add(void* set, void* key) { return keyed_add(set, (MapKey)(uintptr_t)key); }
+int64_t avra_set_remove(void* set, const char* key) { return keyed_taken(set, (MapKey)(uintptr_t)key); }
+int64_t avra_set_w_remove(void* set, int64_t key) { return keyed_taken(set, key); }
+int64_t avra_set_g_remove(void* set, void* key) { return keyed_taken(set, (MapKey)(uintptr_t)key); }
 
 // A composite key's hash is a fold over its parts, each mixed into the running word: the seed is
 // its first state, so a word part alone hashes as a word key does.
