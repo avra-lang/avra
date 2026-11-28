@@ -179,8 +179,9 @@ export type RecordedRead = { question: ContentHash, whole_answer: ContentHash, p
 /// there, as words, so a record is checked where it lies, the print of the set of packages those
 /// reads read (`set_print`), or `SET_UNWORKED` where nobody worked it out, and, for a record a shared
 /// store keeps, that set's names, sorted: a shared record is read by stores that hold no set it names.
-/// A whole read is four words, its question then the whole answer it saw; a part read is eight,
-/// those then the part's name and the part's hash.
+/// A whole read is four words, its question then the whole answer it saw; a part read is nine,
+/// those then the part's name, the part's hash and its place: how many whole reads were made before
+/// it, so the reads are checked in the order they were made.
 @derive(Saved)
 export type AnswerRecord = {
     answer: ContentHash,
@@ -194,7 +195,10 @@ export type AnswerRecord = {
 const WHOLE_READ_WORDS: int = 4
 
 /// The words of a part read.
-const PART_READ_WORDS: int = 8
+const PART_READ_WORDS: int = 9
+
+/// Where a part read's place stands among its words.
+const PART_PLACE_AT: int = 8
 
 /// The record of an answer, what was read to get there, the print of the packages those reads read,
 /// and, for a shared record, their names.
@@ -207,7 +211,7 @@ export fn answer_record(
     AnswerRecord {
         answer: answer,
         whole_reads: [word for read in reads.filter(it.part == null) for word in read.words()],
-        part_reads: [word for read in reads.filter(it.part != null) for word in read.words()],
+        part_reads: [word for i in 0..reads.length if reads[i].part != null for word in reads[i].words().concat([reads.take(i).filter(it.part == null).length])],
         read_set: read_set,
         packages: packages,
     }
@@ -321,15 +325,27 @@ impl KeptRecord {
         }
     }
 
-    /// Whether every read holds, in the order kept: each whole read asked of its question and the
-    /// answer it saw, then each part read of those, the part's name and the part's hash.
+    /// WHETHER EVERY READ HOLDS, IN THE ORDER IT WAS MADE: a whole read asked of its question and
+    /// the answer it saw, a part read of those, the part's name and the part's hash. A read is asked
+    /// only once every read made before it holds, since what it asks may rest on them.
     fn every_read(
         whole: fn(ContentHash, ContentHash) -> bool,
         part: fn(ContentHash, ContentHash, ContentHash, ContentHash) -> bool,
     ) -> bool {
-        (0..self.whole_read_count()).all((i) -> self.whole_read_holds(i, whole)) &&
-            (0..self.part_read_count()).all((i) -> self.part_read_holds(i, part))
+        let parts = self.part_read_count()
+        (0..parts)
+                .all(
+                    (p) -> self.wholes_hold(self.wholes_before(p - 1), self.wholes_before(p), whole) &&
+                        self.part_read_holds(p, part),
+                ) &&
+            self.wholes_hold(self.wholes_before(parts - 1), self.whole_read_count(), whole)
     }
+
+    /// How many whole reads were made before part read `p`; none before the first.
+    fn wholes_before(p: int) -> int { if p < 0 { 0 } else { self.part_reads.at(p * PART_READ_WORDS + PART_PLACE_AT) } }
+
+    /// Whether whole reads `from` up to `to` hold.
+    fn wholes_hold(from: int, to: int, whole: fn(ContentHash, ContentHash) -> bool) -> bool { (from..to).all((i) -> self.whole_read_holds(i, whole)) }
 
     fn whole_read_count() -> int { self.whole_reads.length() / WHOLE_READ_WORDS }
 
@@ -341,9 +357,15 @@ impl KeptRecord {
     /// The question part read `i` asked.
     fn part_read_question(i: int) -> ContentHash { self.part_reads.hash_at(i * PART_READ_WORDS) }
 
+    /// The whole answer whole read `i` saw.
+    fn whole_read_seen(i: int) -> ContentHash { self.whole_reads.hash_at(i * WHOLE_READ_WORDS + 2) }
+
+    /// The whole answer part read `i` saw.
+    fn part_read_seen(i: int) -> ContentHash { self.part_reads.hash_at(i * PART_READ_WORDS + 2) }
+
     /// Whether whole read `i` holds: `whole` asked of its question and the answer it saw.
     fn whole_read_holds(i: int, whole: fn(ContentHash, ContentHash) -> bool) -> bool {
-        whole(self.whole_read_question(i), self.whole_reads.hash_at(i * WHOLE_READ_WORDS + 2))
+        whole(self.whole_read_question(i), self.whole_read_seen(i))
     }
 
     /// Whether part read `i` holds: `part` asked of its question, the answer it saw, the part's name
@@ -351,7 +373,7 @@ impl KeptRecord {
     fn part_read_holds(i: int, part: fn(ContentHash, ContentHash, ContentHash, ContentHash) -> bool) -> bool {
         part(
             self.part_read_question(i),
-            self.part_reads.hash_at(i * PART_READ_WORDS + 2),
+            self.part_read_seen(i),
             self.part_reads.hash_at(i * PART_READ_WORDS + 4),
             self.part_reads.hash_at(i * PART_READ_WORDS + 6),
         )
