@@ -1236,8 +1236,14 @@ no-threads:
 # built (`pr`). A set is asked of the rows, so a keeper cannot sit in a set
 # and be missing from the train. Each keeper names what it links as its own
 # prerequisites. `./wisp keepers --sets` prints every set.
-keepers keepers-alone keepers-a keepers-a1 keepers-a2 keepers-b keepers-wasm keepers-static keepers-pr:
+keepers keepers-alone keepers-a keepers-a1 keepers-a2 keepers-b keepers-wasm keepers-pr:
 	@./wisp keepers --set $(if $(filter keepers,$@),all,$(patsubst keepers-%,%,$@))
+
+# THE STATIC KEEPERS READ NO COMPILER, so the wisp that runs them may be built by any one that stands: a
+# tree whose wisp no landing published (a train assembled on a lead's machine) builds its own with
+# build/avra rather than running nothing
+keepers-static:
+	@./wisp $(if $(wildcard build/avra),--compiler build/avra) keepers --set static
 
 # THE TOOLS' OWN WITNESSES, DERIVED (tools/tool_witnesses.sh): every
 # witness_*.sh and *_test.sh, and every tool declaring `# tool-witness:
