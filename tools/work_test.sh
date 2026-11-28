@@ -40,6 +40,8 @@ git init -q -b main "$scratch/avra"
 main=$scratch/avra
 mkdir -p "$main/tools" "$main/.github/ci"
 cp "$here/work" "$here/compiler_paths.sh" "$here/sprite-lib.sh" "$here/sprite-remote.sh" "$here/sprite-rsh.sh" "$main/tools/"
+# tools/work sources the scratch helper beside it, so the copy stands beside one too
+mkdir -p "$main/tools/lib" && cp "$here/lib/scratch.sh" "$main/tools/lib"/
 # No fixture installs anything: the toolchain list is empty.
 echo "# none" > "$main/.github/ci/packages.txt"
 git -C "$main" add -A
@@ -253,6 +255,8 @@ sl=$scratch/seedlab
 git clone -q "$scratch/origin.git" "$sl/main" 2>/dev/null
 mkdir -p "$sl/main/tools"
 cp "$here/work" "$here/compiler_paths.sh" "$here/sprite-lib.sh" "$here/sprite-remote.sh" "$here/sprite-rsh.sh" "$sl/main/tools/"
+# tools/work sources the scratch helper beside it, so the copy stands beside one too
+mkdir -p "$sl/main/tools/lib" && cp "$here/lib/scratch.sh" "$sl/main/tools/lib"/
 slc() { git -C "$sl/main" -c user.name=t -c user.email=t@t "$@"; }
 echo one > "$sl/main/Makefile"; slc add -A; slc commit -q -m one
 old_at=$(slc rev-parse HEAD)
@@ -320,6 +324,8 @@ tk=$scratch/tk
 git init -q -b main "$tk"
 mkdir -p "$tk/packages/wisp/src"
 cp "$here/../wisp" "$tk/wisp"
+# the shim sources the scratch helper beside it, so the copy stands beside one too
+mkdir -p "$tk/tools/lib" && cp "$here/lib/scratch.sh" "$tk/tools/lib/"
 echo '[package]' > "$tk/packages/wisp/avra.toml"; echo 'fn a() {}' > "$tk/packages/wisp/src/a.av"
 git -C "$tk" add -A; git -C "$tk" -c user.name=t -c user.email=t@t commit -q -m wisp
 tkey() { sh "$tk/wisp" --key 2> "$scratch/tk.err"; }
