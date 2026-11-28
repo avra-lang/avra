@@ -1,0 +1,381 @@
+//! `wisp test <path>…` — A SUITE RUN, JUDGED AS THE GATE JUDGES ITS ROW: by the names that fail, each one
+//! tools/gate/<package>.names pins (a case a sandbox's environment fails, owned debt with an owner and a
+//! ticket), never by a count. A pinned failure is said as `pinned: <case> — <owner> <ticket>` and fails
+//! nothing; an unpinned one fails the run. A case that ends the suite's process must be one
+//! tools/gate/<package>.traps lists. A printing program the suite leaves unproved must be one
+//! tools/gate/<package>.unproved names, and one it names that the suite proves is a line to strike. A
+//! pin is said when it does not hold: no owner and ticket, a file that is gone, or a case that passed in a
+//! run of its file that ended none.
+//!
+//! THE ONE READER OF THE PIN FILES: the gate's rows (`--judge=<log>`, over a suite it ran itself, with
+//! `--out` and `--name` writing each row's files) and a lane's own run ask this, so a lone run reads a
+//! pinned red exactly as the gate does. Exit 0 the run holds, 1 it does not.
+use @std.cli.{CliResult, Runnable, arg, argv, command}
+use @std.config.{flags}
+use @std.config.cli.{options_of, settings_of}
+use @std.io.{exists, read_text, write_text}
+use @std.process.{Exit, cmd, inherited, tool_at}
+use @std.validate.{Decode}
+
+/// A judged run's options, each spelled `--name=value`.
+@Decode
+export component TestFlags {
+    /// The compiler that runs the suite.
+    avra: string = "build/avra"
+    /// A suite log to judge in place of a run: the gate's, over a suite it ran itself.
+    judge: string = ""
+    /// The status the judged log's run exited with.
+    status: int = 0
+    /// The package whose pins judge the run, where no path names one.
+    package: string = ""
+    /// Where each of the row's files is written, under `--name`; empty writes none.
+    out: string = ""
+    /// The row's name its files are written under.
+    name: string = "row"
+    /// Whether a scope that holds no test is no proof here, rather than a failure.
+    empty_passes: bool = false
+    flags argv()
+}
+
+type TestCmd = {}
+
+impl Runnable for TestCmd {
+    fn run(args: CliResult) -> int {
+        let at = match settings_of<TestFlags>() {
+            .Ok(l) -> l.value,
+            .Err(u) -> {
+                eprintln(u.report())
+                return 2
+            },
+        }
+        let scope = [row_tree_relative(p) for p in args.args_of("paths")]
+        let pkg = if at.package != "" { at.package } else { row_package_of(scope.first() ?? "") }
+        if pkg == "" {
+            eprintln(row_test_no_package())
+            return 2
+        }
+        let ran = if at.judge == "" { row_suite_ran(at.avra, scope) } else { Ran { log: read_text(at.judge) catch "", status: at.status } }
+        if at.judge == "" { println(ran.log) }
+        let row = suite_judged(
+            pkg,
+            ran.log,
+            ran.status,
+            scope,
+            at.empty_passes,
+            row_pin_texts(pkg),
+            exists,
+        )
+        if at.out != "" { row_files(at.out, at.name, row) }
+        for line in row_said(row) { println(line) }
+        if row.holds() { 0 } else { 1 }
+    }
+}
+
+export command test {
+    description: "Run a suite and judge it as the gate's row does: a pinned failure is said and passes, an unpinned one fails"
+    arg paths {
+        description: "the suite paths, from the tree's root"
+        variadic: true
+    }
+    options: options_of<TestFlags>()
+    run: TestCmd {}
+}
+
+/// A suite's log and the status its run exited with.
+type Ran = { log: string, status: int }
+
+/// The suite over `scope`, run with every suite going on past a red one, so each pin is judged by a run
+/// of its file.
+fn row_suite_ran(avra: string, scope: List<string>) -> Ran {
+    let c = cmd(tool_at(avra, avra), ["test"].concat(scope)) with { env: inherited().with_var("AVRA_SUITE_ALL", "1"), max_capture: 0 }
+    match c.outcome() {
+        .Ok(o) -> Ran { log: o.out.stdout + o.out.stderr, status: row_exit_status(o.exit) },
+        .Err(e) -> Ran { log: e.describe().message, status: 127 },
+    }
+}
+
+fn row_exit_status(e: Exit) -> int {
+    match e { .Clean -> 0, .Code(n) -> n, .Signal(sig, _) -> 128 + sig }
+}
+
+/// A path as the tree's root names it: the shim stands there, so a `./` or the root's own absolute
+/// spelling is dropped.
+fn row_tree_relative(path: string) -> string {
+    let root = match git("", ["rev-parse", "--show-toplevel"]) {
+        .Ok(o) -> o.stdout.trim(),
+        .Err(_) -> "",
+    }
+    let trimmed = if path.starts_with("./") { path.substring(2, path.length) } else { path }
+    if root != "" && trimmed.starts_with("${root}/") { trimmed.substring(root.length + 1, trimmed.length) } else { trimmed }
+}
+
+/// The package a path under `packages/` names.
+export fn row_package_of(path: string) -> string {
+    let parts = path.split("/")
+    if parts.length >= 2 && parts[0] == "packages" { parts[1] } else { "" }
+}
+
+/// A package's three pin files, each its text or null where there is none.
+export type PinTexts = { names: string?, traps: string?, unproved: string? }
+
+fn row_pin_texts(pkg: string) -> PinTexts {
+    PinTexts {
+        names: row_pin_text("tools/gate/${pkg}.names"),
+        traps: row_pin_text("tools/gate/${pkg}.traps"),
+        unproved: row_pin_text("tools/gate/${pkg}.unproved"),
+    }
+}
+
+fn row_pin_text(path: string) -> string? { if exists(path) { read_text(path) catch "" } else { null } }
+
+/// How the runner says a case it failed, and one that ended its process.
+const FAILED: string = "    ✗ "
+
+const TRAPPED: string = "avra: while running "
+
+/// A pinned failure and the debt's owner and ticket.
+export type PinnedCase = { name: string, owner: string, ticket: string }
+
+/// A row judged: the cases it failed and ended, the programs it proved and left, what each pin file says
+/// of them, and the three verdicts the gate counts — the row's, its unproved programs' (null with no
+/// `.unproved` file) and its pins'.
+export type SuiteRow = {
+    failed: List<string>,
+    known: List<string>,
+    unpinned: List<string>,
+    pinned: List<PinnedCase>,
+    trapped: List<string>,
+    traps: List<string>,
+    untrapped: List<string>,
+    programs: List<string>,
+    proved: List<string>,
+    unproved: List<string>,
+    pinned_programs: List<string>?,
+    unproved_words: List<string>,
+    pin_words: List<string>,
+    empty: bool,
+    verdict: int,
+}
+
+impl SuiteRow {
+    /// Whether the row holds: nothing it counts is over.
+    fn holds() -> bool { self.verdict == 0 && self.unproved_words.is_empty() && self.pin_words.is_empty() }
+}
+
+/// THE ROW'S JUDGEMENT, of the log a suite run over `scope` printed and the status it exited with.
+export fn suite_judged(
+    pkg: string,
+    log: string,
+    status: int,
+    scope: List<string>,
+    empty_passes: bool,
+    pins: PinTexts,
+    present: fn(string) -> bool,
+) -> SuiteRow {
+    let lines = log.split("\n")
+    let failed = row_distinct_sorted(
+        [row_cut_at(l.substring(FAILED.length, l.length)) for l in lines if l.starts_with(FAILED)],
+    )
+    let trapped = row_distinct_sorted(
+        [row_cut_at(l.substring(TRAPPED.length, l.length)) for l in lines if l.starts_with(TRAPPED)],
+    )
+    let known = row_listed(pins.names)
+    let traps = row_listed(pins.traps)
+    let programs = row_distinct_sorted(
+        [p for l in lines for p in [row_program_of(pkg, l)] if p != ""],
+    )
+    let proved = row_distinct_sorted(
+        [row_program_of(pkg, l) for l in lines if row_program_of(pkg, l) != "" && l.ends_with(" == expected")],
+    )
+    let unproved = [p for p in programs if !proved.contains(p)]
+    let pinned_programs = if pins.unproved == null { null } else { row_distinct_sorted(row_first_words(pins.unproved!)) }
+    let unproved_words = if pinned_programs == null {
+        []
+    } else {
+        [row_unproved_unpinned(p) for p in unproved if !pinned_programs!.contains(p)]
+            .concat([row_proved_still_pinned(pkg, p) for p in proved if pinned_programs!.contains(p)])
+    }
+    let untrapped = [t for t in trapped if !traps.contains(t)]
+    let unpinned = [f for f in failed if !known.contains(f)]
+    let row = SuiteRow {
+        failed: failed,
+        known: known,
+        unpinned: unpinned,
+        pinned: row_pinned_of(pins.names, failed),
+        trapped: trapped,
+        traps: traps,
+        untrapped: untrapped,
+        programs: programs,
+        proved: proved,
+        unproved: unproved,
+        pinned_programs: pinned_programs,
+        unproved_words: unproved_words,
+        pin_words: row_pins_said(pkg, pins.names, failed, !trapped.is_empty(), scope, present),
+        empty: false,
+        verdict: 0,
+    }
+    row_verdict(row, status, empty_passes, lines)
+}
+
+/// The row's own verdict: an unlisted trap fails it by its count; a scope that holds no test is no proof
+/// where the caller says so; a run that fails and ends nothing must have exited clean, unless its only
+/// reds are programs its `.unproved` file names; otherwise each unpinned failure counts.
+fn row_verdict(row: SuiteRow, status: int, empty_passes: bool, lines: List<string>) -> SuiteRow {
+    if !row.untrapped.is_empty() { return row with { verdict: row.untrapped.length } }
+    let quiet = row.failed.is_empty() && row.trapped.is_empty()
+    let no_test = lines.any(it.contains("names no test")) &&
+        !lines.any(it.starts_with("    ✓") || it.starts_with("    ✗"))
+    if status != 0 && empty_passes && quiet && no_test { return row with { empty: true, verdict: 0 } }
+    if !quiet { return row with { verdict: row.unpinned.length } }
+    let programs_only = status != 0 &&
+        !row.unproved.is_empty() &&
+        row.pinned_programs != null &&
+        row.unproved_words.is_empty()
+    row with { verdict: if programs_only { 0 } else { status } }
+}
+
+/// Each pin that does not hold, a line each: one with no owner and ticket, one whose file is gone, and,
+/// where the run held `scope` whole and ended no case, one whose file the scope holds and whose case did
+/// not fail — a pin only shrinks, so a case that passes is a line to strike.
+fn row_pins_said(
+    pkg: string,
+    names: string?,
+    failed: List<string>,
+    ended: bool,
+    scope: List<string>,
+    present: fn(string) -> bool,
+) -> List<string> {
+    let text? = names else { return [] }
+    let pin = "tools/gate/${pkg}.names"
+    let scopes = [if s.ends_with("/") { s.substring(0, s.length - 1) } else { s } for s in scope]
+    [w! for l in row_pin_lines(text) for w in [row_pin_said(pkg, pin, l, failed, ended, scopes, present)] if w != null]
+}
+
+fn row_pin_said(
+    pkg: string,
+    pin: string,
+    line: string,
+    failed: List<string>,
+    ended: bool,
+    scopes: List<string>,
+    present: fn(string) -> bool,
+) -> string? {
+    let name = row_case_of(line)
+    let words = [w for w in row_after_tab(line).split(" ") if w != ""]
+    if words.length < 3 { return row_pin_ownerless(pin, name) }
+    let file = "packages/${pkg}/src/${words[0]}"
+    if !present(file) { return row_pin_file_gone(pin, name, words[0]) }
+    if ended || failed.contains(name) { return null }
+    let scoped = scopes.any((s: string) -> file == s || file.starts_with("${s}/"))
+    if scoped { row_pin_passes(pin, words[1], words[2], name) } else { null }
+}
+
+/// The failed cases a pin file pins, each with its owner and ticket.
+fn row_pinned_of(names: string?, failed: List<string>) -> List<PinnedCase> {
+    let text? = names else { return [] }
+    [PinnedCase { name: row_case_of(l), owner: row_word_at(l, 1), ticket: row_word_at(l, 2) } for l in row_pin_lines(text) if failed.contains(row_case_of(l))]
+}
+
+/// A pin file's lines of pins: neither a comment nor empty.
+fn row_pin_lines(text: string) -> List<string> { [l for l in text.split("\n") if !l.starts_with("#") && l.trim() != ""] }
+
+/// The names a pin file lists, the case before each line's tab, sorted and each once.
+fn row_listed(text: string?) -> List<string> {
+    let t? = text else { return [] }
+    row_distinct_sorted([row_case_of(l) for l in row_pin_lines(t)])
+}
+
+fn row_case_of(line: string) -> string { line.split("\t").first() ?? line }
+
+fn row_after_tab(line: string) -> string {
+    let at = line.index_of("\t")
+    if at < 0 { "" } else { line.substring(at + 1, line.length) }
+}
+
+fn row_word_at(line: string, i: int) -> string { [w for w in row_after_tab(line).split(" ") if w != ""].slice(i, i + 1).first() ?? "" }
+
+/// Each line's first word: a `.unproved` file's paths.
+fn row_first_words(text: string) -> List<string> {
+    [l.trim().split(" ").first() ?? "" for l in text.split("\n") if !l.starts_with("#") && l.trim() != ""]
+}
+
+/// A case's name as the runner says it, its place cut off.
+fn row_cut_at(said: string) -> string {
+    let at = said.index_of(" @ ")
+    if at < 0 { said } else { said.substring(0, at) }
+}
+
+/// The program under the package's `src/` a suite line names, "" when it names none.
+fn row_program_of(pkg: string, line: string) -> string {
+    let head = "packages/${pkg}/src/"
+    if !line.starts_with(head) { return "" }
+    let rest = line.substring(head.length, line.length)
+    let colon = rest.index_of(": ")
+    if colon <= 0 { return "" }
+    let path = rest.substring(0, colon)
+    if path.contains(" ") || path.contains(":") { "" } else { path }
+}
+
+fn row_distinct_sorted(xs: List<string>) -> List<string> { sorted_distinct(xs) }
+
+/// Each of the row's files under `out`, named by the row, as the gate's artifacts carry them.
+fn row_files(out: string, name: string, row: SuiteRow) {
+    let files = [
+        ["failed", row_lined(row.failed)],
+        ["known", row_lined(row.known)],
+        ["unpinned", row_lined(row.unpinned)],
+        ["trapped", row_lined(row.trapped)],
+        ["traps", row_lined(row.traps)],
+        ["untrapped", row_lined(row.untrapped)],
+        ["programs", row_lined(row.programs)],
+        ["proved", row_lined(row.proved)],
+        ["unproved", row_lined(row.unproved)],
+        ["pins", row_lined(row.pin_words)],
+    ]
+    for f in files { let _ = write_text("${out}/${name}.${f[0]}", f[1]) }
+    if row.pinned_programs != null {
+        let _ = write_text("${out}/${name}.pinned", row_lined(row.pinned_programs!))
+        let _ = write_text("${out}/${name}.unproved-words", row_lined(row.unproved_words))
+    }
+    if row.empty { let _ = write_text("${out}/${name}.empty", "") }
+}
+
+fn row_lined(xs: List<string>) -> string { xs.map("${it}\n").join("") }
+
+/// What the row says: each pinned failure with its debt, each that fails it, and the verdicts the gate
+/// reads, one `verdict` line each.
+export fn row_said(row: SuiteRow) -> List<string> {
+    [row_said_pinned(p) for p in row.pinned]
+        .concat([row_unpinned_failure(f) for f in row.unpinned])
+        .concat([row_unlisted_trap(t) for t in row.untrapped])
+        .concat(row.unproved_words)
+        .concat(row.pin_words)
+        .concat(["verdict ${row.verdict}"])
+        .concat(
+            if row.pinned_programs == null { [] } else { ["verdict-unproved ${row.unproved_words.length}"] },
+        )
+        .concat(if row.pin_words.is_empty() { [] } else { ["verdict-pins ${row.pin_words.length}"] })
+        .concat(if row.empty { ["empty"] } else { [] })
+}
+
+// voices
+
+fn row_said_pinned(p: PinnedCase) -> string { "pinned: ${p.name} — ${p.owner} ${p.ticket}" }
+
+fn row_unpinned_failure(name: string) -> string { "unpinned failure: ${name}" }
+
+fn row_unlisted_trap(name: string) -> string { "unlisted trap: ${name}" }
+
+fn row_unproved_unpinned(p: string) -> string { "unpinned unproved program: ${p}" }
+
+fn row_proved_still_pinned(pkg: string, p: string) -> string { "proved, and tools/gate/${pkg}.unproved still pins it — strike its line: ${p}" }
+
+fn row_pin_ownerless(pin: string, name: string) -> string { "a pin with no owner and ticket — ${pin}: ${name}" }
+
+fn row_pin_file_gone(pin: string, name: string, file: string) -> string { "a pin whose file is gone — strike its line in ${pin}: ${name} (${file})" }
+
+fn row_pin_passes(pin: string, owner: string, ticket: string, name: string) -> string {
+    "passes, and ${pin} still pins it (${owner} ${ticket}) — strike its line: ${name}"
+}
+
+fn row_test_no_package() -> string { "wisp test: name a path under packages/, or `--package=<name>`" }

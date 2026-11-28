@@ -1,0 +1,141 @@
+// The row's judgement, as the gate's rows and a lane's `wisp test` read it: over a suite's log and the
+// package's pin files, each held here as text.
+use commands.{PinTexts, SuiteRow, row_said, suite_judged}
+
+const NAMES: string = "# a comment\ncase a / one\tfeatures/x_test.av lane-p .194\ncase b / two\tfeatures/gone_test.av lane-q .195\ncase c / three\tfeatures/x_test.av\n"
+
+fn here(path: string) -> bool { path == "packages/pkg/src/features/x_test.av" }
+
+fn judged(log: string, status: int, scope: List<string>) -> SuiteRow {
+    suite_judged(
+        pkg_name(),
+        log,
+        status,
+        scope,
+        false,
+        PinTexts { names: NAMES, traps: "a trap case\n", unproved: null },
+        here,
+    )
+}
+
+fn pkg_name() -> string { "pkg" }
+
+fn failing(names: List<string>) -> string { names.map("    ✗ ${it} @ packages/pkg/src/features/x_test.av:3\n").join("") }
+
+spec "wisp test — a suite run judged as the gate's row" {
+    given "a failure the pin file pins" {
+        then "it is said with its debt, and the run holds" {
+            let row = judged(failing(["case a / one"]) + "1/2 tests passed\n", 1, [])
+            row.verdict == 0 &&
+                row_said(row).contains("pinned: case a / one — lane-p .194") &&
+                row.unpinned.is_empty()
+        }
+    }
+    given "a failure no pin names" {
+        then "it fails the run, by name" {
+            let row = judged(failing(["case a / one", "case z / new"]), 1, [])
+            row.verdict == 1 && row_said(row).contains("unpinned failure: case z / new")
+        }
+    }
+    given "a case that ends the suite's process" {
+        then "one the traps list holds passes, and one it does not fails" {
+            let listed = judged("avra: while running a trap case @ x\n", 2, [])
+            let unlisted = judged("avra: while running another @ x\n", 2, [])
+            listed.verdict == 0 &&
+                unlisted.verdict == 1 &&
+                row_said(unlisted).contains("unlisted trap: another")
+        }
+    }
+    given "a run that fails and ends nothing" {
+        then "it holds only where it exited clean" { judged("2/2 tests passed\n", 0, []).verdict == 0 && judged("", 3, []).verdict == 3 }
+    }
+    given "the pins themselves" {
+        then "a pin with no owner and ticket is said" {
+            judged(failing(["case a / one"]), 1, [])
+                .pin_words
+                .any(
+                    it.starts_with("a pin with no owner and ticket") &&
+                        it.ends_with("case c / three"),
+                )
+        }
+        then "a pin whose file is gone is said" {
+            judged(failing(["case a / one"]), 1, [])
+                .pin_words
+                .any(it.starts_with("a pin whose file is gone") && it.contains("case b / two"))
+        }
+        then "a pinned case that passed in a run of its file is a line to strike" {
+            let row = judged("1/1 tests passed\n", 0, ["packages/pkg/src/features"])
+            row
+                    .pin_words
+                    .any(
+                        it
+                            .starts_with("passes, and tools/gate/pkg.names still pins it (lane-p .194)"),
+                    ) &&
+                !row.holds()
+        }
+        then "outside the run's scope, or with a case ended, a passing pin is not judged" {
+            judged("1/1 tests passed\n", 0, ["packages/pkg/src/other"])
+                .pin_words
+                .all(!it.starts_with("passes"))
+        }
+    }
+    given "printing programs" {
+        then "one left unproved that `.unproved` names passes the run" {
+            let pins = PinTexts {
+                names: null,
+                traps: null,
+                unproved: "features/p/p.av owner why\n",
+            }
+            let row = suite_judged(
+                "pkg",
+                "packages/pkg/src/features/p/p.av: unmade\n",
+                1,
+                [],
+                false,
+                pins,
+                here,
+            )
+            row.verdict == 0 && row.unproved == ["features/p/p.av"] && row.unproved_words.is_empty()
+        }
+        then "one left unproved that `.unproved` does not name is said" {
+            let pins = PinTexts { names: null, traps: null, unproved: "" }
+            let row = suite_judged(
+                "pkg",
+                "packages/pkg/src/features/p/p.av: unmade\n",
+                1,
+                [],
+                false,
+                pins,
+                here,
+            )
+            row.unproved_words == ["unpinned unproved program: features/p/p.av"] && !row.holds()
+        }
+        then "one it names that is proved is a line to strike" {
+            let pins = PinTexts {
+                names: null,
+                traps: null,
+                unproved: "features/q/q.av owner why\n",
+            }
+            let row = suite_judged(
+                "pkg",
+                "packages/pkg/src/features/q/q.av: eval == native == expected\n",
+                0,
+                [],
+                false,
+                pins,
+                here,
+            )
+            row.unproved_words == [
+                "proved, and tools/gate/pkg.unproved still pins it — strike its line: features/q/q.av",
+            ]
+        }
+    }
+    given "a scope that holds no test" {
+        then "it is no proof here only where the caller says so" {
+            let pins = PinTexts { names: null, traps: null, unproved: null }
+            let passes = suite_judged("pkg", "avra: x names no test\n", 1, [], true, pins, here)
+            let fails = suite_judged("pkg", "avra: x names no test\n", 1, [], false, pins, here)
+            passes.empty && passes.verdict == 0 && fails.verdict == 1
+        }
+    }
+}
