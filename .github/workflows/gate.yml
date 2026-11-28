@@ -52,10 +52,40 @@ jobs:
         with: { fetch-depth: 2 }
       - name: safe directory
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      # A COST-ONLY COMMIT REUSES THE SLICES: where HEAD's diff from an ancestor touches only cost/ and
+      # tools/cost.candidates, and a gate run at that ancestor passed its seed and every slice, those verdicts
+      # stand for this tree too — only the cost slices and the verdict run again (tools/ci_wall.sh green). Its
+      # compiler is this tree's as well, so its pack and its census compiler are taken, never built again
+      - name: reuse
+        id: reuse
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git fetch -q --deepen=30 origin "$GITHUB_REF" 2> /dev/null || :
+          for a in $(git rev-list --first-parent -n 12 HEAD~1 2> /dev/null); do
+            git diff --quiet "$a" HEAD -- . ':(exclude)cost' ':(exclude)tools/cost.candidates' || break
+            run=$(sh tools/ci_wall.sh green "$a") || { echo "gate: whether $(printf '%.8s' "$a") passed every slice did not answer — every slice runs"; break; }
+            if [ -n "$run" ]; then
+              echo "gate: HEAD differs from $(printf '%.8s' "$a") in cost/ alone, and run $run passed every slice there — its slice verdicts stand, only the cost slices run"
+              echo "run=$run" >> "$GITHUB_OUTPUT"
+              echo "head8=$(printf '%.8s' "$a")" >> "$GITHUB_OUTPUT"
+              break
+            fi
+          done
+      - if: steps.reuse.outputs.run != ''
+        uses: actions/download-artifact@v4
+        with: { name: gate-pack, path: reused-pack, run-id: "${{ steps.reuse.outputs.run }}", github-token: "${{ secrets.GITHUB_TOKEN }}" }
+      - if: steps.reuse.outputs.run != ''
+        name: the reused run's pack
+        run: |
+          mkdir -p build/gate
+          mv "reused-pack/compiler-${{ steps.reuse.outputs.head8 }}.tar.gz" "build/gate/compiler-$(git rev-parse --short=8 HEAD).tar.gz"
+          sh tools/gate.sh unpack "build/gate/compiler-$(git rev-parse --short=8 HEAD).tar.gz"
       # THE BUILDER IS ONE DEFINITION: the release `gate-builder`'s compiler, which landing replaces
       # with the gated compiler of the run that landed. A cache never carries it: a gate/<x> branch
       # restores only its own caches and the default branch's, never another gate's
       - name: builder
+        if: steps.reuse.outputs.run == ''
         run: |
           curl -fsSL --retry 3 -o gate-builder.tar.gz https://github.com/avra-lang/avra/releases/download/gate-builder/compiler.tar.gz
           # THE COMMON PATH: the release is the landed head's whole gate pack, and where this tree's
@@ -76,12 +106,14 @@ jobs:
       # THE RUNGS A TRAIN CLIMBS ARE KEPT FOR ITS NEXT GATE: each rung's product under its builder's bytes,
       # its tree and the toolchain (`./wisp ladder --cache`), restored from this branch's last gate, and kept back
       # pruned to the rungs this run read or built. A gate's first climb builds; a re-gate takes them up.
-      - uses: actions/cache/restore@v4
+      - if: steps.reuse.outputs.run == ''
+        uses: actions/cache/restore@v4
         with:
           path: ladder-cache
           key: ladder-${{ github.ref_name }}-${{ github.run_id }}
           restore-keys: ladder-${{ github.ref_name }}-
       - name: seed
+        if: steps.reuse.outputs.run == ''
         timeout-minutes: 70
         run: |
           mkdir -p ladder-cache && : > ladder-cache/.used
@@ -99,24 +131,6 @@ jobs:
         with:
           path: ladder-cache
           key: ladder-${{ github.ref_name }}-${{ github.run_id }}
-      # A COST-ONLY COMMIT REUSES THE SLICES: where HEAD's diff from an ancestor touches only cost/ and
-      # tools/cost.candidates, and a gate run at that ancestor passed its seed and every slice, those verdicts
-      # stand for this tree too — only the cost slices and the verdict run again (tools/ci_wall.sh green)
-      - name: reuse
-        id: reuse
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          git fetch -q --deepen=30 origin "$GITHUB_REF" 2> /dev/null || :
-          for a in $(git rev-list --first-parent -n 12 HEAD~1 2> /dev/null); do
-            git diff --quiet "$a" HEAD -- . ':(exclude)cost' ':(exclude)tools/cost.candidates' || break
-            run=$(sh tools/ci_wall.sh green "$a") || { echo "gate: whether $(printf '%.8s' "$a") passed every slice did not answer — every slice runs"; break; }
-            if [ -n "$run" ]; then
-              echo "gate: HEAD differs from $(printf '%.8s' "$a") in cost/ alone, and run $run passed every slice there — its slice verdicts stand, only the cost slices run"
-              echo "run=$run" >> "$GITHUB_OUTPUT"
-              break
-            fi
-          done
       - name: slices
         id: slices
         run: |
@@ -158,11 +172,19 @@ jobs:
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - uses: actions/download-artifact@v4
         with: { name: gate-pack, path: pack }
+      # A REUSED RUN'S CENSUS COMPILER IS THIS TREE'S: taken, never built again
+      - if: needs.seed.outputs.reuse != ''
+        uses: actions/download-artifact@v4
+        with: { name: gate-census, path: reused-census, run-id: "${{ needs.seed.outputs.reuse }}", github-token: "${{ secrets.GITHUB_TOKEN }}" }
       - name: unpack
         run: sh tools/gate.sh unpack pack/compiler-${{ needs.seed.outputs.sha8 }}.tar.gz
       - name: census
         timeout-minutes: 16
         run: |
+          if [ -n '${{ needs.seed.outputs.reuse }}' ]; then
+            mkdir -p build/gate
+            mv reused-census/census-*.tar.gz "build/gate/census-${{ needs.seed.outputs.sha8 }}.tar.gz" && echo "census: run ${{ needs.seed.outputs.reuse }}'s, this tree's compiler" && exit 0
+          fi
           sh tools/gate.sh census && exit 0
           find build/gate/census -type f -exec sh -c 'echo "== $1"; tail -80 "$1"' _ {} \;
           exit 1
