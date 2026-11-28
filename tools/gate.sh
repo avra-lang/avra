@@ -202,55 +202,15 @@ jobs() {
         }' "$root/tools/gate/slice.seconds" -
 }
 
-# A SUITE LOG'S CASES, each once: those it failed by name, and those that ended its process
-failed_names() { grep '^    ✗' "$1" | sed 's/ @ .*//; s/^    ✗ //' | sort -u; }
-trapped_names() { grep '^avra: while running ' "$1" | sed 's/ @ .*//; s/^avra: while running //' | sort -u; }
-
-# the names the pin file `$1` lists, sorted, each once; none where there is no such file. A `.names` line is
-# `<case>\t<file> <owner> <ticket>`, the case before the tab
-listed() { if [ -f "$1" ]; then grep -v '^#' "$1" | cut -f1 | grep . | sort -u; fi; }
-
-# pins_said <package> <failed> <trapped> [<scope>…]: every pin of tools/gate/<package>.names that does not
-# hold, a line each — one with no owner and ticket, one whose file is gone, and, where the row ran
-# `<scope>` whole and ended no case, one whose file the scope holds and whose case did not fail: a pin
-# only shrinks, so a case that passes is a line to strike
-pins_said() {
-    pins_pkg=$1 pins_failed=$2 pins_trapped=$3
-    shift 3
-    pins_file="tools/gate/$pins_pkg.names"
-    [ -f "$pins_file" ] || return 0
-    awk -F'\t' -v pkg="$pins_pkg" -v pin="$pins_file" -v failed_at="$pins_failed" -v ended="$([ -s "$pins_trapped" ] && echo 1 || echo 0)" -v scope="$(printf '%s ' "$@" | sed 's|/ | |g')" '
-        BEGIN { while ((getline c < failed_at) > 0) failed[c] = 1; close(failed_at) }
-        /^#/ || NF == 0 { next }
-        {
-            n = split($2, w, " ")
-            if (n < 3) { print "a pin with no owner and ticket — " pin ": " $1; next }
-            f = "packages/" pkg "/src/" w[1]
-            if ((getline line < f) < 0) { print "a pin whose file is gone — strike its line in " pin ": " $1 " (" w[1] ")"; next }
-            close(f)
-            if (ended || ($1 in failed)) next
-            k = split(scope, s, " ")
-            for (i = 1; i <= k; i++) if (f == s[i] || index(f, s[i] "/") == 1) { print "passes, and " pin " still pins it (" w[2] " " w[3] ") — strike its line: " $1; next }
-        }' "$pins_file"
-}
-
 # held <package> <log> <status>: whether a suite run of `package` that exited `status` holds as a gate's
-# row holds it — every failed case one tools/gate/<package>.names pins, every ended one its .traps lists,
-# and a run that failed or ended none exited clean. Each case that does not hold is said.
+# row holds it — `wisp test`, the one judgement of a row and the one reader of its pin files
+# (packages/wisp/src/commands/test_row.av). Each pinned failure is said with its debt, and each case that
+# does not hold is said.
 held() {
     scratch_dir d
-    for k in names traps; do
-        listed "tools/gate/$1.$k" >"$d/$k"
-    done
-    failed_names "$2" >"$d/failed"
-    trapped_names "$2" >"$d/trapped"
-    comm -23 "$d/failed" "$d/names" | sed 's/^/unpinned failure: /' >"$d/said"
-    comm -23 "$d/trapped" "$d/traps" | sed 's/^/unlisted trap: /' >>"$d/said"
-    pins_said "$1" "$d/failed" "$d/trapped" >>"$d/said"
-    cat "$d/said"
-    st=0
-    if [ -s "$d/said" ]; then st=1; elif [ "$3" != 0 ] && [ ! -s "$d/failed" ] && [ ! -s "$d/trapped" ]; then st=1; fi
-    find "$d" -delete
+    ./wisp test --judge="$2" --status="$3" --package="$1" >"$d/said"
+    st=$?
+    grep -v '^verdict\|^empty$' "$d/said"
     return "$st"
 }
 
@@ -538,36 +498,20 @@ tested() {
     sh tools/bounded.sh "$ROW_SECS" env AVRA_SUITE_ALL=1 build/avra test "$@" >"$out/$name.log" 2>&1
     ran=$?
     took="$(( $(date +%s) - t0 ))s"
-    failed_names "$out/$name.log" >"$out/$name.failed"
-    listed "tools/gate/$pkg.names" >"$out/$name.known"
-    comm -23 "$out/$name.failed" "$out/$name.known" >"$out/$name.unpinned"
-    trapped_names "$out/$name.log" >"$out/$name.trapped"
-    listed "tools/gate/$pkg.traps" >"$out/$name.traps"
-    comm -23 "$out/$name.trapped" "$out/$name.traps" >"$out/$name.untrapped"
-    # EVERY PRINTING PROGRAM THE ROW DOES NOT PROVE, said by its path under src/ — unmade, trapped in the
-    # making, or apart from its text: the suite exits 1 for each, and once a case fails by a pinned name
-    # that exit is passed over, so the row says them here
-    sed -n "s|^packages/$pkg/src/\([^ :]*\): .*|\1|p" "$out/$name.log" | sort -u >"$out/$name.programs"
-    sed -n "s|^packages/$pkg/src/\([^ :]*\): .* == expected\$|\1|p" "$out/$name.log" | sort -u >"$out/$name.proved"
-    comm -23 "$out/$name.programs" "$out/$name.proved" >"$out/$name.unproved"
-    sed "s|^|fact unproved $pkg |" "$out/$name.unproved" >>"$out/rows"
-    # THE PIN FILE HOLDS THEM: tools/gate/<package>.unproved names each program the package's suites may
-    # leave unproved, `<path> <owner> <why>` a line. One the row leaves unproved that the file does not
-    # name fails, and one it names that the row proves fails too, until its line is struck; a package with
-    # no pin file has its programs said and none judged, as a ledger key with no rows is told
-    pin="tools/gate/$pkg.unproved"
-    if [ -f "$pin" ]; then
-        awk '!/^#/ && NF { print $1 }' "$pin" | sort -u >"$out/$name.pinned"
-        comm -23 "$out/$name.unproved" "$out/$name.pinned" | sed 's/^/unpinned unproved program: /' >"$out/$name.unproved-words"
-        comm -12 "$out/$name.proved" "$out/$name.pinned" | sed "s|^|proved, and $pin still pins it — strike its line: |" >>"$out/$name.unproved-words"
+    # THE ROW'S JUDGEMENT IS `wisp test`'s, the one reader of the pin files: it writes the row's files here
+    # (failed, known, unpinned, trapped, traps, untrapped, programs, proved, unproved, pins, and pinned and
+    # unproved-words where tools/gate/<package>.unproved stands) and says the row's verdicts
+    ./wisp test --judge="$out/$name.log" --status="$ran" --out="$out" --name="$name" \
+        $(if [ -n "${EMPTY_SCOPE_PASSES:-}" ]; then echo --empty_passes=1; fi) "$@" >"$out/$name.judged" 2>&1
+    sed "s|^|fact unproved $pkg |" "$out/$name.unproved" >>"$out/rows" 2>/dev/null
+    if [ -f "tools/gate/$pkg.unproved" ]; then
         # the suite's seconds are the row's below, never this judgement's
         kept_took=$took
         took=
-        judged "$name-unproved" "$(wc -l <"$out/$name.unproved-words" | tr -d ' ')"
+        judged "$name-unproved" "$(verdict_of "$out/$name.judged" verdict-unproved)"
         took=$kept_took
         sed 's/^/fact /' "$out/$name.unproved-words" >>"$out/rows"
     fi
-    pins_said "$pkg" "$out/$name.failed" "$out/$name.trapped" "$@" >"$out/$name.pins"
     if [ -s "$out/$name.pins" ]; then
         kept_took=$took
         took=
@@ -575,26 +519,14 @@ tested() {
         took=$kept_took
         sed 's/^/fact /' "$out/$name.pins" >>"$out/rows"
     fi
-    if [ -s "$out/$name.untrapped" ]; then judged "$name" "$(wc -l <"$out/$name.untrapped" | tr -d ' ')"; return; fi
-    # a scope that holds no proof, where the caller counts that as none here: refused by that voice alone
-    if [ "$ran" != 0 ] && [ -n "${EMPTY_SCOPE_PASSES:-}" ] && [ ! -s "$out/$name.failed" ] && [ ! -s "$out/$name.trapped" ] &&
-        grep -q 'names no test' "$out/$name.log" && ! grep -qE '^    (✓|✗)' "$out/$name.log"; then
-        : >"$out/$name.empty"
-        judged "$name" 0
-        return
-    fi
-    # a run that fails no case and ends none must have exited clean; one that fails only pinned cases
-    # or ends at a listed one stopped on them
-    if [ ! -s "$out/$name.failed" ] && [ ! -s "$out/$name.trapped" ]; then
-        # a suite whose only reds are programs its pin file names exits 1 for them, and holds
-        if [ "$ran" != 0 ] && [ -s "$out/$name.unproved" ] && [ -f "tools/gate/$pkg.unproved" ] && [ ! -s "$out/$name.unproved-words" ]; then
-            judged "$name" 0
-            return
-        fi
-        judged "$name" "$ran"
-        return
-    fi
-    judged "$name" "$(wc -l <"$out/$name.unpinned" | tr -d ' ')"
+    judged "$name" "$(verdict_of "$out/$name.judged" verdict)"
+}
+
+# the count a `wisp test` judgement says as `<word> <n>`; 1 where it says none, so a judgement that did
+# not run fails its row
+verdict_of() {
+    v=$(sed -n "s/^$2 \([0-9][0-9]*\)\$/\1/p" "$1" | head -n 1)
+    echo "${v:-1}"
 }
 
 
