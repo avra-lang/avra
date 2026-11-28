@@ -9,6 +9,7 @@
 #   sh tools/ci_wall.sh collect                 # the metrics for $GITHUB_RUN_ID on stdout
 #   sh tools/ci_wall.sh --api <base> --repo <o/r> --run <id> collect
 #   sh tools/ci_wall.sh landed <sha>            # the wall record of the gate run that landed <sha>
+#   sh tools/ci_wall.sh green <sha>             # the newest gate run at <sha> whose seed and every slice passed
 #   sh tools/ci_wall.sh --self-test             # the arithmetic, over fixed jobs
 #
 # The stream is the one tools/ledger_rows.sh reads into `wall:` rows (WALL_HOST names the host, else
@@ -58,6 +59,20 @@ record() {
           else "none" end'
 }
 
+# slices_green <jobs json>: whether the run's seed and every `slice (…)` job succeeded — the verdicts a
+# cost-only commit after it may stand on; a run with no slice job ran none, and is no such run
+slices_green() {
+    printf '%s' "$1" | jq -e '
+        ([.jobs[] | select(.name | startswith("slice ("))] as $s
+         | ($s | length) > 0 and all($s[]; .conclusion == "success"))
+        and any(.jobs[]; .name == "seed" and .conclusion == "success")' > /dev/null
+}
+
+# gate_runs <runs json>: the completed gate runs among them, newest first
+gate_runs() {
+    printf '%s' "$1" | jq -r '[.workflow_runs[] | select(.name == "gate" and .status == "completed") | .id] | sort | reverse | .[]'
+}
+
 # newest <runs json>: the id of the newest green gate run among them
 newest() {
     printf '%s' "$1" | jq -r '[.workflow_runs[] | select(.name == "gate" and .conclusion == "success") | .id] | max // empty'
@@ -95,6 +110,13 @@ wall makespan 175000"
     done
     [ "$(record '{"workflow_runs":[{"id":7,"name":"gate","conclusion":"failure"}]}' "$(verdict '{"name":"gate wall unread","conclusion":"success"}')")" = none ] \
         || { echo "ci_wall: SELF-TEST FAILED — a red run's record was read as a landing's" >&2; exit 1; }
+    sl() { printf '{"jobs":[{"name":"seed","conclusion":"%s"},{"name":"slice (a)","conclusion":"%s"},{"name":"slice (b)","conclusion":"%s"},{"name":"cost (c)","conclusion":"failure"}]}' "$1" "$2" "$3"; }
+    slices_green "$(sl success success success)" || { echo "ci_wall: SELF-TEST FAILED — every slice green, a cost red, was not green" >&2; exit 1; }
+    ! slices_green "$(sl success success failure)" || { echo "ci_wall: SELF-TEST FAILED — a red slice read as green" >&2; exit 1; }
+    ! slices_green "$(sl failure success success)" || { echo "ci_wall: SELF-TEST FAILED — a red seed read as green" >&2; exit 1; }
+    ! slices_green '{"jobs":[{"name":"seed","conclusion":"success"}]}' || { echo "ci_wall: SELF-TEST FAILED — a run with no slice read as green" >&2; exit 1; }
+    [ "$(gate_runs '{"workflow_runs":[{"id":3,"name":"gate","status":"completed"},{"id":9,"name":"gate","status":"in_progress"},{"id":5,"name":"gate","status":"completed"},{"id":7,"name":"checks","status":"completed"}]}' | tr '\n' ' ')" = "5 3 " ] \
+        || { echo "ci_wall: SELF-TEST FAILED — the completed gate runs are not 5 3, newest first" >&2; exit 1; }
     echo "ci_wall: self-test clean"
     exit 0
 fi
@@ -107,6 +129,7 @@ while [ "$#" -gt 0 ]; do
         --run) run_id=$2; shift 2 ;;
         collect) shift ;;
         landed) verb=landed sha=${2:?ci_wall: landed names a commit}; shift 2 ;;
+        green) verb=green sha=${2:?ci_wall: green names a commit}; shift 2 ;;
         *) echo "ci_wall: unknown argument $1" >&2; exit 2 ;;
     esac
 done
@@ -139,6 +162,14 @@ jobs_of() { # <run id>: every job of that run, one object
     done
     printf '%s' "$pages" | jq -s '{jobs: (map(.jobs) | add)}'
 }
+if [ "$verb" = green ]; then
+    runs=$(asked "actions/runs?head_sha=$sha&event=push&per_page=30") || { echo "ci_wall: the runs of $sha did not answer in four tries" >&2; exit 1; }
+    for id in $(gate_runs "$runs"); do
+        jobs=$(jobs_of "$id") || exit 1
+        if slices_green "$jobs"; then echo "$id"; exit 0; fi
+    done
+    exit 0
+fi
 if [ "$verb" = landed ]; then
     runs=$(asked "actions/runs?head_sha=$sha&event=push&status=completed&per_page=30") || { echo "ci_wall: the runs of $sha did not answer in four tries" >&2; exit 1; }
     id=$(newest "$runs")

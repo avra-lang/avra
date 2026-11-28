@@ -46,6 +46,7 @@ jobs:
       frees: ${{ steps.slices.outputs.frees }}
       frees_laid: ${{ steps.slices.outputs.frees_laid }}
       sha8: ${{ steps.slices.outputs.sha8 }}
+      reuse: ${{ steps.reuse.outputs.run }}
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 2 }
@@ -98,6 +99,24 @@ jobs:
         with:
           path: ladder-cache
           key: ladder-${{ github.ref_name }}-${{ github.run_id }}
+      # A COST-ONLY COMMIT REUSES THE SLICES: where HEAD's diff from an ancestor touches only cost/ and
+      # tools/cost.candidates, and a gate run at that ancestor passed its seed and every slice, those verdicts
+      # stand for this tree too — only the cost slices and the verdict run again (tools/ci_wall.sh green)
+      - name: reuse
+        id: reuse
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          git fetch -q --deepen=30 origin "$GITHUB_REF" 2> /dev/null || :
+          for a in $(git rev-list --first-parent -n 12 HEAD~1 2> /dev/null); do
+            git diff --quiet "$a" HEAD -- . ':(exclude)cost' ':(exclude)tools/cost.candidates' || break
+            run=$(sh tools/ci_wall.sh green "$a") || { echo "gate: whether $(printf '%.8s' "$a") passed every slice did not answer — every slice runs"; break; }
+            if [ -n "$run" ]; then
+              echo "gate: HEAD differs from $(printf '%.8s' "$a") in cost/ alone, and run $run passed every slice there — its slice verdicts stand, only the cost slices run"
+              echo "run=$run" >> "$GITHUB_OUTPUT"
+              break
+            fi
+          done
       - name: slices
         id: slices
         run: |
@@ -156,6 +175,7 @@ jobs:
 
   slice:
     needs: [seed]
+    if: needs.seed.outputs.reuse == ''
     runs-on: ubuntu-latest
     # A JOB THAT CARRIES THE BROWSER LEG RUNS ON avra-ci:llvm22-browser, WebKit's host libraries installed when
     # the image was built (.github/ci/Dockerfile.browser); a mirror mid-update cannot fail it
@@ -412,6 +432,21 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with: { pattern: gate-verdict-*, path: verdicts, merge-multiple: true }
+      # A REUSED RUN'S SLICES, read where they were judged: every verdict that run kept, and the build slice's
+      # stores, carried into this run so a landing publishes from it as from any other
+      - if: needs.seed.outputs.reuse != ''
+        uses: actions/download-artifact@v4
+        with: { pattern: gate-verdict-*, path: reused, merge-multiple: true, run-id: "${{ needs.seed.outputs.reuse }}", github-token: "${{ secrets.GITHUB_TOKEN }}" }
+      - if: needs.seed.outputs.reuse != ''
+        uses: actions/download-artifact@v4
+        with: { name: gate-builder-store, path: reused-store, run-id: "${{ needs.seed.outputs.reuse }}", github-token: "${{ secrets.GITHUB_TOKEN }}" }
+      - if: needs.seed.outputs.reuse != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: gate-builder-store
+          path: reused-store/builder-store.tar.gz
+          retention-days: 7
+          if-no-files-found: ignore
       - name: table
         run: |
           [ "${{ needs.seed.result }}" = success ] || { echo "gate: the seed did not build — ${{ needs.seed.result }}"; exit 1; }
@@ -419,7 +454,10 @@ jobs:
           [ "${{ needs.answers.result }}" = success ] || echo "gate: the snapshot's std answers were not made — ${{ needs.answers.result }}; every slice that lays them fails"
           printf '%-14s %-5s %s\n' slice verdict seconds
           failed=0
+          reuse='${{ needs.seed.outputs.reuse }}'
+          [ -z "$reuse" ] || echo "gate: the slices' verdicts are run $reuse's — this commit differs from its head in cost/ alone"
           for s in $(echo '${{ needs.seed.outputs.slices }}' | tr -d '[]",' ); do
+            case $s in cost-*) ;; *) [ -z "$reuse" ] || [ -f "verdicts/$s" ] || cp "reused/$s" "verdicts/$s" 2> /dev/null || : ;; esac
             line=$(cat "verdicts/$s" 2>/dev/null || echo "GATE $s - FAIL rows=0 failed=0 0s (no verdict)")
             verdict=$(echo "$line" | awk '{ print $4 }')
             secs=$(echo "$line" | awk '{ print $7 }')
@@ -482,6 +520,8 @@ jobs:
           rungs=$(sh tools/rungs.sh "$base" HEAD | grep -c . || :)
           class=plain
           git diff --quiet "$base" HEAD -- $(sh tools/compiler_paths.sh) || class=compiler
+          # A RUN THAT REUSED ITS SLICES IS ITS OWN CLASS: its wall is the cost slices' alone, told beside the others
+          [ -z '${{ needs.seed.outputs.reuse }}' ] || class=reused
           ms=$(awk '$1 == "wall" && $2 == "makespan" { print $3 }' wall.metrics)
           [ -n "$ms" ] || { echo "::error title=gate wall::the run's metrics hold no makespan"; exit 1; }
           net=$((ms - rungs * 300000))
