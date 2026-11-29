@@ -20,7 +20,10 @@
 #   layer-only — the old path's words were no law of the language's, for the reason written there:
 #     the expectation is the program layer's.
 # Every case is copied to a directory of its own with no store and a machine store of its own, so
-# each judgement is cold; a path into that copy is said as `<case>`. Prints each failing case with
+# each judgement is cold; a path into that copy is said as `<case>`. EACH BUILD IS THE NEEDS
+# WITNESS'S TOO: it writes the package's needs verdict (`build --needs-to`, what `tapes --needs`
+# says over the same program), and a case whose items stand apart fails here — so a case is built
+# once, and tools/witness_program_needs.sh judges the packages alone. Prints each failing case with
 # what differs, then the counts; exits 1 on any failure. With PIN=1, a case holding neither
 # expectation is first given the program layer's: its build's words where it refuses, else what its
 # product prints.
@@ -81,10 +84,16 @@ said() {
 judged_alone() {
     name=$1
     from="$cases_dir/$name"
-    (cd "$tmp/$name" && AVRA_PROGRAM=1 AVRA_PROGRAM_NET=0 "$avra" build ${target:+--target "$target"} . >"$tmp/$name.new" 2>&1)
+    (cd "$tmp/$name" && AVRA_PROGRAM=1 AVRA_PROGRAM_NET=0 "$avra" build ${target:+--target "$target"} --needs-to "$tmp/$name.needs" . >"$tmp/$name.new" 2>&1)
     new=$?
     said "$name" new >"$tmp/$name.new.said"
-    if [ -n "$target" ] && [ "$new" = 2 ]; then return 2; fi
+    if [ -n "$target" ] && [ "$new" = 2 ]; then
+        # an untooled build stops before it judges, so the case's needs verdict is asked alone
+        (cd "$tmp/$name" && AVRA_PROGRAM_NET=0 "$avra" tapes --needs . 2>/dev/null | grep -E '^(apart|needs):' >"$tmp/$name.needs")
+        needs_held "$name" || return 1
+        return 2
+    fi
+    needs_held "$name" || return 1
     if [ "${PIN:-}" = 1 ] && [ ! -e "$from/refuses.expected" ] && [ ! -e "$from/prints.expected" ]; then
         if [ "$new" = 1 ]; then
             cp "$tmp/$name.new.said" "$from/refuses.expected"
@@ -122,6 +131,22 @@ judged_alone() {
         return 1
     }
     return 3
+}
+
+# whether the needs verdict the build of the case `$1` wrote holds: no law skipped by the kinds it
+# needs finds anything in any of its items; what stands apart, or a verdict unwritten, said on stderr
+# in the needs witness's words
+needs_held() {
+    verdict="$tmp/$1.needs"
+    said_needs=$(grep '^needs:' "$verdict" 2>/dev/null | tail -1)
+    if [ -z "$said_needs" ]; then
+        echo "$1: no needs verdict written" >&2
+        return 1
+    fi
+    grep -q '^apart:' "$verdict" || return 0
+    echo "$1: ${said_needs#needs: }" >&2
+    grep '^apart:' "$verdict" >&2
+    return 1
 }
 
 # whether the case `$1` holds on the program layer, against the expectation it holds: 3 where it
