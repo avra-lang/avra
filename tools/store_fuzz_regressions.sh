@@ -13,6 +13,8 @@
 #   5 a place that comes back not made a root: a record checked read by read works a lost answer out
 #     again, written standing where no root reaches it
 #   6 a rebased chain's roots: a root a delta made, rewritten as no root, lost over the base alone
+#   7 an answer held for one process judged kept: a question answering what an input held never keeps
+#     its own, so a later process works it out again — and a warm check said what a cold one does not
 # Each compiler build is the long part (minutes); the builds run side by side, then every seed. `--laid`
 # builds nothing: it says whether every patch still lays on this tree, and names each that doesn't.
 #
@@ -46,7 +48,6 @@ seeds_of() {
         5) echo "1-2 3 packages" ;;
         6) echo "14-15 8 packages" ;;
         7) echo "1-16 12 packages" ;;
-        8) echo "1-16 12 packages" ;;
     esac
 }
 # THE REGRESSIONS RUN SIDE BY SIDE: every patch's compiler built at once, then every patch's every
@@ -81,7 +82,7 @@ slotted_wait() {
     for p in $slotted_pids; do wait "$p" 2>/dev/null || :; done
     slotted_pids=
 }
-only=${*:-1 2 3 4 5 6 7 8}
+only=${*:-1 2 3 4 5 6 7}
 # what one compiler build and one seed's fuzz hold at most, in MB
 BUILD_MB=4000
 FUZZ_MB=1500
