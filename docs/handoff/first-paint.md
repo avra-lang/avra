@@ -59,3 +59,8 @@ program c8506bb56 (handoff branch rebased onto gh/program at push time if progra
 - **TIME WAITS ON THE HOST'S CLOCK.** `now_ms()` (QueryTimes, `core_times`, the engine's `waits()`) is the tasks' clock, and in a worked-ahead process it stands still across a blocking wait: about 30× under (0.5 s read against 18.5 s on `@std/time.host_ms()`). Filed as avra-lang/avra#1405. My wave-3 reading ("cores ~99% CPU, little in their query clocks") must be re-read with `host_ms`.
 - **On the check, the bodies wave had three cores waiting 5.4–6.1 s each on ONE `program_reads` claim.** It folds `file_reads` over every file, one process works it, and the rest block. Their fix is a "reads read" wave before the bodies (lane/std-config/reads-wave, queued): the check went from 22.0 s to 19.1 s. The build shares the `program_worked` waves, so check whether wave 3's start shows the same block before sampling further.
 - Their per-unit timing diff (core, unit, host_ms from and to, from `within_and_gone`) is on offer; ask them for it rather than re-deriving it.
+- **The probe diff is pushed** (std-config, 18:10): avra-lang/avra `handoff/20261129-1807/std-config`, file `docs/handoff/std-config-probe-host-ms.diff`, over program 2486ea6d. Use its PROBE lines only:
+  - `within_and_gone`: one line per unit (core, unit, host_ms from/to);
+  - `computed_answer`: one line per claim wait (query, holder, host ms);
+  - `item_ahead`'s bodies ask: one line per unit (file, ms, chars).
+  Ignore its experimental reads wave, which is now `lane/std-config/reads-wave` (69f836e9). This is the source of record; std-config is handing off too.
