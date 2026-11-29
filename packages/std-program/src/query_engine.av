@@ -8,6 +8,7 @@ use answer_parts.{AnswerParts, part_hash_seen, part_in_parts, part_in_saved_part
 use @std.io.{env, exists, word_name}
 use @std.path.{dir_of}
 use @std.time.{now_ms}
+use @std.prelude.slots.{Slotted}
 use pass.{Pass, every_pass, pass_index}
 use sorted.{sorted_by}
 use @std.text.{from_codepoints, parse_int, text_before}
@@ -26,7 +27,7 @@ use package_sets.{KeptNameSet, NO_NAMES, NameSets, SET_UNWORKED, name_sets}
 use input_stamps.{InputStamp, KeptStamps, places_held, worn}
 use defect.{defect}
 use hash_keyed_table.{HashKeyedTable, ReadTable, hash_keyed_table, read_table}
-use interned.{text_key}
+use interned.{hash_word, text_key}
 use query_times.{QueryTimes, TimedSide, query_times}
 use saved_layout.{SavedBytes, SavedList, SavedSlots, SavedSource}
 use answer_record.{
@@ -108,6 +109,10 @@ export trait AnswerStore {
     fn answering_for(print: string)
 
     fn records_of(question: ContentHash) -> List<KeptRecord>
+
+    /// Whether the records of `question` stand where this store reads them back from, apart from
+    /// this process's memory: only then does letting this process's copy of their reads go free any.
+    fn records_apart(_question: ContentHash) -> bool { false }
 
     fn keep_record(asked: Question, record: AnswerRecord)
 
@@ -221,27 +226,47 @@ enum SettledAnswer {
     /// Learned by its query in this process, reused through a kept record that stands or worked out
     /// from what it read: the answer as the frontier keeps it.
     Learned(entry: HeldEntry)
+    /// Learned in this process, its reads let go to the kept record they print as (`reads_print`):
+    /// read back from that record where the frontier keeps the answer.
+    Spilled(question: ContentHash, answer: ContentHash, reads: int, read_count: int)
     /// Standing untouched at its place in this binary's frontier.
     Standing(question: ContentHash, answer: ContentHash, frontier: Frontier, place: int)
 }
 
 impl SettledAnswer {
     fn answer() -> ContentHash {
-        match self { .Learned(entry) -> entry.answer, .Standing(_, answer, _, _) -> answer }
+        match self {
+            .Learned(entry) -> entry.answer,
+            .Spilled(_, answer, _, _) or .Standing(_, answer, _, _) -> answer,
+        }
     }
 }
 
 /// The question a settled answer answers.
 fn settled_question(s: SettledAnswer) -> ContentHash {
-    match s { .Learned(entry) -> entry.question, .Standing(question, _, _, _) -> question }
+    match s {
+        .Learned(entry) -> entry.question,
+        .Spilled(question, _, _, _) or .Standing(question, _, _, _) -> question,
+    }
 }
 
 /// How many questions a settled answer read.
 fn settled_read_count(s: SettledAnswer) -> int {
     match s {
         .Learned(entry) -> entry.read_count(),
+        .Spilled(_, _, _, count) -> count,
         .Standing(_, _, f, place) -> f.entry_at(place).read_count(),
     }
+}
+
+/// The questions `words` read, as one in-process print a spilled answer finds its record by.
+fn reads_print(words: List<int>) -> int { words.fold(words.length, hash_word) }
+
+/// The read words of `record`, where it answers `answer` with reads that print as `reads`.
+fn spilled_words(record: KeptRecord, answer: ContentHash, reads: int) -> List<int>? {
+    if !record.answer.same_as(answer) { return null }
+    let words = record.read_question_words()
+    if reads_print(words) == reads { words } else { null }
 }
 
 /// One query's read lists over the answers a process settled: how many, and the longest.
@@ -315,6 +340,10 @@ export type QueryEngine = {
     /// the question it started from. One asked and answered is held from then on, and never asked
     /// again here.
     verifying: HashKeyedTable<bool>,
+    /// How many of the settled answers, in the order they settled, a spill has looked at.
+    spilled_upto: Cell<int>,
+    /// Whether a spill was asked while a question was open or reads were gathered, owed until none is.
+    spill_owed: Cell<bool>,
     /// Where this process's asks spend their time, absent while they aren't timed.
     times: Cell<QueryTimes?>,
     /// The inputs the store held by a stamp, by question, once read.
@@ -404,6 +433,8 @@ export fn query_engine(
         frontier: Cell.new(FrontierState.Unread),
         asked_alone: asked_alone,
         verifying: verifying,
+        spilled_upto: Cell.new(0),
+        spill_owed: Cell.new(false),
         times: times,
         stamps_kept: stamps_kept,
         stamps_seen: stamps_seen,
@@ -875,6 +906,11 @@ impl QueryEngine {
     fn learned_entry(s: SettledAnswer) -> HeldEntry? {
         match s {
             .Learned(entry) -> if self.asked_alone.get(entry.question) == null { entry } else { entry.rooted() },
+            .Spilled(question, answer, reads, _) -> if self.asked_alone.get(question) == null {
+                self.unspilled(question, answer, reads)
+            } else {
+                self.unspilled(question, answer, reads)?.rooted()
+            },
             .Standing(question, _, f, place) -> if self.asked_alone.get(question) != null && !f.root_at(place) { f.held_at(place)?.rooted() } else { null },
         }
     }
@@ -1134,6 +1170,7 @@ impl QueryEngine {
         let held? = self.settled_held(question) else { return null }
         match held {
             .Learned(entry) -> if entry.input { null } else { self.record_read_set(question, entry.answer) },
+            .Spilled(_, answer, _, _) -> self.record_read_set(question, answer),
             .Standing(_, _, _, _) -> null,
         }
     }
@@ -1269,6 +1306,7 @@ impl QueryEngine {
     fn closed_to(depth: int) {
         self.open_depth.set(depth)
         self.innermost.set(if depth == 0 { null } else { self.open_questions.get()[depth - 1] })
+        if depth == 0 { self.spill_paid() }
     }
 
     /// THE ANSWER FOLDED FORWARD from its last one in this binary's frontier: the step handed the
@@ -1484,6 +1522,7 @@ impl QueryEngine {
     fn reads_gathered() -> List<RecordedRead> {
         let all = self.gathering.get()
         self.gathering.set(all.take(all.length - 1))
+        if all.length == 1 && self.open_depth.get() == 0 { self.spill_paid() }
         all.last()!.reads.values()
     }
 
@@ -1573,6 +1612,51 @@ impl QueryEngine {
     /// How many answers this process has settled: a mark, for what it settles after.
     fn settled_count() -> int { self.settled_answers.values().length }
 
+    /// THE READS OF EVERY ANSWER THIS PROCESS LEARNED, LET GO where the store keeps their record
+    /// apart from this process: each answer keeps its hash, and its reads are read back from that
+    /// record when the frontier is kept. Asked while a question is open or reads are gathered, the
+    /// spill is owed until the last of them ends, since those read what is held as it is.
+    fn spilled() {
+        if self.open_depth.get() > 0 || !self.gathering.get().is_empty() { return self.spill_owed.set(true) }
+        self.spill_owed.set(false)
+        let settled = self.settled_count()
+        for at in self.spilled_upto.get()..settled {
+            let spilt? = self.spilt(self.settled_answers.slot_value(at)) else { continue }
+            self.settled_answers.slot_written(settled_question(spilt), at, spilt)
+        }
+        self.spilled_upto.set(settled)
+    }
+
+    /// How many of the answers this process holds settled have had their reads let go.
+    fn spilled_count() -> int { self.settled_answers.values().filter(it is .Spilled).length }
+
+    /// The spill owed, made where nothing is open any more.
+    fn spill_paid() { if self.spill_owed.get() { self.spilled() } }
+
+    /// `s` with its reads let go; absent where they stay: an answer that stood, an input, a root,
+    /// and one whose record the store keeps in this process alone, or not at all.
+    fn spilt(s: SettledAnswer) -> SettledAnswer? {
+        let entry? = learned_of(s) else { return null }
+        if entry.input || entry.root || self.asked_alone.get(entry.question) != null { return null }
+        if !self.store.records_apart(entry.question) { return null }
+        let reads = reads_print(entry.reads)
+        if !self
+            .store
+            .records_of(entry.question)
+            .any(spilled_words(it, entry.answer, reads) != null) { return null }
+        SettledAnswer.Spilled(entry.question, entry.answer, reads, entry.read_count())
+    }
+
+    /// A spilled answer's entry, its reads read back from the kept record they print as. A record
+    /// gone is a defect: an answer is spilled only while its record stands apart.
+    fn unspilled(question: ContentHash, answer: ContentHash, reads: int) -> HeldEntry? {
+        let words? = self.store.records_of(question).find_map(spilled_words(it, answer, reads)) else {
+            defect(spilled_record_gone(question))
+            return null
+        }
+        HeldEntry { question: question, answer: answer, reads: words, input: false, root: false }
+    }
+
     /// How a question's query runs. Asking a query nobody defined is the caller's defect.
     fn definition_of(asked: Question) -> QueryDefinition { self.definitions.get().get(asked.query_name)! }
 }
@@ -1625,16 +1709,7 @@ export fn waits_said() -> string {
 /// The entry a settled answer is as this process learned it; absent for one that stood in the
 /// frontier.
 fn learned_of(s: SettledAnswer) -> HeldEntry? {
-    match s { .Learned(entry) -> entry, .Standing(_, _, _, _) -> null }
-}
-
-/// The entry a settled answer is as it stood in the frontier, with no reads; absent for one this
-/// process learned.
-fn stood_of(s: SettledAnswer) -> HeldEntry? {
-    match s {
-        .Learned(_) -> null,
-        .Standing(question, answer, _, _) -> HeldEntry { question: question, answer: answer, reads: [], input: false, root: false },
-    }
+    match s { .Learned(entry) -> entry, .Spilled(_, _, _, _) or .Standing(_, _, _, _) -> null }
 }
 
 /// The answer an input's stamp names until its question settles.
@@ -1914,3 +1989,7 @@ export type FreshAnswer<T> = { arguments: Bytes, value: T }
 export fn answers_held() -> bool { !program_settings().debug.held_answers_off }
 
 fn unread_key(keys: string) -> string { "a question's keys don't read back as a wrapper spells them: ${keys}" }
+
+fn spilled_record_gone(question: ContentHash) -> string {
+    "a spilled answer is read back from its kept record, and the store no longer holds the record of ${word_name(question.high_word)}_${word_name(question.low_word)}"
+}
