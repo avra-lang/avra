@@ -1621,6 +1621,36 @@ fn repeated_projection_found(a: Syntax) -> Fix {
         )
 }
 
+/// A grow-in-place write whose key is a CALL spelled twice —
+/// `t.put(key_of(r), (t.get(key_of(r)) ?? []).concat([x]))`. The read and
+/// the write each compute the key, so the write cannot take the slot the
+/// read found and the list is copied on every append; a key named once
+/// lets a map or a `Slotted` table grow the list where it stands.
+///
+/// NO REWRITE: hoisting the key into a `let` runs it once where it ran
+/// twice, which is sound only when the call runs no effect, and a
+/// declared fn carries no purity fact.
+@keeps("t.put(key, (t.get(key) ?? []).concat([x]))")
+@says("naming the key once runs it once, which is sound only when the call runs no effect")
+export rule grown_key_twice {
+    quote { ${t}.put(${k}, (${u}.get(${j}) ?? []).concat(${xs})) } if is_key_twice(k, j) -> grown_key_found(k),
+    quote { ${t}.set(${k}, (${u}.get(${j}) ?? []).concat(${xs})) } if is_key_twice(k, j) -> grown_key_found(k),
+}
+
+fn is_key_twice(k: Syntax, j: Syntax) -> bool { k.is_call() && k.fp() == j.fp() }
+
+fn grown_key_found(k: Syntax) -> Fix {
+    Fix
+        .Say(
+            said(
+                k.loc(),
+                "`${k.text()}` is computed for the read and again for the write — a grow-in-place write names its key once",
+                "this key",
+                "bind it, `let key = ${k.text()}`, and key the read and the write by `key`",
+            ),
+        )
+}
+
 /// A HOOK-FREE TABLE READ (features/bypass.av's `Bypassed`) called from
 /// outside its own bracket, or the method table's own CELL read past
 /// every wrapper's name. `sig_so_far` and `seat_written_so_far` answer a
