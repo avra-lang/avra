@@ -45,7 +45,7 @@ ROW_SECS=${GATE_ROW_SECS:-2400}
 DOORS_A="std-json std-task std-validate std-text std-sql std-queue std-time"
 DOORS_B="std-ui std-http"
 
-slices() {
+every_slice() {
     cat <<'EOF'
 build      make try; make avra twice, the second cold, the two binaries one; cli build cold+warm
 avrac-a    test packages/std-avrac — half of src/compiler/tests, dealt in turn, and every dir of src/compiler but tests and soundness
@@ -95,6 +95,20 @@ EOF
             n=$((n + 1))
         done
     done
+}
+
+# WHAT THE COST RECORD MEASURES: the compiler's source, the record itself and the tools that run and judge it.
+# A tree that moved none of them since program measures what program's record already holds, so its gate
+# runs no cost slice; with no program to diff from, every one runs
+cost_moved() {
+    base=$(git -C "$root" merge-base origin/program HEAD 2>/dev/null) || return 0
+    ! git -C "$root" diff --quiet "$base" HEAD -- $(sh "$root/tools/compiler_paths.sh" "$root") cost tools/cost.sh tools/cost.candidates \
+        tools/census_compiler.sh tools/gate.sh packages/wisp
+}
+
+# THE SLICES THIS TREE'S GATE RUNS: every slice, the cost slices only where what they measure moved
+slices() {
+    if cost_moved; then every_slice; else every_slice | grep -v '^cost-'; fi
 }
 
 # THE SPLITS: a slice too long for one runner is the parts of its own list, dealt in turn — its family,
@@ -260,7 +274,7 @@ if [ "$slice" = unpack ]; then unpacked "$@"; fi
 ladder_cache=
 if [ "$slice" = seed ] && [ "${1:-}" = --ladder-cache ]; then ladder_cache=$(cd "${2:?gate: --ladder-cache names a directory}" && pwd); shift 2; fi
 [ "$slice" = seed ] && slice=pack
-[ "$slice" = pack ] || [ "$slice" = census ] || slices | awk '{ print $1 }' | grep -qx "$slice" || { echo "gate: no slice \`$slice\` — \`sh tools/gate.sh list\` names them" >&2; exit 2; }
+[ "$slice" = pack ] || [ "$slice" = census ] || every_slice | awk '{ print $1 }' | grep -qx "$slice" || { echo "gate: no slice \`$slice\` — \`sh tools/gate.sh list\` names them" >&2; exit 2; }
 
 sha8=$(git rev-parse --short=8 HEAD)
 # THE WALL BUDGET: the slice runs again inside it, under tools/bounded.sh; past it, the slice is named.
