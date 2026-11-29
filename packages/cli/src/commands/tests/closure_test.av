@@ -23,6 +23,21 @@ fn checked_probe_with(name: string, entry: string) -> string {
     root
 }
 
+/// The probe as a git repository, its sources committed, then checked.
+fn committed_probe(name: string) -> string {
+    let root = unchecked_probe(name)
+    let git = (args: List<string>) -> cmd(
+        tool_at("git", "/usr/bin/git"),
+        ["-C", root, "-c", "user.name=t", "-c", "user.email=t@t"].concat(args),
+    )
+        .outcome()
+    let _ = git(["init", "-q"])
+    let _ = git(["add", "-A"])
+    let _ = git(["commit", "-q", "-m", "probe"])
+    let _ = avra_ran(["check", root])
+    root
+}
+
 fn checked_probe(name: string) -> string {
     let root = unchecked_probe(name)
     let _ = avra_ran(["check", root])
@@ -126,6 +141,30 @@ spec "avra explain --closure — what a check read" {
         then "asked twice it answers the same" {
             let root = checked_probe("twice")
             explained_in(root, ["--closure", "src/main.av"]) == explained_in(root, ["--closure", "src/main.av"])
+        }
+    }
+    given "a change since a ref" {
+        then "nothing changed reaches nothing" {
+            let c = parse(
+                explained_in(
+                    committed_probe("since_none"),
+                    ["--closure", "--since", "HEAD", "src/main.av"],
+                ) ?? "",
+            ) catch Json.Null
+            truth(c, "complete") && c.member("reached").truth() == false
+        }
+        then "an edit to a declaration the test reads reaches it, naming the declaration" {
+            let root = committed_probe("since_edit")
+            let _ = write_text("${root}/src/lib/a.av", "export fn twice(n: int) -> int { 2 * n }\n")
+            let c = parse(explained_in(root, ["--closure", "--since", "HEAD", "src/main.av"]) ?? "") catch Json
+                .Null
+            c.member("reached").truth() == true &&
+                c.member("by").member("file").text() == "probe/src/lib/a.av" &&
+                c.member("by").member("name").text() == "twice"
+        }
+        then "without --closure, --since is refused" {
+            (refused_in_explain(unchecked_probe("since_alone"), ["--since", "HEAD", "src/main.av"]) ?? "")
+                .contains("goes with `--closure`")
         }
     }
     given "a store that can't say" {

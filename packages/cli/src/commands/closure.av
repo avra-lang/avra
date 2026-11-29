@@ -13,13 +13,19 @@
 //! reaches nothing in this closure leaves every answer in it standing — the test's check would read the
 //! same set again — and an edit that reaches one changes that answer's hash, so the digest moves.
 //!
+//! `--since <ref>` answers, per complete closure, `reached` and the first change it read (`by`): a file read
+//! WHOLE beyond its items (`wide`, read by a family other than the item splitter) is reached by any change
+//! of its text; any other file only by a change to a declaration it read (its id gone, or its print
+//! moved); a C input by any change of its bytes. The base is read from git (`<ref>:./file`), no checkout.
+//!
 //! IT IS NEVER CONFIDENTLY WRONG: `complete` is false, with why, where the store keeps no answer of this
 //! compiler for the test, where a read names an answer no pack holds, or where an answer names an item
 //! its file no longer has. A store another process laid down is read like one this process wrote.
 use @std.avrac.compiler.{ItemId, item_key, items_of_text}
 use @std.avrac.core.{distinct, hex_word}
 use @std.io.{is_dir, list_dir, read_text}
-use @std.path.{dir_of, is_absolute, joined_path, normalized}
+use @std.path.{dir_of, file_name, is_absolute, joined_path, normalized}
+use @std.process.{cmd, inherited}
 use @std.program.sorted.{sorted_by}
 use @std.text.{text_before}
 use @std.json.{Json, field, to_text}
@@ -32,7 +38,7 @@ use @std.program.query_engine.{key_reader}
 type Layers = { questions: Map<string, Question>, stores: List<DiskStore> }
 
 /// One declaration a closure read: its file as the program names it, its name, its text's print.
-export type ClosedDecl = { file: string, name: string, fp: string }
+export type ClosedDecl = { file: string, name: string, fp: string, id: int }
 
 /// What a test's check read.
 export type Closure = {
@@ -42,16 +48,18 @@ export type Closure = {
     digest: string,
     files: List<string>,
     whole: List<string>,
+    wide: List<string>,
     runs: List<string>,
     whole_by: List<WholeReader>,
     c: List<string>,
     decls: List<ClosedDecl>,
+    since: Since? = null,
 }
 
 /// The closure of every test the paths name — a test file, or each test under a directory (a `tests/`
 /// directory, a program test's, a package root) — one JSON line each, in one process: each package's
 /// store is read once for all of its tests. A path that names no test answers a line saying so.
-fn closures_answer(paths: List<string>, from: string) -> Lines {
+fn closures_answer(paths: List<string>, from: string, since: string) -> Lines {
     let print? = own_print() else { return .Err([no_own_print()]) }
     mut layers: Map<string, Layers> = {}
     mut lines: List<string> = []
@@ -73,7 +81,13 @@ fn closures_answer(paths: List<string>, from: string) -> Lines {
         if !layers.has(root) { layers.set(root, layers_for(root, print)) }
         lines = lines
             .concat(
-                [closure_json(closure_of(root, file_named(root, t), layers.get(root)!, print)) for t in tests],
+                [closure_json(
+                    reached_since(
+                        root,
+                        closure_of(root, file_named(root, t), layers.get(root)!, print),
+                        since,
+                    ),
+                ) for t in tests],
             )
     }
     .Ok(lines)
@@ -87,6 +101,7 @@ fn refused_closure(path: string, why: string) -> Closure {
         digest: "",
         files: [],
         whole: [],
+        wide: [],
         runs: [],
         whole_by: [],
         c: [],
@@ -136,26 +151,15 @@ fn layers_for(root: string, print: string) -> Layers {
 
 /// The closure from the answers keyed by `file`.
 export fn closure_of(root: string, file: string, kept: Layers, print: string) -> Closure {
-    let empty = Closure {
-        test: file,
-        complete: false,
-        why: null,
-        digest: "",
-        files: [],
-        whole: [],
-        runs: [],
-        whole_by: [],
-        c: [],
-        decls: [],
-    }
     let roots = [q.known_as for q in kept.questions.values() if file_key(q) == file]
-    if roots.is_empty() { return empty with { why: unchecked(file) } }
+    if roots.is_empty() { return refused_closure(file, unchecked(file)) }
     mut seen: Map<string, bool> = {}
     mut todo = roots
     mut pairs: List<string> = []
     mut reached: List<Question> = []
     mut whys: List<string> = []
     mut whole_by: Map<string, int> = {}
+    mut wide_files: List<string> = []
     while !todo.is_empty() {
         let h = todo.last()!
         todo = todo.take(todo.length - 1)
@@ -175,6 +179,10 @@ export fn closure_of(root: string, file: string, kept: Layers, print: string) ->
             .concat([r.part_reads.hash_at(8 * i) for i in 0..r.part_reads.length() / 8])
         let wide = reads.filter((x) -> reads_whole(kept, x, file))
         if !wide.is_empty() { whole_by.set(q.query_name, (whole_by.get(q.query_name) ?? 0) + wide.length) }
+        if !SPLITTERS.contains(q.query_name) {
+            wide_files = wide_files
+                .concat([text_file(kept, x) for x in reads if text_file(kept, x) != ""])
+        }
         todo = todo.concat(reads)
     }
     let files = in_text_order(distinct([f for q in reached for f in [file_key(q)] if f != ""]))
@@ -192,6 +200,7 @@ export fn closure_of(root: string, file: string, kept: Layers, print: string) ->
         digest: digest_of(print, pairs.concat(c.map("c ${it} ${c_print(it)}"))),
         files: files,
         whole: whole,
+        wide: in_text_order(distinct(wide_files)),
         runs: runs_of(files),
         whole_by: by_count(whole_by),
         c: c,
@@ -253,6 +262,73 @@ fn package_of_file(file: string) -> string? {
 export type WholeReader = { query: string, count: int }
 
 /// Whether the read `h` is of the text of a file other than `test`.
+// ── `--since`: whether a change reaches a test ──
+
+/// What a change since a ref did to a test: the first thing it changed that the test read, if any.
+export type Since = { by: ChangedRead? }
+
+/// One changed thing a test read: its file as the program names it (a C file by its path), and the
+/// declaration, or `(text)` where the file is read whole and no item tells the change apart.
+export type ChangedRead = { file: string, name: string }
+
+/// The closure with what a change since `since` did to it. A closure the store couldn't say is left
+/// as it stands: no reach is answered where the reads are not known.
+fn reached_since(root: string, c: Closure, since: string) -> Closure {
+    if since == "" || !c.complete { return c }
+    let by = c.files.find_map(changed_in(root, c, since, it)) ?? c.c.find_map(changed_c(it, since))
+    c with { since: Since { by: by } }
+}
+
+/// What changed in `file` since `ref` that the closure reads: anything at all where it is read whole
+/// beyond its items, else a declaration it read whose text moved or is gone.
+fn changed_in(root: string, c: Closure, ref: string, file: string) -> ChangedRead? {
+    let path? = path_of(root, file) else { return text_moved(file) }
+    let now = read_text(path) catch ""
+    let was? = text_at_ref(path, ref) else { return text_moved(file) }
+    if was == now { return null }
+    let before = items_of_text(was)
+    if c.wide.contains(file) {
+        let after = items_of_text(now)
+        let moved = after.find((i) -> !before.any(it.id == i.id && it.print == i.print))
+        return ChangedRead {
+            file: file,
+            name: if moved != null { decl_name(item_key(moved!.text)) } else { "(text)" },
+        }
+    }
+    let d? = c
+        .decls
+        .find((d) -> d.file == file && !before.any(it.id == ItemId(d.id) && "${it.print}" == d.fp)) else { return null }
+    ChangedRead { file: file, name: d.name }
+}
+
+fn text_moved(file: string) -> ChangedRead { ChangedRead { file: file, name: "(text)" } }
+
+fn changed_c(path: string, ref: string) -> ChangedRead? {
+    if text_at_ref(path, ref) == (read_text(path) catch "") { null } else { ChangedRead { file: path, name: "(C)" } }
+}
+
+/// A file's text at `ref`, read from git with no checkout; absent where the file stood nowhere then.
+fn text_at_ref(path: string, ref: string) -> string? {
+    let git? = match tool("git") { .Ok(t) -> t, .Err(_) -> null } else { return null }
+    match (cmd(git, ["-C", dir_of(path), "show", "${ref}:./${file_name(path)}"]) with { env: inherited() })
+        .outcome() { .Ok(o) -> if o.exit is .Clean { o.out.stdout } else { null }, .Err(_) -> null }
+}
+
+fn by_json(s: Since?) -> Json {
+    let by? = s?.by else { return Json.Null }
+    Json.Obj([field("file", Json.Str(by.file)), field("name", Json.Str(by.name))])
+}
+
+/// The families that read a file's text to cut it into items, each item served by part: a reader of
+/// their part reads one item, never the file.
+const SPLITTERS: List<string> = ["item_parts", "file_items"]
+
+/// The file whose text the read `h` is of; "" where it is no text read.
+fn text_file(kept: Layers, h: ContentHash) -> string {
+    let q? = kept.questions.get(named(h)) else { return "" }
+    if q.query_name == "source_text" { file_key(q) } else { "" }
+}
+
 fn reads_whole(kept: Layers, h: ContentHash, test: string) -> bool {
     let q? = kept.questions.get(named(h)) else { return false }
     q.query_name == "source_text" && file_key(q) != "" && file_key(q) != test
@@ -304,6 +380,7 @@ fn decls_of(root: string, reached: List<Question>) -> NamedDecls {
                         file: file,
                         name: decl_name(item_key(item.text)),
                         fp: "${item.print}",
+                        id: id,
                     },
                 )
         }
@@ -363,6 +440,12 @@ export fn closure_json(c: Closure) -> string {
                             field("digest", Json.Str(c.digest)),
                             field("files", Json.Arr(c.files.map((f) -> Json.Str(f)))),
                             field("whole", Json.Arr(c.whole.map((f) -> Json.Str(f)))),
+                            field(
+                                "reached",
+                                if c.since == null { Json.Null } else { Json.Bool(c.since!.by != null) },
+                            ),
+                            field("by", by_json(c.since)),
+                            field("wide", Json.Arr(c.wide.map((f) -> Json.Str(f)))),
                             field("runs", Json.Arr(c.runs.map((r) -> Json.Str(r)))),
                             field("c", Json.Arr(c.c.map((f) -> Json.Str(f)))),
                             field(
