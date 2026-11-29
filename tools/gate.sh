@@ -48,6 +48,7 @@ DOORS_B="std-ui std-http"
 slices() {
     cat <<'EOF'
 build      make try; make avra twice, the second cold, the two binaries one; cli build cold+warm
+avrac-g    test packages/std-avrac — the other half of src/compiler/tests, and src/compiler/soundness
 avrac-f    test packages/std-avrac — src/features' own files, and every dir of src/ but compiler and features
 idioms-avrac  check --baseline tools/idioms.baseline on std-avrac, as tools/gate_changed.sh checks a lane's
 idioms-cli    the same on cli
@@ -100,13 +101,12 @@ EOF
 # part runs its share; a row, a case or a path added joins its family's list, never one part's.
 splits() {
     cat <<'EOF'
-avrac-a|3|test packages/std-avrac — half of src/compiler/tests, and every dir of src/compiler but tests and soundness, dealt in turn
-avrac-g|2|test packages/std-avrac — the other half of src/compiler/tests, and src/compiler/soundness, dealt in turn
-avrac-b|5|test packages/std-avrac — src/features/[a-e]*, its dirs dealt in turn
-avrac-d|6|test packages/std-avrac — src/features/[n-r]*, its dirs dealt in turn
-avrac-c|5|test packages/std-avrac — src/features/[f-m]*, its dirs dealt in turn
-avrac-e|4|test packages/std-avrac — src/features/[s-z]*, its dirs dealt in turn
-cli|9|test packages/cli, a row a test, dealt by their measured seconds (tools/gate/path.seconds), failing names held to tools/gate/cli.names
+avrac-a|2|test packages/std-avrac — half of src/compiler/tests, and every dir of src/compiler but tests and soundness, dealt in turn
+avrac-b|4|test packages/std-avrac — src/features/[a-e]*, its dirs dealt in turn
+avrac-d|4|test packages/std-avrac — src/features/[n-r]*, its dirs dealt in turn
+avrac-c|4|test packages/std-avrac — src/features/[f-m]*, its dirs dealt in turn
+avrac-e|3|test packages/std-avrac — src/features/[s-z]*, its dirs dealt in turn
+cli|8|test packages/cli, a row a test, dealt by their measured seconds (tools/gate/path.seconds), failing names held to tools/gate/cli.names
 program|6|the rows of program_rows — std-program, std-relation, rt-header, rt-ns and each runtime test (runtime/tests/*.c) — dealt in turn
 refusal|8|witness_program_refusal over its cases, dealt in turn
 needs|6|witness_program_needs over every package and refusal witness, dealt in turn
@@ -173,13 +173,13 @@ unpacked() {
 
 # THE RUNNER JOBS: the slices dealt into jobs by their measured seconds (tools/gate/slice.seconds; a slice
 # it does not name weighs 300), heaviest first, each into the first job it fits under the budget
-# (GATE_JOB_SECS, 350 s: a job's setup is about 50 s more, so a job ends near 400 s) — a slice past the
-# budget is a job alone, and so is a cost slice, which holds
+# (GATE_JOB_SECS, 420 s; a job's setup is about 50 s more) — a slice past the budget is a job alone, and
+# so is a cost slice, which holds
 # the one measuring directory and the census compiler. One a line: the job, then its slices;
 # a job of one slice is named by it, a job of several `jobs-<n>`. Each slice of a job still runs alone,
 # in a tree of its own (gate.yml lays the unpacked tree down afresh before each).
 jobs() {
-    budget=${GATE_JOB_SECS:-350}
+    budget=${GATE_JOB_SECS:-420}
     slices | awk '{ print $1 }' | awk -v budget="$budget" '
         NR == FNR { if ($0 !~ /^#/ && NF == 2) secs[$1] = $2; next }
         { n++; name[n] = $1; w[n] = ($1 in secs) ? secs[$1] : 300 }
@@ -461,8 +461,7 @@ avrac_a_list() {
         find packages/std-avrac/src/compiler -mindepth 1 -maxdepth 1 ! -name tests ! -name soundness ! -name '.*'
     } | sort
 }
-# avrac-g's list: the other half of src/compiler/tests, and src/compiler/soundness
-avrac_g_list() { { compiler_tests_half 1; echo packages/std-avrac/src/compiler/soundness; } | sort; }
+slice_avrac_g() { avrac $({ compiler_tests_half 1; echo packages/std-avrac/src/compiler/soundness; } | sort); }
 slice_avrac_f() {
     avrac $(
         {
@@ -996,7 +995,6 @@ part_of() {
     case $1 in
         idioms) idioms_part "$2" "$3" ;;
         avrac-a) avrac $(avrac_a_list | dealt "$(($2 - 1))" "$3") ;;
-        avrac-g) avrac $(avrac_g_list | dealt "$(($2 - 1))" "$3") ;;
         avrac-b) avrac $(features '[a-e]*' | dealt "$(($2 - 1))" "$3") ;;
         avrac-c) avrac $(features '[f-m]*' | dealt "$(($2 - 1))" "$3") ;;
         avrac-d) avrac $(features '[n-r]*' | dealt "$(($2 - 1))" "$3") ;;
@@ -1125,6 +1123,7 @@ if compiler; then
             row census-pack tar -czf "build/gate/census-$sha8.tar.gz" build/avra.census build/.avra.census-built-from
             ;;
         build) slice_build ;;
+        avrac-g) slice_avrac_g ;;
         avrac-f) slice_avrac_f ;;
         idioms-avrac) idioms_on std-avrac ;;
         idioms-cli) idioms_on cli ;;
