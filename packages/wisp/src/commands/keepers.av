@@ -6,7 +6,7 @@
 //! refusal is said as it happens, and the LAST line names every refusal. Exit 0 all held, 1 one
 //! refused, 2 usage.
 use @std.cli.{CliResult, Runnable, arg, command, flag, option}
-use @std.process.{Exit, Outcome, ProcessError, cmd, tool, inherited}
+use @std.process.{Exit, Outcome, ProcessError, Tool, cmd, tool, tool_at, inherited}
 use @std.time.{now_ms}
 
 /// Which CI leg runs a keeper. `Alone` keepers are held to a clock, so nothing shares their
@@ -21,78 +21,84 @@ export enum Leg {
     Wasm
 }
 
-export type Keeper = { name: string, leg: Leg, free: bool, pr: bool }
+/// How a keeper runs: its Make target of its name, or a command of this wisp.
+export enum KeeperRuns {
+    Make
+    Wisp(string)
+}
+
+export type Keeper = { name: string, leg: Leg, free: bool, pr: bool, runs: KeeperRuns }
 
 /// Every keeper, by the leg that runs it.
 export const KEEPERS: List<Keeper> = table<Keeper> {
-    name                   | leg    | free  | pr
-    "clock-holds"          | .Train | false | false
-    "runtime-tests"        | .Alone | false | false
-    "runtime-mutations"    | .Alone | false | false
-    "determinism"          | .Train | false | false
-    "speed-ratchet"        | .A1    | false | true
-    "cost"                 | .A1    | false | false
-    "fmt-lossless"         | .A1    | false | false
-    "item-parse"           | .B     | false | false
-    "hash-door"            | .A1    | false | false
-    "stems"                | .A1    | false | false
-    "read-cost"            | .A2    | false | false
-    "warm-edit"            | .A2    | false | true
-    "codecs-static"        | .A2    | true  | false
-    "traps"                | .A2    | false | false
-    "compile-slots"        | .A2    | false | false
-    "witness"              | .A2    | false | false
-    "flow-trace"           | .A2    | false | false
-    "cost-snapshot"        | .A2    | false | false
-    "libscope"             | .B     | false | false
-    "h2spec"               | .B     | false | false
-    "pool-check"           | .B     | false | false
-    "fingerprints"         | .B     | true  | false
-    "vocab"                | .B     | true  | false
-    "layers"               | .B     | true  | false
-    "libs-self-test"       | .B     | true  | false
-    "pre-commit-hook"      | .B     | true  | false
-    "inputs"               | .B     | false | false
-    "externs"              | .B     | true  | false
-    "trap-marks"           | .B     | false | false
-    "suites"               | .B     | true  | false
-    "rt-header"            | .B     | false | true
-    "rt-ns"                | .B     | false | true
-    "parser"               | .B     | false | true
-    "witnesses"            | .B     | false | true
-    "dogfooding-rules"     | .B     | false | true
-    "rule-examples"        | .B     | false | false
-    "attack"               | .B     | false | true
-    "voices"               | .B     | false | false
-    "defects"              | .B     | false | false
-    "bench-build"          | .B     | false | false
-    "ui-host"              | .B     | false | false
-    "host-events"          | .B     | true  | false
-    "ui-host-test"         | .B     | false | false
-    "ui-board"             | .B     | false | false
-    "exact-patches"        | .B     | false | false
-    "dev-server"           | .B     | false | false
-    "ui-browser"           | .B     | false | false
-    "ui-browser-skip"      | .B     | true  | false
-    "tool-witnesses"       | .B     | false | false
-    "footprint"            | .B     | false | true
-    "tick-object"          | .B     | false | false
-    "no-threads"           | .B     | false | false
-    "ci-invariants"        | .B     | true  | false
-    "pkgs-witness"         | .B     | false | false
-    "seed-check"           | .B     | false | false
-    "bash-parse"           | .B     | true  | false
-    "vendored-fixture"     | .B     | true  | false
-    "scratch-law"          | .B     | true  | false
-    "wasm-host-check"      | .Wasm  | false | false
-    "wasm-check"           | .Wasm  | false | false
-    "wasm-seam"            | .Wasm  | false | false
-    "wasm-refuses"         | .Wasm  | false | false
-    "wasm-tasks-mutations" | .Wasm  | false | false
-    "wasm-cache"           | .Wasm  | false | false
-    "wasm-archive"         | .Wasm  | false | false
-    "wasm-size-guard"      | .Wasm  | false | false
-    "wasm-routes-size"     | .Wasm  | false | false
+    name                   | leg    | free  | pr    | runs
+    "clock-holds"          | .Train | false | false | .Make
+    "runtime-tests"        | .Alone | false | false | .Make
+    "runtime-mutations"    | .Alone | false | false | .Make
+    "determinism"          | .Train | false | false | .Make
+    "speed-ratchet"        | .A1    | false | true  | .Make
+    "cost"                 | .A1    | false | false | .Make
+    "fmt-lossless"         | .A1    | false | false | .Make
+    "item-parse"           | .B     | false | false | .Wisp("item_parse")
+    "hash-door"            | .A1    | false | false | .Make
+    "stems"                | .A1    | false | false | .Make
+    "read-cost"            | .A2    | false | false | .Make
+    "warm-edit"            | .A2    | false | true  | .Make
+    "codecs-static"        | .A2    | true  | false | .Make
+    "traps"                | .A2    | false | false | .Make
+    "compile-slots"        | .A2    | false | false | .Make
+    "witness"              | .A2    | false | false | .Make
+    "flow-trace"           | .A2    | false | false | .Make
+    "cost-snapshot"        | .A2    | false | false | .Make
+    "libscope"             | .B     | false | false | .Make
+    "h2spec"               | .B     | false | false | .Make
+    "pool-check"           | .B     | false | false | .Make
+    "fingerprints"         | .B     | true  | false | .Make
+    "vocab"                | .B     | true  | false | .Make
+    "layers"               | .B     | true  | false | .Make
+    "libs-self-test"       | .B     | true  | false | .Make
+    "pre-commit-hook"      | .B     | true  | false | .Make
+    "inputs"               | .B     | false | false | .Make
+    "externs"              | .B     | true  | false | .Make
+    "trap-marks"           | .B     | false | false | .Make
+    "suites"               | .B     | true  | false | .Make
+    "rt-header"            | .B     | false | true  | .Make
+    "rt-ns"                | .B     | false | true  | .Make
+    "parser"               | .B     | false | true  | .Make
+    "witnesses"            | .B     | false | true  | .Make
+    "dogfooding-rules"     | .B     | false | true  | .Make
+    "rule-examples"        | .B     | false | false | .Make
+    "attack"               | .B     | false | true  | .Make
+    "voices"               | .B     | false | false | .Make
+    "defects"              | .B     | false | false | .Make
+    "bench-build"          | .B     | false | false | .Make
+    "ui-host"              | .B     | false | false | .Make
+    "host-events"          | .B     | true  | false | .Make
+    "ui-host-test"         | .B     | false | false | .Make
+    "ui-board"             | .B     | false | false | .Make
+    "exact-patches"        | .B     | false | false | .Make
+    "dev-server"           | .B     | false | false | .Make
+    "ui-browser"           | .B     | false | false | .Make
+    "ui-browser-skip"      | .B     | true  | false | .Make
+    "tool-witnesses"       | .B     | false | false | .Make
+    "footprint"            | .B     | false | true  | .Make
+    "tick-object"          | .B     | false | false | .Make
+    "no-threads"           | .B     | false | false | .Make
+    "ci-invariants"        | .B     | true  | false | .Make
+    "pkgs-witness"         | .B     | false | false | .Make
+    "seed-check"           | .B     | false | false | .Make
+    "bash-parse"           | .B     | true  | false | .Make
+    "vendored-fixture"     | .B     | true  | false | .Make
+    "scratch-law"          | .B     | true  | false | .Make
+    "wasm-host-check"      | .Wasm  | false | false | .Make
+    "wasm-check"           | .Wasm  | false | false | .Make
+    "wasm-seam"            | .Wasm  | false | false | .Make
+    "wasm-refuses"         | .Wasm  | false | false | .Make
+    "wasm-tasks-mutations" | .Wasm  | false | false | .Make
+    "wasm-cache"           | .Wasm  | false | false | .Make
+    "wasm-archive"         | .Wasm  | false | false | .Make
+    "wasm-size-guard"      | .Wasm  | false | false | .Make
+    "wasm-routes-size"     | .Wasm  | false | false | .Make
 }
 
 /// A set the keepers are asked by.
@@ -211,16 +217,21 @@ fn timed(name: string, held: fn(string) -> bool) -> bool {
     ok
 }
 
-/// One keeper, run by its Make target with the invoker's environment: the recipe owns what it reads.
+/// One keeper, run as its row says with the invoker's environment: its Make target, whose recipe owns
+/// what it reads, or this tree's wisp's own command.
 fn ran(name: string) -> bool {
-    match tool("make") {
-        .Ok(make) -> clean(
-            (cmd(make, ["-s", "-o", "avra", name]) with { env: inherited(), streams: .Inherited })
-                .outcome(),
-        ),
-        .Err(_) -> false,
+    let runs = KEEPERS.find(it.name == name)?.runs ?? KeeperRuns.Make
+    match runs {
+        .Make -> match tool("make") {
+            .Ok(make) -> streamed(make, ["-s", "-o", "avra", name]),
+            .Err(_) -> false,
+        },
+        .Wisp(wisp_command) -> streamed(tool_at("wisp", "./wisp"), [wisp_command]),
     }
 }
+
+/// Whether `t` ran `words` to a clean exit, its streams the invoker's.
+fn streamed(t: Tool, words: List<string>) -> bool { clean((cmd(t, words) with { env: inherited(), streams: .Inherited }).outcome()) }
 
 fn clean(o: Result<Outcome, ProcessError>) -> bool {
     match o { .Ok(done) -> exited_clean(done.exit), .Err(_) -> false }
