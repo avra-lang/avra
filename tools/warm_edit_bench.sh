@@ -20,7 +20,7 @@
 #     everywhere.
 #
 # stdout is the raw measurement the judge reads (`host <key>`,
-# `warm unchanged <ms>`, `warm edit <ms>`); every word of its own goes to
+# `warm first-edit <ms>`, `warm unchanged <ms>`, `warm edit <ms>`); every word of its own goes to
 # stderr. THE STORE MEASURED IS THE COMPILER'S OWN (the tree's is set aside and
 # put back) and a run that cannot judge is a
 # FAILURE, never a silent pass: a named reason and status 1, with the
@@ -141,6 +141,26 @@ PY
 scratch_dir raw; raw="$raw/file"; : > "$raw"
 printf 'host %s\n' "$host" > "$raw"
 
+# THE WORK, COUNTED: what the unchanged check and one more fresh edit DID, as the
+# compiler counts it (`check --counts`, compiler/work.av) — exact on every machine,
+# so the ledger holds it as `work:` rows with no slack. One round each, the edit never
+# a store hit.
+counted() { # <scenario>: `counts <scenario> <counter> <n>` rows from one check, its whole-read attribution to stderr
+    out=$("$avra" check --counts "$target" 2>&1 >/dev/null)
+    printf '%s\n' "$out" | grep -E '^(whole|why):' | sed "s/^/$1 /" >&2
+    printf '%s\n' "$out" | grep '^counts:' | tail -n 1 | tr ' ' '\n' | grep = \
+        | while IFS== read -r name n; do printf 'counts %s %s %s\n' "$1" "$name" "$n"; done
+}
+# THE FIRST EDIT AFTER A COLD BUILD: one fresh edit over the store the warming check alone left,
+# timed and counted in one run, so it stands on what the cold check and its work-ahead workers kept
+# and on nothing a later round settles; then the file is put back for the rounds that follow.
+edit "first"
+s=$(now)
+counted first-edit >> "$raw"
+e=$(now)
+printf 'warm first-edit %s\n' "$(((e - s) / 1000000))" >> "$raw"
+cp "$orig" "$file"
+
 # UNCHANGED rounds first and contiguous: the store is already holding this
 # exact file from the warm-up, so the LEAST of the rounds is a hit's price.
 least=0
@@ -178,16 +198,6 @@ edit "net"
 set -- $(wall 1)
 echo "warm_edit_bench: net_wall edit ${1:-0} ms with the net on (not judged; the layer's own is \`warm edit\`)" >&2
 
-# THE WORK, COUNTED: what the unchanged check and one more fresh edit DID, as the
-# compiler counts it (`check --counts`, compiler/work.av) — exact on every machine,
-# so the ledger holds it as `work:` rows with no slack. One round each, the edit never
-# a store hit.
-counted() { # <scenario>: `counts <scenario> <counter> <n>` rows from one check, its whole-read attribution to stderr
-    out=$("$avra" check --counts "$target" 2>&1 >/dev/null)
-    printf '%s\n' "$out" | grep -E '^(whole|why):' | sed "s/^/$1 /" >&2
-    printf '%s\n' "$out" | grep '^counts:' | tail -n 1 | tr ' ' '\n' | grep = \
-        | while IFS== read -r name n; do printf 'counts %s %s %s\n' "$1" "$name" "$n"; done
-}
 # A STAMP IS WITHHELD FROM A FILE WRITTEN IN ITS LAST TWO SECONDS (io.stamp), and the last timed round
 # checked the edited file just after writing it, so no stamp of it was kept and the next check reads it
 # again. One check past the window keeps it, so the unchanged count is the compiler's noop

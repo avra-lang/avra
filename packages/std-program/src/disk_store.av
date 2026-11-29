@@ -62,6 +62,7 @@ use frontier.{
 }
 use hash_keyed_table.{HashKeyedTable, hash_keyed_table}
 use input_stamps.{InputStamp, KeptStamps, kept_stamps_at, stamps_written}
+use package_sets.{KeptNameSet}
 use pack_collection.{
     Live,
     QuestionRecords,
@@ -457,11 +458,12 @@ const WAVE_SLOTS: int = 2097152
 const WAVE_OCTETS: int = 4294967296
 
 /// The kinds a wave's table keeps: a question's records, an answer's octets, each answer a process
-/// learned as it settled it, and those of inputs again.
+/// learned as it settled it, those of inputs again, and each set of packages a process printed.
 const WAVE_RECORDS: int = 0
 const WAVE_ANSWERS: int = 1
 const WAVE_ENTRIES: int = 3
 const WAVE_INPUTS: int = 4
+const WAVE_SETS: int = 5
 
 /// The table the processes of the wave this process is of share, while there is one.
 once fn wave_table() -> Cell<List<ptr>> {
@@ -532,7 +534,7 @@ fn wave_found(kind: int, key: ContentHash) -> SavedBytes? {
 
 /// The octets `kind` keeps its octets in: the entries and the inputs apart from the records and the
 /// answers, so a process reading only those reads no page of the rest.
-fn octets_of(shared: ptr, kind: int) -> ptr { if kind == WAVE_ENTRIES || kind == WAVE_INPUTS { avra_shared_apart_view(shared) } else { avra_shared_view(shared) } }
+fn octets_of(shared: ptr, kind: int) -> ptr { if kind >= WAVE_ENTRIES { avra_shared_apart_view(shared) } else { avra_shared_view(shared) } }
 
 /// ONE ANSWER A PROCESS OF THE BUILD LEARNED, as the table keeps it for the asking process to take:
 /// the question, its answer, the questions it read, and whether it is an input.
@@ -599,6 +601,31 @@ export fn wave_entries(inputs: bool) -> List<HeldEntry> {
             .root_at(),
     ]]
     sorted_by_hash(found, (e: HeldEntry) -> e.question)
+}
+
+/// Each set `sets` holds, kept in the build's table under its print, so the asking process names every
+/// set a record a process of the build kept may name.
+export fn wave_sets_kept(sets: List<KeptNameSet>) {
+    if !wave_writing().get() { return }
+    let shared? = wave_table().get().first() else { return }
+    for set in sets {
+        let bytes = set.saved_bytes()
+        let _ = avra_shared_kept(shared, WAVE_SETS, set.print, 0, bytes, bytes.length)
+    }
+}
+
+/// Every set the processes of the build kept, each print once.
+export fn wave_sets() -> List<KeptNameSet> {
+    let shared? = wave_table().get().first() else { return [] }
+    let source = SavedSource.Mapped(octets_of(shared, WAVE_SETS))
+    [KeptNameSet.read_from(at.source, at.node) for logged in 0..avra_shared_logged(shared, WAVE_SETS) for from in [avra_shared_logged_start(shared, WAVE_SETS, logged)] if from >= 0 for at in [
+        SavedBytes {
+            source: source,
+            from: from,
+            to: avra_shared_logged_end(shared, WAVE_SETS, logged),
+        }
+            .root_at(),
+    ]]
 }
 
 /// The records another process of the wave kept of `question`.

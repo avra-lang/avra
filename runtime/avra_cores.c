@@ -416,8 +416,8 @@ int64_t avra_cores_heir(int64_t quiet) {
 // reads it as dead, never as a key. A CLAIM is a slot whose state is
 // the claimant's process id: it stands while that process lives.
 
-// The kinds a table keeps: 0 and 1 octets by key, 2 the claims, 3 and 4 octets by key again.
-enum { SHARED_KINDS = 5, SHARED_CLAIMS = 2 };
+// The kinds a table keeps: 0 and 1 octets by key, 2 the claims, 3 to 5 octets by key again.
+enum { SHARED_KINDS = 6, SHARED_CLAIMS = 2 };
 enum { SLOT_FREE = 0, SLOT_READY = -1, SLOT_BUSY_BASE = -1000000000, SLOT_DEAD = -2, SLOT_LET_GO = -3 };
 
 typedef struct {
