@@ -16,6 +16,7 @@
 #include <llvm-c/BitReader.h>
 #include <llvm-c/Linker.h>
 #include <llvm-c/Comdat.h>
+#include "llvm_wrapper.h"
 #include <stdlib.h>
 #include <string.h>
 void avra_trap(const char* msg);
@@ -1974,3 +1975,12 @@ int64_t avra_file_placed(const char* from, const char* to) {
     unlink(tmp);
     return 0;
 }
+
+// The prefix of the LLVM this compiler was built against, empty where its build named none.
+#ifndef AVRA_LLVM_PREFIX
+#define AVRA_LLVM_PREFIX ""
+#endif
+
+const char* avra_llvm_prefix_at(void) { return AVRA_LLVM_PREFIX; }
+
+int64_t avra_llvm_prefix_length(void) { return (int64_t)strlen(AVRA_LLVM_PREFIX); }
