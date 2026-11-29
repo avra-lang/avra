@@ -146,6 +146,8 @@ void avra_trap(const char* msg) __attribute__((noreturn));
 #define AVRA_SET_WORK_AHEAD_OFF "AVRA_WORK_AHEAD_OFF"
 // debug.cli.work_ahead_cores: a whole number, else unset
 #define AVRA_SET_WORK_AHEAD_CORES "AVRA_WORK_AHEAD_CORES"
+// debug.cli.slot_mb: a whole number, 3500 when unset
+#define AVRA_SET_SLOT_MB "AVRA_SLOT_MB"
 // debug.cli.kill_after_place: a switch, off when unset
 #define AVRA_SET_KILL_AFTER_PLACE "AVRA_KILL_AFTER_PLACE"
 // debug.cli.ran_trap: text, `` when unset
@@ -206,6 +208,8 @@ void avra_trap(const char* msg) __attribute__((noreturn));
 #define AVRA_SET_SCHED_SEED "AVRA_SCHED_SEED"
 // debug.runtime.sched_path: text, else unset
 #define AVRA_SET_SCHED_PATH "AVRA_SCHED_PATH"
+// debug.runtime.case_shard: text, else unset
+#define AVRA_SET_CASE_SHARD "AVRA_CASE_SHARD"
 // debug.runtime.compile_slot: text, else unset
 #define AVRA_SET_COMPILE_SLOT "AVRA_COMPILE_SLOT"
 

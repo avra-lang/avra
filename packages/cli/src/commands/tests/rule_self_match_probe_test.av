@@ -5,25 +5,86 @@
 //! any other code, so every rule in this file matched its OWN declaration — a PRECISION bug
 //! (avra-8sb5.25.49): `compiler/idioms.av` had 34 self-matches and exactly one real defect
 //! (`most_copied`'s own `mut best: string? = null`, a genuine `nullable_flag_local`). Both halves
-//! are held here, on the program layer, over the real std-avrac package as it stands on disk: no
-//! rule fires on its own pattern, and the one real defect still fires.
+//! are held here, on the program layer, over the smallest package that holds the file: std-avrac's
+//! manifest, the modules `compiler/idioms.av` reads (`core`, `features`, `diagnostics`, `grammar`)
+//! and the file itself, as they stand on disk. A real call planted in the shape one of the file's
+//! rules matches fires that rule once, on the call, and never on the quotes where the same shape
+//! stands, so the cut package still runs the rules pass over the file and still holds the law.
 use @std.avrac.testing.held.{held_on_disk}
+use @std.io.{list_dir, make_dirs, read_text, write_text}
+use @std.time.{stamp}
 
-/// Each rule finding the program layer makes in `compiler/idioms.av`, judged as part of the real
-/// std-avrac package.
-once fn idioms_findings() -> List<string> {
-    let root = "${tree_root()}/packages/std-avrac"
+once fn run_base() -> string { "/tmp/avra-rule-self-match/${stamp()}" }
+
+/// The modules `compiler/idioms.av` reads, under std-avrac's `src`.
+const READ_MODULES: List<string> = ["core", "features", "diagnostics", "grammar"]
+
+/// A real call planted at the end of `compiler/idioms.av` in the shape `compiler.helpless_refusal`
+/// matches — `refusal(kind, at, message, label, null)` — through a `refusal` of the file's own. The
+/// same shape stands twice inside the file's quotes: that rule's own pattern, and the rewrite of
+/// `refusal_assembled`.
+const PLANTED: string = "\n/// A refusal of the file's own, called once in the shape a rule matches.\nfn refusal(kind: string, at: int, message: string, label: string, help: string?) -> string { if at > 0 { kind } else { message + label + (help ?? \"\") } }\n\nfn planted_site() -> string { refusal(\"planted\", 0, \"m\", \"l\", null) }\n"
+
+/// std-avrac's own sources at or under `dir` in its `src`, its modules' tests left out.
+fn sources_under(src: string, dir: string) -> List<string> {
+    [p for n in list_dir("${src}/${dir}") catch [] if n != "tests" for p in source_or_dir(src, "${dir}/${n}")]
+}
+
+/// `path` under `src` where it is a source, else every source under it.
+fn source_or_dir(src: string, path: string) -> List<string> {
+    if path.ends_with(".av") { return [path] }
+    sources_under(src, path)
+}
+
+/// The directory part of `path`; empty for a file at the top.
+fn dir_part(path: string) -> string {
+    let parts = path.split("/")
+    parts.take(parts.length - 1).join("/")
+}
+
+/// The smallest package that holds `compiler/idioms.av`, laid at `dir`: std-avrac's manifest with
+/// its dependency named absolutely, its library's root, the modules the file reads, and the file
+/// itself, with `planted` at its end.
+fn idioms_package(dir: string, planted: string) -> string {
+    let home = "${tree_root()}/packages/std-avrac"
+    let root = "${run_base()}/${dir}"
+    let manifest = read_text("${home}/avra.toml") catch ""
+    let _ = make_dirs("${root}/src/compiler")
+    let _ = write_text(
+        "${root}/avra.toml",
+        manifest.replace("../std-hash", "${tree_root()}/packages/std-hash"),
+    )
+    for path in ["avrac.av"]
+        .concat([p for m in READ_MODULES for p in sources_under("${home}/src", m)]) {
+        let _ = make_dirs("${root}/src/${dir_part(path)}")
+        let _ = write_text("${root}/src/${path}", read_text("${home}/src/${path}") catch "")
+    }
+    let idioms = read_text("${home}/src/compiler/idioms.av") catch ""
+    let _ = write_text("${root}/src/compiler/idioms.av", idioms + planted)
+    root
+}
+
+/// Each rule finding the program layer makes in `compiler/idioms.av`, judged in the package laid at
+/// `dir` with `planted` at the file's end.
+fn findings_with(dir: string, planted: string) -> List<string> {
+    let root = idioms_package(dir, planted)
     let j = held_on_disk(root).judged_at("${root}/src/compiler/idioms.av")
     [f.rule for f in j.findings() if f.file.ends_with("compiler/idioms.av")]
 }
 
+/// The findings of `compiler/idioms.av` with a real call planted in the shape a rule of it matches.
+once fn planted_findings() -> List<string> { findings_with("planted", PLANTED) }
+
 spec "commands/rule pass — a rule never fires on its own pattern" {
-    given "compiler/idioms.av, judged as part of the real std-avrac package" {
-        then "no rule fires on one of the file's own quote patterns: one finding, never 35" {
-            idioms_findings().length == 1
+    given "compiler/idioms.av, judged in the smallest package that holds it, a real call planted in the shape a rule of it matches" {
+        then "the rule fires once, on the call, and never on its own pattern or another rule's rewrite" {
+            planted_findings().filter(it == "compiler.helpless_refusal").length == 1
+        }
+        then "no other rule fires on one of the file's own quote patterns: one finding beside the plant, never 35" {
+            planted_findings().filter(it != "compiler.helpless_refusal").length == 1
         }
         then "and the one real defect still fires" {
-            idioms_findings().length == 1 && idioms_findings()[0] == "nullable.nullable_flag_local"
+            planted_findings().filter(it != "compiler.helpless_refusal") == ["nullable.nullable_flag_local"]
         }
     }
 }
