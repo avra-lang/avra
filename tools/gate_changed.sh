@@ -122,16 +122,16 @@ find "$out" -mindepth 1 -delete
 : >"$out/rows"
 beside=$(rows_slots)
 [ "$beside" -le 1 ] || make -s -o avra objects >"$out/beside-prerequisites.log" 2>&1 || :
-if [ "$keepers" = 1 ]; then
-    rows_solo=$(rows_solo_of keeper-)
-    for k in $(./wisp keepers --sets | awk '$1 == "KEEPERS" { for (i = 3; i <= NF; i++) print $i }'); do
-        row_beside "keeper-$k" make -s -o avra "$k"
-    done
-fi
 for p in $packages; do
     [ -d "packages/$p/src" ] || continue
     row_beside "idioms-$p" "$avra" check "packages/$p" --baseline tools/idioms.baseline
 done
+if [ "$keepers" = 1 ]; then
+    rows_solo=$(rows_solo_of keeper-)
+    for k in $(solo_last keeper- $(./wisp keepers --sets | awk '$1 == "KEEPERS" { for (i = 3; i <= NF; i++) print $i }')); do
+        row_beside "keeper-$k" make -s -o avra "$k"
+    done
+fi
 rows_joined
 while read -r word name verdict secs; do
     [ "$word" = row ] || continue

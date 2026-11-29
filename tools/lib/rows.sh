@@ -7,6 +7,14 @@
 # that ends, by a signal or its bound, ends every row it launched (tools/lib/scratch.sh's exit).
 . "$(dirname "$0")/lib/scratch.sh"
 
+# the names after `$1` (a prefix), those `rows_solo` names last, each list in its own order: a solo row
+# drains every slot, so the rows that share run beside one another before it and none waits behind it
+solo_last() {
+    p=$1; shift
+    for n in "$@"; do case ${rows_solo:-} in *" $p$n "*) ;; *) echo "$n" ;; esac; done
+    for n in "$@"; do case ${rows_solo:-} in *" $p$n "*) echo "$n" ;; esac; done
+}
+
 # how many AVRA_SLOT_MB slots the memory this machine has available holds, at least one
 rows_slots() {
     avail=$(awk '/^MemAvailable:/ { print int($2 / 1024) }' /proc/meminfo 2>/dev/null)

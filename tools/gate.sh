@@ -938,7 +938,7 @@ keeper_wants() {
 keepers_run() {
     beside=$(rows_beside)
     rows_solo=$(rows_solo_of keeper-)
-    for k in "$@"; do
+    for k in $(solo_last keeper- "$@"); do
         keeper_wants "$k" || { judged "keeper-$k-wants" 1; continue; }
         # A RUNG TRAIN'S SEED IS OWED BY THE NEXT ONE: no seed reads a rung, so seed-check stands down, said,
         # and the train's own compiler emits the seed (`make seed`) for the landing to commit as the next train
