@@ -1,0 +1,502 @@
+//! `wisp measure graph` — THE KERNEL'S GRAPH, COUNTED, and the saved-answer rule tried on it.
+//!
+//!     wisp measure graph <graph file> <families.av> [--top <n>]   M1 and M2 for the three largest kernels
+//!     wisp measure graph --m1 <graph file> <families.av>          M1's table alone
+//!     wisp measure graph --qtrace <trace file> <families.av>      AVRA_QTRACE's asks per family
+//!
+//! Reads the lines a compiler writes under AVRA_DB_GRAPH=1 (@std/relation's engine/kernel.av):
+//! `F <kernel> <family>` a family registered, `I <kernel> <family> <arg>` an input set,
+//! `G <kernel> <family> <arg> <n> <f:a …>` a cell settled with the keys it read, `A <kernel> <family>
+//! <arg> <n>` a frame abandoned, `E <kernel> <family>` a family evicted, `C <kernel> <reads …>` the
+//! reads per family so far. M1 is the table per family. M2 simulates "a query keyed by a durable name is
+//! saved; one keyed by a local id belongs to the saved answer that reads it": each saved cell's list is
+//! its direct durable reads once every local cell's reads are folded up into its readers. Three
+//! classifications are tried, each printed with the families it calls durable. Nothing here decides
+//! which is right.
+//!
+//! A family's number is its place in the declarations' name order (families.av's `ORDER`), and its
+//! key type the first word its `@family` names.
+use @std.io.{read_text}
+use @std.program.sorted.{sorted_by}
+use @std.text.{pad_left, pad_right, text_before}
+use commands.host_events.{sorted_texts}
+
+/// The bit a key's family sits above its arg.
+const SHIFT: int = 1099511627776
+
+/// The keys whose families a saved answer may be filed under.
+const DURABLE_KEYS: List<string> = ["FileId", "ModuleId", "DeclId", "unit"]
+
+/// A family's name and the key type it is filed under.
+export type FamilyRow = { name: string, key: string }
+
+/// One kernel's graph as its lines told it.
+export type KernelGraph = {
+    id: string,
+    families: int,
+    inputs: Map<int, List<int>>,
+    settles: Map<int, int>,
+    pushed: Map<int, int>,
+    abandons: Map<int, int>,
+    evicted: List<int>,
+    reads: List<int>,
+    deps: Map<int, List<int>>,
+}
+
+/// The families a families.av declares, numbered by their names' order.
+export fn family_table(text: string) -> List<FamilyRow> {
+    let lines = text.split("\n")
+    let found = [row for i, l in lines if l.trim().starts_with("@family(") for row in declared_after(lines, i, l.trim())]
+    sorted_by(found, (a, b) -> text_before(a.name, b.name))
+}
+
+fn declared_after(lines: List<string>, i: int, mark: string) -> List<FamilyRow> {
+    let next? = lines.drop(i + 1).find(!it.trim().starts_with("///") && it.trim() != "") else { return [] }
+    let t = next.trim()
+    if !t.starts_with("type ") { return [] }
+    let rest = t.substring(5, t.length)
+    let name = rest.substring(0, word_end(rest))
+    let q = mark.index_of("\"")
+    if q < 0 || name == "" { return [] }
+    let after = mark.substring(q + 1, mark.length)
+    [FamilyRow { name: name, key: after.substring(0, after.index_of("\"")) }]
+}
+
+fn word_end(s: string) -> int {
+    mut i = 0
+    while i < s.length && word_char(s.char_code(i)) { i = i + 1 }
+    i
+}
+
+fn label_of(named_rows: List<FamilyRow>, f: int) -> string { if f >= 0 && f < named_rows.length { named_rows[f].name } else { "relation#${f}" } }
+
+fn key_of(named_rows: List<FamilyRow>, f: int) -> string { if f >= 0 && f < named_rows.length { named_rows[f].key } else { "cell" } }
+
+/// A trace's family field: its name, or a rank spelled before families were named.
+fn family_word(named_rows: List<FamilyRow>, word: string) -> string {
+    if !word.is_empty() &&
+        (0..word.length).all((i) -> word.char_code(i) >= 48 && word.char_code(i) <= 57) { label_of(named_rows, int_of(word)) } else { word }
+}
+
+fn int_of(s: string) -> int {
+    let neg = s.starts_with("-")
+    let ds = if neg { s.substring(1, s.length) } else { s }
+    let n = (0..ds.length).fold(0, (acc, i) -> acc * 10 + ds.char_code(i) - 48)
+    if neg { 0 - n } else { n }
+}
+
+fn bump(mut m: Map<int, int>, k: int, by: int) { m.set(k, (m.get(k) ?? 0) + by) }
+
+// ── the graph read ──
+
+/// Every kernel the lines tell of, in the order each first appears.
+export fn read_graph(text: string) -> List<KernelGraph> {
+    mut order: List<string> = []
+    mut ks: Map<string, KernelGraph> = {}
+    for line in text.split("\n") {
+        let part = line.split("\t")
+        let kind = part[0]
+        if part.length < 3 || !["G", "C", "I", "F", "A", "E"].contains(kind) { continue }
+        let id = part[1]
+        if !ks.has(id) {
+            order.push(id)
+            ks.set(id, fresh(id))
+        }
+        let k = ks.get(id)!
+        let next = when {
+            kind == "G" && part.length >= 5 -> settled(k, part)
+            kind == "C" -> k with { reads: [int_of(n) for n in part[2].split(" ") if n != ""] }
+            kind == "I" && part.length >= 4 -> k with { inputs: with_input(k.inputs, int_of(part[2]), int_of(part[3])) }
+            kind == "F" -> k with { families: if int_of(part[2]) + 1 > k.families { int_of(part[2]) + 1 } else { k.families } }
+            kind == "A" && part.length >= 5 -> k with { abandons: plus_one(k.abandons, int_of(part[2])) }
+            kind == "E" -> k with { evicted: k.evicted.concat([int_of(part[2])]) }
+            _ -> k
+        }
+        ks.set(id, next)
+    }
+    [ks.get(id)! for id in order]
+}
+
+fn fresh(id: string) -> KernelGraph {
+    KernelGraph {
+        id: id,
+        families: 0,
+        inputs: {},
+        settles: {},
+        pushed: {},
+        abandons: {},
+        evicted: [],
+        reads: [],
+        deps: {},
+    }
+}
+
+fn settled(k: KernelGraph, part: List<string>) -> KernelGraph {
+    let f = int_of(part[2])
+    let key = f * SHIFT + int_of(part[3])
+    let ds = if part.length > 5 && part[5] != "" { part[5].split(" ").map(dep_of(it)) } else { [] }
+    mut deps = k.deps
+    deps.set(key, ds)
+    mut settles = k.settles
+    bump(settles, f, 1)
+    mut pushed = k.pushed
+    bump(pushed, f, ds.length)
+    k with { deps: deps, settles: settles, pushed: pushed }
+}
+
+fn dep_of(tok: string) -> int {
+    let colon = tok.index_of(":")
+    if colon < 0 { return int_of(tok) * SHIFT }
+    int_of(tok.substring(0, colon)) * SHIFT + int_of(tok.substring(colon + 1, tok.length))
+}
+
+fn with_input(inputs: Map<int, List<int>>, f: int, arg: int) -> Map<int, List<int>> {
+    let had = inputs.get(f) ?? []
+    mut out = inputs
+    if !had.contains(arg) { out.set(f, had.concat([arg])) }
+    out
+}
+
+fn plus_one(m: Map<int, int>, f: int) -> Map<int, int> {
+    mut out = m
+    bump(out, f, 1)
+    out
+}
+
+fn family_of(key: int) -> int { key / SHIFT }
+
+fn arg_of(key: int) -> int { key % SHIFT }
+
+// ── M1 ──
+
+fn row_cells(values: List<string>, widths: List<int>, left: int) -> string {
+    [if i < left { pad_right(v, widths[i]) } else { pad_left(v, widths[i]) } for i, v in values]
+        .join(" ")
+}
+
+const M1_WIDTHS: List<int> = [4, 14, 11, 9, 9, 8, 11, 11, 11, 10, 12]
+
+/// M1's table: per family its cells, settles, inputs, the deps it pushed and holds, who reads it and
+/// how many distinct keys of it are read, and its recorded reads; then the abandons and evictions.
+export fn m1(k: KernelGraph, named_rows: List<FamilyRow>) -> List<string> {
+    mut cells: Map<int, int> = {}
+    mut out: Map<int, int> = {}
+    mut into: Map<int, int> = {}
+    mut targets: Map<int, List<int>> = {}
+    for key, ds in k.deps {
+        let f = family_of(key)
+        bump(cells, f, 1)
+        bump(out, f, ds.length)
+        for d in ds {
+            bump(into, family_of(d), 1)
+            let had = targets.get(family_of(d)) ?? []
+            if !had.contains(d) { targets.set(family_of(d), had.concat([d])) }
+        }
+    }
+    let fams = sorted_ints(
+        distinct_ints(
+            [f for f in 0..k.families]
+                .concat(cells.keys())
+                .concat(into.keys())
+                .concat(k.inputs.keys()),
+        ),
+    )
+    mut total = [0, 0, 0, 0, 0, 0, 0, 0]
+    mut lines = [
+        row_cells(
+            [
+                "fam",
+                "name",
+                "key",
+                "cells",
+                "settles",
+                "inputs",
+                "deps",
+                "deps.cum",
+                "read-by",
+                "distinct",
+                "reads",
+            ],
+            M1_WIDTHS,
+            3,
+        ),
+    ]
+    for f in fams {
+        let row = [
+            cells.get(f) ?? 0,
+            k.settles.get(f) ?? 0,
+            (k.inputs.get(f) ?? []).length,
+            out.get(f) ?? 0,
+            k.pushed.get(f) ?? 0,
+            into.get(f) ?? 0,
+            (targets.get(f) ?? []).length,
+            if f < k.reads.length { k.reads[f] } else { 0 },
+        ]
+        total = [total[i] + row[i] for i in 0..8]
+        if row.all(it == 0) { continue }
+        lines
+            .push(
+                row_cells(
+                    ["${f}", label_of(named_rows, f), key_of(named_rows, f)]
+                        .concat(row.map("${it}")),
+                    M1_WIDTHS,
+                    3,
+                ),
+            )
+    }
+    lines.push(row_cells(["", "TOTAL", ""].concat(total.map("${it}")), M1_WIDTHS, 3))
+    if !k.abandons.is_empty() {
+        lines
+            .push(
+                "abandoned frames: ${["${label_of(named_rows, f)} ${k.abandons.get(f)!}" for f in sorted_ints(k.abandons.keys())].join(", ")}",
+            )
+    }
+    if !k.evicted.is_empty() { lines.push("evicted families: ${k.evicted.map(label_of(named_rows, it)).join(", ")}") }
+    lines
+}
+
+fn sorted_ints(xs: List<int>) -> List<int> { sorted_by(xs, (a, b) -> a < b) }
+
+fn distinct_ints(xs: List<int>) -> List<int> {
+    mut seen: Map<int, bool> = {}
+    mut out: List<int> = []
+    for x in xs {
+        if !seen.has(x) {
+            seen.set(x, true)
+            out.push(x)
+        }
+    }
+    out
+}
+
+// ── M2 ──
+
+/// Which families a classification saves: `A` the durable keys and the manifest, `A+` those and every
+/// family with no name of its own, `file` the file- and module-keyed ones, the manifest and the
+/// unnamed.
+export fn classes(named_rows: List<FamilyRow>, k: KernelGraph, variant: string) -> Map<int, bool> {
+    let fams = distinct_ints(
+        [f for f in 0..k.families]
+            .concat(k.deps.keys().map(family_of(it)))
+            .concat([family_of(d) for ds in k.deps.values() for d in ds]),
+    )
+    mut durable: Map<int, bool> = {}
+    for f in fams {
+        let name = label_of(named_rows, f)
+        let key = key_of(named_rows, f)
+        let named = f >= named_rows.length || name == "Named"
+        let saved = when {
+            variant == "A" -> DURABLE_KEYS.contains(key) || name == "Manifest"
+            variant == "A+" -> DURABLE_KEYS.contains(key) || name == "Manifest" || named
+            _ -> ["FileId", "ModuleId", "unit"].contains(key) || name == "Manifest" || named
+        }
+        durable.set(f, saved)
+    }
+    durable
+}
+
+/// The fold's state: each local cell's durable reads, the cells on the walk's path, the longest list
+/// and its cell, and the reads of a cell that is neither saved nor ever settled.
+type Fold = { folded: Map<int, List<int>>, open: Map<int, bool>, longest: int, longest_key: int, lost: Map<int, int>, lost_order: List<int> }
+
+fn lost_one(mut s: Fold, f: int) {
+    if !s.lost.has(f) { s.lost_order = s.lost_order.concat([f]) }
+    bump(s.lost, f, 1)
+}
+
+/// The durable reads beneath one local cell, memoized. A cell on the walk's path adds nothing, and a
+/// local cell first met while walking another's reads is folded for itself and NOT joined into the
+/// reader that met it — as the old tool's stack walk did.
+fn folded_into(mut s: Fold, k: KernelGraph, durable: Map<int, bool>, root: int) -> List<int> {
+    s.open.set(root, true)
+    mut acc: List<int> = []
+    mut seen: Map<int, bool> = {}
+    for d in k.deps.get(root) ?? [] {
+        if durable.get(family_of(d)) ?? false {
+            if !seen.has(d) {
+                seen.set(d, true)
+                acc.push(d)
+            }
+        } else if s.folded.has(d) {
+            for x in s.folded.get(d)! {
+                if !seen.has(x) {
+                    seen.set(x, true)
+                    acc.push(x)
+                }
+            }
+        } else if !k.deps.has(d) {
+            lost_one(s, family_of(d))
+        } else if !s.open.has(d) {
+            let _ = folded_into(s, k, durable, d)
+        }
+    }
+    s.open.remove(root)
+    s.folded.set(root, acc)
+    if acc.length > s.longest {
+        s.longest = acc.length
+        s.longest_key = root
+    }
+    acc
+}
+
+fn quantile(sorted: List<int>, q: float) -> int {
+    if sorted.is_empty() { return 0 }
+    let at = (q * sorted.length.float()).floor() catch _ -> 0
+    sorted[if at < sorted.length - 1 { at } else { sorted.length - 1 }]
+}
+
+const M2_WIDTHS: List<int> = [14, 9, 6, 8, 8, 9, 11]
+
+/// The rule tried under one classification: what each saved cell's list holds once local cells are
+/// folded up, per family and in all, and the local cells' own folded lists.
+export fn m2(k: KernelGraph, named_rows: List<FamilyRow>, variant: string, top: int) -> List<string> {
+    let durable = classes(named_rows, k, variant)
+    let saved_names = sorted_texts([label_of(named_rows, f) for f, d in durable if d])
+    let memory_names = sorted_texts([label_of(named_rows, f) for f, d in durable if !d])
+    mut s = Fold { folded: {}, open: {}, longest: 0, longest_key: -1, lost: {}, lost_order: [] }
+    mut per: Map<int, List<int>> = {}
+    for key, ds in k.deps {
+        let f = family_of(key)
+        if !(durable.get(f) ?? false) { continue }
+        mut acc: Map<int, bool> = {}
+        for d in ds {
+            if durable.get(family_of(d)) ?? false {
+                acc.set(d, true)
+            } else if k.deps.has(d) {
+                let got = if s.folded.has(d) { s.folded.get(d)! } else { folded_into(s, k, durable, d) }
+                for x in got { acc.set(x, true) }
+            } else {
+                lost_one(s, family_of(d))
+            }
+        }
+        acc.remove(key)
+        per.set(f, (per.get(f) ?? []).concat([acc.length]))
+    }
+    mut lines = [
+        "",
+        "-- rule under classification ${variant}: saved = ${saved_names.join(" ")}",
+        "   in memory = ${memory_names.join(" ")}",
+        row_cells(["family", "saved", "min", "median", "p95", "max", "reads"], M2_WIDTHS, 1),
+    ]
+    mut every: List<int> = []
+    for f in sorted_ints(per.keys()) {
+        let sizes = sorted_ints(per.get(f)!)
+        every = every.concat(sizes)
+        lines.push(size_row(label_of(named_rows, f), sizes))
+    }
+    lines.push(size_row("ALL SAVED", sorted_ints(every)))
+    let local_cells = k.deps.keys().filter((key) -> !(durable.get(family_of(key)) ?? false)).length
+    let sizes = sorted_ints(s.folded.values().map(it.length))
+    let longest_label = if s.longest_key < 0 { "-" } else { label_of(named_rows, family_of(s.longest_key)) }
+    let longest_arg = if s.longest_key < 0 { 0 } else { arg_of(s.longest_key) }
+    lines
+        .push(
+            "in-memory cells settled: ${local_cells}, read under a saved answer: ${s.folded.length}; their folded lists: median ${quantile(sizes, 0.5)}, p95 ${quantile(sizes, 0.95)}, longest ${s.longest} (${longest_label}:${longest_arg}), summed ${sizes.fold(0, (a, b) -> a + b)}",
+        )
+    if !s.lost.is_empty() {
+        let ranked = sorted_by(s.lost_order, (a, b) -> s.lost.get(a)! > s.lost.get(b)!).take(top)
+        lines
+            .push(
+                "reads, by a saved answer or a cell under one, of a cell neither saved nor ever settled (no name under this rule): ${ranked.map((f) -> "${label_of(named_rows, f)} ${s.lost.get(f)!}").join(", ")}",
+            )
+    }
+    lines
+}
+
+fn size_row(name: string, sizes: List<int>) -> string {
+    let cells = [
+        "${sizes.length}",
+        "${sizes.first() ?? 0}",
+        "${quantile(sizes, 0.5)}",
+        "${quantile(sizes, 0.95)}",
+        "${sizes.last() ?? 0}",
+        "${sizes.fold(0, (a, b) -> a + b)}",
+    ]
+    row_cells([name].concat(cells), M2_WIDTHS, 1)
+}
+
+// ── qtrace ──
+
+/// AVRA_QTRACE's asks by outcome and settles, per family, and the files parsed.
+export fn qtrace(text: string, named_rows: List<FamilyRow>) -> List<string> {
+    mut reuse: Map<string, int> = {}
+    mut compute: Map<string, int> = {}
+    mut cycle: Map<string, int> = {}
+    mut settles: Map<string, int> = {}
+    mut parsed = 0
+    for line in text.split("\n") {
+        let part = line.split("\t")
+        if part[0] != "Q" || part.length < 3 { continue }
+        if part[1] == "ask" && part.length >= 5 {
+            let f = family_word(named_rows, part[2])
+            if part[4] == "reuse" { reuse.set(f, (reuse.get(f) ?? 0) + 1) }
+            if part[4] == "compute" { compute.set(f, (compute.get(f) ?? 0) + 1) }
+            if part[4] == "cycle" { cycle.set(f, (cycle.get(f) ?? 0) + 1) }
+            if !reuse.has(f) { reuse.set(f, 0) }
+        } else if part[1] == "settle" {
+            let f = family_word(named_rows, part[2])
+            settles.set(f, (settles.get(f) ?? 0) + 1)
+        } else if part[1] == "parse" {
+            parsed = parsed + 1
+        }
+    }
+    let widths = [14, 9, 9, 7, 9]
+    mut lines = [row_cells(["family", "reuse", "compute", "cycle", "settle"], widths, 1)]
+    mut total = [0, 0, 0, 0]
+    for f in sorted_texts(distinct_texts(reuse.keys().concat(settles.keys()))) {
+        let row = [reuse.get(f) ?? 0, compute.get(f) ?? 0, cycle.get(f) ?? 0, settles.get(f) ?? 0]
+        total = [total[i] + row[i] for i in 0..4]
+        lines.push(row_cells([f].concat(row.map("${it}")), widths, 1))
+    }
+    lines.push(row_cells(["TOTAL"].concat(total.map("${it}")), widths, 1))
+    lines.push("files parsed: ${parsed}")
+    lines
+}
+
+fn distinct_texts(xs: List<string>) -> List<string> {
+    mut seen: Map<string, bool> = {}
+    mut out: List<string> = []
+    for x in xs {
+        if !seen.has(x) {
+            seen.set(x, true)
+            out.push(x)
+        }
+    }
+    out
+}
+
+// ── the verb ──
+
+/// How `measure graph` was asked: M1 and M2, M1 alone, or the trace's asks; and how many lost reads to name.
+export enum GraphMode {
+    Both
+    M1
+    Trace
+}
+
+/// What `measure graph` says of a file and a families.av.
+export fn graph_said(mode: GraphMode, file: string, families: string, top: int) -> Result<
+    List<string>,
+    string,
+> {
+    let named_rows = family_table(read_text(families) catch "")
+    let text = read_text(file) catch { fail "no file at ${file}" }
+    let only_m1 = match mode {
+        .Trace -> { return qtrace(text, named_rows) },
+        .M1 -> true,
+        .Both -> false,
+    }
+    let kernels = sorted_by(read_graph(text), (a, b) -> a.deps.length > b.deps.length)
+    mut lines = [
+        "kernels: ${kernels.length} (${kernels.map("#${it.id} ${it.deps.length} cells").join(", ")})",
+    ]
+    for k in kernels.take(3) {
+        if k.deps.is_empty() { continue }
+        lines = lines
+            .concat(["", "==== kernel #${k.id}: M1, the graph as settled ===="])
+            .concat(m1(k, named_rows))
+        if only_m1 { continue }
+        for variant in ["A", "A+", "file"] { lines = lines.concat(m2(k, named_rows, variant, top)) }
+    }
+    .Ok(lines)
+}

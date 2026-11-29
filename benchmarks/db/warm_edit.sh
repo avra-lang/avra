@@ -8,7 +8,7 @@
 # checks, each after ONE string literal in ONE body moved to text no earlier
 # round wrote (a repeated text is a store hit and measures nothing). Then the
 # same edit twice more, once under AVRA_QTRACE and once under AVRA_DB_GRAPH,
-# counted per family by graph.py when this tree's compiler carries the flag.
+# counted per family by `wisp measure graph` when this tree's compiler carries the flag.
 # The file is restored after its scenario. Each timed line: label, wall ms,
 # exit status, the compiler's own `--time` line.
 set -u
@@ -38,15 +38,15 @@ PY
 }
 # The same run again under each of the kernel's two traces, counted per family.
 traced() {
-    [ -f "$families" ] && [ -f "$here/graph.py" ] || return 0
+    [ -f "$families" ] || return 0
     edited "$2" "$3" "$1-q"
     AVRA_QTRACE=1 "$A" check "$pkg" 2> "$out.q" > /dev/null
     echo "$1.qtrace"
-    python3 "$here/graph.py" --qtrace "$out.q" "$families"
+    sh "$here/../../wisp" measure graph --qtrace "$out.q" "$families"
     edited "$2" "$3" "$1-g"
     AVRA_DB_GRAPH=1 "$A" check "$pkg" 2> "$out.g" > /dev/null
     echo "$1.graph"
-    python3 "$here/graph.py" --m1 "$out.g" "$families"
+    sh "$here/../../wisp" measure graph --m1 "$out.g" "$families"
     rm -f "$out.q" "$out.g"
 }
 scenario() {
