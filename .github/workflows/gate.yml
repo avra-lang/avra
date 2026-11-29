@@ -272,6 +272,37 @@ jobs:
         with: { name: gate-pack, path: pack }
       - name: unpack
         run: sh tools/gate.sh unpack pack/compiler-${{ needs.seed.outputs.sha8 }}.tar.gz
+      # THE POOLED PROOFS: every suite leg a run kept green, a file named by what the leg judged
+      # (`avra test --proofs`), from the newest runs that kept any — a lane's or a train's, `gate-proofs`. A
+      # leg whose key a file names is not run again; a file counts only where its name is the key
+      # worked out here, so what any run kept is safe to pool
+      - name: pooled proofs
+        id: pool
+        env: { GH_TOKEN: "${{ secrets.GITHUB_TOKEN }}" }
+        run: |
+          runs=$(curl -fsS --retry 3 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts?name=gate-proofs&per_page=20" |
+            jq -r '[.artifacts[] | select(.expired == false) | .workflow_run.id] | unique | reverse | .[:4] | .[]') || runs=
+          i=0
+          for r in $runs; do i=$((i + 1)); echo "run$i=$r" >> "$GITHUB_OUTPUT"; done
+          echo "proofs: $i run(s) kept some: $(echo $runs)"
+          mkdir -p "$RUNNER_TEMP/gate-proofs" && touch "$RUNNER_TEMP/gate-proofs-began"
+      - if: steps.pool.outputs.run1 != ''
+        uses: actions/download-artifact@v4
+        with: { name: gate-proofs, path: pooled/1, run-id: "${{ steps.pool.outputs.run1 }}", github-token: "${{ secrets.GITHUB_TOKEN }}" }
+      - if: steps.pool.outputs.run2 != ''
+        uses: actions/download-artifact@v4
+        with: { name: gate-proofs, path: pooled/2, run-id: "${{ steps.pool.outputs.run2 }}", github-token: "${{ secrets.GITHUB_TOKEN }}" }
+      - if: steps.pool.outputs.run3 != ''
+        uses: actions/download-artifact@v4
+        with: { name: gate-proofs, path: pooled/3, run-id: "${{ steps.pool.outputs.run3 }}", github-token: "${{ secrets.GITHUB_TOKEN }}" }
+      - if: steps.pool.outputs.run4 != ''
+        uses: actions/download-artifact@v4
+        with: { name: gate-proofs, path: pooled/4, run-id: "${{ steps.pool.outputs.run4 }}", github-token: "${{ secrets.GITHUB_TOKEN }}" }
+      - name: proofs laid
+        run: |
+          [ ! -d pooled ] || { find pooled -type f -exec cp -n {} "$RUNNER_TEMP/gate-proofs/" \; ; find pooled -delete; }
+          echo "proofs: $(find "$RUNNER_TEMP/gate-proofs" -type f | wc -l) kept leg(s) pooled"
       # A COST SLICE COUNTS WITH THE SEED'S CENSUS COMPILER, held to this tree's source as one built here is;
       # the matrix and generation 2's answers count nothing and run the seed's own
       - if: startsWith(matrix.slice, 'cost-') && !startsWith(matrix.slice, 'cost-matrix-') && matrix.slice != 'cost-answers-gen2'
@@ -386,7 +417,7 @@ jobs:
               base=$(git merge-base origin/program HEAD) ;;
             *) base="" ;; esac
             one=0
-            sh tools/gate.sh "$s" $base > gate.out 2>&1 || one=$?
+            sh tools/gate.sh --proofs "$RUNNER_TEMP/gate-proofs" "$s" $base > gate.out 2>&1 || one=$?
             cat gate.out
             line=$(grep '^GATE ' gate.out | tail -1)
             [ -n "$line" ] || line="GATE $s ${{ needs.seed.outputs.sha8 }} FAIL rows=0 failed=0 0s (no GATE line, exit $one)"
@@ -450,6 +481,20 @@ jobs:
           path: cost-answers*.tar.gz
           retention-days: 7
           if-no-files-found: ignore
+      # WHAT THIS JOB'S LEGS KEPT OR STOOD ON, for the verdict to pool: a proof no run reads falls out
+      - if: always()
+        name: proofs kept
+        run: |
+          mkdir -p gate-kept/proofs
+          [ ! -f "$RUNNER_TEMP/gate-proofs-began" ] || find "$RUNNER_TEMP/gate-proofs" -type f -newer "$RUNNER_TEMP/gate-proofs-began" -exec cp {} gate-kept/proofs/ \;
+          echo "proofs: $(find gate-kept/proofs -type f | wc -l) leg(s) kept or stood on"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gate-proofs-${{ matrix.slice }}
+          path: gate-kept/proofs/
+          if-no-files-found: ignore
+          retention-days: 1
       - if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -539,6 +584,12 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with: { pattern: gate-verdict-*, path: verdicts, merge-multiple: true }
+      # THE RUN'S PROOFS, ONE ARTIFACT: every leg its slices kept or stood on, for the runs after to pool
+      - uses: actions/download-artifact@v4
+        with: { pattern: gate-proofs-*, path: proofs, merge-multiple: true }
+      - if: hashFiles('proofs/*') != ''
+        uses: actions/upload-artifact@v4
+        with: { name: gate-proofs, path: proofs/, retention-days: 14 }
       # A REUSED RUN'S SLICES, read where they were judged: every verdict that run kept, and the build slice's
       # stores, carried into this run so a landing publishes from it as from any other
       # as ONE artifact by its name, which that run's verdict job kept: a download over another run's
