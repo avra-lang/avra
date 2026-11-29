@@ -814,6 +814,21 @@ void avra_pool_forked(void) {
 #endif
 }
 
+int64_t avra_pool_admitted(const char* key) {
+#if AVRA_MEASURES_MEMORY
+    if (g_pool) return g_pool->admitted(key);
+#endif
+    (void)key;
+    return 0;
+}
+
+void avra_pool_cores(int64_t n) {
+#if AVRA_MEASURES_MEMORY
+    if (g_pool) g_pool->cores(n);
+#endif
+    (void)n;
+}
+
 // Settled at load, for the reason `rc_guard_init` gives: a lazy
 // getenv inside this carries into every allocation's fast path.
 __attribute__((constructor))
