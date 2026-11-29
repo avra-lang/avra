@@ -4234,9 +4234,13 @@ void* avra_map_keys(void* map) {
     return map_holes(m) == 0 ? array_clone(m->keys) : array_closed(m, m->keys);
 }
 
+// A set's values: it holds none, so each of its keys answers void, one word apiece.
+static void* set_vals(AvraMap* m) { return avra_array_filled_words(avra_map_len(m), 0); }
+
 // The map's values in insertion order, as a fresh list.
 void* avra_map_vals(void* map) {
     AvraMap* m = (AvraMap*)map;
+    if (!map_valued(m)) return set_vals(m);
     return map_holes(m) == 0 ? array_clone(m->vals) : array_closed(m, m->vals);
 }
 
@@ -4254,6 +4258,7 @@ void* avra_map_walk_keys(void* map) {
 
 void* avra_map_walk_vals(void* map) {
     AvraMap* m = (AvraMap*)map;
+    if (!map_valued(m)) return set_vals(m);
     if (map_holes(m) == 0) { avra_rc_retain(m->vals); return m->vals; }
     return array_closed(m, m->vals);
 }
