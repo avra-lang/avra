@@ -504,6 +504,14 @@ int64_t avra_proc_usage(int64_t who, int64_t what) {
     return -1;
 }
 
+/* HOW MANY PROCESSES THE MACHINE'S MEMORY POOL HOLDS AT ONCE, by the pool's own rule
+   (runtime/avra_pool_size.c): its slots, each the allowance a process takes before it asks for
+   more, so that many children grow no further than the pool between them. 0 when the pool is
+   turned off. */
+int64_t avra_pool_slots_sized(void);
+
+int64_t avra_proc_memory_slots(void) { return avra_pool_slots_sized(); }
+
 /* A READ END REPORTING HUP WITH NOTHING LEFT TO READ IS DONE FOREVER —
    POLLHUP is sticky, so leaving it in the poll set makes every later
    call answer at once regardless of its timeout, the SAME spin the
