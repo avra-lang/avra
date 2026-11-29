@@ -4,141 +4,20 @@
 //! tests the length, then each element pattern at its place — read only
 //! once the length agreed. The `..` binds the middle as a list of its own.
 use core.{PatId, TypeId, Reg, BinOp, Type, SeqParts, flatten}
-use features.{PatSemantics, LowerCx, pat_semantics_of}
+use features.{PatSemantics, pat_semantics_of}
 use diagnostics.{Voice, refusal, said_as}
 
 export type ListPatSemantics = {}
 
 impl PatSemantics for ListPatSemantics {
 
-    fn pat_accepts(mut cx: LowerCx, p: PatId, v: Reg, vty: TypeId) -> Reg {
-        let parts? = cx.view.store.seq_parts(p) else { return reached_wrongly(cx) }
-        seq_accepts(cx, parts, v, vty)
-    }
-
-    fn pat_binds(mut cx: LowerCx, p: PatId, v: Reg, vty: TypeId) -> List<Reg> {
-        let parts? = cx.view.store.seq_parts(p) else {
-            cx.defect("a pattern that is no list pattern reached the list binds")
-            return []
-        }
-        seq_binds(cx, parts, v, vty)
-    }
-}
-
-fn reached_wrongly(mut cx: LowerCx) -> Reg {
-    cx.defect("a pattern that is no list pattern reached the list test")
-    cx.const_bool(false)
 }
 
 // ── typing ──
 
 // ── lowering ──
 
-/// The element's type of the list a pattern reads.
-fn element_of(cx: LowerCx, vty: TypeId) -> TypeId? {
-    cx.view.types.element(cx.view.types.seen_through(vty))
-}
-
-/// The length agrees — exactly, or at least when a `..` stands — and
-/// then every element pattern accepts its element.
-fn seq_accepts(mut cx: LowerCx, parts: SeqParts, v: Reg, vty: TypeId) -> Reg {
-    let elem? = element_of(cx, vty) else {
-        no_list(cx)
-        return cx.const_bool(false)
-    }
-    let len = cx.array_len(Type.Int, v)
-    let wanted = cx.const_int(parts.before.length + parts.after.length)
-    let sized = cx
-        .bin(Type.Bool, if parts.rest.is_empty() { BinOp.Eq } else { BinOp.Ge }, len, wanted)
-    if !parts.before.concat(parts.after).any((a) -> looks_inside(cx, a)) { return sized }
-    cx
-        .region_as(sized, cx.type(bool)) { cx -> elements_accept(cx, parts, v, len, elem) } else { cx -> cx.const_bool(false) }
-}
-
-/// Whether a pattern looks at its element: a wildcard never does.
-fn looks_inside(cx: LowerCx, a: PatId) -> bool {
-    !(cx.view.store.irrefutable(a) && cx.names.compared(cx.view.store, a) == null)
-}
-
-/// Every element pattern accepts — `a && b` as the lazy region, so a
-/// later element is read only when the earlier ones accepted.
-fn elements_accept(mut cx: LowerCx, parts: SeqParts, v: Reg, len: Reg, elem: TypeId) -> Reg {
-    mut acc = cx.const_bool(true)
-    for k, a in parts.before {
-        if looks_inside(cx, a) { acc = element_accepts(cx, acc, a, v, k, false, len, elem) }
-    }
-    for j, a in parts.after {
-        if looks_inside(cx, a) { acc = element_accepts(cx, acc, a, v, parts.after.length - j, true, len, elem) }
-    }
-    acc
-}
-
-fn element_accepts(
-    mut cx: LowerCx,
-    acc: Reg,
-    a: PatId,
-    v: Reg,
-    at: int,
-    from_end: bool,
-    len: Reg,
-    elem: TypeId,
-) -> Reg {
-    cx
-        .region_as(acc, cx.type(bool)) { cx -> sub_accepts(cx, a, element_at(cx, v, at, from_end, len, elem), elem) } else { cx -> cx.const_bool(false) }
-}
-
-fn sub_accepts(mut cx: LowerCx, a: PatId, r: Reg, ty: TypeId) -> Reg {
-    pat_semantics_of(cx.dispatch, cx.view.store.pat(a)).pat_accepts(cx, a, r, ty)
-}
-
-/// The element `at` places from the front, or from the end.
-fn element_at(mut cx: LowerCx, v: Reg, at: int, from_end: bool, len: Reg, elem: TypeId) -> Reg {
-    let index = if from_end { cx.bin(Type.Int, BinOp.Sub, len, cx.const_int(at)) } else { cx.const_int(at) }
-    cx.elem_read(v, index, elem)
-}
-
-/// The registers the element patterns and the `..` bind, in pattern
-/// order; the middle is sliced only when something binds it.
-fn seq_binds(mut cx: LowerCx, parts: SeqParts, v: Reg, vty: TypeId) -> List<Reg> {
-    let elem? = element_of(cx, vty) else {
-        no_list(cx)
-        return []
-    }
-    let len = cx.array_len(Type.Int, v)
-    let front = flatten(
-        [sub_binds(cx, a, element_at(cx, v, k, false, len, elem), elem) for k, a in parts.before],
-    )
-    let middle = flatten([middle_binds(cx, r, parts, v, vty, len) for r in parts.rest])
-    let back = flatten(
-        [sub_binds(cx, a, element_at(cx, v, parts.after.length - j, true, len, elem), elem) for j, a in parts.after],
-    )
-    front.concat(middle).concat(back)
-}
-
-fn sub_binds(mut cx: LowerCx, a: PatId, r: Reg, ty: TypeId) -> List<Reg> {
-    pat_semantics_of(cx.dispatch, cx.view.store.pat(a)).pat_binds(cx, a, r, ty)
-}
-
-fn middle_binds(mut cx: LowerCx, rest: PatId, parts: SeqParts, v: Reg, vty: TypeId, len: Reg) -> List<
-    Reg,
-> {
-    if cx.view.store.bind_name(rest) == null { return [] }
-    let hi = cx.bin(Type.Int, BinOp.Sub, len, cx.const_int(parts.after.length))
-    let slice = cx
-        .array_slice(
-            cx.view.types.shape_of(cx.view.types.seen_through(vty)),
-            v,
-            cx.const_int(parts.before.length),
-            hi,
-        )
-    sub_binds(cx, rest, slice, vty)
-}
-
 // ── voices ──
-
-fn no_list(mut cx: LowerCx) {
-    cx.defect("a list pattern over a value that is no list survived typing")
-}
 
 /// A list pattern that writes `..` twice.
 export fn list_pattern_two_rests() -> Voice {

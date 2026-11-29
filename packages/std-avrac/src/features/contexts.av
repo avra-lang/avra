@@ -1,7 +1,7 @@
 //! THE READS OVER FACTS — one definition each, crossing values
 //! (a type's fields ask the declaration table; a name's declaration
 //! asks the namespace) — and the CONTEXTS' vocabularies: every
-//! method a feature's rule calls on a LowerCx or statement
+//! method a feature's rule calls on a statement
 //! context forwards from here to the one definition.
 use core.{
     Expr,
@@ -506,100 +506,6 @@ export fn viewed(types: TypeRegistry, sub: Sub?, ty: TypeId) -> TypeId {
 }
 
 // ── The contexts' reads: forwards to the one definition ──
-
-impl LowerCx {
-    fn viewed(ty: TypeId) -> TypeId { viewed(self.view.types, self.sub, ty) }
-    /// A type literal's answer — `cx.type(T)` interns into this view's table.
-    fn interned(t: TypeLit) -> TypeId { self.view.types.interned(t) }
-    fn type_at(e: ExprId) -> TypeId { self.viewed(self.facts.type_at(e)) }
-    fn shape_at(e: ExprId) -> Type { self.view.types.shape_of(self.type_at(e)) }
-    /// The type an arm's j-th bind wears, as typing spoke it.
-    fn bind_type(v: ExprId, j: int) -> TypeId? {
-        let ty? = self.facts.pattern_type(v, j) else { return null }
-        self.viewed(ty)
-    }
-    /// The READ's two doors — typing's `seen_at`/`seen` twins: a
-    /// named type is its shape at every read, and identical at
-    /// runtime, so the lowering that fits the shape fits the name.
-    fn seen_at(e: ExprId) -> Type { self.view.types.seen_shape(self.type_at(e)) }
-    fn seen(ty: TypeId) -> TypeId { self.view.types.seen_through(ty) }
-    fn result(e: ExprId) -> Reg { self.out.mint_ty(self.type_at(e)) }
-    fn mint_like(r: Reg) -> Reg { self.out.mint_ty(self.out.type_of_reg(r)) }
-    fn mint_shape(sh: Type) -> Reg { self.out.mint_ty(self.view.types.intern(sh)) }
-    fn mint_ty(ty: TypeId) -> Reg { self.out.mint_ty(ty) }
-    fn emit(i: Ins) { self.out.give(i) }
-    fn fail(msg: string) { self.out.record(msg) }
-    fn defect(what: string) { self.out.defect(what) }
-    fn seeded() { self.out.seeded() }
-    fn speak(d: Diag) { self.out.voices.speak(d) }
-    fn enclosing_ret() -> TypeId? { self.fn_ret }
-
-    /// A call's target: the bound declaration's body as instantiated
-    /// here — or the name itself, a run-time fn's.
-    /// The host symbol a call names, when its callee is extern.
-    fn extern_callee(e: ExprId) -> string? {
-        let d: DeclId? = bound_decl_of(self.names, e)
-        if d == null || !self.view.decls.is_extern(d!) { return null }
-        self.view.decls.symbol(d!)
-    }
-    fn callee_of(e: ExprId, name: string) -> string {
-        let d? = bound_decl_of(self.names, e) else { return name }
-        self.symbol_at(d, e)
-    }
-    fn fields_at(e: ExprId) -> StructSig? { self.view.decls.fields_of_type(self.type_at(e)) }
-    fn fields_of(ty: TypeId) -> StructSig? { self.view.decls.fields_of_type(ty) }
-    fn variants_at(e: ExprId) -> EnumSig? { self.view.decls.variants_of_type(self.type_at(e)) }
-    fn variants_of(ty: TypeId) -> EnumSig? { self.view.decls.variants_of_type(ty) }
-    /// A method call's pieces, when the expression is one.
-    fn method_at(e: ExprId) -> MethodParts? { self.view.store.method_parts(e) }
-    /// The impl table's method a concrete receiver (a struct, enum or
-    /// generic instance) answers by name — the one arm of
-    /// `impls/callee.av`'s dispatch precedence a receiver of this
-    /// shape can still reach (a fn-typed FIELD of the same name wins
-    /// there first); a caller that needs the WHOLE precedence — a
-    /// variant, a contract, a bounded parameter — asks `impls`
-    /// itself, which this narrow reader is not.
-    fn method_of(ty: TypeId, name: string) -> DeclId? {
-        let d = declaring_decl(self.view.types.shape_of(ty))?
-        if self.fn_typed_field(ty, name) { return null }
-        self.view.decls.method(d, name)
-    }
-    /// A fn-typed FIELD of this name — the impl table's one
-    /// competitor for a struct/enum receiver.
-    fn fn_typed_field(ty: TypeId, name: string) -> bool {
-        let sig? = self.fields_of(ty) else { return false }
-        let slot? = sig.slot_of(name) else { return false }
-        self.view.types.shape_of(sig.types[slot]) is .Fn
-    }
-    fn bind_patterns(v: ExprId, regs: List<Reg>) { self.body.bind_patterns(v, regs) }
-    /// The property read a caught subject IS, when it is one — the
-    /// door to its row's caught lowering.
-    fn caught_read(e: ExprId) -> PropertyRead? {
-        property_prop(
-            self.view.types,
-            self.view.lang.properties,
-            self.view.store,
-            e,
-            (s) -> self.type_at(s),
-        )
-    }
-    /// The registers a pattern's TEST produced, for its BINDS to read.
-    fn test_regs_of(p: PatId) -> List<Reg> { self.body.test_regs_of(p) }
-    fn bind_test(p: PatId, regs: List<Reg>) { self.body.bind_test(p, regs) }
-    /// A `mut` binding's cell, when the binding lives in one.
-    fn cell_of(e: ExprId) -> Reg? {
-        let b? = self.names.binding(e) else { return null }
-        match b {
-            .Def(s) if self.body.is_boxed(s) -> self.body.slot_of(s),
-            .Def(_) or .Decl(_) or .Param(_) or .Receiver or .Pattern(_, _) or .LambdaParam(_, _) or .Capture(_, _) or .Index(_) or .TypeParam(_) -> null,
-        }
-    }
-
-    /// The slot a `mut` binding owns — a memory CELL: idents load
-    /// through it, and the driver's value write defers to it.
-    fn bind_slot(s: StmtId, cell: Reg) { self.body.bind_slot(s, cell) }
-    fn bind_index(s: StmtId, r: Reg) { self.body.bind_index(s, r) }
-}
 
 // ── voices ──
 
