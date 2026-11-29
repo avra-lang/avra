@@ -50,6 +50,7 @@ jobs:
       whole: ${{ steps.reuse.outputs.whole }}
       key: ${{ steps.reuse.outputs.key }}
       tree: ${{ steps.reuse.outputs.tree }}
+      measured: ${{ steps.slices.outputs.measured }}
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 2 }
@@ -175,6 +176,9 @@ jobs:
         id: slices
         run: |
           json() { python3 -c 'import json, sys; print(json.dumps(sys.stdin.read().split()))'; }
+          # program, and the history that joins it, so `cost_moved` reads what moved since it
+          git fetch -q --unshallow origin 2> /dev/null || :
+          git fetch -q origin program:refs/remotes/origin/program
           echo "list=$(sh tools/gate.sh list | awk '{ print $1 }' | json)" >> "$GITHUB_OUTPUT"
           # THE RUNNER JOBS, dealt by measured seconds (tools/gate.sh jobs); a cost slice is a job alone, run
           # after the census
@@ -191,6 +195,9 @@ jobs:
           echo "browser=$(sh tools/gate.sh jobs | { grep -E ' keepers-(b|wasm|tw)' || :; } | awk '{ print $1 }' | json)" >> "$GITHUB_OUTPUT"
           sh tools/gate.sh jobs | sed 's/^/gate: job /'
           echo "sha8=$(git rev-parse --short=8 HEAD)" >> "$GITHUB_OUTPUT"
+          # A TREE THAT MOVED NOTHING THE COST RECORD MEASURES runs no cost slice (gate.sh's `cost_moved`), so the
+          # census and every cost job skip
+          if sh tools/gate.sh list | grep -q '^cost-'; then echo "measured=1" >> "$GITHUB_OUTPUT"; else echo "gate: nothing the cost record measures moved — no cost slice runs"; fi
       - uses: actions/upload-artifact@v4
         with:
           name: gate-pack
@@ -210,8 +217,9 @@ jobs:
   # the seed every slice waited for it; jobs dealt by seconds leave the cost jobs a runner when it ends
   census:
     needs: [seed]
-    # a tree already passed whole runs no cost slice again, and every job that needs this one skips with it
-    if: needs.seed.outputs.whole == ''
+    # a tree already passed whole, or one that moved nothing the cost record measures, runs no cost slice,
+    # and every job that needs this one skips with it
+    if: needs.seed.outputs.whole == '' && needs.seed.outputs.measured == '1'
     runs-on: ubuntu-latest
     container: *gate-image
     timeout-minutes: 20
@@ -534,8 +542,9 @@ jobs:
   # THE MATRIX, UNCOUNTED: after the seed alone, beside the census (cost.sh --uncounted)
   cost-free:
     needs: [seed]
-    # a tree already passed whole runs no cost slice again, and every job that needs this one skips with it
-    if: needs.seed.outputs.whole == ''
+    # a tree already passed whole, or one that moved nothing the cost record measures, runs no cost slice,
+    # and every job that needs this one skips with it
+    if: needs.seed.outputs.whole == '' && needs.seed.outputs.measured == '1'
     runs-on: ubuntu-latest
     container: *gate-image
     timeout-minutes: 20
@@ -547,8 +556,9 @@ jobs:
 
   answers-gen2:
     needs: [seed]
-    # a tree already passed whole runs no cost slice again, and every job that needs this one skips with it
-    if: needs.seed.outputs.whole == ''
+    # a tree already passed whole, or one that moved nothing the cost record measures, runs no cost slice,
+    # and every job that needs this one skips with it
+    if: needs.seed.outputs.whole == '' && needs.seed.outputs.measured == '1'
     runs-on: ubuntu-latest
     container: *gate-image
     timeout-minutes: 20
@@ -611,8 +621,12 @@ jobs:
         id: table
         run: |
           [ "${{ needs.seed.result }}" = success ] || { echo "gate: the seed did not build — ${{ needs.seed.result }}"; exit 1; }
-          [ "${{ needs.census.result }}" = success ] || echo "gate: the census compiler did not build — ${{ needs.census.result }}; every cost slice fails"
-          [ "${{ needs.answers.result }}" = success ] || echo "gate: the snapshot's std answers were not made — ${{ needs.answers.result }}; every slice that lays them fails"
+          if [ "${{ needs.seed.outputs.measured }}" != 1 ]; then
+            echo "gate: nothing the cost record measures moved — no cost slice runs"
+          else
+            [ "${{ needs.census.result }}" = success ] || echo "gate: the census compiler did not build — ${{ needs.census.result }}; every cost slice fails"
+            [ "${{ needs.answers.result }}" = success ] || echo "gate: the snapshot's std answers were not made — ${{ needs.answers.result }}; every slice that lays them fails"
+          fi
           printf '%-14s %-5s %s\n' slice verdict seconds
           failed=0
           reuse='${{ needs.seed.outputs.reuse }}'
