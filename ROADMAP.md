@@ -3783,6 +3783,18 @@ import the verb), `std-ui`'s `exact.av` index and `cli`'s `fmt.av` grouping.
 
 Tracked in the tasks db under epic `avra-8sb5.10` (the canonical SUGAR BACKLOG epic; `tasks tree avra-8sb5.10`), not here — this section used to hand-list them, which let the same ask get filed three or four times under different wording before anyone noticed. Every ticket carries an `Example:` and a `Callsite:`. Landed asks are closed there with the evidence that proved it (a probe against `build/avra check`, not a doc's memory); duplicates found across ROADMAP/FEEDBACK/DOGFOODING and the SURVEY epic were merged into one ticket each.
 
+### Interim record — a declared fn carries no purity fact
+
+A grow-in-place write whose key is a call — `t.put(place_key(r), (t.get(place_key(r)) ?? []).concat([x]))` —
+computes the key for the read and again for the write, so the write cannot take the slot the read
+found and the bucket is copied on every append. The compiler could fuse it itself by computing the
+key once, but that is sound only when the call runs no effect, and `pure()` (features/code.av)
+answers a purity fact for the built-in vocabulary alone: a declared fn carries none. The wanting
+site is `readers_beside` (packages/std-program/src/frontier.av:1218), which binds the key by hand;
+`compiler.grown_key_twice` names the shape until then. The want: a purity fact on a declared fn
+(spec 13.3's `@pure`, or one the compiler infers from the body), so the fusion hoists a pure key
+and the rule retires.
+
 ### Interim record — a component's law cannot ask whether a member was written
 
 A component's `check` reads what each member HOLDS, never whether the instance WROTE it, so a
