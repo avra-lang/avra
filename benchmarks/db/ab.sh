@@ -68,7 +68,7 @@ measured() {
     AVRA_MEM_STATS=1 cold "$bin" 2> "$out/mem.$label" > /dev/null
     echo "$label	mem"
     grep -iE "peak|live|newly_read|closed_frame" "$out/mem.$label" | head -n 12
-    [ -f "$tree/tools/memsites.py" ] && python3 "$tree/tools/memsites.py" "$bin" "$out/mem.$label" 2>/dev/null | head -n 14
+    sh "$tree/wisp" memsites "$bin" "$out/mem.$label" 2>/dev/null | head -n 14
     i=1
     while [ "$i" -le "$R" ]; do
         aside
