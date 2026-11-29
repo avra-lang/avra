@@ -1223,7 +1223,7 @@ _Static_assert(__builtin_types_compatible_p(__typeof__(avra_mmap_word_at(AVRA_RT
     "avra_mmap_word_at: its row answers i64, so its C body answers int64_t");
 _Static_assert(__builtin_types_compatible_p(__typeof__(avra_mmap_close(AVRA_RT_PTR)), void),
     "avra_mmap_close: its row answers void, so its C body answers void");
-_Static_assert(__builtin_classify_type(avra_handle_made(AVRA_RT_I64, AVRA_RT_I64, AVRA_RT_PTR, AVRA_RT_PTR)) == AVRA_RT_POINTER,
+_Static_assert(__builtin_classify_type(avra_handle_made(AVRA_RT_I64, AVRA_RT_PTR, AVRA_RT_PTR, AVRA_RT_I64)) == AVRA_RT_POINTER,
     "avra_handle_made: its row answers ptr, so its C body answers a pointer");
 _Static_assert(__builtin_types_compatible_p(__typeof__(avra_handle_raw(AVRA_RT_PTR)), int64_t),
     "avra_handle_raw: its row answers i64, so its C body answers int64_t");

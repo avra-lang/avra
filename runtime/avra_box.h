@@ -32,19 +32,20 @@ typedef struct {
     int64_t open;
 } AvraHandle;
 
-// ONE ENTRY OF THE CLOSER TABLE: what calls a resource's closer with a
+// ONE ENTRY OF THE CLOSER TABLE: the closer's name, what calls it with a
 // handle's raw word, and what it calls it through. A native program's
 // entries are the backend's thunks, each calling its closer with the
 // closer's own declared signature, and need no `ctx`; the evaluator's
 // entry calls the closer's symbol (`ctx`) through its uniform frame.
 typedef struct {
+    const char* closer;
     void (*call)(void* ctx, int64_t raw);
     void* ctx;
 } AvraCloser;
 
-// The closer table's entry `at` set: the evaluator's door, filled at a
-// program's start. A native program's table is its own global.
-void avra_closer_set(int64_t at, void (*call)(void* ctx, int64_t raw), void* ctx);
+// The evaluator's entry for `closer` set, filled at a program's start. A
+// native program's table is its own global.
+void avra_closer_set(const char* closer, void (*call)(void* ctx, int64_t raw), void* ctx);
 
 // AN IMMORTAL BOX KEEPS ITS SHAPE. A `once` answer and a static
 // aggregate live for the process, so retain and release must no-op

@@ -3,6 +3,8 @@
 //! with its value.
 use core.{
     Declined,
+    OwnType,
+    Resource,
     SettleDecline,
     BinOp,
     EmbedBase,
@@ -65,10 +67,71 @@ impl Lowers for Call {
             return r
         }
         cx.reached(callee)
-        let r = cx.call_c(answer, callee.symbol, args)
+        let seated = handles_crossed(cx, handed, args)
+        let opened = resource_answered(cx, e)
+        let r = if opened == null { cx.call_c(answer, callee.symbol, seated) } else { handle_opened(cx, opened!, e, answer, callee.symbol, seated) }
         cx.handed_back(mark)
         r
     }
+}
+
+/// `args`, the registers of the extern call's arguments `handed`, each `Handle<R>` handed over as the
+/// word its resource's C reads.
+fn handles_crossed(mut cx: Lowering, handed: List<ExprId>, args: List<Reg>) -> List<Reg> {
+    [if j < handed.length { handle_crossed(cx, handed[j], a) } else { a } for j, a in args]
+}
+
+/// The register `a` of the argument `e`, unwrapped to its resource's word where `e` is a `Handle<R>`.
+fn handle_crossed(mut cx: Lowering, e: ExprId, a: Reg) -> Reg {
+    let ty? = cx.type_at(e) else { return a }
+    let held? = handle_resource(cx, ty) else { return a }
+    cx.call_row(raw_layout(held), rt_sig_of("avra_handle_raw")!, [a])
+}
+
+/// The resource the extern call `e` opens a handle of, where it answers `Handle<R>`.
+fn resource_answered(cx: Lowering, e: ExprId) -> Resource? {
+    let ty? = cx.type_at(e) else { return null }
+    handle_resource(cx, ty)
+}
+
+/// The resource `R` of a `Handle<R>`, nullable or not; absent for any other type, or a `Handle` over
+/// no resource.
+fn handle_resource(cx: Lowering, ty: SignedType) -> Resource? {
+    let held = ty.unwrapped()
+    if !held.owns(OwnType.Handle) { return null }
+    let r? = held.args.first() else { return null }
+    cx.program.checked.resource_of(r)
+}
+
+/// The layout of the word a resource's C answers for one.
+fn raw_layout(r: Resource) -> Layout {
+    match r.raw { .Ptr -> Layout.Bare, .I64 or .I32 or .U32 or .F64 or .Void -> Layout.Word }
+}
+
+/// The handle the extern call `e` opens: `symbol` called for the word `held`'s C answers, the word
+/// wrapped with `held`'s closer — absent where `e` is nullable and a pointer resource's C answered its
+/// null pointer.
+fn handle_opened(
+    mut cx: Lowering,
+    held: Resource,
+    e: ExprId,
+    answer: Layout,
+    symbol: string,
+    args: List<Reg>,
+) -> Reg {
+    let raw = cx.call_c(raw_layout(held), symbol, args)
+    let absent_at_zero = cx.type_at(e)?.nullable() ?? false && held.raw is .Ptr
+    cx
+        .call_row(
+            answer,
+            rt_sig_of("avra_handle_made")!,
+            [
+                raw,
+                cx.const_str(held.closer),
+                cx.const_str(held.name),
+                cx.const_int(if absent_at_zero { 1 } else { 0 }),
+            ],
+        )
 }
 
 /// The value each `const` seat of `callee` settles to under `args`, by position: a literal, or a const
