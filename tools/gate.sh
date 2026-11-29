@@ -51,7 +51,8 @@ build      make try; make avra twice, the second cold, the two binaries one; cli
 avrac-a    test packages/std-avrac — half of src/compiler/tests, dealt in turn, and every dir of src/compiler but tests and soundness
 avrac-g    test packages/std-avrac — the other half of src/compiler/tests, and src/compiler/soundness
 avrac-f    test packages/std-avrac — src/features' own files, and every dir of src/ but compiler and features
-idioms-avrac  check --baseline tools/idioms.baseline on std-avrac, as tools/gate_changed.sh checks a lane's
+idioms-avrac  check --baseline tools/idioms.baseline on std-avrac, as tools/gate_changed.sh checks a lane's, then
+              tapes --findings over the store the check left, 0 refusals
 idioms-cli    the same on cli
 store-fuzz the store fuzzer's model self-test, then seeds 1-8 of 12 edits each over build/avra: warm == cold byte for byte, the store clean (`cache check`), the walk held, a fresh copy over the same machine store as the tree, nothing worked where nothing moved, and every regression patch still lays on the tree
 fmt        fmt --check on every .av the diff from <base> changes (`avra fmt --check --base`, the hook's own check); <base> is the program landed last, never a batch's own base
@@ -72,10 +73,6 @@ doors-a    test std-json std-task std-validate std-text std-sql std-queue std-ti
 doors-b    test std-ui std-http; make ui-host-test and ui-host, std-ui's program tests built and run
 ui-browser the UI board: its wasm claims over the page glue (tools/ui_board.sh), its native binary's symbols and bytes (tools/ui_board_native.sh), then its claims in headless Firefox (tools/ui_board_browser.sh)
 storyboard test std-ui_gallery: every view std-ui declares told by a story, every case's semantic snapshot on each target held to its golden; then every case under every dial judged in headless Firefox (tools/storyboard_browser.sh)
-findings-a tapes --findings on std-avrac and cli, 0 refusals
-findings-b the same on a third of every other package, dealt in turn
-findings-c the next third
-findings-d the last third
 warnings-a witness_program_warnings — the cli built cold and again with no change
 warnings-b witness_program_warnings — the cases under tools/program-warnings/, against their frozen warnings
 warnings-c witness_program_warnings — the cli edited, built warm on the program layer
@@ -111,7 +108,7 @@ program|6|the rows of program_rows — std-program, std-relation, rt-header, rt-
 refusal|8|witness_program_refusal over its cases, dealt in turn
 needs|6|witness_program_needs over every package and refusal witness, dealt in turn
 witness-b|5|the witnesses and attacks of witness_b_rows, dealt in turn
-idioms|4|check --baseline tools/idioms.baseline on every package root the manifests name but std-avrac and cli, dealt in turn; a root tools/gate/checks.owed names is judged by its line
+idioms|4|check --baseline tools/idioms.baseline on every package root the manifests name but std-avrac and cli, dealt in turn, each top-level package's tapes --findings after it over the store it left; a root tools/gate/checks.owed names is judged by its line
 pkgs|2|test every package's suite no slice above names, of the packages the diff from <base> reaches (tools/affected_packages.sh; every one where there is no <base>), dealt by their measured seconds; an owed one (tools/gate/suites.owed) judged by its line
 cost-warm|7|make cost, COST_PART=warm: the cli's cold check, then the warm edits (COST_EDITS) dealt in turn, the noop in every part
 cost-matrix-build-bare|4|cost.sh --uncounted, COST_PART=matrix-build-bare: the warm-edit matrix met by a warm build, each part the cold build and a share of the edits (COST_EDITS) dealt in turn
@@ -627,6 +624,18 @@ EOF
 idioms_on() {
     cold "$1"
     row "idioms-$1" build/avra check "packages/$1" --baseline tools/idioms.baseline
+    findings_of "packages/$1"
+}
+
+# THE FINDINGS OF A PACKAGE RIDE ITS CHECK: `tapes --findings` of the package root `$1`, with no refusal,
+# over the store the root's check just left — the two read one program's files through one store, so
+# what the check worked out is read, never worked again. A root nested in another package is no
+# program of its own here.
+findings_of() {
+    case $1 in packages/*/*) return 0 ;; esac
+    p=${1#packages/}
+    row "findings-$p" build/avra tapes "$root/$1" --findings
+    judged "refusals-$p" "$(grep -c '^error\[' "$out/findings-$p.log")"
 }
 
 # EVERY PACKAGE ROOT THE MANIFESTS NAME, one a line: a tracked `avra.toml` beside a `src/`, not under a `tests/`
@@ -658,6 +667,7 @@ idioms_part() {
         if [ -z "$line" ]; then
             find "$d" -name .avra-cache -prune -exec find {} -delete \;
             row "idioms-$name" build/avra check "$d" --baseline tools/idioms.baseline
+            findings_of "$d"
             continue
         fi
         # A PREFIX'S ROOTS ARE ITS OWNER'S TO RUN (a witness's fixtures, many refusing on purpose): said, never checked
@@ -671,6 +681,7 @@ idioms_part() {
         else
             echo "row idioms-$name OWED $(( $(date +%s) - t0 ))s ($line)" >>"$out/rows"
         fi
+        findings_of "$d"
     done
     [ ! -s "$out/owed-prefixed" ] || echo "fact idioms-$1: $(wc -l <"$out/owed-prefixed" | tr -d ' ') root(s) under an owed prefix left to its owner (tools/gate/checks.owed)" >>"$out/rows"
 }
@@ -799,20 +810,6 @@ slice_storyboard() {
     row storyboard-browser env CI=true sh tools/storyboard_browser.sh
 }
 
-# each package named: tapes --findings with no refusal
-findings_on() {
-    for p in "$@"; do
-        cold "$p"
-        row "findings-$p" build/avra tapes "$root/packages/$p" --findings
-        judged "refusals-$p" "$(grep -c '^error\[' "$out/findings-$p.log")"
-    done
-}
-HEAVY_FINDINGS="std-avrac cli"
-slice_findings_a() { findings_on $HEAVY_FINDINGS; }
-# a third of every other package, the `$1`-th (from 0)
-findings_third() {
-    findings_on $(for d in packages/*/src; do basename "$(dirname "$d")"; done | grep -vxE "$(echo $HEAVY_FINDINGS | tr ' ' '|')" | dealt "$1" 3)
-}
 
 
 witness_b_rows() {
@@ -1115,10 +1112,6 @@ if compiler; then
         doors-b) slice_doors_b ;;
         ui-browser) slice_ui_browser ;;
         storyboard) slice_storyboard ;;
-        findings-a) slice_findings_a ;;
-        findings-b) findings_third 0 ;;
-        findings-c) findings_third 1 ;;
-        findings-d) findings_third 2 ;;
         warnings-a) warnings_part cold ;;
         warnings-b) warnings_part cases ;;
         warnings-c) warnings_part edit ;;
