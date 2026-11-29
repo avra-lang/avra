@@ -393,6 +393,50 @@ impl Lowering {
         true
     }
 
+    /// `t.put(k, (t.get(k) ?? []).concat([…]))` over a type whose `get` and `put` are `Slotted`'s own,
+    /// written in the source's order: the table and the key once, then the elements, and only then
+    /// the slot the key names (`slot`), its list taken (`slot_taken`), opened and pushed onto, and
+    /// written back at that slot (`slot_written`). Nothing runs between the slot and the write but
+    /// the pushes. The table's root must be named once under the value, by the read. Absent for any
+    /// other shape, which is a plain call.
+    mut fn slotted_grown(e: ExprId, subject: ExprId, args: List<ExprId>, owner: SignedType) -> Reg? {
+        if args.length != 2 { return null }
+        let key = args[0]
+        let value = args[1]
+        let mc? = self.store.method_parts(value) else { return null }
+        let elems? = self.appended_elems(mc.subject, mc.name, mc.args) else { return null }
+        let c? = self.store.coalesce_parts(mc.subject) else { return null }
+        if !self.reads_place_at(c.left, subject, key) ||
+            !(self.store.list_lit_values(c.right)?.is_empty() ?? false) {
+            return null
+        }
+        if !(self.method(owner, "get")?.slotted("get") ?? false) { return null }
+        if self.place_root_reg(subject) == null ||
+            named_under(self.store, self.store.every_expr(value), rooted_name(self.store, subject)!) != 1 {
+            return null
+        }
+        let held? = self.held_of(c.left) else { return null }
+        if !held.l.boxed() { return null }
+        let slot? = self.slot_verb(owner, "slot", e) else { return null }
+        let taken? = self.slot_verb(owner, "slot_taken", e) else { return null }
+        let written? = self.slot_verb(owner, "slot_written", e) else { return null }
+        let held_by = self.lower(subject)
+        let k = self.lower(key)
+        let regs = [self.lower(x) for x in elems]
+        let at = self.call_fn(Layout.Word, slot, [held_by, k])
+        let present = self.bin(Layout.Truth, BinOp.Ge, at, self.const_int(0))
+        let base = self
+            .region(present, held.l) { cx -> cx.call_fn(held.l, taken, [held_by, at]) } else { cx -> cx.lower(c.right) }
+        self.call_fn(Layout.Void, written, [held_by, k, at, self.appended(held.l, base, regs)])
+        self.nothing()
+    }
+
+    /// The slot verb `name` of the `Slotted` type `owner`, as a call at `e` reaches it.
+    fn slot_verb(owner: SignedType, name: string, e: ExprId) -> CalledFn? {
+        let m? = self.method(owner, name) else { return null }
+        self.instantiated_on(m, owner, name, [], e)
+    }
+
     /// `subject` handed to a verb whose row appends a literal, the literal's elements pushed onto it
     /// opened — in place where nothing else holds it, and no list made of the literal. Absent where the
     /// argument is no list literal of plain values.
