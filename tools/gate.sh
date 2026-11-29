@@ -193,7 +193,7 @@ cli|8|test packages/cli, a row a test, dealt by their measured seconds (tools/ga
 pkgs-dev|2|test packages/dev, a row a test, the dev server built first in each part, dealt by their measured seconds (tools/gate/path.seconds), failing names held to tools/gate/dev.names — where the diff from <base> reaches dev, as the pkgs family would run it, else said
 program|6|the rows of program_rows — std-program, std-relation, rt-header and each runtime test (runtime/tests/*.c) — dealt in turn
 refusal|8|witness_program_refusal over its cases, dealt in turn
-needs|6|witness_program_needs over every package and refusal witness, dealt in turn
+needs|6|witness_program_needs over every package, dealt in turn (a refusal witness's needs verdict rides its build in `refusal`)
 witness-b|5|the witnesses and attacks of witness_b_rows, dealt in turn
 idioms|4|check --baseline tools/idioms.baseline on every package root the manifests name but std-avrac and cli, dealt in turn; a root tools/gate/checks.owed names is judged by its line
 pkgs|2|test every package's suite no slice above names, of the packages the diff from <base> reaches (tools/affected_packages.sh; every one where there is no <base>), dealt by their measured seconds; an owed one (tools/gate/suites.owed) judged by its line
