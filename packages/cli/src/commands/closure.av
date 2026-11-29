@@ -21,7 +21,7 @@
 //! IT IS NEVER CONFIDENTLY WRONG: `complete` is false, with why, where the store keeps no answer of this
 //! compiler for the test, where a read names an answer no pack holds, or where an answer names an item
 //! its file no longer has. A store another process laid down is read like one this process wrote.
-use @std.avrac.compiler.{ItemId, item_key, items_of_text}
+use @std.avrac.compiler.{ItemId, avra_fact_definitions, item_key, items_of_text}
 use @std.avrac.core.{distinct, hex_word}
 use @std.io.{is_dir, list_dir, read_text}
 use @std.path.{dir_of, file_name, is_absolute, joined_path, normalized}
@@ -31,7 +31,7 @@ use @std.text.{text_before}
 use @std.json.{Json, field, to_text}
 use @std.program.answer_record.{ContentHash, Question, content_hash}
 use @std.program.disk_store.{DiskStore, disk_store_at, pack_questions, packs_listed}
-use @std.program.query_engine.{key_reader}
+use @std.program.query_engine.{key_reader, query_engine}
 
 /// The answers a store keeps for one compiler, over every layer it reads: each question by its hash,
 /// and the stores that answer for that compiler.
@@ -78,7 +78,7 @@ fn closures_answer(paths: List<string>, from: string, since: string) -> Lines {
             lines.push(closure_json(refused_closure(path, no_tests(path))))
             continue
         }
-        if !layers.has(root) { layers.set(root, layers_for(root, print)) }
+        if !layers.has(root) { layers.set(root, layers_for(root)) }
         lines = lines
             .concat(
                 [closure_json(
@@ -132,22 +132,36 @@ fn is_test(path: string) -> bool {
         n >= 3 && parts[n - 3] == "tests" && parts[n - 1] == "${parts[n - 2]}.av"
 }
 
-/// The package's own store and the machine's, the packs this compiler wrote alone.
-fn layers_for(root: string, print: string) -> Layers {
-    let dirs = [joined_path(root, ".avra-cache/tapes")]
-        .concat([d for d in [machine_store_dir()] if d != null].map(it!))
+/// The stores a check of the package keeps its answers in, asked of this compiler (`checks_kept_at`,
+/// `machine_place`), each read for the packs its writer's print names alone.
+fn layers_for(root: string) -> Layers {
+    let own = joined_path(root, checks_kept_at())
+    let places = [
+        Place {
+            directory: own,
+            print: query_engine(disk_store_at(own), avra_fact_definitions()).print(),
+        },
+    ]
+        .concat(
+            [m! for m in [machine_place()] if m != null]
+                .map(Place { directory: it.directory, print: it.print }),
+        )
     mut questions: Map<string, Question> = {}
     mut stores: List<DiskStore> = []
-    for dir in dirs {
-        let mine = packs_listed(dir).filter(it.print == print)
+    for place in places {
+        let mine = packs_listed(place.directory).filter(it.print == place.print)
         if mine.is_empty() { continue }
         for p in mine {
-            for q in pack_questions(dir, p.name) ?? [] { questions.set(named(q.known_as), q) }
+            for q in pack_questions(place.directory, p.name) ?? [] { questions.set(named(q.known_as), q) }
         }
-        stores.push(answering(dir, print))
+        stores.push(answering(place.directory, place.print))
     }
     Layers { questions: questions, stores: stores }
 }
+
+/// A store this compiler reads and the print its packs are kept under: the package's own, under the
+/// print of the queries that wrote it, and the machine's, under this binary's.
+type Place = { directory: string, print: string }
 
 /// The closure from the answers keyed by `file`.
 export fn closure_of(root: string, file: string, kept: Layers, print: string) -> Closure {
