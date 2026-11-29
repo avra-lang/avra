@@ -1,0 +1,557 @@
+//! `wisp stems` — THE STEM LAW'S KEEPER, and the link's. The Makefile holds ONE definition of "a stem
+//! names its object, so a stem is unique tree-wide" (TREE_STEM_LAW); this drives that definition with
+//! synthetic inputs, so the law and its test can never be two rules disagreeing. TREE_C is overridden
+//! on make's command line — no file is created, nothing in packages/ moves.
+//!
+//! BOTH SURFACES, because a keeper that has only ever been watched refusing is half-tested: the ACCEPT
+//! rows prove it does not refuse a tree that is fine, and a dead alternative there would widen the law
+//! in silence. EVERY ROW CARRIES THE TREE'S OWN C: `test` wants RUNTIME_OBJS whatever TREE_C says, so a
+//! row omitting runtime/avra_runtime.c asks make for an object no source can build and fails for a
+//! reason that is not the law.
+//!
+//! Beside the law: every object a manifest names is a prerequisite of a target that runs programs;
+//! every object the compiler took is a prerequisite of `make avra`, asked of the BINARY; the Makefile
+//! assigns each variable once; and every package library's open symbols and `[link]` rows are
+//! accounted for. Each loop over files runs its processes as many at a time as the machine's memory
+//! pool holds, and says what it found in the list's order. Exit 0 held, 1 refused.
+use @std.cli.{CliResult, Runnable, command}
+use @std.io.{exists, list_dir, read_text}
+use @std.process.{Command, Outcome, Tool, cmd, inherited, pooled, status_of, tool}
+use commands.host_events.{sorted_texts}
+use commands.libs.{Library, darwin_here, defined_names, host_carried, left_open, library_roster}
+
+type StemsCmd = {}
+
+impl Runnable for StemsCmd {
+    fn run(args: CliResult) -> int {
+        let tools = match needed_tools() {
+            .Ok(t) -> t,
+            .Err(why) -> {
+                eprintln("stems: ${why}")
+                return 1
+            },
+        }
+        let checks = match all_checks(tools) {
+            .Ok(cs) -> cs,
+            .Err(why) -> {
+                eprintln("stems: ${why}")
+                return 1
+            },
+        }
+        for c in checks {
+            for l in c.lines { println(l) }
+        }
+        let rows = checks.fold(0, (n, c) -> n + c.rows)
+        let fails = checks.fold(0, (n, c) -> n + c.fails)
+        let looked = checks.fold(0, (n, c) -> n + c.looked)
+        if fails != 0 {
+            println("stems: ${fails} of ${rows} rows failed")
+            return 1
+        }
+        println(
+            "stems: ${rows} rows — the stem law holds, every manifest object has a target, and ${looked} of the compiler's own were read from the binary",
+        )
+        0
+    }
+}
+
+export command stems {
+    description: "The stem law, the link's prerequisites, the Makefile's single assignments and every package library's open symbols, held"
+    run: StemsCmd {}
+}
+
+/// What one check said, how many rows it held, how many failed, and how many compiler objects it read.
+export type StemCheck = { lines: List<string>, rows: int, fails: int, looked: int = 0 }
+
+/// One row's check, each line it says a refusal.
+fn one_row(said: List<string>) -> StemCheck { StemCheck { lines: said, rows: 1, fails: said.length } }
+
+/// The tools the checks run.
+type StemTools = { make: Tool, sh: Tool, nm: Tool }
+
+fn needed_tools() -> Result<StemTools, string> {
+    .Ok(StemTools { make: needed("make")?, sh: needed("sh")?, nm: needed("nm")? })
+}
+
+fn needed(name: string) -> Result<Tool, string> {
+    match tool(name) { .Ok(t) -> .Ok(t), .Err(_) -> .Err(no_tool(name)) }
+}
+
+/// Every check, in the order the keeper says them.
+fn all_checks(t: StemTools) -> Result<List<StemCheck>, string> {
+    let made = ran(made_cmds(t))?
+    let laws = LAW_ROWS.length
+    let law = law_held(made.take(laws), made[laws])
+    let tested = prereqs_in(made[laws + 1].out.stdout, "test")
+    if !(made[laws + 3].exit is .Clean) { return .Err(manifest_reader_broken()) }
+    let manifest = manifest_held(nonempty_lines(made[laws + 4].out.stdout), tested)
+    let readers = readers_held()
+    let compiler = if exists("build/avra") { compiler_held(t, prereqs_in(made[laws + 2].out.stdout, "avra"))? } else { not_examined() }
+    let twice = twice_held(read_text("Makefile") catch "")
+    let libraries = if exists("build/avra") { [libraries_held(t)?] } else { [] }
+    .Ok([law, manifest, readers, compiler, twice].concat(libraries))
+}
+
+/// The commands run at most as many at a time as the memory pool holds, their outcomes in order.
+fn ran(cs: List<Command>) -> Result<List<Outcome>, string> {
+    match pooled(cs) { .Ok(os) -> .Ok(os), .Err(e) -> .Err(e.describe().message) }
+}
+
+fn quiet(t: Tool, args: List<string>) -> Command { cmd(t, args) with { env: inherited() } }
+
+/// The law's rows, the tree's own `make -n test`, the two targets' rule lines, and the manifest
+/// reader's fixtures and answer.
+fn made_cmds(t: StemTools) -> List<Command> {
+    LAW_ROWS
+        .map(quiet(t.make, ["-n", "idioms", "TREE_C=${OWN} ${it.sources}"]))
+        .concat(
+            [
+                quiet(t.make, ["-n", "test"]),
+                quiet(t.make, ["-p", "-n", "test"]),
+                quiet(t.make, ["-p", "-n", "avra"]),
+                quiet(t.sh, ["tools/manifest_objects.sh", "--self-test"]),
+                quiet(t.sh, ["tools/manifest_objects.sh"]),
+            ],
+        )
+}
+
+/// A text's non-empty lines, each trimmed.
+fn nonempty_lines(text: string) -> List<string> { text.split("\n").map(it.trim()).filter(it != "") }
+
+// ── the stem law ──
+
+/// A row: the sources `make -n idioms` is handed beside the tree's own C, the status it must answer,
+/// and the words it must say. A refusal names every clashing file.
+export type LawRow = { what: string, status: int, sources: string, words: string }
+
+const OWN: string = "runtime/avra_runtime.c backend/llvm_wrapper.c"
+
+const LAW: string = "a stem is unique tree-wide"
+
+/// Two clashes, each named by the refusal.
+const TWO_CLASHES: string = "a/p.c b/p.c a/q.c b/q.c"
+
+const LAW_ROWS: List<LawRow> = [
+    LawRow {
+        what: "two packages sharing a stem",
+        status: 2,
+        sources: "packages/std-io/src/c/util.c packages/std-path/src/c/util.c",
+        words: "rename one of: packages/std-io/src/c/util.c packages/std-path/src/c/util.c",
+    },
+    LawRow {
+        what: "a vendored unit against a package's own",
+        status: 2,
+        sources: "packages/std-a/vendor/z.c packages/std-b/src/c/z.c",
+        words: LAW,
+    },
+    LawRow {
+        what: "three sharing one stem",
+        status: 2,
+        sources: "a/src/c/u.c b/src/c/u.c c/src/c/u.c",
+        words: "rename one of: a/src/c/u.c b/src/c/u.c c/src/c/u.c",
+    },
+    LawRow { what: "two clashes at once", status: 2, sources: TWO_CLASHES, words: TWO_CLASHES },
+    // A CASE-ONLY CLASH IS A CLASH: one flat `build/` sits on a volume that may not tell `util.o` from
+    // `Util.o`, where one object carries the other package's symbol.
+    LawRow {
+        what: "a case-only clash",
+        status: 2,
+        sources: "packages/std-io/src/c/util.c packages/std-path/src/c/Util.c",
+        words: "rename one of: packages/std-io/src/c/util.c packages/std-path/src/c/Util.c",
+    },
+    LawRow {
+        what: "a clash of three spellings",
+        status: 2,
+        sources: "a/u.c b/U.c c/uU.c",
+        words: "a/u.c b/U.c",
+    },
+    LawRow {
+        what: "distinct stems stand",
+        status: 0,
+        sources: "packages/std-net/src/c/std_net.c packages/width-witness/src/c/width_witness.c",
+        words: "",
+    },
+    LawRow {
+        what: "one package source stands",
+        status: 0,
+        sources: "packages/std-net/src/c/std_net.c",
+        words: "",
+    },
+    LawRow { what: "the tree's own C alone stands", status: 0, sources: "", words: "" },
+]
+
+/// Each row's answer held to it, then the tree itself through the same law.
+fn law_held(outs: List<Outcome>, tree: Outcome) -> StemCheck {
+    let said = [l for i, o in outs for l in law_refusals(LAW_ROWS[i], status_of(o.exit), o.out.stdout + o.out.stderr)]
+    let clash = if tree.exit is .Clean { [] } else { [tree_clash()] }
+    StemCheck {
+        lines: said.concat(clash),
+        rows: LAW_ROWS.length + 1,
+        fails: said.length + clash.length,
+    }
+}
+
+/// What one row's answer owes it: its status, then its words.
+export fn law_refusals(r: LawRow, status: int, said: string) -> List<string> {
+    when {
+        status != r.status -> [wrong_status(r.what, status, r.status)]
+        !said.contains(r.words) -> [wordless(r.what, r.words)]
+        _ -> []
+    }
+}
+
+// ── what the targets depend on ──
+
+/// A target's PREREQUISITES from `make -p -n <target>`: its RULE LINE, never a variable of it — make
+/// prints a target-specific variable as `target: VAR := value`, which names no prerequisite at all.
+/// `make -n` alone prints only what it would DO, and answers "absent" about everything on disk.
+export fn prereqs_in(database: string, target: string) -> List<string> {
+    let head = "${target}:"
+    let rule? = database.split("\n").find(it.starts_with(head) && !it.contains("=")) else { return [] }
+    rule.substring(head.length, rule.length).split(" ").filter(it != "")
+}
+
+/// EVERY OBJECT A MANIFEST NAMES IS A PACKAGE OBJECT: a target that runs programs depends on each.
+fn manifest_held(objects: List<string>, tested: List<string>) -> StemCheck {
+    let said = objects.filter((o) -> !tested.contains(o)).map(no_target(it))
+    one_row(said)
+}
+
+/// A [link] ROW HAS ONE READER, tools/manifest_objects.sh: a second sed of `objects = [`, or a TOML
+/// reader's `.get("objects")`, is a second definition that can disagree with the first.
+fn readers_held() -> StemCheck {
+    let tools = sorted_texts(list_dir("tools") catch [])
+    let files = ["Makefile"]
+        .concat([f for f in tools if f.ends_with(".sh")].map("tools/${it}"))
+        .concat([f for f in tools if f.ends_with(".py")].map("tools/${it}"))
+    let said = [second_reader(f) for f in files if f != "tools/manifest_objects.sh" && reads_link_row(read_text(f) catch "")]
+    one_row(said)
+}
+
+/// Whether a tool's text reads a manifest's `[link]` row itself: it spells the reader's own pattern
+/// (`objects *= *\[`) or asks a TOML table for its `objects` or `wasm_objects`.
+export fn reads_link_row(text: string) -> bool {
+    text.contains("objects *= *\\[") || table_reads().any((r) -> text.contains(r))
+}
+
+/// Every spelling of a TOML table asked for its objects: `.get(` with either quote around `objects` or
+/// `wasm_objects`.
+fn table_reads() -> List<string> {
+    let quotes = ["\"", "'"]
+    [".get(${open}${w}objects${close}" for open in quotes for w in ["", "wasm_"] for close in quotes]
+}
+
+/// EVERY OBJECT THE COMPILER TOOK IS A COMPILER OBJECT — asked of the BINARY, not of a closure walked
+/// here: each object's first text symbol that `build/avra` carries names an object `make avra` must
+/// depend on. A CHECK THAT EXAMINED NOTHING IS NOT A CHECK THAT PASSED, so it says how many it read.
+fn compiler_held(t: StemTools, deps: List<string>) -> Result<StemCheck, string> {
+    let objects = ["build/${n}" for n in sorted_texts(list_dir("build") catch []) if n.ends_with(".o")]
+    let outs = ran(
+        [quiet(t.nm, ["-gU", "build/avra"])].concat(objects.map(quiet(t.nm, ["-gU", it]))),
+    )?
+    let carried = text_symbols(outs[0].out.stdout)
+    let read = [ObjectRead { object: o, symbol: first_text_symbol(outs[i + 1].out.stdout) } for i, o in objects]
+    let looked = [r for r in read if r.symbol != "" && carried.has(r.symbol)]
+    let said = looked
+        .filter((r) -> !deps.contains(r.object))
+        .map(not_depended(it.symbol, it.object))
+    let none = when {
+        !looked.is_empty() -> []
+        objects.is_empty() -> [cold_tree()]
+        _ -> [unread_spelling(objects.length)]
+    }
+    let blind = if looked.is_empty() && !objects.is_empty() { 1 } else { 0 }
+    .Ok(
+        StemCheck {
+            lines: said.concat(none),
+            rows: 1,
+            fails: said.length + blind,
+            looked: looked.length,
+        },
+    )
+}
+
+type ObjectRead = { object: string, symbol: string }
+
+fn not_examined() -> StemCheck { StemCheck { lines: [no_compiler_read()], rows: 1, fails: 0 } }
+
+/// The first global text symbol `nm -gU` lists, its platform underscores dropped, or "". THE SPELLING
+/// IS THE PLATFORM'S: Mach-O prefixes `_`, ELF does not.
+export fn first_text_symbol(nm_text: string) -> string {
+    let l? = nm_text.split("\n").find(it.contains(" T ")) else { return "" }
+    text_symbol_of(l)
+}
+
+fn text_symbol_of(line: string) -> string { unscored(line.split(" T ").last() ?? "") }
+
+/// Every global text symbol `nm -gU` lists, as a set.
+fn text_symbols(nm_text: string) -> Map<string, bool> {
+    mut out: Map<string, bool> = {}
+    for l in nm_text.split("\n") {
+        if l.contains(" T ") { out.set(text_symbol_of(l), true) }
+    }
+    out
+}
+
+/// A symbol with every leading underscore dropped.
+fn unscored(s: string) -> string {
+    mut i = 0
+    while i < s.length && s.char_code(i) == 95 { i = i + 1 }
+    s.substring(i, s.length)
+}
+
+// ── the Makefile's own shape ──
+
+/// A MAKEFILE VARIABLE IS ASSIGNED ONCE. Make takes the LAST assignment and the earlier one is dead —
+/// but it does not LOOK dead, and a reader who edits it is editing nothing. READ TEXTUALLY: make's
+/// database shows only the surviving value, and cannot say a name was assigned twice.
+fn twice_held(makefile: string) -> StemCheck {
+    let said = assigned_twice(makefile).map(twice(it.name, it.lines))
+    one_row(said)
+}
+
+/// A name the Makefile assigns more than once, and the lines it does.
+export type AssignedTwice = { name: string, lines: List<int> }
+
+/// Every name a text assigns (`=`, `:=`, `?=`, `:?=`) at the start of more than one line, in byte
+/// order, with the lines it does.
+export fn assigned_twice(text: string) -> List<AssignedTwice> {
+    let named = [AssignedAt { name: assigned_name(l), line: i + 1 } for i, l in text.split("\n")]
+        .filter(it.name != "")
+    let names = sorted_texts(distinct([a.name for a in named]))
+    [AssignedTwice { name: n, lines: hits } for n in names for hits in [[a.line for a in named if a.name == n]] if hits.length > 1]
+}
+
+type AssignedAt = { name: string, line: int }
+
+/// The variable a Makefile line assigns, or "": a name at the line's start, spaces, an optional `:`,
+/// an optional `?`, then `=`.
+export fn assigned_name(line: string) -> string {
+    mut i = 0
+    while i < line.length && name_octet(line.char_code(i), i == 0) { i = i + 1 }
+    if i == 0 { return "" }
+    mut j = i
+    while j < line.length && line.char_code(j) == 32 { j = j + 1 }
+    if j < line.length && line.char_code(j) == 58 { j = j + 1 }
+    if j < line.length && line.char_code(j) == 63 { j = j + 1 }
+    if j < line.length && line.char_code(j) == 61 { line.substring(0, i) } else { "" }
+}
+
+fn name_octet(c: int, first: bool) -> bool {
+    c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 95 || !first && c >= 48 && c <= 57
+}
+
+fn distinct(xs: List<string>) -> List<string> { [xs[i] for i in 0..xs.length if xs.index_of(xs[i]) == i] }
+
+// ── the package libraries ──
+
+/// EVERY SYMBOL A PACKAGE LIBRARY LEAVES OPEN IS ACCOUNTED FOR, and the accounting is PRINTED. A
+/// library is linked with the runtime DELIBERATELY unresolved, since a second copy would duplicate
+/// state the language promises is single; ELF permits every open symbol, so the amnesty is bounded
+/// in three bands — OURS, an `avra_*` the host exports; MISSING, an `avra_*` it does not, the typo
+/// band and a refusal; FOREIGN, everything else, the platform's unless another PACKAGE's library
+/// defines it, which under RTLD_LOCAL never resolves. And TWO PACKAGES MAY NOT DEFINE ONE SYMBOL: the
+/// evaluator memoizes a body under its name alone, so one package's calls reach the other's body.
+/// THE ROSTER IS CONSUMED, NOT RE-DERIVED: `wisp libs` answers what each library is made of.
+fn libraries_held(t: StemTools) -> Result<StemCheck, string> {
+    let host = host_carried()?
+    let libs = library_roster()?
+    let built = libs.filter(exists(it.output))
+    let declared = declarations(t, libs)?
+    let outs = ran(built.map(quiet(t.nm, ["-g", "--defined-only", it.output])))?
+    let defined = [Defined { lib: r.name, symbols: defined_names(outs[i].out.stdout) } for i, r in built]
+    let unbound = if darwin_here() { (ran(built.map(quiet(t.nm, ["-m", it.output])))?).map(dynamically_looked_up(it.out.stdout)) } else { [] }
+    let gaps = [gap_line(r.name, g, r.package) for i, r in libs for g in link_gaps(declared[i], r.objects, r.words)]
+    let tallied = [declaration_tally(declared, libs)]
+    let opened = [l for i, r in built for l in open_lines(
+        r.name,
+        left_open(r.output),
+        host,
+        defined,
+        if darwin_here() { unbound[i] } else { null },
+    )]
+    let dups = duplicated(defined).map(duplicate(it.symbol, it.libs))
+    let lines = gaps
+        .concat(tallied)
+        .concat(opened.map(it.line))
+        .concat(dups)
+        .concat([owned_tally(defined)])
+    let refused = gaps.length + opened.filter(it.refused).length + dups.length
+    .Ok(StemCheck { lines: lines, rows: 1, fails: if refused > 0 { 1 } else { 0 } })
+}
+
+/// What one library defines.
+export type Defined = { lib: string, symbols: List<string> }
+
+/// A package's declared `[link]` rows, as the one reader answers them.
+export type Declared = { objects: List<string>, search: List<string>, libs: List<string> }
+
+/// A line a library's accounting says, and whether it refuses.
+type OpenLine = { line: string, refused: bool }
+
+/// Each library's package's `[link]` rows, read by tools/manifest_objects.sh, the one reader.
+fn declarations(t: StemTools, libs: List<Library>) -> Result<List<Declared>, string> {
+    let keys = ["objects", "search", "libs"]
+    let outs = ran(
+        [quiet(t.sh, ["tools/manifest_objects.sh", "--rows", k, "${r.dir}/avra.toml"]) for r in libs for k in keys],
+    )?
+    let rows = (i: int, k: int) -> outs[i * keys.length + k].out.stdout.split("\n").filter(it != "")
+    .Ok(
+        [Declared { objects: rows(i, 0), search: rows(i, 1), libs: rows(i, 2) } for i in 0..libs.length],
+    )
+}
+
+/// EVERY DECLARED `[link]` ROW REACHES THE LINK LINE: where a library's line and its package's rows
+/// disagree. BY WORD WHERE A ROW IS LITERAL, BY COUNT WHERE IT CARRIES A `${}` HOLE — filling a hole
+/// here would be a third expander — so no `-L`/`-l` word may exist beyond the rows declared.
+export fn link_gaps(d: Declared, objects: List<string>, words: List<string>) -> List<string> {
+    let counted = if objects.length != d.objects.length { [objects_counted(objects.length, d.objects.length)] } else { [] }
+    counted
+        .concat(row_gaps("search", "-L", d.search, words))
+        .concat(row_gaps("libs", "-l", d.libs, words))
+}
+
+fn row_gaps(key: string, letter: string, declared: List<string>, words: List<string>) -> List<
+    string,
+> {
+    let missing = [row_missing(key, r, letter) for r in declared if !r.contains("\${") && !words.contains("${letter}${r}")]
+    let on_line = words.filter(it.starts_with(letter)).length
+    missing
+        .concat(
+            if on_line > declared.length { [rows_exceeded(on_line, letter, declared.length, key)] } else { [] },
+        )
+}
+
+/// How many `search`/`libs` rows the libraries' packages declare, how many a link line carries by
+/// name, and how many carry a hole.
+fn declaration_tally(declared: List<Declared>, libs: List<Library>) -> string {
+    let rows = [Spelled { word: w, line: lib.words } for i, lib in libs for w in declared[i].search.map("-L${it}").concat(declared[i].libs.map("-l${it}"))]
+    let holed = rows.filter(it.word.contains("\${")).length
+    let held = rows.filter((r) -> !r.word.contains("\${") && r.line.contains(r.word)).length
+    rows_tallied(rows.length, libs.length, held, holed)
+}
+
+/// A declared row as the word it puts on a link line, and the line its library carries.
+type Spelled = { word: string, line: List<string> }
+
+/// What one built library leaves open, said band by band: each MISSING, CROSSED and unbound symbol a
+/// refusal, then the library's summary.
+fn open_lines(
+    lib: string,
+    open: List<string>,
+    host: List<string>,
+    defined: List<Defined>,
+    loose: List<string>?,
+) -> List<OpenLine> {
+    let ours = open.filter((x) -> x.starts_with("avra_") && host.contains(x))
+    let missing = open.filter((x) -> x.starts_with("avra_") && !host.contains(x))
+    let foreign = open.filter(!it.starts_with("avra_"))
+    let others = defined.filter(it.lib != lib)
+    let crossed = sorted_texts(distinct(foreign.filter((x) -> others.any(it.symbols.contains(x)))))
+    let stray = sorted_texts((loose ?? []).filter(!it.starts_with("avra_")))
+    let refusals = missing
+        .map(not_exported(lib, it))
+        .concat(crossed.map((x) -> crosses(lib, x, others.find(it.symbols.contains(x))!.lib)))
+        .concat(stray.map(unanswered(lib, it)))
+    let note = if loose == null { "binding not asked here" } else { "${foreign.length - stray.length} bound to a named library" }
+    refusals
+        .map(OpenLine { line: it, refused: true })
+        .concat(
+            [
+                OpenLine {
+                    line: open_tally(lib, open.length, ours, foreign.length, note),
+                    refused: false,
+                },
+            ],
+        )
+}
+
+/// The symbols a Mach-O library leaves for DYNAMIC LOOKUP: `nm -m` splits them from those bound to a
+/// named library, so a dropped `libs` row is a count, not a claim. ELF has no such column.
+export fn dynamically_looked_up(nm_m: string) -> List<string> {
+    [unscored(p[p.length - 4]) for l in nm_m.split("\n") if l.trim().ends_with("(dynamically looked up)") for p in [l.split(" ").filter(it != "")] if p.length >= 4]
+}
+
+/// Every symbol two or more libraries define, in byte order, with the libraries that do, in theirs.
+export fn duplicated(defined: List<Defined>) -> List<Owned> {
+    let libs = sorted_texts(defined.map(it.lib))
+    let symbols = sorted_texts(distinct(defined.map(it.symbols).flatten()))
+    [Owned { symbol: s, libs: owners } for s in symbols for owners in [libs.filter((l) -> defined.any(it.lib == l && it.symbols.contains(s)))] if owners.length > 1]
+}
+
+/// A symbol and the libraries that define it.
+export type Owned = { symbol: string, libs: List<string> }
+
+fn owned_tally(defined: List<Defined>) -> string {
+    symbols_owned(defined.fold(0, (n, d) -> n + d.symbols.length), defined.length)
+}
+
+fn libraries_word(n: int) -> string { if n == 1 { "library" } else { "libraries" } }
+
+// ── voices ──
+
+fn no_tool(name: string) -> string { "no ${name} on this machine" }
+
+fn wrong_status(what: string, status: int, wanted: int) -> string { "stems: ${what} — status ${status}, wanted ${wanted}" }
+
+fn wordless(what: string, words: string) -> string { "stems: ${what} — the words are not there: ${words}" }
+
+fn tree_clash() -> string { "stems: the tree's own stems clash" }
+
+fn manifest_reader_broken() -> string { "tools/manifest_objects.sh fails its own fixtures" }
+
+fn no_target(obj: string) -> string { "stems: a manifest names ${obj} and no target that runs programs depends on it" }
+
+fn second_reader(file: string) -> string { "stems: ${file} reads a manifest's [link] row itself — ask tools/manifest_objects.sh" }
+
+fn not_depended(sym: string, obj: string) -> string { "stems: build/avra carries ${sym} from ${obj}, and `make avra` does not depend on it" }
+
+fn cold_tree() -> string { "stems: no object files on disk — that rule examined NOTHING (a cold tree builds first)" }
+
+fn no_compiler_read() -> string { "stems: build/avra is not built — that rule examined NOTHING (a cold tree builds first)" }
+
+fn unread_spelling(n: int) -> string {
+    "stems: ${n} object file(s) on disk and NOT ONE named a symbol this reader found — the spelling is wrong for this platform, so that rule examined NOTHING"
+}
+
+fn twice(name: string, lines: List<int>) -> string {
+    "stems: the Makefile assigns ${name} more than once (lines ${lines.map("${it}").join(" ")}) — make takes the last and the rest are dead"
+}
+
+fn gap_line(lib: string, gap: string, pkg: string) -> string {
+    "stems: lib${lib} ${gap} — ${pkg}'s `[link]` is the promise and the library is where it is kept"
+}
+
+fn objects_counted(linked: int, declared: int) -> string { "links ${linked} object(s) against ${declared} declared" }
+
+fn row_missing(key: string, row: string, letter: string) -> string { "declares `${key}` row `${row}` and the line carries no `${letter}${row}`" }
+
+fn rows_exceeded(on_line: int, letter: string, declared: int, key: string) -> string {
+    "carries ${on_line} `${letter}` word(s) against ${declared} declared `${key}` row(s)"
+}
+
+fn rows_tallied(rows: int, libs: int, held: int, holed: int) -> string {
+    "stems:   ${rows} declared `[link]` search/libs row(s) across ${libs} package ${libraries_word(libs)} — ${held} found by name on a link line, ${holed} carrying a `\${}` hole and held by count"
+}
+
+fn not_exported(lib: string, sym: string) -> string { "stems: lib${lib} leaves ${sym} for the host and build/avra does not export it" }
+
+fn crosses(lib: string, sym: string, other: string) -> string {
+    "stems: lib${lib} leaves ${sym}, which lib${other} defines — a cross-package reference cannot resolve under RTLD_LOCAL"
+}
+
+fn unanswered(lib: string, sym: string) -> string {
+    "stems: lib${lib} leaves ${sym} for dynamic lookup and nothing on its link line answers it — a `[link] libs` row is missing"
+}
+
+fn open_tally(lib: string, open: int, ours: List<string>, foreign: int, note: string) -> string {
+    "stems:   lib${lib} leaves ${open} symbol(s) open — ${ours.length} ours (${if ours.is_empty() { "none" } else { ours.join(" ") }}), ${foreign} the platform's (${note})"
+}
+
+fn duplicate(sym: string, libs: List<string>) -> string {
+    "stems: ${libs.map("lib${it}").join(" and ")} each define ${sym} — the evaluator takes the FIRST and memoizes it under the name alone, so one package's calls reach the other's body; the native link refuses outright"
+}
+
+fn symbols_owned(n: int, libs: int) -> string {
+    "stems:   ${n} defined symbol(s) across ${libs} package ${libraries_word(libs)}, each owned once"
+}
