@@ -3,7 +3,8 @@
 //! `avra_ran`, `avra_ran_in`, `scratch_dir` and `exit_is_zero` are the neighbouring tests' own.
 use @std.io.{make_dirs, write_text}
 use @std.json.{Json, parse}
-use @std.process.{cmd, tool_at}
+use @std.process.{Outcome, ProcessError, cmd, tool_at}
+use @std.path.{file_name}
 use @std.time.{stamp}
 
 /// A package of an entry and a module it imports, nothing checked yet.
@@ -16,11 +17,21 @@ fn unchecked_probe(name: string) -> string {
     root
 }
 
+/// A step a proof stands on: its root where it ran clean, else a path no package stands at, naming the
+/// step, so every closure after it fails with the step's name rather than passing for nothing.
+fn stood(root: string, step: string, o: Result<Outcome, ProcessError>) -> string {
+    match o {
+        .Ok(done) -> if exit_is_zero(done.exit) { root } else { failed_step(root, step) },
+        .Err(_) -> failed_step(root, step),
+    }
+}
+
+fn failed_step(root: string, step: string) -> string { "/nonexistent/${step}-failed/${file_name(root)}" }
+
 fn checked_probe_with(name: string, entry: string) -> string {
     let root = unchecked_probe(name)
     let _ = write_text("${root}/src/main.av", entry)
-    let _ = avra_ran(["check", root])
-    root
+    stood(root, "check", avra_ran(["check", root]))
 }
 
 /// The probe as a git repository, its sources committed, then checked.
@@ -31,17 +42,15 @@ fn committed_probe(name: string) -> string {
         ["-C", root, "-c", "user.name=t", "-c", "user.email=t@t"].concat(args),
     )
         .outcome()
-    let _ = git(["init", "-q"])
-    let _ = git(["add", "-A"])
-    let _ = git(["commit", "-q", "-m", "probe"])
-    let _ = avra_ran(["check", root])
-    root
+    let made = [git(["init", "-q"]), git(["add", "-A"]), git(["commit", "-q", "-m", "probe"])]
+    let committed = made.fold(root, (at, o) -> if at == root { stood(root, "git", o) } else { at })
+    if committed != root { return committed }
+    stood(root, "check", avra_ran(["check", root]))
 }
 
 fn checked_probe(name: string) -> string {
     let root = unchecked_probe(name)
-    let _ = avra_ran(["check", root])
-    root
+    stood(root, "check", avra_ran(["check", root]))
 }
 
 /// What `explain` prints in `root` where it answers, absent where it refuses; and its refusal.
@@ -71,7 +80,8 @@ fn decl_names(j: Json) -> List<string> { j.member("decls").items().map(it.member
 /// The package at `root` copied whole, its store with it, to a directory this process never wrote.
 fn laid(root: string) -> string {
     let copy = "${root}_laid_${stamp()}"
-    let _ = cmd(tool_at("cp", "/bin/cp"), ["-R", root, copy]).outcome()
+    let copied = stood(copy, "copy", cmd(tool_at("cp", "/bin/cp"), ["-R", root, copy]).outcome())
+    if copied != copy { return copied }
     copy
 }
 
@@ -131,8 +141,8 @@ spec "avra explain --closure — what a check read" {
                 "${root}/src/tests/a_test.av",
                 "use lib.{twice}\n\nspec \"a\" { then \"t\" { twice(1) == 2 } }\n",
             )
-            let _ = avra_ran(["check", root])
-            let lines = (explained_in(root, ["--closure", "src/main.av", "."]) ?? "")
+            let again = stood(root, "check", avra_ran(["check", root]))
+            let lines = (explained_in(again, ["--closure", "src/main.av", "."]) ?? "")
                 .split("\n")
                 .filter(!it.is_empty())
             lines.length == 2 &&
