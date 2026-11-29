@@ -7,7 +7,7 @@
 //! own.
 use @std.io.{make_dirs, write_text, read_text}
 use @std.process.{tool, cmd, inherited, exit_text, Ready, Exit, ProcessError}
-use @std.time.{ms, stamp}
+use @std.time.{ms, stamp, host_ms}
 use @std.http.frame.{framed, limits}
 use @std.http.http.{Request, Unrouted, Response, Pulled}
 use @std.http.body.{Body}
@@ -154,7 +154,10 @@ fn ended_by_signal() -> Result<string, ProcessError> {
     let asked = cmd(tool(avra_bin())?, ["dev", "--port", "0", root]) with { env: inherited(), timeout: hang_bound() }
     mut child = asked.start(Ready.Line(" at http://127.0.0.1:"), ms(120000))?
     let port = (child.out.split(" at http://127.0.0.1:").last() ?? "").split("/").first() ?? ""
+    let held = held_signals(child.pid())
+    let began = host_ms()
     let exit = child.stop()
+    let took = host_ms() - began
     let again = cmd(tool(avra_bin())?, ["dev", "--port", port, root]) with { env: inherited(), timeout: hang_bound() }
     let released = match again.start(Ready.Line(" at http://127.0.0.1:"), ms(30000)) {
         .Ok(next) -> {
@@ -163,11 +166,14 @@ fn ended_by_signal() -> Result<string, ProcessError> {
         },
         .Err(_) -> false,
     }
-    "${exit_text(exit)} ${released}${unclean_words(exit, child.err)}"
+    "${exit_text(exit)} ${released}${unclean_words(exit, child.err, held, took)}"
 }
 
-/// What `dev` said of its stopping, when it did not stop cleanly.
-fn unclean_words(exit: Exit, said: string) -> string { if exit is .Clean { "" } else { " — dev said: ${said}" } }
+/// What `dev` said of its stopping when it did not stop cleanly, the signals it held at its ready line,
+/// and how long the stop took.
+fn unclean_words(exit: Exit, said: string, held: string, took_ms: int) -> string {
+    if exit is .Clean { "" } else { " — dev said: ${said} (${held}; the stop took ${took_ms} ms)" }
+}
 
 /// What `ended_by_signal` says, or the reason it could not run, as one text a `then` shows whole.
 fn signal_said() -> string {
