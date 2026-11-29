@@ -35,7 +35,7 @@ use @std.http.sse.{Event, Next, Source, Resume, event_stream, quiet_default}
 use @std.net.{Bell, Listener}
 use @std.io.{IoError, read_text, stamp}
 use @std.io.watch.{Watch, watch}
-use @std.task.{signals, Signals as Supply}
+use @std.task.{signal_after, Sig}
 use @std.path.{joined_path, file_name}
 use @std.process.{Tool, EnvPair, cmd, inherited}
 use @std.text.{parse_int}
@@ -132,13 +132,12 @@ fn hosted(
         port: parse_int(args.option("port")) ?? default_port
         mounted(routes)
     }
-    // ARMED BEFORE ANY PARK: the signal source is claimed by a task of its
-    // own, and the yield lets it park and file its waiters before the
-    // accept or the loop does, so no signal falls in the gap.
-    // LICENSED input.live_process: a running dev server parks on the process's own signals, and no compile answer reads it
-    let quit: Supply = signals([.Int, .Term])
-    let stopper = spawn stopped_by(quit)
-    sleep(ms(0))
+    // ARMED BEFORE ANYTHING IS SAID: the stop signals are claimed by a task of their own, and nothing below
+    // runs until its waits are filed, so a stop sent the moment the ready line is read is heard — the line is
+    // a promise, never a guess about when the stopper ran
+    let armed = Cell.new(false)
+    let stopper = spawn stopped_by([.Int, .Term], armed)
+    while !armed.get() { sleep(ms(0)) }
     let bound = match site.listening() {
         .Ok(s) -> s,
         .Err(e) -> { return unequipped(not_served(e.describe().message)) },
@@ -162,9 +161,11 @@ fn hosted(
 fn untended(stop: Task<bool>) { let _ = stop.await }
 
 /// The task that ends when a signal arrives: its ending is a `select`'s
-/// stop arm, so a signal and a save are waited on together.
-fn stopped_by(quit: Supply) -> bool {
-    let _ = quit.next()
+/// stop arm, so a signal and a save are waited on together. `armed` is set
+/// once its waits are filed, before it parks.
+fn stopped_by(sigs: List<Sig>, armed: Cell<bool>) -> bool {
+    // LICENSED input.live_process: a running dev server parks on the process's own signals, and no compile answer reads it
+    let _ = signal_after(sigs, () -> armed.set(true))
     true
 }
 
