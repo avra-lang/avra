@@ -61,6 +61,35 @@ No trains, no rungs: every branch gates alone on program; one compiler-moving ga
 | AVRA UI (peer) | local | .lead/handoff/20261129-1807/ui-lead | its own lanes |
 | AVRA SERVICES (peer) | local | .lead/handoff/20261129-1807/services | captures and impl-trait-params READY |
 
+## Running now (new account, 11-29)
+
+| Lane | Session |
+|---|---|
+| gate-speed | cse_01F8zAGbpNvpBEUK44NJkMKF (avra-lane-r3-gate-speed) |
+| warm | cse_01F8zAGbwfE5X4Bhnysoo7f1 |
+| std-config | cse_01F8zAGeJVQZ3rsbBUc66p5y |
+| first-paint | cse_01F8zAGdfSxWbAQNKeNZtmPa |
+| spec-harness | cse_01F8zAGdm7mvFFrrcXZ6htK7 |
+| laws-fusion | cse_01F8zAGfiHfnwRZBXBMgF3ZL |
+| lowering-quality | cse_01F8zAGeYYGEXEEfEXMUmvQK |
+| alloc | cse_01F8zAGes6Dxxch2vZvwGgin |
+
+## Parked lanes (resume each with one create_session)
+Prompt for each: "You are the <lane> lane of the Avra compiler, resuming after an account switch. `git fetch origin <source> program`, read `docs/handoff/<lane>.md` (or the notes below), continue from its next step. Owner rules as in WIP_PROJECTS.md."
+
+| Lane | Source to fetch | Next step when resumed |
+|---|---|---|
+| syntax-layer | avra-lane-syntax-layer-* branches (no handoff; ran out of quota) | waves-go-on queued; (b) unprinted tape parse; side-column mask + lexer fast paths only if a laid profile wants them |
+| parity-resolve-2 | handoff/20261129-1807/parity-resolve-2 (42b335ac) | dead-lowering slice 2 pre-flight (fix idioms like slice 1); .197 stack after 085b0fdc; slice 3 dead type clusters; retire emission rules |
+| replay-wrong-answers | handoff/20261129-1807/replay-wrong-answers (671cea3a) | .264 item_writes binding fix + witness; cost-invariants queued |
+| replay-defects | handoff/20261129-1807/replay-defects (ed76deda) | .202 connect race (instrument 4896976d queued); baseline slices after walk-under |
+| parity-types | handoff/20261129-1807/parity-types (9c1bd1c8) | witness-shards after `wisp slots`; queued chain 6db9659d, pins-5 7ac2461b |
+| parity-values | lane/parity-values/* (no handoff; out of quota) | census overhead ≤1.2× via per-site records (approved); .211 held case under load |
+| c-imports | handoff/20261129-1807/c-imports (64ef192e) | adopt then narrow after rows land |
+| no-python | lane/no-python/json-reader (47f3937e) | queued; remaining ports per docs/2026_11_26_NO_PYTHON.md |
+| wisp (local agent) | handoff/20261129-1807/wisp (cd2cf014) | traps: one tp.sh proof then READY; closure READY |
+| UI lanes (storyboard, ui-frame-format, ui-choice, typed-ids, ios-reused-row, components-pinned-reds) | their handoff branches / lane branches above | AVRA UI (peer) owns them |
+
 ## Gate queue (compiler-moving, one at a time, each after the previous LANDS)
 1. parallel-cases-4 6576f9de
 2. store-save 0446aa427
