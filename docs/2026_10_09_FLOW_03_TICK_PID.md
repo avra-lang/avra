@@ -26,7 +26,7 @@ on the Sprite (`linux-vdso`, glibc), ~192 ns of a 302 ns C round trip.
   child handler clears `g_owner` (t:43), so ANY fork — `avra_fiber_forked`
   or a raw `fork()` — makes the next arm replace the pipe and thread. That
   is the correctness the pid comparison existed for, kept.
-- `tick-object` allows `pthread_atfork` (tools/tick.py): registration runs
+- `tick-object` allows `pthread_atfork` (`wisp tick`): registration runs
   on the scheduler's thread, never in the thread body.
 
 ## Tests first
