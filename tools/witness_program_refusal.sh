@@ -19,8 +19,13 @@
 #     taken away;
 #   layer-only — the old path's words were no law of the language's, for the reason written there:
 #     the expectation is the program layer's.
-# Every case is copied to a directory of its own with no store and a machine store of its own, so
-# each judgement is cold; a path into that copy is said as `<case>`. Prints each failing case with
+# Every case is copied to a directory of its own with no store, and the run's cases share ONE machine
+# store, so what every case reaches (the std it stands on) is worked out once a run, not once a case.
+# THE COLD LAW, KEPT AS A SAMPLE: one case in 16, chosen by HEAD's sha so the sample rotates every
+# commit, is judged again cold — copied afresh, a machine store of its own, nothing shared — and must
+# say byte for byte what it said over the shared store, its build's words, its exit and its product's
+# print; one that says otherwise fails the run, named. So every judgement is cold on some gate, and the
+# shared store is witnessed on every one. A path into a copy is said as `<case>`. Prints each failing case with
 # what differs, then the counts; exits 1 on any failure. With PIN=1, a case holding neither
 # expectation is first given the program layer's: its build's words where it refuses, else what its
 # product prints.
@@ -131,13 +136,53 @@ judged() {
     from="$cases_dir/$name"
     cp -R "$from" "$tmp/$name"
     find "$tmp/$name" -name .avra-cache -prune -exec find {} -delete \;
-    mkdir -p "$tmp/$name.machine"
-    export AVRA_CACHE_DIR="$tmp/$name.machine"
+    export AVRA_CACHE_DIR="$tmp/machine"
     target=$(cat "$from/target" 2>/dev/null || true)
     judged_alone "$name"
+    warm=$?
+    sampled "$name" || return $warm
+    cold_agrees "$name" "$warm" || return 4
+    return $warm
+}
+
+# whether the case `$1` is in this run's cold sample: one case in 16, chosen by HEAD's sha, so the
+# sample rotates every commit and every case is judged cold on some gate
+sampled() {
+    [ $(( $(printf '%s %s' "$head" "$1" | cksum | cut -d' ' -f1) % 16 )) = 0 ]
+}
+
+# what the run `$2` (`new`, the build; `ran`, the product) of the case `$1` under `$3` said, its copy's
+# path said as `<case>`
+plain() { [ ! -e "$3/$1.$2" ] || sed "s#$3/$1#<case>#g" "$3/$1.$2"; }
+
+# whether the case `$1`, judged again cold — copied afresh, a machine store of its own, nothing
+# shared — said byte for byte what its warm judgement `$2` said; what differs is said on stderr
+cold_agrees() {
+    warm_tmp=$tmp
+    tmp="$warm_tmp/cold"
+    mkdir -p "$tmp/$1.machine"
+    cp -R "$cases_dir/$1" "$tmp/$1"
+    find "$tmp/$1" -name .avra-cache -prune -exec find {} -delete \;
+    AVRA_CACHE_DIR="$tmp/$1.machine" PIN= judged_alone "$1" 2>/dev/null
+    cold=$?
+    tmp=$warm_tmp
+    agreed=1
+    [ "$cold" = "$2" ] || agreed=0
+    for f in new ran; do
+        plain "$1" "$f" "$tmp" > "$tmp/$1.$f.warm"
+        plain "$1" "$f" "$tmp/cold" > "$tmp/$1.$f.cold"
+        cmp -s "$tmp/$1.$f.warm" "$tmp/$1.$f.cold" || agreed=0
+    done
+    if [ "$agreed" = 1 ]; then cold_held=$((cold_held + 1)); return 0; fi
+    echo "$1: judged cold, it said otherwise than over the shared store (warm $2, cold $cold)" >&2
+    for f in new ran; do diff "$tmp/$1.$f.warm" "$tmp/$1.$f.cold" >&2; done
+    return 1
 }
 
 held=0
+cold_held=0
+head=$(git -C "$root" rev-parse HEAD 2>/dev/null)
+mkdir -p "$tmp/machine"
 failed=0
 if [ $# -gt 0 ]; then
     names=""
@@ -159,7 +204,10 @@ for name in $names; do
     why="$cases_dir/$name/differs.why"
     judged "$name" 2>"$tmp/$name.why"
     judgement=$?
-    if [ "$judgement" = 3 ]; then
+    if [ "$judgement" = 4 ]; then
+        cat "$tmp/$name.why"
+        failed=$((failed + 1))
+    elif [ "$judgement" = 3 ]; then
         if [ -e "$why" ]; then
             echo "$name: holds now, yet differs.why says it differs — take the file away"
             failed=$((failed + 1))
@@ -177,5 +225,5 @@ for name in $names; do
         failed=$((failed + 1))
     fi
 done
-echo "witness_program_refusal: $held of $((held + failed + known)) cases hold, $known known to differ, $failed failing$([ "$untooled" = 0 ] || echo ", $untooled untooled")"
+echo "witness_program_refusal: $held of $((held + failed + known)) cases hold, $known known to differ, $failed failing$([ "$untooled" = 0 ] || echo ", $untooled untooled"); $cold_held judged cold too, each agreeing with the shared store"
 [ "$failed" = 0 ]

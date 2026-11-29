@@ -33,11 +33,24 @@ held() { # held <package>: one line saying the package's hold, then any items ap
     # the package's own store stands aside, and what this hold writes there is let go after
     had=no
     if [ -d "$p/.avra-cache" ]; then mv "$p/.avra-cache" "$out.aside"; had=yes; fi
-    mkdir -p "$out.cache"
-    AVRA_CACHE_DIR="$out.cache" AVRA_PROGRAM_NET=0 "$avra" tapes --needs "$p" > "$out.out" 2> "$out.err"
+    AVRA_CACHE_DIR="$tmp/machine" AVRA_PROGRAM_NET=0 "$avra" tapes --needs "$p" > "$out.out" 2> "$out.err"
     code=$?
-    rm -rf "$out.cache" "$p/.avra-cache"
+    rm -rf "$p/.avra-cache"
+    # one case in 16, chosen by HEAD's sha, is held again cold — a machine store of its own, nothing
+    # shared — and must say byte for byte what it said over the shared store
+    cold=
+    if [ $(( $(printf '%s %s' "$head" "$p" | cksum | cut -d' ' -f1) % 16 )) = 0 ]; then
+        mkdir -p "$out.cache"
+        AVRA_CACHE_DIR="$out.cache" AVRA_PROGRAM_NET=0 "$avra" tapes --needs "$p" > "$out.cold" 2> "$out.cold.err"
+        cold=$?
+        rm -rf "$out.cache" "$p/.avra-cache"
+    fi
     if [ "$had" = yes ]; then mv "$out.aside" "$p/.avra-cache"; fi
+    if [ -n "$cold" ] && { [ "$cold" != "$code" ] || ! cmp -s "$out.out" "$out.cold"; }; then
+        { echo "$p: held cold, it said otherwise than over the shared store (warm $code, cold $cold)"; diff "$out.out" "$out.cold"; } > "$out.said"
+        echo FAIL > "$out.verdict"; return
+    fi
+    [ -z "$cold" ] || : > "$out.coldheld"
     said=$(grep '^needs:' "$out.out" | tail -1)
     if [ -z "$said" ]; then
         { echo "$p: no hold said (exit $code)"; tail -3 "$out.err"; } > "$out.said"; echo FAIL > "$out.verdict"; return
@@ -45,6 +58,8 @@ held() { # held <package>: one line saying the package's hold, then any items ap
     { echo "$p: ${said#needs: }"; grep '^apart:' "$out.out"; } > "$out.said"
     if [ "$code" = 0 ]; then echo OK > "$out.verdict"; else echo FAIL > "$out.verdict"; fi
 }
+head=$(git -C "$root" rev-parse HEAD 2>/dev/null)
+mkdir -p "$tmp/machine"
 n=0
 for p in "$@"; do
     held "$p" &
@@ -55,7 +70,7 @@ wait
 for p in "$@"; do cat "$tmp/$(printf '%s' "$p" | tr '/' '_').said"; done
 failed=$(cat "$tmp"/*.verdict | grep -c FAIL)
 if [ "$failed" = 0 ]; then
-    echo "witness_program_needs: $# held, no law skipped by the kinds it needs finds anything"
+    echo "witness_program_needs: $# held, no law skipped by the kinds it needs finds anything; $(ls "$tmp" | grep -c "\.coldheld$") held cold too, each agreeing with the shared store"
     exit 0
 fi
 echo "witness_program_needs: $failed of $# apart or unheld"
