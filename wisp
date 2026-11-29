@@ -16,14 +16,13 @@
 # that does not touch the package has main's key. Resolved in order:
 #   1. build/wisp/<key>/wisp, already here;
 #   1b. in a tree of program's, the wisp the landing publishes beside the gate's builder for the key, else one
-#      built by `--compiler` or this tree's own standing compiler, else a refusal saying why — never steps 2-4,
+#      built by `--compiler` or this tree's own standing compiler, else a refusal saying why — never steps 2-3,
 #      whose compilers predate program's source;
 #   2. the published asset for the key, fetched — on Linux x86-64 only, the one platform CI
 #      publishes for; any other machine builds its own;
 #   3. built here by `--compiler`, else by main's published compiler (Linux x86-64) or
 #      the standing build/avra (any other machine);
-#   4. the Python tool of the same name (tools/<command with _>.py), while no
-#      binary answers — said on stderr, so a fallback is never silent.
+# and when none answers, a refusal naming the key: nothing else is run in its place.
 . "$(dirname "$0")/tools/lib/scratch.sh"
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
@@ -348,8 +347,5 @@ if [ ! -x "$bin" ] && [ -n "$compiler" ] && [ -x "$compiler" ]; then
 fi
 if [ "$want_path" = 1 ]; then [ -x "$bin" ] && echo "$bin" || exit 1; exit 0; fi
 if [ -x "$bin" ]; then exec "$bin" "$@"; fi
-cmd=$(printf '%s' "${1:?wisp: a command}" | tr - _)
-shift
-[ -f "tools/$cmd.py" ] || { echo "wisp: no binary for key $k, and no Python $cmd to answer — the reasons are above" >&2; exit 1; }
-echo "wisp: no binary for key $k — the Python $cmd answers" >&2
-exec python3 "tools/$cmd.py" "$@"
+echo "wisp: no binary for key $k, and nothing else answers for it — the reasons are above" >&2
+exit 1
