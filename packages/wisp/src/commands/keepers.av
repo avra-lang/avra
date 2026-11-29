@@ -6,7 +6,10 @@
 //! refusal is said as it happens, and the LAST line names every refusal. Exit 0 all held, 1 one
 //! refused, 2 usage.
 use @std.cli.{CliResult, Runnable, arg, command, flag, option}
-use @std.process.{Exit, Outcome, ProcessError, cmd, tool, inherited}
+use @std.io.{env, read_text}
+use @std.process.{Exit, Outcome, ProcessError, Streams, cmd, tool, inherited}
+use @std.task.{open_channel, Sink}
+use @std.text.{parse_int}
 use @std.time.{now_ms}
 
 /// Which CI leg runs a keeper. `Alone` keepers are held to a clock, so nothing shares their
@@ -21,77 +24,79 @@ export enum Leg {
     Wasm
 }
 
-export type Keeper = { name: string, leg: Leg, free: bool, pr: bool }
+/// A keeper's row. `clock`: its verdict reads time, so it runs alone, after every other keeper of a
+/// run has ended, never beside one.
+export type Keeper = { name: string, leg: Leg, free: bool, pr: bool, clock: bool }
 
 /// Every keeper, by the leg that runs it.
 export const KEEPERS: List<Keeper> = table<Keeper> {
-    name                   | leg    | free  | pr
-    "clock-holds"          | .Train | false | false
-    "runtime-tests"        | .Alone | false | false
-    "runtime-mutations"    | .Alone | false | false
-    "determinism"          | .Train | false | false
-    "speed-ratchet"        | .A1    | false | true
-    "cost"                 | .A1    | false | false
-    "fmt-lossless"         | .A1    | false | false
-    "hash-door"            | .A1    | false | false
-    "stems"                | .A1    | false | false
-    "read-cost"            | .A2    | false | false
-    "warm-edit"            | .A2    | false | true
-    "codecs-static"        | .A2    | true  | false
-    "traps"                | .A2    | false | false
-    "compile-slots"        | .A2    | false | false
-    "witness"              | .A2    | false | false
-    "flow-trace"           | .A2    | false | false
-    "cost-snapshot"        | .A2    | false | false
-    "libscope"             | .B     | false | false
-    "h2spec"               | .B     | false | false
-    "pool-check"           | .B     | false | false
-    "fingerprints"         | .B     | true  | false
-    "vocab"                | .B     | true  | false
-    "layers"               | .B     | true  | false
-    "libs-self-test"       | .B     | true  | false
-    "pre-commit-hook"      | .B     | true  | false
-    "inputs"               | .B     | false | false
-    "externs"              | .B     | true  | false
-    "trap-marks"           | .B     | false | false
-    "suites"               | .B     | true  | false
-    "rt-header"            | .B     | false | true
-    "rt-ns"                | .B     | false | true
-    "parser"               | .B     | false | true
-    "witnesses"            | .B     | false | true
-    "dogfooding-rules"     | .B     | false | true
-    "rule-examples"        | .B     | false | false
-    "attack"               | .B     | false | true
-    "voices"               | .B     | false | false
-    "defects"              | .B     | false | false
-    "bench-build"          | .B     | false | false
-    "ui-host"              | .B     | false | false
-    "host-events"          | .B     | true  | false
-    "ui-host-test"         | .B     | false | false
-    "ui-board"             | .B     | false | false
-    "exact-patches"        | .B     | false | false
-    "dev-server"           | .B     | false | false
-    "ui-browser"           | .B     | false | false
-    "ui-browser-skip"      | .B     | true  | false
-    "tool-witnesses"       | .B     | false | false
-    "footprint"            | .B     | false | true
-    "tick-object"          | .B     | false | false
-    "no-threads"           | .B     | false | false
-    "ci-invariants"        | .B     | true  | false
-    "pkgs-witness"         | .B     | false | false
-    "seed-check"           | .B     | false | false
-    "bash-parse"           | .B     | true  | false
-    "vendored-fixture"     | .B     | true  | false
-    "scratch-law"          | .B     | true  | false
-    "wasm-host-check"      | .Wasm  | false | false
-    "wasm-check"           | .Wasm  | false | false
-    "wasm-seam"            | .Wasm  | false | false
-    "wasm-refuses"         | .Wasm  | false | false
-    "wasm-tasks-mutations" | .Wasm  | false | false
-    "wasm-cache"           | .Wasm  | false | false
-    "wasm-archive"         | .Wasm  | false | false
-    "wasm-size-guard"      | .Wasm  | false | false
-    "wasm-routes-size"     | .Wasm  | false | false
+    name                   | leg    | free  | pr    | clock
+    "clock-holds"          | .Train | false | false | true
+    "runtime-tests"        | .Alone | false | false | true
+    "runtime-mutations"    | .Alone | false | false | true
+    "determinism"          | .Train | false | false | false
+    "speed-ratchet"        | .A1    | false | true  | true
+    "cost"                 | .A1    | false | false | false
+    "fmt-lossless"         | .A1    | false | false | false
+    "hash-door"            | .A1    | false | false | false
+    "stems"                | .A1    | false | false | false
+    "read-cost"            | .A2    | false | false | false
+    "warm-edit"            | .A2    | false | true  | false
+    "codecs-static"        | .A2    | true  | false | false
+    "traps"                | .A2    | false | false | false
+    "compile-slots"        | .A2    | false | false | false
+    "witness"              | .A2    | false | false | false
+    "flow-trace"           | .A2    | false | false | false
+    "cost-snapshot"        | .A2    | false | false | false
+    "libscope"             | .B     | false | false | false
+    "h2spec"               | .B     | false | false | false
+    "pool-check"           | .B     | false | false | false
+    "fingerprints"         | .B     | true  | false | false
+    "vocab"                | .B     | true  | false | false
+    "layers"               | .B     | true  | false | false
+    "libs-self-test"       | .B     | true  | false | false
+    "pre-commit-hook"      | .B     | true  | false | false
+    "inputs"               | .B     | false | false | false
+    "externs"              | .B     | true  | false | false
+    "trap-marks"           | .B     | false | false | false
+    "suites"               | .B     | true  | false | false
+    "rt-header"            | .B     | false | true  | false
+    "rt-ns"                | .B     | false | true  | false
+    "parser"               | .B     | false | true  | false
+    "witnesses"            | .B     | false | true  | false
+    "dogfooding-rules"     | .B     | false | true  | false
+    "rule-examples"        | .B     | false | false | false
+    "attack"               | .B     | false | true  | false
+    "voices"               | .B     | false | false | false
+    "defects"              | .B     | false | false | false
+    "bench-build"          | .B     | false | false | false
+    "ui-host"              | .B     | false | false | false
+    "host-events"          | .B     | true  | false | false
+    "ui-host-test"         | .B     | false | false | false
+    "ui-board"             | .B     | false | false | false
+    "exact-patches"        | .B     | false | false | false
+    "dev-server"           | .B     | false | false | false
+    "ui-browser"           | .B     | false | false | false
+    "ui-browser-skip"      | .B     | true  | false | false
+    "tool-witnesses"       | .B     | false | false | false
+    "footprint"            | .B     | false | true  | false
+    "tick-object"          | .B     | false | false | false
+    "no-threads"           | .B     | false | false | false
+    "ci-invariants"        | .B     | true  | false | false
+    "pkgs-witness"         | .B     | false | false | false
+    "seed-check"           | .B     | false | false | false
+    "bash-parse"           | .B     | true  | false | false
+    "vendored-fixture"     | .B     | true  | false | false
+    "scratch-law"          | .B     | true  | false | false
+    "wasm-host-check"      | .Wasm  | false | false | false
+    "wasm-check"           | .Wasm  | false | false | false
+    "wasm-seam"            | .Wasm  | false | false | false
+    "wasm-refuses"         | .Wasm  | false | false | false
+    "wasm-tasks-mutations" | .Wasm  | false | false | false
+    "wasm-cache"           | .Wasm  | false | false | false
+    "wasm-archive"         | .Wasm  | false | false | false
+    "wasm-size-guard"      | .Wasm  | false | false | false
+    "wasm-routes-size"     | .Wasm  | false | false | false
 }
 
 /// A set the keepers are asked by.
@@ -186,7 +191,7 @@ impl Runnable for KeepersCmd {
             eprintln(no_keeper(unknown))
             return 2
         }
-        let refused = refusals(members(s).filter((n) -> named.is_empty() || named.contains(n)), ran)
+        let refused = kept_refusals(members(s).filter((n) -> named.is_empty() || named.contains(n)))
         if refused.is_empty() {
             0
         } else {
@@ -195,6 +200,172 @@ impl Runnable for KeepersCmd {
         }
     }
 }
+
+/// THE RUN, AS MANY AT ONCE AS THE MACHINE HOLDS. The prerequisites the keepers share are made first,
+/// once, by one `make`; every keeper that reads no clock then runs beside the others, as many as
+/// `keeper_slots` hold; the clock keepers run after, one at a time and alone. Where the shared
+/// prerequisites refuse, every keeper runs in turn, as one run did before.
+fn kept_refusals(names: List<string>) -> List<string> {
+    let width = keeper_slots()
+    let clocked = names.filter((n) -> KEEPERS.any(it.name == n && it.clock))
+    let beside = names.filter((n) -> !clocked.contains(n))
+    eprintln(slotted(beside.length, width, clocked.length))
+    let first = if prerequisites_made(beside, width) { at_once(beside, width, said, told) } else { refusals(beside, ran) }
+    first.concat(refusals(clocked, ran))
+}
+
+/// What one keeper said, whole, whether it held, and how long it took.
+export type KeeperSaid = { text: string, held: bool, seconds: int }
+
+/// One keeper's words, by its place in the run.
+type Ran = { at: int, said: KeeperSaid }
+
+/// The keepers `names`, `width` at once, each through `run`; each one's words handed to `tell` in
+/// `names`' order the moment it and every keeper before it have ended. The names of those that
+/// refused, in order.
+export fn at_once(
+    names: List<string>,
+    width: int,
+    run: fn(string) -> KeeperSaid,
+    tell: fn(string, KeeperSaid) -> void,
+) -> List<string> {
+    let ch = open_channel<Ran>(names.length)
+    let cursor: Cell<int> = Cell.new(0)
+    let workers = [spawn worked(names, cursor, run, ch.sink) for _w in 0..if width < 1 { 1 } else { width }]
+    mut ended: Map<int, KeeperSaid> = {}
+    mut refused: List<string> = []
+    mut next = 0
+    while next < names.length {
+        let r? = ch.source.next() else { break }
+        ended.set(r.at, r.said)
+        while ended.has(next) {
+            let s = ended.get(next)!
+            tell(names[next], s)
+            if !s.held { refused.push(names[next]) }
+            ended.remove(next)
+            next = next + 1
+        }
+    }
+    for w in workers { let _ = w.await }
+    refused
+}
+
+/// One worker: the next keeper not yet taken, run, its words sent, until none is left.
+fn worked(names: List<string>, cursor: Cell<int>, run: fn(string) -> KeeperSaid, sink: Sink<Ran>) -> bool {
+    while true {
+        let at = cursor.get()
+        if at >= names.length { return true }
+        cursor.set(at + 1)
+        let _ = sink.send(Ran { at: at, said: run(names[at]) })
+    }
+    true
+}
+
+/// One keeper, run by its Make target with the invoker's environment, its two streams captured as
+/// one.
+fn said(name: string) -> KeeperSaid {
+    let t0 = now_ms()
+    let o = match tool("make") {
+        .Ok(make) -> (cmd(make, ["-s", "-o", "avra", name]) with { env: inherited(), streams: Streams.Merged })
+            .outcome(),
+        .Err(e) -> .Err(e),
+    }
+    let seconds = (now_ms() - t0) / 1000
+    match o {
+        .Ok(done) -> KeeperSaid { text: done.out.stdout, held: exited_clean(done.exit), seconds: seconds },
+        .Err(e) -> KeeperSaid { text: e.describe().message, held: false, seconds: seconds },
+    }
+}
+
+/// A keeper's words said, with the lines a keeper run says around them.
+fn told(name: string, s: KeeperSaid) {
+    eprintln(running(name))
+    let text = if s.text.ends_with("\n") { s.text.substring(0, s.text.length - 1) } else { s.text }
+    if !text.is_empty() { println(text) }
+    if !s.held { eprintln(refused_one(name)) }
+    println(took(name, s.seconds))
+}
+
+/// How many keepers run at once: the memory free now over a slot's (`AVRA_SLOT_MB`, the watchdog's
+/// slot), bounded by the cores and by `AVRA_SLOTS_MAX`, and never under one.
+fn keeper_slots() -> int {
+    let slot = whole_env("AVRA_SLOT_MB", 3500)
+    let by_memory = available_mb() / if slot < 1 { 1 } else { slot }
+    let n = least(least(by_memory, cores()), whole_env("AVRA_SLOTS_MAX", 8))
+    if n < 1 { 1 } else { n }
+}
+
+fn least(a: int, b: int) -> int { if a < b { a } else { b } }
+
+/// A whole number from the environment, or `fallback` where it names none.
+fn whole_env(name: string, fallback: int) -> int { parse_int(env(name) ?? "") ?? fallback }
+
+/// The memory the machine has free now, in MB: Linux's `MemAvailable`, else what Darwin's memory
+/// status level leaves of the machine's memory; 0 where neither answers.
+fn available_mb() -> int {
+    let info = match read_text("/proc/meminfo") { .Ok(t) -> t, .Err(_) -> "" }
+    let line? = info.split("\n").find(it.starts_with("MemAvailable:")) else { return darwin_available_mb() }
+    (parse_int(line.substring("MemAvailable:".length, line.length).trim().split(" ")[0]) ?? 0) / 1024
+}
+
+fn darwin_available_mb() -> int {
+    let percent = whole_answer("sysctl", ["-n", "kern.memorystatus_level"]) ?? 0
+    let total = whole_answer("sysctl", ["-n", "hw.memsize"]) ?? 0
+    percent * (total / 1048576) / 100
+}
+
+/// The processors online.
+fn cores() -> int { whole_answer("getconf", ["_NPROCESSORS_ONLN"]) ?? 1 }
+
+/// A tool's answer read as one whole number; absent where it fails or says something else.
+fn whole_answer(name: string, words: List<string>) -> int? {
+    let t? = match tool(name) { .Ok(x) -> x, .Err(_) -> null } else { return null }
+    match cmd(t, words).run() { .Ok(o) -> parse_int(o.stdout.trim()), .Err(_) -> null }
+}
+
+/// THE PREREQUISITES THE KEEPERS SHARE, MADE ONCE BEFORE ANY KEEPER RUNS. Keepers beside each other
+/// would each make a shared object, two at once writing one file, so every file the keepers `names`
+/// depend on is made first by ONE `make`, which makes each once; a keeper then runs only its own
+/// recipe. What they depend on is Make's own answer (`make -pn`), its phony targets and other
+/// keepers left out, since those run recipes of their own. Whether they were made.
+fn prerequisites_made(names: List<string>, width: int) -> bool {
+    let make? = match tool("make") { .Ok(m) -> m, .Err(_) -> null } else { return false }
+    let db = match cmd(make, ["-pn", "-o", "avra"]).outcome() {
+        .Ok(o) -> o.out.stdout,
+        .Err(_) -> "",
+    }
+    if db.is_empty() { return false }
+    let lines = db.split("\n")
+    let phony = phony_of(lines)
+    let wanted = distinct_words(
+        [d for n in names for d in prerequisites_of(lines, n) if !phony.contains(d) && d != "avra" && !KEEPERS.any(it.name == d)],
+    )
+    if wanted.is_empty() { return true }
+    clean(
+        (cmd(make, ["-s", "-o", "avra", "-j${width}"].concat(wanted)) with { env: inherited(), streams: .Inherited })
+            .outcome(),
+    )
+}
+
+/// Every target Make's database names phony.
+fn phony_of(lines: List<string>) -> List<string> {
+    [w for l in lines if l.starts_with(".PHONY:") for w in words_of(l.substring(".PHONY:".length, l.length))]
+}
+
+/// The prerequisites Make's database gives `name`'s rule: its first rule line, a target-specific
+/// variable's line left out, the order-only bar dropped.
+fn prerequisites_of(lines: List<string>, name: string) -> List<string> {
+    let head = "${name}:"
+    let rule? = lines.find((l) -> l.starts_with(head) && !l.starts_with("${head}=") && !assigns(l)) else { return [] }
+    words_of(rule.substring(head.length, rule.length)).filter(it != "|")
+}
+
+/// Whether a database line sets a target-specific variable rather than naming prerequisites.
+fn assigns(line: string) -> bool {
+    line.contains(" = ") || line.contains(" := ") || line.contains(" += ") || line.contains(" ?= ")
+}
+
+fn words_of(text: string) -> List<string> { text.split(" ").filter(!it.is_empty()) }
 
 /// Runs each keeper in order through `held`; the names of those that refused.
 export fn refusals(names: List<string>, held: fn(string) -> bool) -> List<string> {
@@ -241,6 +412,10 @@ fn refused_one(name: string) -> string {
 
 fn took(name: string, seconds: int) -> string {
     "keepers: ${name} ${seconds}s"
+}
+
+fn slotted(beside: int, width: int, clocked: int) -> string {
+    "keepers: ${beside} beside each other, ${width} at once; ${clocked} reading a clock, after them and alone"
 }
 
 fn refused_all(names: List<string>) -> string {

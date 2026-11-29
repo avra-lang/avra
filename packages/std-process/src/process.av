@@ -60,6 +60,7 @@ extern fn avra_selfhost_get_arg_cstr(i: int) -> string
 const pipe_in: int = 1
 const pipe_out: int = 2
 const pipe_err: int = 4
+const merge_err: int = 8
 const null_in: int = 16
 const inherit_in: int = 128
 const inherit_out: int = 256
@@ -110,11 +111,15 @@ export enum Stdin {
     Lines(xs: List<string>)
 }
 
-/// Where a child's stdout and stderr go: into the capture, or straight
-/// through to ours — for a tool whose words are meant for the terminal.
+/// Where a child's stdout and stderr go: into the capture apart, into one
+/// capture together, or straight through to ours — for a tool whose words
+/// are meant for the terminal.
 export enum Streams {
     Captured
     Inherited
+    /// stdout and stderr captured as ONE stream, in the order the child wrote them: the
+    /// outcome's stdout holds both and its stderr is empty.
+    Merged
 }
 
 /// When a started child counts as up. No variant guesses: `Started` is
@@ -652,7 +657,11 @@ impl Command {
     fn flags() -> int {
         let group = if self.own_group { new_pgroup } else { 0 }
         let world = match self.env { .Only(_) -> 0, .Inherit(_) -> inherit_env }
-        let out = if self.streams is .Inherited { inherit_out + inherit_err } else { pipe_out + pipe_err }
+        let out = match self.streams {
+            .Captured -> pipe_out + pipe_err,
+            .Inherited -> inherit_out + inherit_err,
+            .Merged -> pipe_out + merge_err,
+        }
         stdin_flag(self.stdin) + out + group + world
     }
 }
