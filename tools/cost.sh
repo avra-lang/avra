@@ -330,8 +330,9 @@ noop_kept() {
     cp -a "$src/$edited" "$place/noop-held/edited"
 }
 noop_check() {
-    find "$src/packages/cli/.avra-cache" "$cache" -delete
-    mv "$place/noop-held/store" "$src/packages/cli/.avra-cache"
+    find "$src/packages/cli/.avra-cache/tapes" -mindepth 1 -delete
+    find "$cache" -delete
+    mv "$place/noop-held/store/tapes"/* "$src/packages/cli/.avra-cache/tapes/"
     mv "$place/noop-held/cache" "$cache"
     cp -a "$place/noop-held/edited" "$src/$edited"
     find "$place/noop-held" -delete
@@ -378,8 +379,13 @@ resolved() {
 # no std answers beside the census compiler: what a run reads of std it works out itself
 unlaid() { [ ! -e "$src/build/answers" ] || find "$src/build/answers" -delete; }
 
+# A BARE STORE IS AN EMPTY DIRECTORY STANDING BEFORE THE RUN: a run that made it would move the change
+# time of the directories above it as it began, and a stamp refuses a path changed within two seconds,
+# so whether that run kept its package directory's stamp — and its next run re-listed it — would turn
+# on how fast it reached that listing
 bare() {
-    find "$src" -path '*/.avra-cache*' -delete
+    find "$src" -path '*/.avra-cache/*' -delete
+    for m in "$src"/packages/*/avra.toml; do mkdir -p "${m%/avra.toml}/.avra-cache/tapes"; done
     find "$src/packages" \( -path '*/src/main' -o -name '*.av.ll' \) -type f -delete
     mkdir -p "$cache"
     find "$cache" -mindepth 1 -delete
