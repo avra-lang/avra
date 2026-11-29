@@ -324,7 +324,9 @@ jobs:
                 [ ! -f build/cost/snapshot ] || ./wisp cost rows build/cost > "gate-kept/verdict/$s.rows" || :
                 # ITS CANDIDATES WHOLE, so an accept from the verdicts writes the set as `cost accept` does and
                 # a candidate the census no longer stands on goes
-                [ ! -f build/cost/candidates.txt ] || cp build/cost/candidates.txt "gate-kept/verdict/$s.candidates" ;;
+                [ ! -f build/cost/candidates.txt ] || cp build/cost/candidates.txt "gate-kept/verdict/$s.candidates"
+                # ITS RUN WHOLE, which the verdict's accept records from as `cost accept` does
+                [ ! -f build/cost/snapshot ] || { mkdir -p gate-kept/costrun && tar -czf "gate-kept/costrun/$s.tar.gz" -C build cost; } ;;
             esac
             case "$s" in cost-ledger-* | cost-matrix-*) [ ! -f build/cost/ledger.md ] || cp build/cost/ledger.md "gate-kept/verdict/$s.md" ;; esac
             # A KEYED KEEPER KEEPS ITS LEDGER ROWS, passing or not (build/ledger/<name>/rows: footprint, the wasm
@@ -365,6 +367,13 @@ jobs:
           path: cost-answers-gen2.tar.gz
           retention-days: 3
           if-no-files-found: error
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gate-costrun-${{ matrix.slice }}
+          path: gate-kept/costrun/
+          retention-days: 7
+          if-no-files-found: ignore
       - if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -472,6 +481,7 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
       - name: table
+        id: table
         run: |
           [ "${{ needs.seed.result }}" = success ] || { echo "gate: the seed did not build — ${{ needs.seed.result }}"; exit 1; }
           [ "${{ needs.census.result }}" = success ] || echo "gate: the census compiler did not build — ${{ needs.census.result }}; every cost slice fails"
@@ -487,7 +497,9 @@ jobs:
             secs=$(echo "$line" | awk '{ print $7 }')
             printf '%-14s %-5s %s\n' "$s" "$verdict" "$secs"
             [ "$verdict" = PASS ] || failed=$((failed + 1))
+            case $s in cost-*) ;; *) [ "$verdict" = PASS ] || others=$((${others:-0} + 1)) ;; esac
           done
+          echo "others=${others:-0}" >> "$GITHUB_OUTPUT"
           echo "gate: ${{ needs.seed.outputs.sha8 }} — $failed slice(s) failed"
           [ "$failed" = 0 ]
       # EVERY VERDICT THE TABLE READ, as one artifact a later run reuses by name
@@ -520,6 +532,45 @@ jobs:
           else
             echo "::notice title=gate wall::the run's job clocks could not be read — not told"
           fi
+      # THE ACCEPT, WRITTEN BY THE RUN THAT MEASURED IT: where every slice but cost passed, each cost
+      # slice's run is recorded in turn (`wisp cost accept`, a part at a time, so no two touch one row),
+      # the candidates are every part's together, and the record's diff and a draft cause naming the
+      # moved rows are kept as `gate-accept` — an accept is that diff applied, its cause edited, pushed
+      - if: always() && needs.seed.result == 'success' && steps.table.outputs.others == '0'
+        uses: actions/download-artifact@v4
+        with: { pattern: gate-costrun-*, path: costruns, merge-multiple: true }
+      - if: always() && needs.seed.result == 'success' && steps.table.outputs.others == '0'
+        uses: actions/download-artifact@v4
+        with: { pattern: gate-verdict-cost-*, path: costwords, merge-multiple: true }
+      - if: always() && needs.seed.result == 'success' && steps.table.outputs.others == '0'
+        name: accept
+        timeout-minutes: 6
+        run: |
+          ls costruns/*.tar.gz > /dev/null 2>&1 || { echo "accept: no cost slice kept its run"; exit 0; }
+          moved=$(cat costwords/*.cost 2> /dev/null | sed -nE 's/^cost: ([^ ]+) ([^ :]+)( fell)?: ([0-9]+) -> ([0-9]+) \(.*/\1 \2 \4 -> \5/p' | LC_ALL=C sort -u)
+          [ -n "$moved" ] || { echo "accept: no counted row moved — nothing to accept"; exit 0; }
+          mkdir -p accept
+          printf '%s\n' "$moved" > accept/moved
+          cause="${{ needs.seed.outputs.sha8 }} (run $GITHUB_RUN_ID): CAUSE — $(echo "$moved" | wc -l | tr -d ' ') row(s): $(echo "$moved" | cut -d' ' -f1-2 | tr '\n' ',' | sed 's/,$//; s/,/, /g')"
+          printf '%s\n' "$cause" > accept/cause
+          for t in costruns/*.tar.gz; do
+            d="accept-runs/$(basename "$t" .tar.gz)"
+            mkdir -p "$d" && tar -xzf "$t" -C "$d"
+            ./wisp cost accept "$d/cost" "$cause" > "$d.said" 2>&1 || echo "accept: $(basename "$t" .tar.gz) did not record — $(tail -1 "$d.said")"
+          done
+          heard=$(cat accept-runs/*/cost/candidates.txt 2> /dev/null | awk '$1 == "candidate:" { print $2 " " $4 }' | LC_ALL=C sort -u)
+          if [ -n "$heard" ]; then
+            { grep '^#' tools/cost.candidates; printf '%s\n' "$heard"; } > accept/candidates && mv accept/candidates tools/cost.candidates
+          fi
+          git diff -- cost tools/cost.candidates > accept/cost.patch
+          echo "accept: $(echo "$moved" | wc -l | tr -d ' ') moved row(s), $(grep -c '^diff --git' accept/cost.patch) file(s) in accept/cost.patch"
+      - if: always() && needs.seed.result == 'success' && steps.table.outputs.others == '0'
+        uses: actions/upload-artifact@v4
+        with:
+          name: gate-accept
+          path: accept
+          retention-days: 7
+          if-no-files-found: ignore
       # THE GATE'S WALL IS JUDGED: its makespan against the record's target for its class, a train whose
       # compiler source moved `compiler` and any other `plain`, each rung it climbs priced at 300 s apart
       # (cost/gate/ci-gate.cost). A train past its target fails, unless an `over` line names the row.
