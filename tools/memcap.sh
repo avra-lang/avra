@@ -32,7 +32,7 @@ tree_pids() {
 }
 # A child between spawn and exec shares its parent's address space and `ps` reports the parent's RSS
 # for it, so a big process whose RSS equals its parent's to the kilobyte is that memory once.
-tree_rss() {
+tree_rss_ps() {
     ps -axo pid=,pgid=,rss=,ppid= | awk -v root="$1" '
         $2 == root { rss[$1] = $3; parent[$1] = $4 }
         END {
@@ -42,6 +42,17 @@ tree_rss() {
             }
             print int(s / 1024)
         }'
+}
+# WHAT THE TREE REALLY HOLDS IS ITS PSS, never its RSS: RSS counts every shared page once per
+# process that maps it, so a pack mapped by fifty processes reads fifty times over and a cap kills a
+# run over memory nobody spent. PSS gives each shared page to its sharers in proportion. Linux only
+# (smaps_rollup); elsewhere ps's RSS, with its spawn-twin rule above.
+tree_pss() {
+    for p in $(ps -axo pid=,pgid= | tree_pids "$1"); do echo "/proc/$p/smaps_rollup"; done |
+        xargs cat 2>/dev/null | awk '/^Pss:/ { s += $2 } END { print int(s / 1024) }'
+}
+tree_rss() {
+    if [ -r /proc/self/smaps_rollup ]; then tree_pss "$1"; else tree_rss_ps "$1"; fi
 }
 kill_tree() {
     ps -axo pid=,pgid= | tree_pids "$1" | xargs kill -9 2>/dev/null
@@ -93,7 +104,28 @@ if [ "$1" = "--self-test" ]; then
         exit 1
     fi
     kill_tree "$lead"
-    echo "memcap: self-test passed — 2 fixtures"
+    # A SHARED PAGE IS COUNTED ONCE: eight sleepers of one shell share its libc and its own text, so
+    # where PSS can be read the tree's sum is under the RSS each process reports for itself
+    fixtures=2
+    if [ -r /proc/self/smaps_rollup ]; then
+        leader sh -c 'for i in 1 2 3 4 5 6 7 8; do sleep 30 & done; wait' >/dev/null 2>&1
+        lead=$!
+        i=0; n=0
+        while [ $i -lt 40 ]; do
+            n=$(ps -axo pid=,pgid= | tree_pids "$lead" | wc -l | tr -d ' ')
+            [ "$n" -ge 9 ] && break
+            sleep 0.25; i=$((i + 1))
+        done
+        held=$(tree_rss "$lead")
+        rss_mb=$(ps -axo pid=,pgid=,rss= | awk -v root="$lead" '$2 == root { s += $3 } END { print int(s / 1024) }')
+        kill_tree "$lead"
+        if [ "$n" -lt 9 ] || [ "$held" -ge "$rss_mb" ]; then
+            echo "memcap: self-test: nine processes sharing their pages were held at $held MB against $rss_mb MB of RSS ($n pid(s)) — a shared page counted more than once"
+            exit 1
+        fi
+        fixtures=3
+    fi
+    echo "memcap: self-test passed — $fixtures fixtures"
     exit 0
 fi
 cap_mb="$1"; shift
