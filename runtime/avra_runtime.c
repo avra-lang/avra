@@ -1915,7 +1915,7 @@ static const char* g_case = NULL;
 // label begins: a file's cases, a program, or the report's own words — and works the ones it claims
 // first (<dir>/unit-<u>.claim, made by one run alone), so a run held by a long unit claims nothing
 // while the others take the rest. Each item a run works keeps its words at <dir>/<i>.out and its
-// verdict at <dir>/<i>.v, and every other unit's words go nowhere; the runner that dealt the shards
+// verdict, time and label at <dir>/<i>.v, and every other unit's words go nowhere; the runner that dealt the shards
 // puts them back in the items' order and says the report.
 #include <fcntl.h>
 static int g_shard_n = 0;
@@ -1924,6 +1924,7 @@ static char g_shard_dir[1024];
 static long long g_shard_item = -1;
 static long long g_shard_unit = -1;
 static int g_shard_mine = 1;
+static struct timespec g_shard_began;
 
 __attribute__((constructor)) static void shard_settled(void) {
 #ifndef __wasm__
@@ -1984,20 +1985,24 @@ void avra_case_begin(const char* label) {
     char path[1100];
     snprintf(path, sizeof path, "%s/%lld.out", g_shard_dir, g_shard_item);
     shard_words_to(path);
+    clock_gettime(CLOCK_MONOTONIC, &g_shard_began);
 }
 
 // Whether the item in flight is another shard's, so this run works none of it.
 int avra_case_shard_skips(void) { return g_shard_n && !g_shard_mine; }
 
 // The verdict on this shard's item in flight, kept beside its words: its kind (`c` a case, `p` a
-// program) and whether it passed.
+// program) and whether it passed, then how long it ran in nanoseconds, then its label.
 void avra_case_shard_verdict(char kind, int64_t passed) {
     if (!g_shard_n || !g_shard_mine) return;
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    long long ns = (long long)(now.tv_sec - g_shard_began.tv_sec) * 1000000000LL + (now.tv_nsec - g_shard_began.tv_nsec);
     char path[1100];
     snprintf(path, sizeof path, "%s/%lld.v", g_shard_dir, g_shard_item);
     FILE* f = fopen(path, "w");
     if (!f) return;
-    fprintf(f, "%c%d\n", kind, passed ? 1 : 0);
+    fprintf(f, "%c%d\n%lld\n%s\n", kind, passed ? 1 : 0, ns, g_case ? g_case : "");
     fclose(f);
 }
 
