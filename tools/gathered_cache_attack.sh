@@ -54,11 +54,7 @@ export fn width(s: Shape) -> int {
 
 fn wide(n: int) -> int { n }
 AV
-ed() { python3 - "$@" <<'PY' || fail "a fixture edit found nothing to edit: $1 <- $2"
-import sys
-p,old,new=sys.argv[1:4]; t=open(p).read(); assert old in t,(p,old); open(p,'w').write(t.replace(old,new,1))
-PY
-}
+ed() { sh "$T/wisp" edit -- "$@" || fail "a fixture edit found nothing to edit: $1 <- $2"; }
 ran() { (cd ${1:-$R} && "$T/build/avra" run . 2>&1 | grep -v '^watch:' | tail -1); }
 
 steps=$((steps+1)); cold=$(ran)

@@ -25,15 +25,8 @@ checked() {
     e=$(now)
     echo "$1	wall_ms=$(((e - s) / 1000000))	status=$st	$(grep '^time:' "$out" | tail -n 1)"
 }
-# edited <file> <literal> <word>: the original with its first `<literal>` followed by ` <word><now>`,
-# the literal read as plain text (through the environment, so no escape in it is read).
-edited() {
-    LIT=$2 ADD=" $3$(now)" awk '!done && (i = index($0, ENVIRON["LIT"])) {
-        n = length(ENVIRON["LIT"])
-        $0 = substr($0, 1, i - 1 + n) ENVIRON["ADD"] substr($0, i + n)
-        done = 1
-    } { print }' "$out.orig" > "$1"
-}
+# edited <file> <literal> <word>: the original with its first `<literal>` followed by ` <word><now>`.
+edited() { sh "$here/../../wisp" edit --to "$1" -- "$out.orig" "$2" "$2 $3$(now)"; }
 scenario() {
     label=$1
     f=$2
