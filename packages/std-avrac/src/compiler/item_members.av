@@ -66,7 +66,7 @@ use features.{
     variadic_short_of,
 }
 use features.lists.{list_spreads_absent}
-use features.maps.{add_valued, map_spreads_absent}
+use features.maps.{add_valued, set_valued, map_spreads_absent}
 use features.structs.{
     carried_into,
     field_overwritten,
@@ -468,7 +468,7 @@ fn miss_at(engine: QueryEngine, t: TypedNodes, e: ExprId, scope: MissScope) -> L
         .concat(prelude_verb_miss(engine, t, e))
         .concat(literal_param_miss(t.store, e, scope.generic))
         .concat(variant_read_miss(engine, t, e))
-    let listed = list_verb_miss(engine, t, e)
+    let listed = list_verb_miss(engine, t, e).concat(set_valued_miss(t, e))
     if !listed.is_empty() { return listed }
     if (t.type_at)(e.index) != null { return literal_miss(engine, t, e).concat(variadic_miss(engine, t, e)).concat(landed) }
     let unfilled = literal_miss(engine, t, e)
@@ -1460,6 +1460,18 @@ const INTERNED: string = "interned"
 /// elements nothing says, but a `fold`, whose own law says its walk and its seed; a scan over
 /// elements that compare by no value; `enumerate` where no paired head walks it. Nothing for any
 /// other node.
+/// `set` called on a set, whose values are void: a set is written by its keys alone.
+fn set_valued_miss(t: TypedNodes, e: ExprId) -> List<MissPlaced> {
+    let m? = t.store.method_parts(e) else { return [] }
+    if m.name != "set" || !((t.type_at)(m.subject.index)?.keys_alone() ?? false) { return [] }
+    [
+        MissPlaced {
+            at: t.store.expr_span(e),
+            miss: Miss.VerbUnfit(m.name, (t.type_at)(m.subject.index)!.spelled(), "void"),
+        },
+    ]
+}
+
 fn list_verb_miss(engine: QueryEngine, t: TypedNodes, e: ExprId) -> List<MissPlaced> {
     let m? = t.store.method_parts(e) else { return [] }
     if t.store.list_lit_values(m.subject)?.is_empty() ?? false && !ELEMENTLESS.contains(m.name) {
@@ -2846,6 +2858,8 @@ fn join_unfit(view: ItemView) -> List<Found> { verbs_unfit(view, "join") }
 
 fn add_unfit(view: ItemView) -> List<Found> { verbs_unfit(view, "add") }
 
+fn set_unfit(view: ItemView) -> List<Found> { verbs_unfit(view, "set") }
+
 /// `add` writes a key into a set, a map whose values are void
 export law add_writes_a_set {
     kind: "type.set_add"
@@ -2855,6 +2869,16 @@ export law add_writes_a_set {
 }
 
 fn add_unfit_words(a: List<string>) -> Voice { add_valued(a[1]) }
+
+/// a set is written by its keys alone
+export law set_writes_keys {
+    kind: "type.set_valued"
+    reads_view: set_unfit
+    voice: set_unfit_words
+    witness: "fn g() {\n    mut s: Map<string, void> = {}\n    s.set(\"a\", true)\n}\n"
+}
+
+fn set_unfit_words(_a: List<string>) -> Voice { set_valued() }
 
 /// `bytes` reads a list of octets or of bytes
 export law bytes_reads_octets {

@@ -6789,6 +6789,25 @@ error[type.set_add]: `add` writes a key into a set, a map whose values are void 
 help: write the key with its value — `m.set(key, value)` — or hold the keys alone in a `Set<K>`
 ```
 
+## type.set_valued
+
+a set is written by its keys alone
+
+```avra
+mut s: Map<string, void> = {}
+s.set("a", true)
+```
+
+```
+error[type.set_valued]: `set` writes a value under a key, and a set holds no values — its values are void
+  ╭─[<source>:2:1]
+2 │ s.set("a", true)
+  · ┬
+  · ╰── set here
+──╯
+help: write the key alone — `s.add(key)`
+```
+
 ## type.to_int
 
 a float's rounding answers the prelude's `ToInt`
