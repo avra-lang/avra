@@ -2355,19 +2355,17 @@ export fn program_tested(paths: List<string>, timed: bool = false) -> int {
         println("${counted(children.length, "refusal")} proved")
     }
     let spell = (path: string) -> relative_path(here(), joined_path(dir_of(path), stem_of(path)))
-    mut red = 0
+    mut handed: List<string> = []
     for s in suites {
         let printing = s.tests.filter(it.expected != null)
         if printing.is_empty() && s.specs.is_empty() { continue }
         s.disk.entered()
         let binary = joined_path(s.disk.root, "build/suite")
-        let status = if s.specs.is_empty() {
-            0
+        if s.specs.is_empty() {
+            let _ = remove(binary)
         } else {
-            match suite_ran(s.store, s.engine, s.disk, s.specs, binary, timed) {
-                .Ok(status) -> status,
-                .Err(code) -> { return code },
-            }
+            let refused = suite_placed(s.engine, s.disk, s.specs, binary, timed)
+            if refused != null { return refused! }
         }
         let stands = suite_stands(s, printing)
         let tally = ran_in(
@@ -2388,17 +2386,17 @@ export fn program_tested(paths: List<string>, timed: bool = false) -> int {
                 "worked: ${s.engine.worked_count()} answers here; ${worked_by_query(s.engine)}",
             )
         }
-        for l in tally.lines { println(l) }
         if timed { eprintln(decodes_said()) }
-        let green = status == 0 && tally.proved.length == printing.length
-        if green && !printing.is_empty() { println("${counted(tally.proved.length, "program")} proved") }
-        if !green {
-            let code = judged(binary, if status == 0 { 1 } else { status })
-            if !every_suite() { return code }
-            if red == 0 { red = code }
+        let after = SuiteAfter {
+            lines: tally.lines,
+            programs: printing.length,
+            proved: tally.proved.length,
         }
+        let _ = make_dirs(dir_of(binary))
+        let _ = write_bytes("${binary}.after", after.encoded_in(indexed_scope()))
+        handed.push(binary)
     }
-    red
+    if handed.is_empty() { 0 } else { handed_off(handed) }
 }
 
 /// WHETHER A SUITE STANDS as the old runner's kept binary does: every file its package reads and
@@ -2512,16 +2510,15 @@ fn disk_evaluated(disk: Disk, entry: SourceFileAddress, path: string, live: bool
     }
 }
 
-/// The suite of every case `files` write, made on the program layer, built at `binary` and run at
-/// the terminal: the status it left by, or the exit its refusal spoke.
-fn suite_ran(
-    store: LayeredStore,
+/// The suite of every case `files` write, made on the program layer and placed at `binary`; absent
+/// where it was, else the exit its refusal spoke.
+fn suite_placed(
     engine: QueryEngine,
     disk: Disk,
     files: List<SourceFileAddress>,
     binary: string,
     timed: bool,
-) -> Result<int, int> {
+) -> int? {
     let packaged = linking(engine, disk)
     let kept = joined_path(
         disk.root,
@@ -2530,27 +2527,58 @@ fn suite_ran(
     let stood = exists_at(kept)
     if !stood {
         let refused = suite_made(engine, disk, files, kept, packaged)
-        if refused != null { return .Err(refused!) }
+        if refused != null { return refused! }
     }
     if timed { eprintln(hit_line(stood)) }
     let _ = make_dirs(dir_of(binary))
     if !file_placed(kept, binary) {
         eprintln("avra: the suite couldn't be placed: ${binary}")
-        return .Err(1)
+        return 1
     }
-    binary_ran(store, disk, binary)
+    null
 }
+
+/// What a suite's run owes after its binary has run, kept beside the binary by the phase that made
+/// it: the lines its program tests said, how many it ran and how many proved.
+@codec
+type SuiteAfter = { lines: List<string>, programs: int, proved: int }
+
+/// The suite placed at `binary` run, as the light phase runs it: its cases (none where no binary
+/// stands), then the lines its program tests said, and the closing word where every one proved; its
+/// status, a red one where a program test failed under green cases.
+export fn suite_heard(binary: string) -> Result<int, int> {
+    let status = if exists_at(binary) {
+        match binary_ran(binary) { .Ok(s) -> s, .Err(code) -> { return .Err(code) } }
+    } else {
+        0
+    }
+    let after = suite_after_kept("${binary}.after")
+    for l in after.lines { println(l) }
+    let proved = after.proved == after.programs
+    if status == 0 && proved && after.programs > 0 { println("${counted(after.programs, "program")} proved") }
+    .Ok(if status == 0 && !proved { 1 } else { status })
+}
+
+/// What the heavy phase kept at `path`, taken; nothing owed where none was kept whole.
+fn suite_after_kept(path: string) -> SuiteAfter {
+    let octets = match read_bytes(path) { .Ok(b) -> b, .Err(_) -> { return nothing_owed() } }
+    let _ = remove(path)
+    match SuiteAfter.decoded_in(indexed_scope(), octets) { .Ok(a) -> a, .Err(_) -> nothing_owed() }
+}
+
+/// A suite that owes nothing after its cases.
+fn nothing_owed() -> SuiteAfter { SuiteAfter { lines: [], programs: 0, proved: 0 } }
 
 /// The suite `binary` run: as shards across the processes a build works ahead across, its items'
 /// words then said in their order as one run of it says them, else whole; its verdict.
-fn binary_ran(store: LayeredStore, disk: Disk, binary: string) -> Result<int, int> {
+fn binary_ran(binary: string) -> Result<int, int> {
     let shards = ahead_count()
-    let dir = joined_path(disk.root, SHARDS_KEPT)
+    let dir = joined_path(dir_of(dir_of(binary)), SHARDS_KEPT)
     for name in names_at(dir) ?? [] { let _ = remove(joined_path(dir, name)) }
     let _ = make_dirs(dir)
     let ran = shards > 1 &&
         each_apart(
-            store,
+            null,
             shards,
             shards,
             (k: int) -> ShardRan { status: shard_status(binary, k, shards, dir) }
@@ -2561,7 +2589,8 @@ fn binary_ran(store: LayeredStore, disk: Disk, binary: string) -> Result<int, in
     .Ok(shards_said(dir, [shard_kept(joined_path(dir, "status.${k}")) for k in 0..shards]))
 }
 
-/// Where a suite's shards keep their items' words and verdicts, under its package's root.
+/// Where a suite's shards keep their items' words and verdicts, under its package's root; the
+/// suite's binary stands at `build/suite` beside it.
 const SHARDS_KEPT: string = ".avra-cache/tapes-build/shards"
 
 /// How one shard of a suite came out: its process's status.
