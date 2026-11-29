@@ -19,7 +19,6 @@
 #   sh tools/store_fuzz_regressions.sh [<n>…]      (default: every patch)
 #   sh tools/store_fuzz_regressions.sh --laid
 . "$(dirname "$0")/lib/scratch.sh"
-. "$(dirname "$0")/lib/slots.sh"
 set -u
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
@@ -51,8 +50,37 @@ seeds_of() {
     esac
 }
 # THE REGRESSIONS RUN SIDE BY SIDE: every patch's compiler built at once, then every patch's every
-# seed fuzzed as a process of its own, each phase as wide as the cores and the memory allow
-# (tools/lib/slots.sh), and said in patch order, then seed order, however the jobs ended.
+# seed fuzzed as a process of its own, each phase as wide as `wisp slots` says the machine holds jobs
+# of its size (`@std/process`'s `memory_slots`, the one rule), and said in patch order, then seed
+# order, however the jobs ended. A job writes its own log and status, read back in the order asked.
+slotted_pids=
+# how many jobs of $1 MB run at once, as `wisp slots` answers; one at a time where it answers nothing
+slots() {
+    w=$("$fuzzer" slots "$1" 2>/dev/null | tail -1)
+    case $w in
+        ''|*[!0-9]*|0) echo "store_fuzz_regressions: \`wisp slots\` answered no width — one job at a time" >&2; echo 1 ;;
+        *) echo "$w" ;;
+    esac
+}
+# the slotted jobs still running
+running() {
+    n=0
+    for p in $slotted_pids; do if kill -0 "$p" 2>/dev/null; then n=$((n + 1)); fi; done
+    echo "$n"
+}
+# $2… started once fewer than $1 slotted jobs run
+slotted() {
+    width=$1
+    shift
+    while [ "$(running)" -ge "$width" ]; do sleep 1; done
+    "$@" &
+    slotted_pids="$slotted_pids $!"
+}
+# every slotted job ended
+slotted_wait() {
+    for p in $slotted_pids; do wait "$p" 2>/dev/null || :; done
+    slotted_pids=
+}
 only=${*:-1 2 3 4 5 6 7 8}
 # what one compiler build and one seed's fuzz hold at most, in MB
 BUILD_MB=4000
