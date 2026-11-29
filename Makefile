@@ -272,8 +272,10 @@ build/avra_hot.bc: runtime/avra_hot.c runtime/avra_hot.h runtime/avra_box.h
 	@mkdir -p build
 	@if [ -x $(LLVM_PREFIX)/bin/clang ]; then $(LLVM_PREFIX)/bin/clang -c -emit-llvm -O2 -fPIC -fexceptions -Iruntime -o $@ runtime/avra_hot.c; else rm -f $@; touch $@; fi
 
+# THE BITCODE AS A C ARRAY the wrapper includes, every byte in decimal ({0} for an empty file, whose
+# length says 0). Plain POSIX `od` and `awk`: this runs while the compiler is being built, before it exists.
 build/avra_hot.inc: build/avra_hot.bc
-	@python3 -c "import sys; d=open(sys.argv[1],'rb').read(); print('static const unsigned char avra_hot_bc[] = {' + (','.join(str(b) for b in d) or '0') + '};'); print('static const unsigned long avra_hot_bc_len = %d;' % len(d))" $< > $@
+	@od -An -v -tu1 $< | awk 'BEGIN { printf "static const unsigned char avra_hot_bc[] = {" } { for (i = 1; i <= NF; i++) printf "%s%s", (n++ ? "," : ""), $$i } END { if (!n) printf "0"; print "};"; printf "static const unsigned long avra_hot_bc_len = %d;\n", n }' > $@
 
 build/llvm_wrapper.o: build/avra_hot.inc
 
