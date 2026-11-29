@@ -1906,15 +1906,6 @@ impl Decls {
 
     fn arm_embeds(judge: fn(FileId, string, EmbedKind, EmbedBase) -> Result<string, EmbedFault>) { self.embed_judge.set(judge) }
 
-    /// The path of the file an `embed` literal in `f` names, when a const
-    /// may read it — or what is wrong with it.
-    fn embed_placed(f: FileId, rel: string, kind: EmbedKind, base: EmbedBase) -> Result<
-        string,
-        EmbedFault,
-    > {
-        (self.embed_judge.get())(f, rel, kind, base)
-    }
-
     /// Whether a type is one declaration exported by `@std/meta` —
     /// `is_meta_fn`'s door, opened over a TYPE's shape rather than a
     /// resolved declaration directly.
@@ -1930,29 +1921,6 @@ impl Decls {
 
     /// Whether a type is a rule's answer: `@std/meta`'s `Fix` or the compiler's.
     fn rule_fix(ty: TypeId) -> bool { self.meta_type(ty, "Fix") || self.avrac_type(ty, "Fix") }
-
-    /// Whether slot `j` is a SITE: a field typed `@std/meta`'s `Site`,
-    /// which a literal that leaves it unset fills with where it was
-    /// written — so it owes no default.
-    fn sited_slot(sig: StructSig, j: int) -> bool { self.meta_type(sig.types[j], "Site") }
-
-    /// Whether slot `j` holds the CELLS a sibling closure reads: a field typed
-    /// `@std/meta`'s `Cells`, which a literal that leaves it unset fills with
-    /// them — so it owes no default.
-    fn cells_slot(sig: StructSig, j: int) -> bool { self.meta_type(sig.types[j], "Cells") }
-
-    /// Whether slot `j` holds the closure that says its component's text again
-    /// (`@std/meta`'s `Words`), which an instance that has one minted beside it
-    /// fills.
-    fn words_slot(sig: StructSig, j: int) -> bool { self.meta_type(sig.types[j], "Words") }
-
-    /// Whether slot `j` holds the cells its FRAME reads that no text says again
-    /// (`@std/meta`'s `Structural`), which a literal that leaves it unset fills.
-    fn structural_slot(sig: StructSig, j: int) -> bool { self.meta_type(sig.types[j], "Structural") }
-
-    /// Whether slot `j` holds whether its frame can be placed (`@std/meta`'s
-    /// `Opaque`), which a literal that leaves it unset fills.
-    fn opaque_slot(sig: StructSig, j: int) -> bool { self.meta_type(sig.types[j], "Opaque") }
 
     /// A declaration's signature — asking it IS the query: the hook
     /// the workspace arms computes it on first ask and records the
@@ -2662,14 +2630,6 @@ impl Decls {
         self.answers.set_at(method.index, member)
     }
 
-    /// The trait member an impl's method answers, read where the impl
-    /// names its trait.
-    fn contract_member(method: DeclId) -> DeclId? {
-        let block? = self.decl(method).parent else { return null }
-        let tr? = self.impl_trait(block) else { return null }
-        self.trait_member(tr, self.decl(method).name)
-    }
-
     fn record_target(impl_decl: DeclId, target: DeclId) {
         self.wrote(Signing.Target(impl_decl, target))
         self.targets.set_at(impl_decl.index, target)
@@ -3032,13 +2992,6 @@ impl Decls {
         rs.members(rs.bucket_of_text(name_index, name))
     }
 
-    /// A record field's default, when the field declares one.
-    fn default_named(record: DeclId, field: string) -> DeclId? {
-        self
-            .children_of(record)
-            .find((c) -> self.decl(c).kind is .Default && self.decl(c).name == field)
-    }
-
     /// THE TRAITS THAT MAY COMPOSE A COMPONENT OF FILE `f`: the nearest
     /// traits wearing `@std/meta`'s `@composes` among what the file can
     /// name. A component that holds statements is one of the one there
@@ -3114,35 +3067,6 @@ impl Decls {
     /// `owns_tasks` one task at a time, with the mark read.
     fn owns_one_task(id: TypeId) -> bool { self.types.owns_one_task(id) || self.owns_by_mark(id) }
 
-    /// Each written seat's default body, in seat order — null where
-    /// the seat has none.
-    /// The seat that takes the rest of a call's arguments, when the fn
-    /// declares one — always its last.
-    fn variadic_of(d: DeclId) -> int? { self.facts_of(d)?.variadic }
-
-    /// Each seat's default, by position: the fn's own, else the one the
-    /// trait member it answers writes — a contract's default is written once.
-    fn seat_defaults(d: DeclId) -> List<DeclId?> {
-        let own = self.own_seat_defaults(d)
-        let m? = self.answered_member(d) else { return own }
-        let theirs = self.own_seat_defaults(m)
-        [x ?? if j < theirs.length { theirs[j] } else { null } for j, x in own]
-    }
-
-    /// The defaults a fn's own seats write, by position.
-    fn own_seat_defaults(d: DeclId) -> List<DeclId?> {
-        [self.default_named(d, n) for n in self.facts_of(d)?.seats ?? []]
-    }
-
-    /// The trait member an `impl Trait for` method answers — absent
-    /// for an inherent method and a trait's own member. A signed
-    /// declaration holds it; one read from an interface asks its impl.
-    fn answered_member(d: DeclId) -> DeclId? {
-        let _ = self.sig(d)
-        let held: DeclId? = self.answers.get()[d.index]
-        held ?? self.contract_member(d)
-    }
-
     /// Where a declaration is — a generated one homed at the template
     /// that wrote it, or at the annotation that asked.
     fn loc(d: DeclId) -> Loc? {
@@ -3210,23 +3134,6 @@ impl Decls {
         o.name == member.owner &&
             same_file(o.file, member.file) &&
             table_of(o.kind) == NameKind.Type
-    }
-
-    /// THE symbol a LIFTED body lowers to. A lambda has no name of
-    /// its own, so it takes its file's and the node that wrote it. A
-    /// WRITTEN lambda is content-addressed — the file's module and stem,
-    /// its content, and its turn among the lambdas written alike — so a
-    /// line added above it moves nothing. A lambda a TEMPLATE copied here
-    /// or a derivation minted wears its arena index instead: its offsets
-    /// are another file's, so two copies of one template are alike by
-    /// content and a raw index is the one name that keeps them apart.
-    fn lifted_symbol(f: FileId, e: ExprId) -> string {
-        let local = if self.written_here(f, e) {
-            "${self.site_of(f, self.store_of(f).expr_fingerprint(e), self.written_turn(f, e))}"
-        } else {
-            "g${e.index}"
-        }
-        self.file_symbol(f, "l${local}")
     }
 
     /// Whether a file's node is one its OWN SOURCE wrote, never one a
@@ -3326,16 +3233,6 @@ impl Decls {
         // A TRAIT'S MEMBERS ARE ITS CHILDREN, minted with it as METHODS — the store's
         // `trait_parts` was a second listing of a relationship the table already holds.
         [m for m in self.children_of(d) if self.decl(m).kind is .Method]
-    }
-
-    /// A trait's method names — the vtable's order. A `static fn` has no
-    /// receiver, so it rides NO lane: the dyn box's table holds a value's
-    /// methods, and a lane for a static would hand the dispatcher a seat
-    /// its method does not take (a shim unboxing a receiver that is not
-    /// there). Static members stay in `trait_fns` for the checks that
-    /// read every member; only the vtable skips them.
-    fn trait_method_names(d: DeclId) -> List<string> {
-        [self.decl(m).name for m in self.trait_fns(d) if !self.is_static_of(m)]
     }
 
     /// A type's runtime tag in a `dyn` box: its symbol's fingerprint —

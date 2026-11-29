@@ -209,10 +209,6 @@ impl NameFacts {
         self.state_reads.set(e.index, true)
     }
 
-    /// Whether this parameter read names a `const` (settled) seat —
-    /// the resolver marks it as it binds, the way it marks `mut`.
-    fn reads_settled_seat(e: ExprId) -> bool { self.settled_reads.get(e.index) }
-
     fn mark_settled_read(e: ExprId) {
         self.settled_reads.set(e.index, true)
     }
@@ -279,18 +275,11 @@ export enum PipeStage {
 /// One bit per per-expression bool fact — the `flags` column packs them.
 const hungry_bit = 1
 const warned_bit = 2
-const alias_copy_bit = 4
-const thaw_bit = 8
-const plain_thaw_bit = 16
 const gathered_bit = 32
 const offer_bit = 64
 const spread_bit = 128
-const null_tail_bit = 256
 const heard_bit = 512
 const guard_bit = 1024
-
-/// The one per-statement flag: a `let` whose seed is boxed into a cell.
-const boxed_stmt_bit = 1
 
 @codec
 export type TypeFacts = {
@@ -364,18 +353,7 @@ impl TypeFacts {
         self.narrows.set(e.index, opt)
     }
 
-    fn narrowed_at(e: ExprId) -> TypeId? { self.narrows.get(e.index) }
-
     fn ask_of(e: ExprId) -> Asked? { self.asks.get(e.index) }
-
-    fn subst_at(e: ExprId) -> Sub? { self.substs.get(e.index) }
-
-    fn chosen_at(e: ExprId) -> DeclId? { self.chosen.get(e.index) }
-
-    fn dispatch_at(e: ExprId) -> RunChoice? { self.dispatches.get(e.index) }
-
-    /// An adapter's place in a method chain, when typing seated one.
-    fn stage_at(e: ExprId) -> PipeStage? { self.stages.get(e.index) }
 
     /// Where the hungry node `e` was typed, absent for one that never went hungry.
     fn frame_at(e: ExprId) -> ParamScope? { self.scopes.get(e.index) }
@@ -394,19 +372,6 @@ impl TypeFacts {
         tys[j]
     }
 
-    /// Whether this place is written through a bare `mut` local that
-    /// must not share — checking's one answer, lowering's one read; the
-    /// derivation lives at `copy_laws` alone.
-    fn wants_alias_copy(e: ExprId) -> bool { self.flag_at(e, alias_copy_bit) }
-
-    /// Whether this place is a bare `mut` local seeded fresh, written
-    /// whole: opened only when its box is the binary's own data.
-    fn wants_thaw(e: ExprId) -> bool { self.flag_at(e, thaw_bit) }
-
-    /// Whether this writing method's receiver was thawed at the
-    /// call, with no cell behind it.
-    fn wants_plain_thaw(e: ExprId) -> bool { self.flag_at(e, plain_thaw_bit) }
-
     /// Whether a `collect` keeps this discarded value.
     fn keeps(e: ExprId) -> bool { self.flag_at(e, gathered_bit) }
 
@@ -419,17 +384,9 @@ impl TypeFacts {
     /// branches need not agree.
     fn guards(e: ExprId) -> bool { self.flag_at(e, guard_bit) }
 
-    /// Whether a `collect` spreads this kept list — checking's one
-    /// answer, lowering's one read.
-    fn spreads_at(e: ExprId) -> bool { self.flag_at(e, spread_bit) }
-
     fn spread(e: ExprId, spreads: bool) {
         if spreads { self.set_flag(e, spread_bit) } else { self.clear_flag(e, spread_bit) }
     }
-
-    /// Whether a sugar match's uncovered variants answer `null` —
-    /// checking's one answer, lowering's one read.
-    fn has_null_tail(e: ExprId) -> bool { self.flag_at(e, null_tail_bit) }
 
     /// Whether a lambda takes its seat's record by field name.
     fn takes_by_name(lam: ExprId) -> bool { self.flag_at(lam, offer_bit) }
@@ -483,8 +440,6 @@ impl TypeFacts {
 
     /// The type a const's, a collect's or a module state's typing found, when it found one.
     fn const_type(s: StmtId) -> TypeId? { if self.const_types.holds(s.index) { self.const_types.get(s.index) } else { null } }
-
-    fn wants_boxed_local(s: StmtId) -> bool { self.stmt_flags.get(s.index) & boxed_stmt_bit != 0 }
 
     fn lambda_seats(lam: ExprId) -> List<TypeId>? { self.lambda_params.get(lam.index) }
 
@@ -540,8 +495,6 @@ impl Emitter {
         Reg { index: self.reg_types.length - 1 }
     }
 
-    fn type_of_reg(r: Reg) -> TypeId { self.reg_types[r.index] }
-
     /// A callee neither the registry nor the program's externs name.
     fn unknown_callee(name: string) -> bool {
         rt_sig_of(name) == null && !self.externs.contains(name)
@@ -589,38 +542,7 @@ impl Emitter {
 export type BodyRegs = { regs: SideTable<Reg?>, slots: SideTable<Reg?>, boxed: SideTable<bool>, pattern_regs: SideTable<List<Reg>>, index_regs: SideTable<Reg?>, test_regs: SideTable<List<Reg>> }
 
 impl BodyRegs {
-    fn reg_at(e: ExprId) -> Reg? { self.regs.get(e.index) }
-    fn set_reg(e: ExprId, r: Reg) {
-        self.regs.set(e.index, r)
-    }
     fn slot_of(s: StmtId) -> Reg? { self.slots.get(s.index) }
-    fn set_slot(s: StmtId, r: Reg) {
-        self.slots.set(s.index, r)
-    }
-    fn bind_slot(s: StmtId, cell: Reg) {
-        self.boxed.set(s.index, true)
-        self.set_slot(s, cell)
-    }
-    fn is_boxed(s: StmtId) -> bool { self.boxed.get(s.index) }
-    fn pattern_reg(v: ExprId, j: int) -> Reg? {
-        let regs = self.pattern_regs.get(v.index)
-        if j >= regs.length { return null }
-        regs[j]
-    }
-    fn bind_patterns(v: ExprId, regs: List<Reg>) {
-        self.pattern_regs.set(v.index, regs)
-    }
-    fn index_reg(s: StmtId) -> Reg? { self.index_regs.get(s.index) }
-    /// WHAT A PATTERN'S TEST PRODUCED FOR ITS BINDS. Enums' protocol
-    /// is TEST then BIND — the test emits OUTSIDE an arm's region so
-    /// an untaken arm reads nothing, the binds inside — and a
-    /// pattern whose test IS its bind would otherwise run its scan
-    /// twice. Keyed by the PATTERN, so a nested one finds its own
-    /// and no caller threads it through the recursion.
-    fn test_regs_of(p: PatId) -> List<Reg> { self.test_regs.get(p.index) }
-    fn bind_test(p: PatId, regs: List<Reg>) {
-        self.test_regs.set(p.index, regs)
-    }
     fn bind_index(s: StmtId, r: Reg) {
         self.index_regs.set(s.index, r)
     }
