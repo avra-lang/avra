@@ -238,10 +238,11 @@ reads_rows() {
 
 # THE PROOF AN EDIT COSTS, as keyed rows of the `proofs` kind: what one literal of the snapshot's cli
 # edited and built warm over its cold build's store proves (`cutoff:`, AVRA_QUERY_TIMES), the answers
-# it proved and the reads it checked. THE ROWS HOLD PROVED AND READS, NEVER REACHED: an input that truly
-# moved is reached, and so is the one query that cuts on it — a directory the build wrote its binary
-# into, read again as the same sources — so reached may differ between two trees by that input and its
-# cut, while what the change costs to prove does not. THE COLD BUILD STARTS FROM A FRESH CHECKOUT'S TREE,
+# it proved as asked and the reads those proofs checked. A suspect is proved only where a question the
+# build asks reads it, so the rows hold what the edit's own run asked, never what a change reached: an
+# input that truly moved reaches its readers — a directory the build wrote its binary into, read again
+# as the same sources — so the reach may differ between two trees by that input, while what the build
+# asks to prove does not. THE COLD BUILD STARTS FROM A FRESH CHECKOUT'S TREE,
 # which holds no built cli: a binary an earlier build left beside the sources would otherwise decide what
 # the cold build lists there.
 cutoff_literal='println("avra cache log: no pack")'
@@ -257,11 +258,11 @@ proofs_rows() {
     plain cutoff-warm AVRA_QUERY_TIMES=1 build packages/cli
     cp "$out/edited.orig" "$f"
     said=$(grep '^cutoff: ' "$out/cutoff-warm.out" | tail -1)
-    proved=$(echo "$said" | sed -n 's/.* reached, \([0-9]*\) proved, .*/\1/p')
-    reads=$(echo "$said" | sed -n 's/.* proved, \([0-9]*\) reads checked$/\1/p')
+    proved=$(echo "$said" | sed -n 's/.* reached by a change, \([0-9]*\) proved as asked, .*/\1/p')
+    reads=$(echo "$said" | sed -n 's/.* proved as asked, \([0-9]*\) reads checked as asked$/\1/p')
     [ -n "$proved" ] && [ -n "$reads" ] || { echo "cost: the warm build said no cutoff line: '$said'"; exit 1; }
-    printf 'proofs:-:cutoff proved %s\nproofs:-:cutoff reads %s\n' "$proved" "$reads" >> "$out/rows"
-    echo "cost: proofs, the cutoff's $proved proved, $reads reads"
+    printf 'proofs:-:cutoff proved_as_asked %s\nproofs:-:cutoff reads_as_asked %s\n' "$proved" "$reads" >> "$out/rows"
+    echo "cost: proofs, the cutoff's $proved proved as asked, $reads reads checked as asked"
 }
 
 # THE PASS LEDGER IS MEASURED APART FROM THE COUNTS, which an instrument must not move: no counted run
