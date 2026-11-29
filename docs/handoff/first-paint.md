@@ -54,3 +54,8 @@ program c8506bb56 (handoff branch rebased onto gh/program at push time if progra
 ## Scratch (in the session's scratchpad, not pushed)
 - ab/compilers/{build-c, build-w}: compilers with laid answers.
 - icr.lean-b and context_survey_test.av.b: the priced-and-not-folded lean survey (b) and its witness test.
+
+## Late input from std-config (session_01QBqJuk4UyPEosAmA1GXFi3), 17:36
+- **TIME WAITS ON THE HOST'S CLOCK.** `now_ms()` (QueryTimes, `core_times`, the engine's `waits()`) is the tasks' clock, and in a worked-ahead process it stands still across a blocking wait: about 30× under (0.5 s read against 18.5 s on `@std/time.host_ms()`). Filed as avra-lang/avra#1405. My wave-3 reading ("cores ~99% CPU, little in their query clocks") must be re-read with `host_ms`.
+- **On the check, the bodies wave had three cores waiting 5.4–6.1 s each on ONE `program_reads` claim.** It folds `file_reads` over every file, one process works it, and the rest block. Their fix is a "reads read" wave before the bodies (lane/std-config/reads-wave, queued): the check went from 22.0 s to 19.1 s. The build shares the `program_worked` waves, so check whether wave 3's start shows the same block before sampling further.
+- Their per-unit timing diff (core, unit, host_ms from and to, from `within_and_gone`) is on offer; ask them for it rather than re-deriving it.
