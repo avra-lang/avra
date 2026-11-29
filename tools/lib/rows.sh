@@ -53,24 +53,14 @@ tree_mb() {
         }'
 }
 
-# the process `$1` and every process under it, one a line
-tree_pids() {
-    ps -A -o pid= -o ppid= 2>/dev/null | awk -v root="$1" '
-        { up[$1] = $2 }
-        END {
-            inside[root] = 1
-            do { grew = 0; for (p in up) if (!(p in inside) && (up[p] in inside)) { inside[p] = 1; grew = 1 } } while (grew)
-            for (p in inside) print p
-        }'
-}
-
-# EVERY ROW STILL RUNNING WHEN THE RUN ENDS ENDS WITH IT, its whole tree: a run a signal or its bound
-# ends would otherwise leave the rows it launched running on, unjudged
+# EVERY ROW STILL RUNNING WHEN THE RUN ENDS ENDS WITH IT: each carries the run's `ROWS_OF` token in
+# its environment, and every process that carries it is sent TERM. A token, never a walk of parents:
+# a bound's signal reaches the run's whole group at once, so the shells between a row and its command
+# are gone before this runs, and the command is a child of nobody it can be found under.
 rows_abandoned() {
-    for r_pf in "$out"/.beside/*.pid; do
-        [ -f "$r_pf" ] || continue
-        r_tree=$(tree_pids "$(cat "$r_pf")")
-        [ -z "$r_tree" ] || kill -TERM $r_tree 2>/dev/null
+    [ -n "${rows_token:-}" ] || return 0
+    for r_p in /proc/[0-9]*; do
+        tr '\0' '\n' < "$r_p/environ" 2> /dev/null | grep -qx "ROWS_OF=$rows_token" && kill -TERM "${r_p#/proc/}" 2> /dev/null
     done
     return 0
 }
@@ -104,7 +94,7 @@ row_beside() {
     name=$1; shift
     rows=$((rows + 1))
     if [ -z "${slots:-}" ]; then
-        [ -n "${rows_armed:-}" ] || { scratch_also rows_abandoned; rows_armed=1; }
+        [ -n "${rows_armed:-}" ] || { rows_token="rows-$$-$(date +%s)"; scratch_also rows_abandoned; rows_armed=1; }
         mkdir -p "$out/.beside"
         slots=$out/.beside/slots
         mkfifo "$slots"
@@ -119,13 +109,14 @@ row_beside() {
     r_id=$(printf '%05d' "$beside_n")
     echo "$name" >>"$out/.running"
     (
+        ROWS_OF=$rows_token
+        export ROWS_OF
         t0=$(date +%s)
         if measured "$out/$name.log" "$out/.beside/$r_id.peak" "$@"; then r_v=pass; else r_v=FAIL; fi
         echo "$name $r_v $(( $(date +%s) - t0 )) $(cat "$out/.beside/$r_id.peak" 2>/dev/null || echo 0)" >"$out/.beside/$r_id.done"
         r_i=0
         while [ "$r_i" -lt "$r_w" ]; do echo >&9; r_i=$((r_i + 1)); done
     ) </dev/null &
-    echo "$!" >"$out/.beside/$r_id.pid"
 }
 
 # every row launched beside the others waited out, each judged in the order it was named
