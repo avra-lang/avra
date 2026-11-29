@@ -106,7 +106,7 @@ fn line_faults(
     if !reaches(engine, file.package_name, provider) { return [fault(UseFault.Undeclared(provider, manifest_from(file)))] }
     if two_modules(engine, provider, m.local()) { return [fault(UseFault.Twofold)] }
     let module = module_at(file, m)
-    if module_files(engine, provider, module.local, module.as_root).is_empty() { return [fault(UseFault.Moduleless)] }
+    if module_files(engine, provider, module.local, module.with_program).is_empty() { return [fault(UseFault.Moduleless)] }
     let behind = (f: UseFault, item: string) -> if f is .Unexported { unread_in_module(engine, file, module, "`${path.join(".")}`", item) } else { null }
     [fault(f!) with { unread: behind(f!, item) } for j, item in items for f in [
         item_fault(engine, file, module, items.take(j), item, line.exported) ?? clash(
@@ -130,7 +130,7 @@ fn module_named(file: SourceFileAddress, path: List<string>) -> ModuleAt? {
 /// The module the well-formed path `m` names from `file`: its package's, or `file`'s own.
 fn module_at(file: SourceFileAddress, m: ModulePath) -> ModuleAt {
     let provider = m.package() ?? file.package_name
-    ModuleAt { package: provider, local: m.local(), as_root: provider == file.package_name }
+    ModuleAt { package: provider, local: m.local(), with_program: provider == file.package_name }
 }
 
 /// The clash of the item `item` of `module`, bound as `bound`, with a line of `earlier` that binds
@@ -207,7 +207,7 @@ export fn unread_in_module(
     name: string,
 ) -> Unread? {
     if module.package != file.package_name { return null }
-    for f in module_files(engine, module.package, module.local, module.as_root) {
+    for f in module_files(engine, module.package, module.local, module.with_program) {
         for i in item_ids(engine, f) {
             let r? = read_item(engine, f, i).store.refusals().first() else { continue }
             let found = refused_found(r)
@@ -230,7 +230,7 @@ export fn unread_here(engine: QueryEngine, file: SourceFileAddress, name: string
     let module = ModuleAt {
         package: file.package_name,
         local: module_segments(file),
-        as_root: true,
+        with_program: true,
     }
     unread_in_module(engine, file, module, "this module", name)
 }
@@ -268,7 +268,10 @@ fn item_fault(
 /// The names the surface of `module` exports, each once, in the order its files put them there.
 fn exported_names(engine: QueryEngine, module: ModuleAt) -> List<string> {
     distinct(
-        [n.name for n in module_surface(engine, module_files(engine, module.package, module.local, module.as_root)) if n.decl.exported],
+        [n.name for n in module_surface(
+            engine,
+            module_files(engine, module.package, module.local, module.with_program),
+        ) if n.decl.exported],
     )
 }
 
@@ -419,10 +422,16 @@ fn held_uses(view: ItemView) -> List<Found> {
     let lines = uses_written(item)
     let scope? = file_scope(engine, file) else { return [] }
     if !scope.clashes.any(it.imported) { return [] }
-    let home = module_files(engine, file.package_name, module_segments(file), true)
+    let home = module_files(
+        engine,
+        file.package_name,
+        module_segments(file),
+        sees_its_program(engine, file),
+    )
     let taken = [c for c in scope.clashes if c.imported && home.any(it == c.holder.file)]
     if taken.is_empty() { return [] }
-    let twice = [c for c in module_kept(engine, file.package_name, module_segments(file), true).clashes if home.any(it == c.lost.file)]
+    let twice = [c for c in module_kept(engine, file.package_name, module_segments(file), sees_its_program(engine, file))
+        .clashes if home.any(it == c.lost.file)]
     [Found { at: l.at, args: [l.path.join("."), name, below_root(c!.holder.file.path_in_package)] } for l in lines for m in some_list(module_named(file, l.path)) for j, listed in l.items for name in [l.bound[j]] if !twice.any(it.lost.name == name) for c in [taken_by(engine, taken, m, listed, name)] if c != null && !(l.exported && c!.holder.exported)]
 }
 

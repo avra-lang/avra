@@ -1022,7 +1022,7 @@ type LineShapes = { components: List<WordShape>, grammars: List<GrammarWord>, in
 /// The module a `use` line names, as a file reads it: its package, its path there, and whether it's
 /// read as its package's own. Absent for a malformed path, the file's own module, a package the
 /// file's doesn't reach, or a module that is both a directory and a file.
-type ModuleAt = { package: string, local: List<string>, as_root: bool }
+type ModuleAt = { package: string, local: List<string>, with_program: bool }
 
 fn imported_module(engine: QueryEngine, file: SourceFileAddress, u: UseLine) -> ModuleAt? {
     let m = module_path(u.path)
@@ -1030,7 +1030,11 @@ fn imported_module(engine: QueryEngine, file: SourceFileAddress, u: UseLine) -> 
     let provider = m.package() ?? file.package_name
     if provider == file.package_name && m.local().join(".") == module_segments(file).join(".") { return null }
     if !reaches(engine, file.package_name, provider) || two_modules(engine, provider, m.local()) { return null }
-    ModuleAt { package: provider, local: m.local(), as_root: provider == file.package_name }
+    ModuleAt {
+        package: provider,
+        local: m.local(),
+        with_program: provider == file.package_name && sees_its_program(engine, file),
+    }
 }
 
 /// Whether a module's name is both a directory and a file: a `use` of it names neither.
@@ -1041,14 +1045,14 @@ fn two_modules(engine: QueryEngine, package: string, local: List<string>) -> boo
 
 fn line_shapes(engine: QueryEngine, file: SourceFileAddress, u: UseLine) -> LineShapes {
     let at? = imported_module(engine, file, u) else { return no_shapes() }
-    shapes_taken(u, module_exports(engine, at.package, at.local, at.as_root))
+    shapes_taken(u, module_exports(engine, at.package, at.local, at.with_program))
 }
 
 /// What the `use` line `u` of `file` takes of the block words its module's own files declare, a
 /// re-export left out: what a re-export of it puts on its own module's surface.
 fn own_shapes(engine: QueryEngine, file: SourceFileAddress, u: UseLine) -> LineShapes {
     let at? = imported_module(engine, file, u) else { return no_shapes() }
-    shapes_taken(u, module_own_exports(engine, at.package, at.local, at.as_root))
+    shapes_taken(u, module_own_exports(engine, at.package, at.local, at.with_program))
 }
 
 fn no_shapes() -> LineShapes { LineShapes { components: [], grammars: [], instances: [] } }
@@ -1116,9 +1120,9 @@ type ModuleExports = {
 /// What a module puts on its surface of block words: what its files declare, then what each `export
 /// use` of theirs takes of the block words its module declares.
 @query("summary")
-fn module_exports(engine: QueryEngine, package: string, local: List<string>, as_root: bool) -> ModuleExports {
-    mut exports = module_own_exports(engine, package, local, as_root)
-    for f in module_files(engine, package, local, as_root) {
+fn module_exports(engine: QueryEngine, package: string, local: List<string>, with_program: bool) -> ModuleExports {
+    mut exports = module_own_exports(engine, package, local, with_program)
+    for f in module_files(engine, package, local, with_program) {
         for u in [u for u in file_words(engine, f).uses if u.exported] { exports = exports.with_shapes(own_shapes(engine, f, u)) }
     }
     exports
@@ -1139,8 +1143,8 @@ impl ModuleExports {
 
 /// What the files of a module declare of block words, each kept by the name it's declared by.
 @query("summary")
-fn module_own_exports(engine: QueryEngine, package: string, local: List<string>, as_root: bool) -> ModuleExports {
-    let files = module_files(engine, package, local, as_root)
+fn module_own_exports(engine: QueryEngine, package: string, local: List<string>, with_program: bool) -> ModuleExports {
+    let files = module_files(engine, package, local, with_program)
     mut components: Map<string, List<WordShape>> = {}
     mut grammars: Map<string, List<GrammarWord>> = {}
     mut instances: Map<string, List<NamedInstance>> = {}
@@ -1168,7 +1172,7 @@ export fn root_sources(engine: QueryEngine, package: string) -> List<string> {
 /// A module's files: its directory's sources, or the one file named for it, never through a
 /// package nested inside, never a file its manifest excludes, and a dependency's own program
 /// left out.
-fn module_files(engine: QueryEngine, package: string, local: List<string>, as_root: bool) -> List<
+fn module_files(engine: QueryEngine, package: string, local: List<string>, with_program: bool) -> List<
     SourceFileAddress,
 > {
     if crosses_package(engine, package, local) { return [] }
@@ -1176,7 +1180,7 @@ fn module_files(engine: QueryEngine, package: string, local: List<string>, as_ro
     let manifest = package_facts(engine, package)
     let entries = dir_listed(engine, package, dir)
     if entries != null {
-        return [source_file(package, "${dir}/${name}") for name in entries! if name.ends_with(".av") && listed_in(manifest, as_root, "${dir}/${name}")]
+        return [source_file(package, "${dir}/${name}") for name in entries! if name.ends_with(".av") && listed_in(manifest, with_program, "${dir}/${name}")]
     }
     let file = dir_file(package, dir)
     if source_text(engine, file) == null { [] } else { [file] }
@@ -1211,12 +1215,18 @@ fn holds_manifest(engine: QueryEngine, package: string, dir: string) -> bool {
 
 const MANIFEST: string = "avra.toml"
 
-/// Whether a source belongs to its module's listing: not excluded, and not a dependency's own
-/// program.
-fn listed_in(manifest: PackageFacts, as_root: bool, path: string) -> bool {
+/// Whether a source belongs to its module's listing: not excluded, and not its package's program
+/// unless the listing is read `with_program`.
+fn listed_in(manifest: PackageFacts, with_program: bool, path: string) -> bool {
     if manifest.excludes.any(under_dir(path, it) || path == it) { return false }
     let bin? = manifest.bin else { return true }
-    as_root || path != bin || manifest.lib == bin
+    with_program || path != bin || manifest.lib == bin
+}
+
+/// A DEPENDENCY IS ITS LIBRARY: `file` reads its package's `[bin]` among its module's files only where
+/// it is that program, so the library sees none of the program's names, as a root or a dependency.
+fn sees_its_program(engine: QueryEngine, file: SourceFileAddress) -> bool {
+    package_facts(engine, file.package_name).bin == file.path_in_package
 }
 
 /// The source a package's program is, its manifest's `bin` or the one a package names by default.
