@@ -1850,7 +1850,7 @@ Runtime facts, ours to ratify:
   `main` deadlocked the merge queue — main could not move because that
   lane's own PR was failing the train.)
 
-- THE GATE IS THE TRAIN'S, AND THE PRE-FLIGHT IS THE LANE'S.
+- THE GATE IS THE BRANCH'S OWN, AND THE PRE-FLIGHT IS THE LANE'S.
   `tools/gate_changed.sh` is the changed-file checks in one definition —
   the static keepers, `fmt --check` on the changed `.av`, `check
   --baseline` on every affected package — and a lane runs it
