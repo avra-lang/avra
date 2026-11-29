@@ -20,6 +20,14 @@ inlined leaves included) that calls `avra_trap` or a sibling, `abort` or
 hook, a host import), which may run Avra code and so may trap. A name is
 classified safe in `SAFE` below.
 
+A map's probe is ONE chain for every key class, and the row fixes which path it
+takes: a call naming `KEYS_PLAIN` or `KEYS_DESCRIBED` walks its callee under that
+path, and one that forwards `kp` keeps the caller's. Under `KEYS_PLAIN` a line
+guarded `kp == KEYS_DESCRIBED` is never run, so its calls are not reached — the
+composite key type's own hash and equality, which a plain map never holds. A
+callee handed a path computed from the map is walked as though it might take
+either.
+
 A sink call that is fatal by design — a limit or a defect of the process,
 never a trap the language raises — carries its decision where the call is:
 
@@ -104,33 +112,50 @@ def lines_of(body):
     return re.sub(r"/\*.*?\*/", lambda m: "\n" * m.group(0).count("\n"), body, flags=re.S).split("\n")
 
 
+PATH_NAMED = re.compile(r"\bKEYS_(PLAIN|DESCRIBED)\b")
+PATH_FORWARDED = re.compile(r"\bkp\b")
+DESCRIBED_ONLY = re.compile(r"\bkp\s*==\s*KEYS_DESCRIBED\b")
+
+
 def line_calls(body):
-    """(callee, licensed) for every call in `body`, by line: a call on a line that carries
-    a LICENSED traps marker is licensed."""
+    """(callee, licensed, code) for every call in `body`, by line: a call on a line that
+    carries a LICENSED traps marker is licensed, and `code` is the line it stands on."""
     out = []
     for line in lines_of(body):
         licensed = bool(LICENSE.search(line))
-        for c in re.findall(r"\b([A-Za-z_]\w*)\s*\(", code_of(line)):
+        code = code_of(line)
+        for c in re.findall(r"\b([A-Za-z_]\w*)\s*\(", code):
             if c not in KEYWORDS:
-                out.append((c, licensed))
+                out.append((c, licensed, code))
     return out
+
+
+def callee_path(code, path):
+    """The key path a call on the line `code` hands its callee, walked under `path`: the
+    one the line names, the caller's where it forwards `kp`, else either (None)."""
+    named = PATH_NAMED.search(code)
+    if named:
+        return named.group(1)
+    return path if PATH_FORWARDED.search(code) else None
 
 
 def reaches(row, bodies):
     """The first way `row` reaches a trap, as a chain, or None. A trap is a sink not
     licensed where it stands, or a callee that is neither defined here nor SAFE."""
-    seen, stack = set(), [(row, [row])]
+    seen, stack = set(), [(row, [row], None)]
     while stack:
-        fn, chain = stack.pop()
-        if fn in seen or fn not in bodies:
+        fn, chain, path = stack.pop()
+        if (fn, path) in seen or fn not in bodies:
             continue
-        seen.add(fn)
-        for callee, licensed in line_calls(bodies[fn][1]):
+        seen.add((fn, path))
+        for callee, licensed, code in line_calls(bodies[fn][1]):
+            if path == "PLAIN" and DESCRIBED_ONLY.search(code):
+                continue
             if SINKS.match(callee):
                 if not licensed:
                     return chain + [callee]
             elif callee in bodies:
-                stack.append((callee, chain + [callee]))
+                stack.append((callee, chain + [callee], callee_path(code, path)))
             elif callee not in SAFE:
                 return chain + [callee + " (a call out)"]
     return None
@@ -165,7 +190,9 @@ def selftest():
     """The keeper's own cases, on a synthetic C: a direct trap, a chain through a helper
     and a call out are found, a clean body is quiet, a licensed sink is excused, a `true`
     row with no trap and a trapping row without `true` are refused, a marker with no sink
-    and a row with no body are refused."""
+    and a row with no body are refused; a plain map's probe passes the guard of the
+    described path, directly and through a forwarded `kp`, which a described probe, and one
+    handed a path computed from the map, reach."""
     synthetic = {
         "row_direct": ("x.c", "if (i < 0) avra_trap_bounds(i, n);"),
         "row_chain": ("x.c", "return helper(a);"),
@@ -174,6 +201,15 @@ def selftest():
         "row_out": ("x.c", "hook(a);"),
         "row_licensed": ("x.c", "if (!p) avra_trap(\"oom\"); // LICENSED traps.process_limit: out of memory"),
         "stray": ("x.c", "int n = 1; // LICENSED traps.defect: nothing here"),
+        "row_plain": ("x.c", "return probe(m, KEYS_PLAIN);"),
+        "row_described": ("x.c", "return probe(m, KEYS_DESCRIBED);"),
+        "row_asked": ("x.c", "return probe(m, path_of(m));"),
+        "row_plain_deep": ("x.c", "return forward(m, KEYS_PLAIN);"),
+        "row_described_deep": ("x.c", "return forward(m, KEYS_DESCRIBED);"),
+        "probe": ("x.c", "if (kp == KEYS_DESCRIBED) return ops(a);\nreturn 0;"),
+        "forward": ("x.c", "return leaf(m, kp);"),
+        "leaf": ("x.c", "if (kp == KEYS_DESCRIBED) return same(a, b);\nreturn a == b;"),
+        "path_of": ("x.c", "return m->cls;"),
     }
     assert reaches("row_direct", synthetic) == ["row_direct", "avra_trap_bounds"]
     assert reaches("row_chain", synthetic) == ["row_chain", "helper", "abort"]
@@ -185,7 +221,12 @@ def selftest():
     assert judged({"row_clean": True}, synthetic) == ["traps: row_clean says `traps: true` and reaches no trap"]
     assert judged({"row_gone": False}, synthetic) == ["traps: row_gone has no C body this keeper can read"]
     assert len(stray_licenses(synthetic)) == 1
-    return 10
+    assert reaches("row_plain", synthetic) is None
+    assert reaches("row_described", synthetic) == ["row_described", "probe", "ops (a call out)"]
+    assert reaches("row_asked", synthetic) == ["row_asked", "probe", "ops (a call out)"]
+    assert reaches("row_plain_deep", synthetic) is None
+    assert reaches("row_described_deep", synthetic) == ["row_described_deep", "forward", "leaf", "same (a call out)"]
+    return 15
 
 
 def main():
