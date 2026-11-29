@@ -370,7 +370,7 @@ A running list: each entry is gone from the tree, named with the train that remo
 | std_answers.sh | Makefile, std_answers.av, census.sh +3 | internal | merge: seed std-answers |  |
 | std_answers_attack.sh | gate.sh | internal | merge: oracle |  |
 | std_answers_checkout_witness.sh | gate.sh | internal | merge: oracle |  |
-| stems.sh | Makefile | internal | merge: tree | reads `wisp libs --data/--undefined` |
+| stems.sh | Makefile | internal | PORTED — `wisp stems` | reads the libs roster in-process |
 | step_cpu.py | checks.yml | internal | merge: gate |  |
 | steps_test.sh | none | internal | merge: fixtures |  |
 | store_attacks.sh | Makefile | internal | merge: oracle |  |

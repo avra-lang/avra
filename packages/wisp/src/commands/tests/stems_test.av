@@ -1,0 +1,156 @@
+use commands.{
+    Declared,
+    Defined,
+    LawRow,
+    assigned_name,
+    assigned_twice,
+    duplicated,
+    dynamically_looked_up,
+    first_text_symbol,
+    law_refusals,
+    link_gaps,
+    prereqs_in,
+    reads_link_row,
+}
+
+const REFUSING: LawRow = LawRow {
+    what: "a clash",
+    status: 2,
+    sources: "a/u.c b/u.c",
+    words: "rename one of: a/u.c b/u.c",
+}
+
+fn declared(objects: List<string>, search: List<string>, libs: List<string>) -> Declared {
+    Declared { objects: objects, search: search, libs: libs }
+}
+
+spec "stems — the law's rows" {
+    then "a row answered with its status and its words stands" {
+        law_refusals(REFUSING, 2, "make: rename one of: a/u.c b/u.c — a stem is unique")
+            .is_empty()
+    }
+    then "a wrong status is said before the words are looked at" {
+        law_refusals(REFUSING, 0, "") == ["stems: a clash — status 0, wanted 2"]
+    }
+    then "a right status without the words is refused" {
+        law_refusals(REFUSING, 2, "make: a stem is unique") == ["stems: a clash — the words are not there: rename one of: a/u.c b/u.c"]
+    }
+    then "an accept row owes no words" {
+        law_refusals(LawRow { what: "fine", status: 0, sources: "", words: "" }, 0, "").is_empty()
+    }
+}
+
+spec "stems — what a target depends on" {
+    then "the rule line, never a target-specific variable" {
+        let db = "test: .SHELLSTATUS := 0\n# a comment\ntest: build/a.o build/b.o  build/c.a\nother: x\n"
+        prereqs_in(db, "test") == ["build/a.o", "build/b.o", "build/c.a"]
+    }
+    then "a target with no rule line depends on nothing it names" { prereqs_in("avra: X = 1\n", "avra").is_empty() }
+    then "a rule line with nothing after the colon" { prereqs_in("test:\n", "test").is_empty() }
+}
+
+spec "stems — a [link] row's one reader" {
+    then "the reader's own pattern, and a TOML table asked for its objects, are second readers" {
+        reads_link_row("sed -n '/objects *= *\\[/p'") &&
+            reads_link_row("link.get(\"objects\", [])") &&
+            reads_link_row("link.get('wasm_objects')") &&
+            reads_link_row("m.get(\"objects')")
+    }
+    then "a row read through the one reader, or named in prose, is not" {
+        !reads_link_row("sh tools/manifest_objects.sh --rows objects x") &&
+            !reads_link_row("objects = [\"a.o\"]") &&
+            !reads_link_row("m.get(\"wasm_object\")")
+    }
+}
+
+spec "stems — what the compiler took" {
+    then "the first global text symbol, its platform underscores dropped" {
+        first_text_symbol("0000 D _data\n0000 T _avra_one\n0000 T _avra_two\n") == "avra_one" &&
+            first_text_symbol("0000 T __leading\n") == "leading" &&
+            first_text_symbol("0000 T elf_name\n") == "elf_name"
+    }
+    then "an object with no text symbol names none" { first_text_symbol("0000 D _data\n         U _x\n") == "" }
+}
+
+spec "stems — a variable assigned once" {
+    then "every assignment form names its variable, and nothing else does" {
+        assigned_name("A = 1") == "A" &&
+            assigned_name("B:=2") == "B" &&
+            assigned_name("C ?= 3") == "C" &&
+            assigned_name("D :?= 4") == "D" &&
+            assigned_name("E += 5") == "" &&
+            assigned_name("\tF = 6") == "" &&
+            assigned_name("g: h") == "" &&
+            assigned_name("9X = 1") == ""
+    }
+    then "a name assigned twice, in byte order, with its lines" {
+        let twice = assigned_twice("Z = 1\nA = 1\nZ := 2\nB = 1\nA ?= 3\n")
+        twice.map(it.name) == ["A", "Z"] && twice[0].lines == [2, 5] && twice[1].lines == [1, 3]
+    }
+    then "an empty Makefile assigns nothing twice" { assigned_twice("").is_empty() }
+}
+
+spec "stems — a library's [link] rows reach its link line" {
+    then "nothing declared and nothing linked agree" { link_gaps(declared([], [], []), [], []).is_empty() }
+    then "every literal row on the line by name" {
+        link_gaps(
+            declared(["../../build/a.o"], [], ["m", "pthread"]),
+            ["build/a.o"],
+            ["-lm", "-lpthread"],
+        )
+            .is_empty()
+    }
+    then "a literal row missing from the line is named" {
+        link_gaps(declared(["../../build/a.o"], [], ["m", "pthread"]), ["build/a.o"], []) == [
+            "declares `libs` row `m` and the line carries no `-lm`",
+            "declares `libs` row `pthread` and the line carries no `-lpthread`",
+        ]
+    }
+    then "a word no row declared is counted" {
+        link_gaps(declared([], [], []), [], ["-lz"]) == ["carries 1 `-l` word(s) against 0 declared `libs` row(s)"]
+    }
+    then "an object count that differs" {
+        link_gaps(declared(["a", "b"], [], []), ["build/a.o"], []) == ["links 1 object(s) against 2 declared"]
+    }
+    then "a holed row is held by count, filled or dropped" {
+        link_gaps(declared([], ["\${P}/lib"], []), [], ["-L/opt/lib"]).is_empty() &&
+            link_gaps(declared([], ["\${P}/lib"], []), [], []).is_empty()
+    }
+}
+
+spec "stems — two packages may not define one symbol" {
+    then "a symbol two define, and the ones each defines alone" {
+        let d = duplicated(
+            [
+                Defined { lib: "b", symbols: ["two", "shared"] },
+                Defined { lib: "a", symbols: ["one", "shared"] },
+            ],
+        )
+        d.length == 1 && d[0].symbol == "shared" && d[0].libs == ["a", "b"]
+    }
+    then "distinct symbols clash nowhere" {
+        duplicated([Defined { lib: "a", symbols: ["one"] }, Defined { lib: "b", symbols: ["two"] }])
+            .is_empty()
+    }
+    then "three sharing one" {
+        let d = duplicated(
+            [
+                Defined { lib: "a", symbols: ["s"] },
+                Defined { lib: "b", symbols: ["s"] },
+                Defined { lib: "c", symbols: ["s"] },
+            ],
+        )
+        d.length == 1 && d[0].libs == ["a", "b", "c"]
+    }
+    then "a library defining nothing, and no library at all" {
+        duplicated([Defined { lib: "a", symbols: [] }]).is_empty() && duplicated([]).is_empty()
+    }
+}
+
+spec "stems — what a Mach-O library leaves for dynamic lookup" {
+    then "only the dynamically looked up, by name" {
+        let m = "                 (undefined) external _sqrt (from libSystem)\n                 (undefined) external _avra_trap (dynamically looked up)\n                 (undefined) external _deflate (dynamically looked up)\n"
+        dynamically_looked_up(m) == ["avra_trap", "deflate"]
+    }
+    then "nothing listed, nothing looked up" { dynamically_looked_up("").is_empty() }
+}
