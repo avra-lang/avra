@@ -166,6 +166,9 @@ type SourceText = { store: SyntaxArena, trivia: List<Remark>, next: int, text: s
 /// `chain_walk`'s answer.
 type ChainWalk = { root: ExprId, links: List<string> }
 
+/// An `if` printed whole, and the text of its branches alone — `if_branches`'s answer.
+type IfPrinted = { text: string, branches: string }
+
 /// The last `{`'s own index in `s`, or -1.
 fn last_brace(s: string) -> int {
     [i for i in 0..s.length if s.char_code(i) == 123].last() ?? -1
@@ -1840,13 +1843,24 @@ impl SourceText {
     }
 
     /// An `if`'s branches, one-line when the author wrote them so from the first branch's brace on;
-    /// an else-less guard ends at its first block.
+    /// an else-less guard ends at its first block. THE BRANCHES SHARE ONE LAYOUT: a one-line `if`
+    /// whose branch cannot stay on its line prints every branch broken, the form its output reads back as.
     mut fn if_group(cond: ExprId, yes: ExprId, no: ExprId?, id: ExprId, depth: int, col: int = -1) -> string {
+        let mark = self.next
         let one = self.body_flat(yes, end_of(self.store.expr_span(id)))
+        let written = self.if_branches(cond, yes, no, depth, col, one)
+        if !one || !written.branches.contains("\n") { return written.text }
+        self.next = mark
+        self.if_branches(cond, yes, no, depth, col, false).text
+    }
+
+    /// An `if` printed with its branches one-line or not, beside the branches' own text.
+    mut fn if_branches(cond: ExprId, yes: ExprId, no: ExprId?, depth: int, col: int, one: bool) -> IfPrinted {
         let body = self.block(yes, one, depth)
         let head = "if ${self.braced_head(self.expression(cond, loosest_tier, depth, resolved_col(col, depth) + 3), cond, body == "{}")} ${body}"
-        let other? = no else { return head }
-        "${head} else ${self.if_group_else(other, one, depth)}"
+        let other? = no else { return IfPrinted { text: head, branches: body } }
+        let rest = self.if_group_else(other, one, depth)
+        IfPrinted { text: "${head} else ${rest}", branches: "${body}${rest}" }
     }
 
     /// An if-EXPRESSION's else branch — chained straight into another
