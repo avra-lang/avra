@@ -1,0 +1,83 @@
+// A pack is mapped once by a process, however many stores read it and however young its file is.
+use @std.time.{stamp}
+use disk_store.{DiskStore, disk_store_at, files_mapped_here}
+use query_engine.{QueryDefinition, QueryEngine, query_engine}
+use saved_query.{ListedQuery, definitions_of, query, query_definition}
+
+@query("summary")
+fn once_echo(_engine: QueryEngine, text: string) -> string { "echo ${text}" }
+
+collect once_queries: List<ListedQuery> = @query_definition in self as ListedQuery { definition: it } by it.name
+
+/// A store over `directory` and the engine asking through it.
+fn reader_over(store: DiskStore) -> QueryEngine { query_engine(store, definitions_of(once_queries)) }
+
+/// A process that asks `text` of the store at `directory` and publishes what it learned.
+fn published(directory: string, text: string) {
+    let store = disk_store_at(directory)
+    let _ = once_echo(reader_over(store), text)
+    let _ = store.saved()
+}
+
+/// A process that asks `text` of the store at `directory` and publishes what it learned and the
+/// frontier it read.
+fn published_with_frontier(directory: string, text: string) {
+    let store = disk_store_at(directory)
+    let engine = reader_over(store)
+    let _ = once_echo(engine, text)
+    engine.frontier_kept()
+    let _ = store.saved()
+}
+
+/// What `readers` stores over `directory` each answer for `text`, read from the pack, and how many
+/// of them worked it out instead.
+type Read = { answers: List<string>, worked: int }
+
+/// `count` stores over `directory`, each asking `text` while every one before it still stands.
+fn read_by(directory: string, text: string, count: int) -> Read {
+    let stores = [disk_store_at(directory) for _i in 0..count]
+    let engines = [reader_over(s) for s in stores]
+    Read {
+        answers: [once_echo(e, text) for e in engines],
+        worked: engines.fold(0, (sum, e) -> sum + e.computed_count()),
+    }
+}
+
+spec "disk_store — a pack is mapped once" {
+    given "a pack younger than any stamp trusts, read by five stores at once" {
+        then "it is mapped once, by the process that published it, and every store reads its answer from it" {
+            let directory = "/tmp/avra-mapped-once/${stamp()}-young"
+            let before = files_mapped_here()
+            published(directory, "a")
+            let read = read_by(directory, "a", 5)
+            files_mapped_here() - before == 1 &&
+                read.answers.all(it == "echo a") &&
+                read.worked == 0
+        }
+    }
+    given "the first reader asking again after four more mapped it" {
+        then "it still reads the same answer from the one mapping" {
+            let directory = "/tmp/avra-mapped-once/${stamp()}-first"
+            let before = files_mapped_here()
+            published(directory, "b")
+            let first = reader_over(disk_store_at(directory))
+            let early = once_echo(first, "b")
+            let _ = read_by(directory, "b", 4)
+            let late = once_echo(first, "b")
+            files_mapped_here() - before == 1 &&
+                early == "echo b" &&
+                late == "echo b" &&
+                first.computed_count() == 0
+        }
+    }
+    given "a published frontier, read by five stores at once" {
+        then "its file and its pack are each mapped once, by the process that published them" {
+            let directory = "/tmp/avra-mapped-once/${stamp()}-frontier"
+            let before = files_mapped_here()
+            published_with_frontier(directory, "c")
+            let engines = [reader_over(disk_store_at(directory)) for _i in 0..5]
+            let moved = [e.inputs_moved() for e in engines]
+            files_mapped_here() - before == 2 && moved.all(it == 0)
+        }
+    }
+}
