@@ -336,11 +336,11 @@ row() {
     t0=$(date +%s)
     echo "$name" >"$out/.running"
     rm -f "$out/.peak"
-    if measured "$out/$name.log" "$out/.peak" "$@"; then v=pass; else v=FAIL; fi
-    echo "row $name $v $(( $(date +%s) - t0 ))s" >>"$out/rows"
-    p=$(cat "$out/.peak" 2>/dev/null || echo 0)
-    [ "$p" = 0 ] || echo "fact peak $name $p" >>"$out/rows"
-    [ "$v" = pass ] && return 0
+    if measured "$out/$name.log" "$out/.peak" "$@"; then r_v=pass; else r_v=FAIL; fi
+    echo "row $name $r_v $(( $(date +%s) - t0 ))s" >>"$out/rows"
+    r_mb=$(cat "$out/.peak" 2>/dev/null || echo 0)
+    [ "$r_mb" = 0 ] || echo "fact peak $name $r_mb" >>"$out/rows"
+    [ "$r_v" = pass ] && return 0
     failed=$((failed + 1))
     failures="$failures $name"
     return 1
@@ -374,12 +374,12 @@ ROWS_ALONE=" keeper-wasm-tasks-mutations keeper-warm-edit "
 # its measured peak (tools/gate/row.peaks, `measured`) in AVRA_SLOT_MB slots, at least one and at most `beside`
 row_weight() {
     case $ROWS_ALONE in *" $1 "*) echo "$beside"; return ;; esac
-    slot=${AVRA_SLOT_MB:-3500}
-    peak=$(awk -v n="$1" '$1 == n { print $2; exit }' "$root/tools/gate/row.peaks" 2>/dev/null)
-    w=$(( (${peak:-0} + slot - 1) / slot ))
-    [ "$w" -ge 1 ] || w=1
-    [ "$w" -le "$beside" ] || w=$beside
-    echo "$w"
+    r_slot=${AVRA_SLOT_MB:-3500}
+    r_peak=$(awk -v n="$1" '$1 == n { print $2; exit }' "$root/tools/gate/row.peaks" 2>/dev/null)
+    r_w=$(( (${r_peak:-0} + r_slot - 1) / r_slot ))
+    [ "$r_w" -ge 1 ] || r_w=1
+    [ "$r_w" -le "$beside" ] || r_w=$beside
+    echo "$r_w"
 }
 
 # the resident megabytes of the process `$1` and every process under it, now
@@ -427,33 +427,33 @@ row_beside() {
         slots=$out/.beside/slots
         mkfifo "$slots"
         exec 9<>"$slots"
-        i=0
-        while [ "$i" -lt "$beside" ]; do echo >&9; i=$((i + 1)); done
+        r_i=0
+        while [ "$r_i" -lt "$beside" ]; do echo >&9; r_i=$((r_i + 1)); done
     fi
-    w=$(row_weight "$name")
-    i=0
-    while [ "$i" -lt "$w" ]; do read -r _ <&9; i=$((i + 1)); done
+    r_w=$(row_weight "$name")
+    r_i=0
+    while [ "$r_i" -lt "$r_w" ]; do read -r _ <&9; r_i=$((r_i + 1)); done
     beside_n=$(( ${beside_n:-0} + 1 ))
-    id=$(printf '%05d' "$beside_n")
+    r_id=$(printf '%05d' "$beside_n")
     echo "$name" >>"$out/.running"
     (
         t0=$(date +%s)
-        if measured "$out/$name.log" "$out/.beside/$id.peak" "$@"; then v=pass; else v=FAIL; fi
-        echo "$name $v $(( $(date +%s) - t0 )) $(cat "$out/.beside/$id.peak" 2>/dev/null || echo 0)" >"$out/.beside/$id.done"
-        i=0
-        while [ "$i" -lt "$w" ]; do echo >&9; i=$((i + 1)); done
+        if measured "$out/$name.log" "$out/.beside/$r_id.peak" "$@"; then r_v=pass; else r_v=FAIL; fi
+        echo "$name $r_v $(( $(date +%s) - t0 )) $(cat "$out/.beside/$r_id.peak" 2>/dev/null || echo 0)" >"$out/.beside/$r_id.done"
+        r_i=0
+        while [ "$r_i" -lt "$r_w" ]; do echo >&9; r_i=$((r_i + 1)); done
     ) </dev/null &
 }
 
 # every row launched beside the others waited out, each judged in the order it was named
 rows_joined() {
     wait
-    for d in "$out"/.beside/*.done; do
-        [ -f "$d" ] || continue
-        read -r n v s p <"$d"
-        echo "row $n $v ${s}s" >>"$out/rows"
-        [ "${p:-0}" = 0 ] || echo "fact peak $n $p" >>"$out/rows"
-        [ "$v" = pass ] || { failed=$((failed + 1)); failures="$failures $n"; }
+    for r_d in "$out"/.beside/*.done; do
+        [ -f "$r_d" ] || continue
+        read -r r_n r_v r_s r_p <"$r_d"
+        echo "row $r_n $r_v ${r_s}s" >>"$out/rows"
+        [ "${r_p:-0}" = 0 ] || echo "fact peak $r_n $r_p" >>"$out/rows"
+        [ "$r_v" = pass ] || { failed=$((failed + 1)); failures="$failures $r_n"; }
     done
     if [ -n "${slots:-}" ]; then exec 9>&-; slots=; fi
     [ ! -d "$out/.beside" ] || find "$out/.beside" -delete
