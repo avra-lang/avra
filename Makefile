@@ -1194,11 +1194,11 @@ fingerprints:
 	@python3 tools/avsrc.py >/dev/null
 	@python3 tools/fingerprints.py
 
-# THE FOOTPRINT: a program that spawns nothing links no scheduler (tools/footprint.py), and the
+# THE FOOTPRINT: a program that spawns nothing links no scheduler (`wisp footprint`), and the
 # smallest programs' bytes are ledger rows, exact within their toolchain (tools/footprint_bytes.sh).
 footprint: $(RUNTIME_LIB) $(UNINSTRUMENTED_LIB)
-	@python3 tools/footprint.py --self-test
-	@python3 tools/footprint.py
+	@./wisp footprint --self-test
+	@./wisp footprint
 	@sh tools/footprint_bytes.sh
 
 # Re-accept this toolchain's sizes deliberately.
