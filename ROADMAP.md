@@ -3971,8 +3971,8 @@ The ask a services lane raised stands in the same way, a language addition for t
   variant. A variant path written in the source is source-alone, not computed, so the generator
   can take the variant itself and the word goes.
   `Example: @query(Pass.Typing)` over `fn typed_fn(engine: QueryEngine, …)`.
-  `Callsite:` the 220 query annotations that name their pass (`@query`, `@cut_query`, `@input`,
-  `@parted_query`, `@cut_parted_query`, `@folded_query`, across std-avrac's compiler, std-program
+  `Callsite:` the 220 query annotations that name their pass (`@query`, `@input`,
+  `@parted_query`, `@folded_query`, across std-avrac's compiler, std-program
   and the cli), whose seat is `pass: string` in std-program/src/saved_query.av, read by
   `pass_named` (std-program/src/pass.av).
 
