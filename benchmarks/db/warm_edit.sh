@@ -25,13 +25,14 @@ checked() {
     e=$(now)
     echo "$1	wall_ms=$(((e - s) / 1000000))	status=$st	$(grep '^time:' "$out" | tail -n 1)"
 }
+# edited <file> <literal> <word>: the original with its first `<literal>` followed by ` <word><now>`,
+# the literal read as plain text (through the environment, so no escape in it is read).
 edited() {
-    python3 - "$out.orig" "$1" "$2" "$3$(now)" <<'PY'
-import sys
-orig, dest, lit, word = sys.argv[1:5]
-text = open(orig, encoding="utf-8").read()
-open(dest, "w", encoding="utf-8").write(text.replace(lit, lit + " " + word, 1))
-PY
+    LIT=$2 ADD=" $3$(now)" awk '!done && (i = index($0, ENVIRON["LIT"])) {
+        n = length(ENVIRON["LIT"])
+        $0 = substr($0, 1, i - 1 + n) ENVIRON["ADD"] substr($0, i + n)
+        done = 1
+    } { print }' "$out.orig" > "$1"
 }
 scenario() {
     label=$1
