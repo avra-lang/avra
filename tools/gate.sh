@@ -22,6 +22,8 @@
 #                                       census compiler.
 #   sh tools/gate.sh unpack <file>      seeds this tree from a pack, and holds its stamp to HEAD's: a
 #                                       seeded slice builds no compiler
+#   sh tools/gate.sh suites             build/gate/suites-<sha8>.tar.gz: std-avrac's and the cli's whole suites, made
+#                                       once; a part that finds it runs its share of each and makes none
 #   sh tools/gate.sh census             build/gate/census-<sha8>.tar.gz: the census compiler, built by the
 #                                       seed's compiler of generation 2, with its record. Run once after
 #                                       the seed; a cost slice that holds it builds no census compiler.
@@ -34,6 +36,9 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root" || exit 1
 unset AVRA_PROGRAM AVRA_PROGRAM_MODE
 export AVRA_SUITE_ALL=1
+# the flag a test row runs a share of a package's whole suite under, set by `suites_laid` where the gate made
+# that suite once; empty, a row makes the suite of its own paths
+suite_share=""
 # wisp is built once, by HEAD's compiler, the one this gate seeds: ./wisp would otherwise
 # take main's published compiler on a Linux runner, a stranger to this tree's laws
 ./wisp --compiler "$root/build/avra" --path >/dev/null || :
@@ -480,7 +485,7 @@ if [ "$slice" = unpack ]; then unpacked "$@"; fi
 ladder_cache=
 if [ "$slice" = seed ] && [ "${1:-}" = --ladder-cache ]; then ladder_cache=$(cd "${2:?gate: --ladder-cache names a directory}" && pwd); shift 2; fi
 [ "$slice" = seed ] && slice=pack
-[ "$slice" = pack ] || [ "$slice" = census ] || every_slice | awk '{ print $1 }' | grep -qx "$slice" || { echo "gate: no slice \`$slice\` — \`sh tools/gate.sh list\` names them" >&2; exit 2; }
+[ "$slice" = pack ] || [ "$slice" = census ] || [ "$slice" = suites ] || every_slice | awk '{ print $1 }' | grep -qx "$slice" || { echo "gate: no slice \`$slice\` — \`sh tools/gate.sh list\` names them" >&2; exit 2; }
 
 sha8=$(git rev-parse --short=8 HEAD)
 # THE WALL BUDGET: the slice runs again inside it, under tools/bounded.sh; past it, the slice is named.
@@ -679,15 +684,53 @@ builder_stores() {
         echo "fact builder-store $(du -k build/gate/builder-store.tar.gz | cut -f1) KB" >>"$out/rows"
 }
 
+# THE SUITES A GATE MAKES ONCE: each package's whole suite, made by `sh tools/gate.sh suites` before the
+# parts start and packed as build/gate/suites-<sha8>.tar.gz, is laid under the package `$1` after its
+# cold wipe, and its test rows then run their share of it. With no pack, a row makes the suite of its
+# own paths. Its suite is kept by its key, so a pack this tree does not match costs the part a make,
+# which the part's log says
+suites_laid() {
+    suite_share=""
+    pack="build/gate/suites-$sha8.tar.gz"
+    [ -f "$pack" ] || { echo "fact suites-laid $1 none" >>"$out/rows"; return 0; }
+    if tar -xzf "$pack" "packages/$1/$SUITES_KEPT" 2>/dev/null; then
+        suite_share=--whole-suite
+        echo "fact suites-laid $1 $(find "packages/$1/$SUITES_KEPT" -type f | wc -l | tr -d ' ') kept" >>"$out/rows"
+    else
+        echo "fact suites-laid $1 absent from the pack" >>"$out/rows"
+    fi
+}
+
+# where `avra test` keeps a package's made suites, under the package's root
+SUITES_KEPT=.avra-cache/tapes-build/suite
+
+# THE SUITES SLICE: std-avrac's and the cli's whole suites, made once from cold and packed for every part
+slice_suites() {
+    for p in std-avrac cli; do
+        cold "$p"
+        row "suite-$p" build/avra test --suite-only "packages/$p" || return 1
+    done
+    row suites-pack tar -czf "build/gate/suites-$sha8.tar.gz" "packages/std-avrac/$SUITES_KEPT" "packages/cli/$SUITES_KEPT" &&
+        echo "fact suites-pack $(du -k "build/gate/suites-$sha8.tar.gz" | cut -f1) KB" >>"$out/rows"
+}
+
 # the std-avrac suite over `$@`, its paths under the package: one row for every path of std-avrac's
 # own, and a row each for a path that is a package of its own nested in it, which `test` proves apart
 avrac() {
     cold std-avrac
+    suites_laid std-avrac
     own=""
     for p in "$@"; do
-        if [ -f "$p/avra.toml" ]; then tested "std-avrac-$(basename "$p")" "$p"; else own="$own $p"; fi
+        if [ -f "$p/avra.toml" ]; then nested_tested "$p"; else own="$own $p"; fi
     done
     [ -z "$own" ] || tested std-avrac $own
+}
+# a package nested in std-avrac, proved apart by the suite of its own paths, which no pack holds
+nested_tested() {
+    whole_held=$suite_share
+    suite_share=""
+    tested "std-avrac-$(basename "$1")" "$1"
+    suite_share=$whole_held
 }
 # half of std-avrac's src/compiler/tests, the `$1`-th (from 0), dealt in turn
 compiler_tests_half() { find packages/std-avrac/src/compiler/tests -mindepth 1 -maxdepth 1 ! -name '.*' | sort | dealt "$1" 2; }
@@ -756,7 +799,7 @@ tested() {
     t0=$(date +%s)
     echo "$name" >"$out/.running"
     # every suite of the scope runs on past a red one, so each pin is judged by a run of its file
-    sh tools/bounded.sh "$ROW_SECS" env AVRA_SUITE_ALL=1 $(suite_env "$pkg") build/avra test "$@" >"$out/$name.log" 2>&1
+    sh tools/bounded.sh "$ROW_SECS" env AVRA_SUITE_ALL=1 $(suite_env "$pkg") build/avra test $suite_share "$@" >"$out/$name.log" 2>&1
     ran=$?
     took="$(( $(date +%s) - t0 ))s"
     # THE ROW'S JUDGEMENT IS `wisp test`'s, the one reader of the pin files: it writes the row's files here
@@ -809,6 +852,7 @@ share_row() {
 # runs in-process.
 slice_cli() {
     cold cli
+    suites_laid cli
     find "$out/children" -delete 2>/dev/null || :
     # THE KEEPER OF EVERY CHILD PROVES ITSELF FIRST: a wait that spun would hold a core through every case
     row child-kept bash tools/gate/child_kept.sh --self-test
@@ -1394,6 +1438,7 @@ if compiler; then
             packed >"$out/files"
             row pack tar -czf "$tarball" -T "$out/files" && echo "pack: $tarball, $(wc -l <"$out/files" | tr -d ' ') files, $(du -k "$tarball" | cut -f1) KB" >>"$out/rows"
             ;;
+        suites) slice_suites ;;
         census)
             # THE CENSUS COMPILER IS ONE BUILD A GATE: every cost slice counts with the same binary, so
             # it is made here once and each cost slice unpacks it, held by census_stands as a built one is
