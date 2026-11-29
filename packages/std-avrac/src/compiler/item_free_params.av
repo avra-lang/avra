@@ -13,6 +13,13 @@ fn free_of(view: ItemView, s: StmtId) -> List<string> {
     [n for n in bare_trait_args(view.item.store, s) if !names_a_written_type(view.engine, view.file, n)]
 }
 
+/// Every free parameter of an impl the written item `view` shows whose name is a type in scope once
+/// generators have run: the name, and the trait as written.
+fn frees_generated(view: ItemView) -> List<Found> {
+    let store = view.item.store
+    [Found { at: store.stmt_span(s), args: [p, trait_written(store, s)] } for s in view.item.stmts if store.impl_parts(s) != null for p in free_of(view, s) if names_a_type(view.engine, view.file, p)]
+}
+
 /// Every method of an impl the written item `view` shows whose seats leave one of the impl's free
 /// parameters unnamed: the parameter, the trait as written, the method, and the one type in scope a
 /// single edit away from the parameter's name, or nothing.
@@ -178,6 +185,17 @@ export law impl_free_unseated {
     witness: "trait Made<R> {\n    static fn made() -> Self\n}\n\ntype M = { n: int }\n\nimpl Made<R> for M {\n    static fn made() -> M { M { n: 1 } }\n}\n"
 }
 
+/// a type a generator makes is no free type parameter of an impl
+export law impl_free_generated {
+    kind: "type.impl"
+    reads_view: frees_generated
+    voice: generated_words
+    witness: "use rows.{Row}\n\n@Row\ntype Card = { n: int }\n\ntrait Made<R> {\n    static fn made(r: R) -> Self\n}\n\ntype M = { n: int }\n\nimpl Made<CardRow> for M {\n    static fn made(r: CardRow) -> M { M { n: 1 } }\n}\n"
+    witness_files: {
+        "src/rows.av": "use @std.meta.{Type, Directive}\n\nexport trait Row {\n    static fn derive(t: Type) -> List<Directive> {\n        [Directive { twin: \"\", name: t.name, at: t.at, source: quote { type \${t}Row = { n: int } } }]\n    }\n}\n",
+    }
+}
+
 /// an impl's free type parameter is not one edit from a type in scope
 export law impl_free_near_type {
     kind: "type.impl"
@@ -202,6 +220,8 @@ fn unseated_words(a: List<string>) -> Voice { if a[3].is_empty() { free_unseated
 fn overlap_words(a: List<string>) -> Voice { impls_overlap(a[0], a[1], a[2]) }
 
 fn near_words(a: List<string>) -> Voice { free_near_type(a[0], a[1], a[2]) }
+
+fn generated_words(a: List<string>) -> Voice { free_generated(a[0], a[1]) }
 
 fn free_unseated(p: string, tr: string, f: string) -> Voice {
     Voice {
@@ -232,5 +252,13 @@ fn free_near_type(p: string, tr: string, near: string) -> Voice {
         message: "`${p}` in `${tr}` names no type, so it is a type parameter standing for any type — one edit from `${near}`",
         label: "a type parameter, not `${near}`",
         help: "did you mean `${near}`?",
+    }
+}
+
+fn free_generated(p: string, tr: string) -> Voice {
+    Voice {
+        message: "`${p}` names a type here, but `${tr}` reads it as a type parameter, because the type is generated",
+        label: "read as a type parameter",
+        help: "an impl's trait arguments name written types alone — implement the trait at a written type, or write `${p}` by hand",
     }
 }
