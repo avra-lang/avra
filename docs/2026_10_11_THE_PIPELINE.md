@@ -197,6 +197,19 @@ package it reaches, the runtime, the backend, the seed and the
 Makefile). Affected packages are `sh tools/affected_packages.sh`
 (touched plus every dependent).
 
+### Trains
+
+A train is lanes' branches cherry-picked onto the program landed last and
+gated once on `gate/lane-train<N>-<sha>`.
+
+**A train carries no rung.** It builds the seed, generation 1 and generation 2,
+matches them, and does nothing else. A branch that adds a compiler feature
+lands the feature alone; the compiler's own source adopts it in the next
+train, built by the product that knows it. A branch carrying a `Rung:`
+commit does not board: the gate's seed refuses the train (`train-rungs`,
+`tools/gate.sh`) and names the commits, so the branch is split rather than
+climbed.
+
 ---
 
 ## 2. Sprites: the build machines
