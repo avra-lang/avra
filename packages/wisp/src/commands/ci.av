@@ -1,0 +1,200 @@
+//! `wisp ci <verb> …` — what a CI step asks of the run it stands in.
+//!
+//!     wisp ci step-cpu [--state] <label> -- <command…>
+//!
+//! STEP-CPU RUNS ONE CI STEP AND RECORDS WHAT IT COST: the largest process's peak RSS (said), and the
+//! step's user+sys CPU appended to speed.log as `speed cpu-<cpu>-<label>[-warm|-cold|-part] <seconds>`.
+//! THE STATE RIDES THE NAME. A suite compiles its package held (a warm store: nearly all of `held N/M`
+//! in its `--time` lines, or nearly all of its `time:` lines a `cache hit` where the compiler counts no
+//! `held`), from nothing (every N is 0) or between (`part`: a package the PR changed, compiled beside
+//! held dependencies), and the three cost 2-100x apart for the same tree. A number is only comparable
+//! to a baseline taken in the SAME state, so the state is part of the metric's name
+//! (tools/speed_note.sh compares like with like). A step that prints no `held` line has no state and
+//! keeps the bare name; only a step asked with `--state` reads one, and it also records the compile's
+//! own seconds as `phases-…`. The step's stderr passes through as it is said.
+use @std.cli.{CliResult, Runnable, arg, command, flag}
+use @std.io.{append_bytes, read_text, remove, this_process}
+use @std.process.{children_spent, cmd, inherited, tool}
+use @std.text.{ascii_lower}
+use commands.runner.{cpu_tag}
+
+type CiCmd = {}
+
+impl Runnable for CiCmd {
+    fn run(args: CliResult) -> int {
+        let rest = args.args_of("rest")
+        match args.arg("verb") {
+            "step-cpu" -> if rest.length >= 2 { step_cpu(args.has_flag("state"), rest[0], rest.drop(1)) } else { usage() },
+            _ -> usage(),
+        }
+    }
+}
+
+export command ci {
+    description: "What a CI step asks of its run: `step-cpu`, a step's CPU and peak recorded"
+    arg verb {
+        description: "`step-cpu`"
+        required: true
+    }
+    arg rest {
+        description: "for `step-cpu`, the label, then the command after `--`"
+        variadic: true
+    }
+    flag state { description: "step-cpu: read the store's state from the step's `held` and `time:` lines" }
+    run: CiCmd {}
+}
+
+fn usage() -> int {
+    eprintln("usage: wisp ci step-cpu [--state] <label> -- <command…>")
+    2
+}
+
+// ── step-cpu ──
+
+/// One step run with its stderr passed through and kept, its cost said and appended to speed.log.
+fn step_cpu(stated: bool, label: string, words: List<string>) -> int {
+    let kept = "speed.log.step-${this_process()}"
+    let said = "${kept}.err"
+    let status = "${kept}.status"
+    let sh? = match tool("sh") { .Ok(t) -> t, .Err(_) -> null } else {
+        eprintln("ci: no sh on this machine")
+        return 1
+    }
+    // the command's stderr goes through tee to ours and to a file, its stdout straight to ours, and
+    // its status to a file, since a pipeline answers its last stage's
+    let script = "e=\$1; s=\$2; shift 2; { { \"\$@\"; echo \$? > \"\$s\"; } 2>&1 1>&3 3>&- | tee \"\$e\" >&2; } 3>&1"
+    let _ = (cmd(sh, ["-c", script, "sh", said, status].concat(words)) with { env: inherited(), streams: .Inherited })
+        .outcome()
+    let rc = parse_status(read_text(status) catch "")
+    let used = children_spent()
+    println("${label}: peak ${used.peak_kb} KB max RSS")
+    let text = (read_text(said) catch "")
+        .split("\n")
+        .filter(it.contains("held ") || it.starts_with("time:"))
+        .join("\n")
+    let _ = remove(said)
+    let _ = remove(status)
+    let state = if stated { state_of(text) } else { "" }
+    let tag = cpu_tag()
+    let rows = [
+        "speed ${metric(label, state, tag, "cpu")} ${(used.user_ms + used.system_ms) / 1000}",
+    ]
+        .concat(
+            if stated { ["speed ${metric(label, state, tag, "phases")} ${phases_of(text)}"] } else { [] },
+        )
+    let _ = append_bytes("speed.log", rows.map("${it}\n").join("").bytes())
+    rc
+}
+
+fn parse_status(s: string) -> int {
+    let t = s.trim()
+    if t.is_empty() || !(0..t.length).all((i) -> t.char_code(i) >= 48 && t.char_code(i) <= 57) { return 1 }
+    (0..t.length).fold(0, (n, i) -> n * 10 + t.char_code(i) - 48)
+}
+
+/// 'warm' when nearly every derivation held (90% or more of them), 'cold' when none did, 'part'
+/// between, '' when no line said. A compiler that counts what it held says `held N/M`; one that holds
+/// nothing says only which `time:` lines were a `cache hit`, and the same three states are read from
+/// their share.
+export fn state_of(text: string) -> string {
+    let counted = held_counts(text)
+    let seen = if !counted.is_empty() {
+        counted
+    } else {
+        [HeldCount { held: if has_word_run(l, "cache hit") { 1 } else { 0 }, total: 1 } for l in text.split("\n") if l.starts_with("time:")]
+    }
+    if seen.is_empty() { return "" }
+    let held = seen.fold(0, (n, h) -> n + h.held)
+    let total = seen.fold(0, (n, h) -> n + h.total)
+    if held == 0 { return "cold" }
+    if held * 10 >= total * 9 { "warm" } else { "part" }
+}
+
+/// One `held N/M`: what held, of how many.
+export type HeldCount = { held: int, total: int }
+
+/// Every `held <n>/<m>` standing as words of its own, in order.
+export fn held_counts(text: string) -> List<HeldCount> {
+    [h for i in 0..text.length for h in held_at(text, i)]
+}
+
+fn held_at(text: string, i: int) -> List<HeldCount> {
+    if !starts_word(text, i, "held ") { return [] }
+    let n = digits_end(text, i + 5)
+    if n == i + 5 || n >= text.length || text.char_code(n) != 47 { return [] }
+    let m = digits_end(text, n + 1)
+    if m == n + 1 || m < text.length && word_char(text.char_code(m)) { return [] }
+    [HeldCount { held: number(text, i + 5, n), total: number(text, n + 1, m) }]
+}
+
+/// The compile's own seconds: analyze, lower, keep, emit and link, summed over every `time:` line. A
+/// suite that runs sockets spends the rest of its step waiting on them, which varies without the
+/// compiler moving.
+export fn phases_of(text: string) -> int {
+    [ms for l in text.split("\n") if l.starts_with("time:") for i in 0..l.length for ms in phase_at(l, i)]
+        .fold(0, (a, b) -> a + b) / 1000
+}
+
+const PHASES: List<string> = ["analyze", "lower", "keep", "emit", "link"]
+
+fn phase_at(l: string, i: int) -> List<int> {
+    let p? = PHASES.find((w) -> starts_word(l, i, "${w} ")) else { return [] }
+    let from = i + p.length + 1
+    let end = digits_end(l, from)
+    if end == from || !l.substring(end, l.length).starts_with("ms") { return [] }
+    if end + 2 < l.length && word_char(l.char_code(end + 2)) { return [] }
+    [number(l, from, end)]
+}
+
+/// The metric a step's row is named: its kind, the CPU, the label as a name, and the state.
+export fn metric(label: string, state: string, tag: string, kind: string) -> string {
+    "${kind}-${if tag == "" { "" } else { "${tag}-" }}${stem_of_label(label)}${if state == "" { "" } else { "-${state}" }}"
+}
+
+/// A label as a name: lowered, each run of other characters one `-`, none at either end.
+export fn stem_of_label(label: string) -> string {
+    let low = ascii_lower(label)
+    mut out: List<string> = []
+    mut gap = false
+    for i in 0..low.length {
+        if stem_char(low.char_code(i)) {
+            if gap && !out.is_empty() { out.push("-") }
+            gap = false
+            out.push(low.substring(i, i + 1))
+        } else {
+            gap = true
+        }
+    }
+    trimmed_dashes(out.join(""))
+}
+
+fn stem_char(c: int) -> bool { c >= 97 && c <= 122 || c >= 48 && c <= 57 || c == 45 }
+
+fn trimmed_dashes(s: string) -> string {
+    mut lo = 0
+    mut hi = s.length
+    while lo < hi && s.char_code(lo) == 45 { lo = lo + 1 }
+    while hi > lo && s.char_code(hi - 1) == 45 { hi = hi - 1 }
+    s.substring(lo, hi)
+}
+
+fn starts_word(s: string, i: int, w: string) -> bool {
+    (i == 0 || !word_char(s.char_code(i - 1))) && s.substring(i, s.length).starts_with(w)
+}
+
+/// Whether `w` stands at some place with no word character either side of it.
+fn has_word_run(s: string, w: string) -> bool {
+    (0..s.length)
+        .any(
+            (i) -> starts_word(s, i, w) &&
+                (i + w.length >= s.length || !word_char(s.char_code(i + w.length))),
+        )
+}
+
+fn digits_end(s: string, from: int) -> int {
+    mut i = from
+    while i < s.length && s.char_code(i) >= 48 && s.char_code(i) <= 57 { i = i + 1 }
+    i
+}
+
+fn number(s: string, from: int, to: int) -> int { (from..to).fold(0, (n, i) -> n * 10 + s.char_code(i) - 48) }
