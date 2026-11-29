@@ -140,8 +140,10 @@ for v in "$scratch"/*/verdict/verdict-*; do [ ! -f "$v" ] || cat "$v" >> "$out/$
 # one pack: what every job published, folded with nothing dropped
 (cd "$scratch" && AVRA_CACHE_DIR="$scratch/fold" AVRA_MACHINE_STORE_DIR="$out" "$avra" cache clean >/dev/null 2>&1) ||
     { echo "std_answers: the answers were not compacted" >&2; exit 1; }
+# the vouch: the key of every (question, answer) pair those packs hold, made over these std bytes
+"$avra" cache vouch "$out" >/dev/null || { echo "std_answers: the vouch was not written" >&2; exit 1; }
 # the packs, the kept files naming every question in them (so a store's compaction keeps them), the
-# verdict
-find "$out" -mindepth 1 ! -name 'pack-*' ! -name 'kept-*' ! -name 'verdict-*' -delete
+# verdict, the vouch
+find "$out" -mindepth 1 ! -name 'pack-*' ! -name 'kept-*' ! -name 'verdict-*' ! -name 'vouch-*' -delete
 echo "$key" > "$out/inputs"
 echo "std answers: $n packages, $(ls "$out" | wc -l | tr -d ' ') packs, $(du -sk "$out" | cut -f1) KB in $out"
