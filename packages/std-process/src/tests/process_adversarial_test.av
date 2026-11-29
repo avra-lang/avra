@@ -69,6 +69,26 @@ fn kind(e: ProcessError) -> string {
     }
 }
 
+/// A shell that says its number and then sleeps past its bound, killed there: the bound's kind, then
+/// what `ps` says is left of that number once the answer is in — nothing, for a child reaped.
+fn killed_left_behind() -> string {
+    let sh? = match posix_sh() { .Ok(t) -> t, .Err(_) -> null } else { return "no sh" }
+    let sleeper = cmd(sh, ["-c", "echo \$\$; exec sleep 30"]) with { timeout: ms(300) }
+    match sleeper.outcome() {
+        .Ok(_) -> "finished",
+        .Err(e) -> match e { .TimedOut(_, o) -> "timeout:${left_of(o.stdout.trim())}", rest -> kind(e) },
+    }
+}
+
+/// What `ps` says of the process numbered `pid`: its state, or nothing where no process has it.
+fn left_of(pid: string) -> string {
+    let ps? = match tool("ps") { .Ok(t) -> t, .Err(_) -> null } else { return "no ps" }
+    match cmd(ps, ["-o", "stat=", "-p", pid]).outcome() {
+        .Ok(o) -> o.out.stdout.trim(),
+        .Err(e) -> kind(e),
+    }
+}
+
 fn shown(r: Result<string, ProcessError>) -> string {
     match r { .Ok(s) -> s, .Err(e) -> kind(e) }
 }
@@ -790,6 +810,11 @@ spec "std/process adversarial" {
         }
         then "a bound break pays no grace — a capped stage returns fast" {
             (parallel_capped_pays_no_grace() catch 9999) < 500
+        }
+    }
+    given "a child killed at its bound" {
+        then "is reaped before the answer: no process of its number is left, not even a zombie" {
+            killed_left_behind() == "timeout:"
         }
     }
     given "a task unwound inside `serving`'s body" {

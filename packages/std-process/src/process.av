@@ -67,6 +67,8 @@ const inherit_err: int = 512
 const new_pgroup: int = 1024
 const inherit_env: int = 8192
 // What `ready` reports — bits, since more than one can be true.
+/// How long a killed child is waited for to die before its handle is released.
+const death_wait_ms: int = 5000
 const ready_out: int = 1
 const ready_err: int = 2
 const ready_in: int = 4
@@ -631,7 +633,7 @@ impl Command {
         let s = launched(self, 0 - 1)?
         errdefer abandoned([s])
         let done = pumped(s, self.drain_grace.ms())
-        let word = avra_proc_reap(done.h)
+        let word = reaped(done.h)
         let _ = avra_proc_close(done.h)
         if done.timed { fail ProcessError.TimedOut(timeout_ms(self.timeout), gathered(done)) }
         if done.capped_out { fail ProcessError.TooMuch(Stream.Stdout, self.max_capture, gathered(done)) }
@@ -1330,7 +1332,7 @@ fn is_sigpipe(e: Exit) -> bool {
 /// A finished stage's outcome; the handle is released. A status the
 /// host cannot answer reads as a kill, never as a code.
 fn collected(s: Stage, began: int) -> Outcome {
-    let word = avra_proc_reap(s.h)
+    let word = reaped(s.h)
     let _ = avra_proc_close(s.h)
     Outcome {
         exit: if word <= 0 { Exit.Signal(sigkill, false) } else { exit_of(word) },
@@ -1342,9 +1344,25 @@ fn collected(s: Stage, began: int) -> Outcome {
 /// Every stage still running killed with its tree and released.
 fn abandoned(live: List<Stage>) {
     for s in live {
-        if !s.stopped { let _ = avra_proc_signal(s.h, sigkill, 1) }
+        if !s.stopped {
+            let _ = avra_proc_signal(s.h, sigkill, 1)
+            let _ = reaped(s.h)
+        }
         let _ = avra_proc_close(s.h)
     }
+}
+
+/// The ending word of the child behind `h`, read once it has died: a child a kill just ended may not
+/// be dead yet, and a handle closed before its death lets its number go unreaped, so the death is
+/// waited for, `death_wait_ms` at most. A child that ended on its own answers at once.
+fn reaped(h: int) -> int {
+    let deadline = host_ms() + death_wait_ms
+    mut word = avra_proc_reap(h)
+    while word == 0 && host_ms() < deadline {
+        let _ = avra_proc_ready(h, left(deadline))
+        word = avra_proc_reap(h)
+    }
+    word
 }
 
 /// An outcome judged by its command's `ok_exits`.
