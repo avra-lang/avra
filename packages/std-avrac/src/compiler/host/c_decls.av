@@ -1,20 +1,19 @@
 //! A C HEADER'S DECLARATIONS, AS CLANG READ THEM. The reader takes
-//! clang's JSON dump of one translation unit (`clang -fsyntax-only
-//! -Xclang -ast-dump=json`) and answers each function it declares: its
-//! name, its answer, its seats and whether it is variadic, every type in
-//! its CANONICAL form — typedefs followed to what they stand for, so
-//! `int64_t` and `long` are one answer.
+//! clang's text dump of one translation unit, narrowed to the functions it
+//! was asked about (`probes`: each asked name redeclared under a marked
+//! name, `-ast-dump-filter` on the mark, `-ast-dump-decl-types` for each
+//! one's type), and answers each: its name, its answer, its seats and
+//! whether it is variadic, every type in its CANONICAL form — the type
+//! tree followed through every typedef to what it stands for, so `int64_t`
+//! and `long` are one answer.
 //!
 //! A WIDTH IS THE DATA MODEL'S, NEVER THE SPELLING'S: `long` is 64 bits
 //! under LP64 and 32 under ILP32, and plain `char`'s sign is the
 //! target's. The reader is handed the model; it never guesses one.
 //!
-//! WHAT THE DUMP DOES NOT CARRY IS NOT INVENTED: a function's own type
-//! keeps its typedef names (`wide_t (u32_t)`), so the answer is resolved
-//! through the unit's own `TypedefDecl`s; a type the reader cannot place
-//! (`long double`, a function pointer, an array, an enum) is `Unread`
-//! with its spelling, never a near guess.
-use @std.json.{Json, parse}
+//! WHAT THE DUMP DOES NOT CARRY IS NOT INVENTED: a type the reader cannot
+//! place (`long double`, a function pointer, an array, an enum) is
+//! `Unread` with its spelling, never a near guess.
 use @std.meta.{derive}
 use @std.program.saved_derive.{Saved}
 
@@ -43,76 +42,113 @@ export enum CType {
 @derive(Saved)
 export type CDecl = { name: string, answer: CType, seats: List<CType>, variadic: bool }
 
-/// A typedef's name and the spelling it stands for.
-type Alias = { name: string, spelling: string }
+/// The mark a probe's redeclaration carries before the name it asks about.
+export const PROBE_MARK: string = "__avra_c_"
 
-/// The functions one dump declares, in the order it declares them, or
-/// why the text is no dump.
-export fn c_decls(dump: string, model: DataModel) -> Result<List<CDecl>, string> {
-    let root? = parsed(dump) else { return .Err("clang's dump is not JSON") }
-    if root.member("kind").text() != "TranslationUnitDecl" { return .Err("clang's dump holds no translation unit") }
-    let top = [d for d in root.member("inner").items() if d.member("isImplicit").truth() != true]
-    let aliases = [Alias { name: d.member("name").text() ?? "", spelling: spelled(d) } for d in top if d.member("kind").text() == "TypedefDecl"]
-    .Ok([declared(d, aliases, model) for d in top if d.member("kind").text() == "FunctionDecl"])
+/// The lines that ask clang about `names`: each redeclared under the mark, with the type it has.
+export fn probes(names: List<string>) -> string {
+    ["__typeof__(${n}) ${PROBE_MARK}${n};\n" for n in names if c_identifier(n)].join("")
 }
 
-/// A dump's JSON, or none where it is not JSON.
-fn parsed(dump: string) -> Json? {
-    match parse(dump) { .Ok(j) -> j, .Err(_) -> null }
+/// Whether `n` is a name C can spell.
+fn c_identifier(n: string) -> bool {
+    let codes = n.bytes()
+    !n.is_empty() && (0..n.length).all((i) -> name_byte(codes.at(i)))
 }
 
-/// A function declaration's row.
-fn declared(d: Json, aliases: List<Alias>, model: DataModel) -> CDecl {
-    CDecl {
-        name: d.member("name").text() ?? "",
-        answer: answered(d.member("type").member("qualType").text() ?? "", aliases, model),
-        seats: [canonical(spelled(p), aliases, model) for p in d.member("inner").items() if p.member("kind").text() == "ParmVarDecl"],
-        variadic: d.member("variadic").truth() == true,
+/// Whether the octet `c` may stand in a C name: a letter, a digit or `_`.
+fn name_byte(c: int) -> bool {
+    c == 95 || c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122
+}
+
+/// The functions one narrowed dump declares, in the order it declares them.
+export fn c_decls(dump: string, model: DataModel) -> List<CDecl> {
+    let blocks = dump.split("Dumping ${PROBE_MARK}")
+    [d for b in blocks.drop(1) for d in declared(b, model)]
+}
+
+/// One node of clang's text dump: how deep it stands, its kind, its quoted spellings, and the words
+/// after them.
+type Node = { depth: int, kind: string, quoted: List<string>, after: List<string> }
+
+/// The function one block dumps, or none where the name is no function.
+fn declared(block: string, model: DataModel) -> List<CDecl> {
+    let lines = block.split("\n")
+    let name = (lines.first() ?? "").replace(":", "").trim()
+    let nodes = [noded(l) for l in lines.drop(1) if !l.trim().is_empty()]
+    let at? = [i for i, n in nodes if n.kind == "FunctionProtoType" || n.kind == "FunctionNoProtoType"]
+        .first() else { return [] }
+    let types = type_kids(nodes, at)
+    let answer = types.first() ?? -1
+    [
+        CDecl {
+            name: name,
+            answer: if answer < 0 { .Unread("") } else { answered(spelled_at(nodes, answer), model) },
+            seats: [canonical(spelled_at(nodes, k), model) for k in types.drop(1)],
+            variadic: nodes[at].after.contains("variadic"),
+        },
+    ]
+}
+
+/// A dump line as a node: the prefix's width is its depth, two characters a level.
+fn noded(line: string) -> Node {
+    let parts = line.split("'")
+    let head = parts.first() ?? ""
+    let starts = prefix_width(head)
+    Node {
+        depth: starts / 2,
+        kind: words_of(head.substring(starts, head.length)).first() ?? "",
+        quoted: [p for i, p in parts if i % 2 == 1],
+        after: words_of(if parts.length % 2 == 1 { parts.last() ?? "" } else { "" }),
     }
 }
 
-/// A node's type as clang spelled it, desugared where clang did.
-fn spelled(d: Json) -> string {
-    let t = d.member("type")
-    t.member("desugaredQualType").text() ?? t.member("qualType").text() ?? ""
+/// How many characters of tree drawing stand before a dump line's node.
+fn prefix_width(line: string) -> int {
+    let codes = line.bytes()
+    mut i = 0
+    while i < line.length && [124, 96, 45, 32].contains(codes.at(i)) { i = i + 1 }
+    i
 }
 
-/// A function type's answer: what stands before its parameter list —
-/// `Unread` as the whole function type where that is no type alone, as
-/// for a function answering a function pointer.
-fn answered(fn_type: string, aliases: List<Alias>, model: DataModel) -> CType {
-    let open = params_open(fn_type)
-    let answer = if open < 0 { "" } else { fn_type.substring(0, open).trim() }
-    if answer.is_empty() || answer.contains("(") { return .Unread(fn_type) }
-    canonical(answer, aliases, model)
+/// The type nodes directly under node `at`, in order.
+fn type_kids(nodes: List<Node>, at: int) -> List<int> {
+    let d = nodes[at].depth
+    let span = [i for i, n in nodes.drop(at + 1) if n.depth <= d].first() ?? nodes.length - at - 1
+    [at + 1 + i for i, n in nodes.drop(at + 1).take(span) if n.depth == d + 1 && n.kind.ends_with("Type")]
 }
 
-/// Where the parameter list that closes `t` opens, or -1.
-fn params_open(t: string) -> int {
-    if !t.ends_with(")") { return -1 }
-    let codes = t.bytes()
-    mut depth = 0
-    mut i = t.length - 1
-    while i >= 0 {
-        let c = codes.at(i)
-        if c == 41 { depth = depth + 1 }
-        if c == 40 {
-            depth = depth - 1
-            if depth == 0 { return i }
-        }
-        i = i - 1
+/// The canonical spelling of the type node `at`: sugar followed to what it stands for, a pointer's
+/// pointee spelled under its star, a pointee's qualifiers kept.
+fn spelled_at(nodes: List<Node>, at: int) -> string {
+    let n = nodes[at]
+    let inner = type_kids(nodes, at).last() ?? -1
+    if n.kind == "PointerType" && inner >= 0 {
+        let pointee = spelled_at(nodes, inner)
+        return if pointee.contains("(") { n.quoted.first() ?? "" } else { "${pointee} *" }
     }
-    -1
+    if n.kind == "QualType" && inner >= 0 {
+        let under = spelled_at(nodes, inner)
+        let kept = [w for w in n.after if qualifier(w)].join(" ")
+        return if under.ends_with("*") || kept.is_empty() { under } else { "${kept} ${under}" }
+    }
+    if n.after.contains("sugar") && inner >= 0 { return spelled_at(nodes, inner) }
+    n.quoted.first() ?? ""
 }
 
-/// A spelling's canonical type: its typedefs followed, its words read
-/// under the model.
-fn canonical(spelling: string, aliases: List<Alias>, model: DataModel) -> CType {
+/// A function's answer: `Unread` where it is no type alone, as for a function answering a function
+/// pointer.
+fn answered(answer: string, model: DataModel) -> CType {
+    if answer.is_empty() || answer.contains("(") { return .Unread(answer) }
+    canonical(answer, model)
+}
+
+/// A canonical spelling's type, its words read under the model.
+fn canonical(spelling: string, model: DataModel) -> CType {
     if spelling.contains("(") || spelling.contains("[") { return .Unread(spelling) }
     let parts = spelling.split("*")
     let depth = parts.length - 1 + trailing_stars(spelling)
-    let base = based(parts.first() ?? "", aliases)
-    if base.contains("*") { return deepened(canonical(base, aliases, model), depth) }
+    let base = (parts.first() ?? "").trim()
     if depth > 0 { return .Pointer(plain(base), depth, words_of(base).contains("const")) }
     valued(plain(base), model)
 }
@@ -121,34 +157,6 @@ fn canonical(spelling: string, aliases: List<Alias>, model: DataModel) -> CType 
 /// trailing empty segment.
 fn trailing_stars(spelling: string) -> int {
     if spelling.trim().ends_with("*") { 1 } else { 0 }
-}
-
-/// A pointer to a typedef that is itself a pointer: the depths add.
-fn deepened(t: CType, depth: int) -> CType {
-    match t {
-        .Pointer(target, d, constant) -> .Pointer(target, d + depth, constant),
-        .Void or .Int(_, _) or .Float(_) or .Record(_) or .Unread(_) -> if depth == 0 { t } else { .Pointer(spelled_back(t), depth, false) },
-    }
-}
-
-/// A canonical type's spelling, for a pointer that targets it.
-fn spelled_back(t: CType) -> string {
-    match t {
-        .Void -> "void",
-        .Int(bits, signed) -> if signed { "int${bits}" } else { "uint${bits}" },
-        .Float(bits) -> "float${bits}",
-        .Pointer(target, _, _) -> target,
-        .Record(s) or .Unread(s) -> s,
-    }
-}
-
-/// A base spelling with its typedef followed, once per name, its
-/// qualifiers kept: `const u32_t` is `const unsigned int`.
-fn based(base: string, aliases: List<Alias>) -> string {
-    let named = plain(base)
-    let named_as? = aliases.find(it.name == named) else { return base.trim() }
-    let kept = if words_of(base).contains("const") { "const " } else { "" }
-    based("${kept}${named_as.spelling}", aliases.filter(it.name != named))
 }
 
 /// A spelling's words.
