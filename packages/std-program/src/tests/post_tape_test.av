@@ -1,0 +1,178 @@
+// Nodes written children first through the generated code: each node's record after its children's,
+// a child held as a reference back to it, the roots after the records, and whole trees read back
+// front to back, which write the same tape again.
+use answer_record.{content_hash}
+use syntax_tape.{SyntaxTape, TapePlace, tape_reader, tape_writer}
+use tests.support.post_tree.{PostId, PostNode, PostTree, post_tree}
+
+fn post_id(index: int) -> PostId { PostId { index: index } }
+
+fn post_leaf(number: int) -> PostNode { .PostLeaf(number, "x", 1.5, true) }
+
+/// The tape of a tree of `nodes`, its last node the one root.
+fn post_tape_of(nodes: List<PostNode>) -> SyntaxTape { post_written_from(post_tree(nodes)) }
+
+fn post_written_from(tree: PostTree) -> SyntaxTape {
+    mut tape = tape_writer()
+    let root = tree.all().length - 1
+    PostNode.taped_id(tree, tape, post_id(root))
+    tape.roots([tape.number_of("PostNode", root)!])
+    tape.finished()
+}
+
+/// A tree read back from the tape of `nodes`, each record as it comes, and the indexes of its roots.
+type PostRead = { tree: PostTree, roots: List<int>, done: bool }
+
+fn post_read(nodes: List<PostNode>) -> PostRead {
+    let tape = tape_reader(post_tape_of(nodes))
+    let tree = post_tree([])
+    while tape.record_kind() != null { let _ = PostNode.untaped_id(tree, tape) }
+    let roots = tape.roots()
+    PostRead { tree: tree, roots: roots, done: tape.is_done() }
+}
+
+/// Whether the tree read back from the tape of `nodes` writes the same tape again, every node where
+/// it was, with every octet read.
+fn post_round_trips(nodes: List<PostNode>) -> bool {
+    let first = post_tape_of(nodes)
+    let back = post_read(nodes)
+    let again = post_written_from(back.tree)
+    back.done &&
+        back.roots == [back.tree.all().length - 1] &&
+        again.meaning_hash.same_as(first.meaning_hash) &&
+        content_hash(again.places.places).same_as(content_hash(first.places.places))
+}
+
+fn post_means_the_same(a: List<PostNode>, b: List<PostNode>) -> bool { post_tape_of(a).meaning_hash.same_as(post_tape_of(b).meaning_hash) }
+
+fn post_runs(plain_a: List<int>, plain_b: List<int>, nodes_a: List<PostId>, nodes_b: List<PostId>) -> List<
+    PostNode,
+> {
+    [post_leaf(1), .PostRuns(plain_a, plain_b, nodes_a, nodes_b)]
+}
+
+fn post_shapes(child_outcome: Result<PostId, string>) -> List<PostNode> {
+    let named: Map<string, int> = {"t": 4}
+    let child_named: Map<string, PostId> = {"k": post_id(0)}
+    [
+        post_leaf(1),
+        .PostShapes(
+            Cell.new(2),
+            Cell.new(post_id(0)),
+            named,
+            child_named,
+            .Ok(3),
+            child_outcome,
+            "hi".bytes(),
+        ),
+    ]
+}
+
+/// Where a node's seat reads back as written, minted by the tree that holds it.
+fn seat_read_back() -> int {
+    let tree = post_tree([])
+    let seat = tree.seat_at(TapePlace { offset: 40, width: 3 })
+    let _ = tree.added(.PostSeated(5, seat), TapePlace { offset: 0, width: 1 })
+    let tape = tape_reader(post_written_from(tree))
+    let back = post_tree([])
+    while tape.record_kind() != null { let _ = PostNode.untaped_id(back, tape) }
+    match back.node(0) {
+        .PostSeated(_, back_seat) -> back.seat_place(back_seat)?.offset ?? -1,
+        rest -> -1,
+    }
+}
+
+/// The notes read back beside a leaf held twice and its pair.
+fn notes_read_back() -> string {
+    let tree = post_tree([post_leaf(1), .PostPair(post_id(0), post_id(0))])
+    tree.noted(0, "first")
+    let tape = tape_reader(post_written_from(tree))
+    let back = post_tree([])
+    while tape.record_kind() != null { let _ = PostNode.untaped_id(back, tape) }
+    [back.note(i) ?? "-" for i in 0..back.all().length].join(" ")
+}
+
+/// The indexes a pair read back holds, left then right.
+fn pair_held(tree: PostTree, at: int) -> string {
+    match tree.node(at) {
+        .PostPair(left, right) -> "${left.index} ${right.index}",
+        rest -> "no pair",
+    }
+}
+
+spec "a node written after its children" {
+    given "a pair of leaves" {
+        then "the leaves read back before the pair, and the pair holds them where they were put" {
+            let back = post_read([post_leaf(1), post_leaf(2), .PostPair(post_id(0), post_id(1))])
+            back.tree.all().length == 3 &&
+                pair_held(back.tree, 2) == "0 1" &&
+                back.roots == [2] &&
+                back.done
+        }
+        then "each node reads back where it was written" {
+            let back = post_read([post_leaf(1), post_leaf(2), .PostPair(post_id(0), post_id(1))])
+            [p?.offset ?? -1 for p in back.tree.all_places()] == [0, 1, 2]
+        }
+    }
+    given "a node held twice" {
+        then "it reads back as one node, held twice" {
+            let back = post_read([post_leaf(1), .PostPair(post_id(0), post_id(0))])
+            back.tree.all().length == 2 && pair_held(back.tree, 1) == "0 0"
+        }
+        then "a node held by two lists and a parent's child reads back once" {
+            let back = post_read(
+                [
+                    post_leaf(1),
+                    post_leaf(2),
+                    .PostPair(post_id(0), post_id(1)),
+                    .PostRuns([], [], [post_id(2), post_id(0)], [post_id(1)]),
+                ],
+            )
+            match back.tree.node(back.tree.all().length - 1) {
+                .PostRuns(_, _, nodes_a, nodes_b) -> back.tree.all().length == 4 &&
+                    [n.index for n in nodes_a.concat(nodes_b)] == [2, 0, 1],
+                rest -> false,
+            }
+        }
+    }
+    given "trees of every shape with bytes" {
+        then "a tree sharing nodes writes the same tape again" {
+            post_round_trips(
+                [
+                    post_leaf(1),
+                    post_leaf(2),
+                    .PostPair(post_id(0), post_id(1)),
+                    .PostRuns([], [], [post_id(2), post_id(0)], [post_id(1)]),
+                ],
+            )
+        }
+        then "names, an absent name and a list of names write the same tape again" {
+            post_round_trips([post_leaf(1), .PostLabelled("a", null, ["b", "a"], post_id(0))])
+        }
+        then "an absent child, a list, an enum and optional values write the same tape again" {
+            post_round_trips(
+                [post_leaf(1), .PostGroup(null, [post_id(0)], .Far(9), ["a", null], 5)],
+            )
+        }
+        then "cells, maps and results holding nodes write the same tape again" { post_round_trips(post_shapes(.Ok(post_id(0)))) }
+        then "tags, offsets and a field kept off the tape write the same tape again" {
+            post_round_trips([.PostMoody(.Quiet, null, [.Loud, .Calm])]) &&
+                post_round_trips([.PostPinned(4, [5, 6])]) &&
+                post_round_trips([.PostMarked(6, 7)])
+        }
+        then "a seat reads back where it was written" { seat_read_back() == 40 }
+        then "a node's note reads back beside it, once however many hold it" { notes_read_back() == "first -" }
+    }
+    given "an item moved between two runs" {
+        then "plain values mean something else" { !post_means_the_same(post_runs([1], [], [], []), post_runs([], [1], [], [])) }
+        then "nodes mean something else" {
+            !post_means_the_same(
+                post_runs([], [], [post_id(0)], []),
+                post_runs([], [], [], [post_id(0)]),
+            )
+        }
+    }
+    given "a result holding a node" {
+        then "each side means something else" { !post_means_the_same(post_shapes(.Ok(post_id(0))), post_shapes(.Err("no"))) }
+    }
+}
