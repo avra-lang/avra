@@ -210,6 +210,59 @@ commit does not board: the gate's seed refuses the train (`train-rungs`,
 `tools/gate.sh`) and names the commits, so the branch is split rather than
 climbed.
 
+**A verdict is keyed by what it judges, and a green one is the result.** A
+suite's legs are kept by `avra test --proofs <dir>`, each a file in that
+directory named by its key; a leg whose key a file names is not run again,
+whichever run kept it. The file counts only where its name is the key
+worked out here, so what any run kept is safe to pool. What a leg judges
+decides its key:
+
+- a program test's evaluator leg runs the compiler: its key is the
+  compiler's identity and the text of every file the test reads;
+- a program test's native leg judges its binary: its key is the binary's
+  bytes, every file in the test's directory, and the words the runtime's
+  guards read;
+- a suite binary's run is keyed the same way over the package's files, and
+  a held one says its green run's words, so the judge reads what it would
+  have.
+
+Two compilers that build the same binary agree on everything its run can
+observe, so a native leg carries to a train whose other branches changed
+the compiler without changing what that test compiles to; the
+`pooled_proofs` cases hold that a binary built cold at another place keys
+the same. The build is still paid — a key is the binary's bytes — and the
+evaluator leg moves with the compiler.
+
+Every gate slice pools the newest four runs' `gate-proofs`, passes the
+directory to its suites (`gate.sh --proofs`), and uploads the legs it kept
+or stood on; the verdict job merges them into the run's own `gate-proofs`.
+A lane run pools the same directory at `build/gate/proofs`, and a command
+there that names it (`sh tools/gate.sh --proofs build/gate/proofs <slice>`)
+carries its green legs to the next train. A leg no run stands on for four
+runs falls out of the pool, and its next run earns it again.
+
+### The target: landing without trains
+
+Trains end after train72. What replaces them, and what has to stand first:
+
+1. **Keyed reuse** (above) rides 71, so a branch's own runs pre-pay its
+   landing.
+2. **The landing bot** gates one READY branch at a time, alone on the
+   program landed last. It reuses every verdict its own runs already hold
+   under the same key, lands the branch when the rest is green, and sends
+   it back to its lane, red rows named, when it is not. Branches that touch
+   compiler source are batched only when the queue is long, because each
+   one moves every evaluator key and the compiler key; a branch that touches
+   none lands alone, and its native legs carry from its lane's runs.
+3. **No flake stands.** A serial queue stalls on any row that fails without
+   a cause, so the two open flakes (.211, `dev`'s stop under load, and
+   .112.27, build-cli counts that move between builds of one tree) are
+   fixed before the switch, never retried past.
+
+A branch carrying a `Rung:` commit never reaches the queue: the feature
+lands alone, and its adoption is a branch of its own once the product that
+knows it is the program's.
+
 ---
 
 ## 2. Sprites: the build machines

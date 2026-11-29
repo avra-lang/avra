@@ -15,6 +15,8 @@
 #   sh tools/gate.sh seconds <log…>     each suite row's measured seconds (`fact path <path> <n>`) kept in
 #                                       tools/gate/path.seconds, which the cli's shares are dealt by
 #   sh tools/gate.sh <slice> [arg]      one slice; the idioms slices take the base sha their diff starts at
+#   sh tools/gate.sh --proofs <dir> <slice> [arg]   the same, its suites' green legs kept in <dir> by key
+#                                       and read back: a leg whose key a file there names is not run again
 #   sh tools/gate.sh seed               build/gate/compiler-<sha8>.tar.gz: HEAD's compiler of generation 2,
 #                                       built here first where none of HEAD's stands, and every object a
 #                                       tree links with; `pack` is its other name. Run it once; every slice
@@ -231,6 +233,11 @@ pkgs_suites() {
     comm -12 "$2.all" "$2.reached" | comm -23 - "$2.named" >"$2"
 }
 
+proofs=
+if [ "${1:-}" = --proofs ]; then
+    proofs=$(mkdir -p "${2:?gate: --proofs names a directory}" && cd "$2" && pwd) || exit 2
+    shift 2
+fi
 [ $# -ge 1 ] || { echo "gate: name a slice, or \`list\`" >&2; exit 2; }
 slice=$1
 shift
@@ -493,7 +500,7 @@ tested() {
     t0=$(date +%s)
     echo "$name" >"$out/.running"
     # every suite of the scope runs on past a red one, so each pin is judged by a run of its file
-    sh tools/bounded.sh "$ROW_SECS" env AVRA_SUITE_ALL=1 build/avra test "$@" >"$out/$name.log" 2>&1
+    sh tools/bounded.sh "$ROW_SECS" env AVRA_SUITE_ALL=1 build/avra test ${proofs:+--proofs} ${proofs:+"$proofs"} "$@" >"$out/$name.log" 2>&1
     ran=$?
     took="$(( $(date +%s) - t0 ))s"
     # THE ROW'S JUDGEMENT IS `wisp test`'s, the one reader of the pin files: it writes the row's files here

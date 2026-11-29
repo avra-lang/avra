@@ -170,6 +170,36 @@ jobs:
           s=0
           eval "$(sh tools/work libs-step)"
           exit "$s"
+      # THE POOLED PROOFS at build/gate/proofs, as a train's slice pools them, for a command that names
+      # them (`gate.sh --proofs build/gate/proofs <slice>`, `avra test --proofs build/gate/proofs …`): a
+      # lane's green legs carry to the train, and the train's to the lane
+      - name: pooled proofs
+        id: pool
+        env: { GH_TOKEN: "${{ secrets.GITHUB_TOKEN }}" }
+        run: |
+          runs=$(curl -fsS --retry 3 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts?name=gate-proofs&per_page=20" |
+            jq -r '[.artifacts[] | select(.expired == false) | .workflow_run.id] | unique | reverse | .[:4] | .[]') || runs=
+          i=0
+          for r in $runs; do i=$((i + 1)); echo "run$i=$r" >> "$GITHUB_OUTPUT"; done
+          echo "proofs: $i run(s) kept some: $(echo $runs)"
+          mkdir -p build/gate/proofs && touch "$RUNNER_TEMP/gate-proofs-began"
+      - if: steps.pool.outputs.run1 != ''
+        uses: actions/download-artifact@v4
+        with: { name: gate-proofs, path: pooled/1, run-id: "${{ steps.pool.outputs.run1 }}", github-token: "${{ secrets.GITHUB_TOKEN }}" }
+      - if: steps.pool.outputs.run2 != ''
+        uses: actions/download-artifact@v4
+        with: { name: gate-proofs, path: pooled/2, run-id: "${{ steps.pool.outputs.run2 }}", github-token: "${{ secrets.GITHUB_TOKEN }}" }
+      - if: steps.pool.outputs.run3 != ''
+        uses: actions/download-artifact@v4
+        with: { name: gate-proofs, path: pooled/3, run-id: "${{ steps.pool.outputs.run3 }}", github-token: "${{ secrets.GITHUB_TOKEN }}" }
+      - if: steps.pool.outputs.run4 != ''
+        uses: actions/download-artifact@v4
+        with: { name: gate-proofs, path: pooled/4, run-id: "${{ steps.pool.outputs.run4 }}", github-token: "${{ secrets.GITHUB_TOKEN }}" }
+      - name: proofs laid
+        run: |
+          [ ! -d pooled ] || { find pooled -type f -exec cp -n {} build/gate/proofs/ \; ; find pooled -delete; }
+          echo "proofs: $(find build/gate/proofs -type f | wc -l) kept leg(s) pooled"
       # THE COMMAND, bounded: `timeout` answers 124 past the bound, as a Sprite's run does.
       - name: command
         run: |
@@ -180,6 +210,20 @@ jobs:
           timeout -k 10 "$(( ${{ steps.order.outputs.minutes }} * 60 ))" bash -l "$RUNNER_TEMP/cmd.sh" || st=$?
           echo "lane-run: status $st"
           exit "$st"
+      # WHAT THE COMMAND'S LEGS KEPT OR STOOD ON, for the runs after to pool
+      - if: always()
+        name: proofs kept
+        run: |
+          mkdir -p "$RUNNER_TEMP/proofs-kept"
+          [ ! -d build/gate/proofs ] || [ ! -f "$RUNNER_TEMP/gate-proofs-began" ] || find build/gate/proofs -type f -newer "$RUNNER_TEMP/gate-proofs-began" -exec cp {} "$RUNNER_TEMP/proofs-kept/" \;
+          echo "proofs: $(find "$RUNNER_TEMP/proofs-kept" -type f | wc -l) leg(s) kept or stood on"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gate-proofs
+          path: ${{ runner.temp }}/proofs-kept/
+          if-no-files-found: ignore
+          retention-days: 14
       - if: always() && steps.compiler.outcome == 'success'
         uses: ./.github/actions/prune-cache
       - if: always() && steps.compiler.outcome == 'success'

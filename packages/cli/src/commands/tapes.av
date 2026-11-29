@@ -2081,6 +2081,7 @@ fn ran_in(
     shown: bool,
     tally: RanTally,
     agreeing: string?,
+    proofs: Proofs = Proofs.Beside,
 ) -> RanTally {
     let packaged = linking(engine, disk)
     let libraries = linked_libraries(engine, disk)
@@ -2142,7 +2143,7 @@ fn ran_in(
         made = made + 1
         let proof = "${kept}.proof"
         let reads = agreement(asking, disk, p, agreeing)
-        let agreed = reads != null && text_at(proof) == reads
+        let agreed = reads != null && (text_at(proof) == reads || proofs.holds(reads!))
         if p.evaluated && !agreed { owed = owed + 1 }
         // LICENSED input.clock: a timing reads the clock, never an input of what is built
         let began = now_ns()
@@ -2168,13 +2169,19 @@ fn ran_in(
         // LICENSED input.clock: a timing reads the clock, never an input of what is built
         owed_ns = owed_ns + now_ns() - began
         if p.evaluated && agreed { evaluated = evaluated + 1 }
-        agreement_kept(proof, reads, heard)
+        agreement_kept(proof, reads, heard, proofs)
         let legs = heard
             .concat(
                 [
                     Ran {
                         engine: "native",
-                        differs: native_differs(heard_as_case(lowered, label, expected), kept, packaged),
+                        differs: native_differs(
+                            heard_as_case(lowered, label, expected),
+                            kept,
+                            packaged,
+                            proofs,
+                            dir_of(p.path),
+                        ),
                     },
                 ],
             )
@@ -2223,18 +2230,21 @@ fn agreement(engine: QueryEngine, disk: Disk, p: ProgramTest, agreeing: string?)
     digest_of([compiler].concat(["${r}\n${text_at(r) ?? ""}" for r in reads]).join("\n\n"))
 }
 
-/// The agreement `reads` kept at `proof` where the evaluator leg `heard` ran and agreed.
-fn agreement_kept(proof: string, reads: string?, heard: List<Ran>) {
+/// The agreement `reads` kept at `proof`, and among `proofs`, where the evaluator leg `heard` ran and
+/// agreed.
+fn agreement_kept(proof: string, reads: string?, heard: List<Ran>, proofs: Proofs) {
     let kept? = reads else { return }
     if heard.is_empty() || heard.any(it.differs != null) { return }
     let _ = write_text(proof, kept)
+    proofs.keep(kept, "eval\n")
 }
 
 /// `avra test` of `paths`, all of one package, on the program layer: every program test the suites
 /// run at or under them, made there and run in both engines, each said as the suite says it, then
 /// how many proved. What the layer can't prove yet — a suite's spec cases, a test run as a child —
 /// refuses the whole run, named, before anything runs.
-export fn program_tested(paths: List<string>, timed: bool = false) -> int {
+export fn program_tested(paths: List<string>, timed: bool = false, pooled: string? = null) -> int {
+    let proofs = if pooled != null { Proofs.Pooled(rooted(pooled!)) } else { Proofs.Beside }
     let first = rooted(paths[0])
     let root = if is_a_dir(first) { package_root(first) ?? first } else { file_home(first) ?? dir_of(first) }
     let scope = if paths.length == 1 && rooted(paths[0]) == root { [] } else { [p for p in paths] }
@@ -2286,7 +2296,7 @@ export fn program_tested(paths: List<string>, timed: bool = false) -> int {
         let status = if s.specs.is_empty() {
             0
         } else {
-            match suite_ran(s.engine, s.disk, s.specs, binary, timed) {
+            match suite_ran(s.engine, s.disk, s.specs, binary, timed, proofs) {
                 .Ok(status) -> status,
                 .Err(code) -> { return code },
             }
@@ -2300,6 +2310,7 @@ export fn program_tested(paths: List<string>, timed: bool = false) -> int {
             false,
             RanTally {},
             compiler_identity(),
+            proofs,
         )
         if !stands { eprintln(proofs_said(tally.owed, printing.length, tally.owed_ns / 1000000)) }
         s.engine.frontier_kept()
@@ -2441,6 +2452,7 @@ fn suite_ran(
     files: List<SourceFileAddress>,
     binary: string,
     timed: bool,
+    proofs: Proofs = Proofs.Beside,
 ) -> Result<int, int> {
     let packaged = linking(engine, disk)
     let kept = joined_path(
@@ -2458,8 +2470,43 @@ fn suite_ran(
         eprintln("avra: the suite couldn't be placed: ${binary}")
         return .Err(1)
     }
-    match run_binary(binary) {
-        .Ok(exit) -> .Ok(match exit { .Clean -> 0, .Code(n) -> n, .Signal(_, _) -> 2 }),
+    match proofs {
+        .Beside -> match run_binary(binary) {
+            .Ok(exit) -> .Ok(exit_status(exit)),
+            .Err(e) -> .Err(refused_by_host(e)),
+        },
+        .Pooled(_) -> suite_pooled(binary, disk.root, proofs),
+    }
+}
+
+/// `said` on standard output, line by line, as a run said it.
+fn said_whole(said: string) { for l in said.split("\n") { println(l) } }
+
+fn exit_status(exit: Exit) -> int { match exit { .Clean -> 0, .Code(n) -> n, .Signal(_, _) -> 2 } }
+
+/// A suite binary's run where green runs are pooled: one held under its key says the words its green
+/// run said, and runs nothing; any other runs, says what it said, and is kept when it ran green.
+fn suite_pooled(binary: string, root: string, proofs: Proofs) -> Result<int, int> {
+    let key = native_key(binary, root, GUARD_WORDS.concat(SUITE_WORDS))
+    if key != null {
+        let said? = proofs.said(key!) else { return suite_heard(binary, key, proofs) }
+        said_whole(said)
+        return .Ok(0)
+    }
+    suite_heard(binary, key, proofs)
+}
+
+/// A suite binary run, its words said as they came, and kept under `key` when it ran green.
+fn suite_heard(binary: string, key: string?, proofs: Proofs) -> Result<int, int> {
+    // LICENSED input.live_process: a child the build runs, and no compile answer reads it
+    match (cmd(tool_at(binary, binary), []) with { env: inherited() }).outcome() {
+        .Ok(o) -> {
+            let said = o.out.stdout + o.out.stderr
+            said_whole(said)
+            let status = exit_status(o.exit)
+            if status == 0 && key != null { proofs.keep(key!, said) }
+            .Ok(status)
+        },
         .Err(e) -> .Err(refused_by_host(e)),
     }
 }
@@ -2703,14 +2750,75 @@ const ENTRY_SYMBOL: string = "main"
 
 /// A program test built natively at `stem` under the case runner, linked with its packages' objects
 /// as `packaged` links it, and run: absent when it printed what it must under every schedule, else what
-/// the runner said or why it didn't run. The binary is gone once it has run: each run links it anew.
-fn native_differs(l: Lowered, stem: string, packaged: Linking) -> string? {
+/// the runner said or why it didn't run. A binary whose run is held among `proofs` under its key is not
+/// run again. The binary is gone once it has run: each run links it anew.
+fn native_differs(l: Lowered, stem: string, packaged: Linking, proofs: Proofs, home: string) -> string? {
     let why? = unbuilt(l, stem, packaged) else {
-        let differs = ran_natively(stem)
+        let key = native_key(stem, home, GUARD_WORDS)
+        let differs = if key != null && proofs.holds(key!) { null } else { ran_natively(stem) }
+        if differs == null && key != null { proofs.keep(key!, "native\n") }
         let _ = remove(stem)
         return differs
     }
     "didn't run: ${why}"
+}
+
+/// WHAT A NATIVE RUN JUDGES, as one key: the binary's bytes, every file under `home` the run may read
+/// (each by its path under `home` and its bytes, so the key is the same wherever the tree stands) and
+/// the value of each word in `words` the run reads; absent where the binary's bytes can't be read, so
+/// no verdict is held or kept for it.
+fn native_key(binary: string, home: string, words: List<string>) -> string? {
+    let bytes? = digest_of_binary(binary) else { return null }
+    digest_of(
+        ["native", bytes]
+            .concat(["${relative_path(home, r)} ${digest_of_binary(r) ?? "-"}" for r in run_reads(home)])
+            .concat(["${w}=${env(w) ?? ""}" for w in words])
+            .join("\n"),
+    )
+}
+
+/// Every file under `dir` a run may read beside its binary, by path in order, past the caches a build
+/// makes there.
+fn run_reads(dir: string) -> List<string> {
+    let names = sorted_by(
+        [n for n in names_at(dir) ?? [] if n != ".avra-cache" && n != "build"],
+        text_before,
+    )
+    [r for n in names for r in run_reads_at(joined_path(dir, n))]
+}
+
+fn run_reads_at(path: string) -> List<string> { if is_a_dir(path) { run_reads(path) } else { [path] } }
+
+/// WHERE A LEG'S GREEN VERDICT IS KEPT. `Beside` keeps the evaluator's agreement beside its test, as
+/// one machine's; `Pooled` keeps every leg's as a file named by its key in one directory, so verdicts
+/// from any run pool by name — a file there counts only when its name is the key worked out here.
+enum Proofs {
+    Beside
+    Pooled(string)
+}
+
+impl Proofs {
+    /// Whether a green verdict is kept under `key`.
+    fn holds(key: string) -> bool { self.said(key) != null }
+
+    /// The words a green verdict kept under `key` said, where one is. One read is kept again, so a run
+    /// that stood on it carries it on to the runs after.
+    fn said(key: string) -> string? {
+        let dir? = self.pooled() else { return null }
+        let said? = text_at(joined_path(dir, key)) else { return null }
+        self.keep(key, said)
+        said
+    }
+
+    /// Keeps `said` as the green verdict under `key`.
+    fn keep(key: string, said: string) {
+        let dir? = self.pooled() else { return }
+        let _ = make_dirs(dir)
+        let _ = write_text(joined_path(dir, key), said)
+    }
+
+    /// The directory verdicts are pooled in, where they are.
+    fn pooled() -> string? { match self { .Beside -> null, .Pooled(dir) -> dir } }
 }
 
 /// Why the program didn't build at `stem`, absent when it did: emitted as an object, then linked
@@ -3373,6 +3481,18 @@ fn ran_natively(stem: string) -> string? {
 /// The words the runtime's guards read, each passed on to a program test's own run where this
 /// process was given it: a guard asked of the harness is asked of every run it makes.
 const GUARD_WORDS: List<string> = ["AVRA_RC_GUARD", "AVRA_RC_LOG_BUDGET"]
+
+/// The words a suite binary's run reads that decide what it says: whether it runs past a red case,
+/// its clock, its hash seed and its schedules.
+const SUITE_WORDS: List<string> = [
+    "AVRA_SUITE_ALL",
+    "AVRA_CLOCK",
+    "AVRA_CLOCK_ASKS",
+    "AVRA_HASH_SEED",
+    "AVRA_SCHED_PATH",
+    "AVRA_SCHED_RUNS",
+    "AVRA_SCHED_SEED",
+]
 
 /// A program test's run's environment: the minimal one, with each guard word this process holds.
 fn guarded_env() -> Env {

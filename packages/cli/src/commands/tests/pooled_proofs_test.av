@@ -1,0 +1,113 @@
+//! WHAT `avra test --proofs` HOLDS: a leg whose key a kept proof names is not run again, a leg whose key
+//! moved is, and a suite held among the proofs says its green run's words. The program test counts its
+//! own runs in a file outside its package, one an engine's run, so the count says which legs ran. Each
+//! case runs the real `avra test` over a package on disk in a process of its own.
+use @std.io.{make_dirs, read_text, write_text}
+use @std.path.{dir_of}
+use @std.text.{parse_int}
+use @std.time.{stamp}
+
+/// A package of one program test that counts its runs at `counter`, answering `answer`, and a spec
+/// file of one case that counts its runs at `counter` and `-suite`: its root.
+fn counting_package(name: string, counter: string, answer: int) -> string {
+    let root = "${scratch_dir()}/pooled_proofs/${name}-${stamp()}"
+    let files: Map<string, string> = {
+        "avra.toml": "[package]\nname = \"pp\"\nversion = \"0.1.0\"\n",
+        "src/lib.av": "export fn double(n: int) -> int { n * 2 }\n",
+        "src/count/count.av": counting_program(counter, answer),
+        "src/count/count.expected": "${answer}\n",
+        "src/tests/lib_test.av": counting_spec("${counter}-suite"),
+    }
+    for path, text in files {
+        let at = "${root}/${path}"
+        let _ = make_dirs(dir_of(at))
+        let _ = write_text(at, text)
+    }
+    root
+}
+
+/// A program that adds one to the count at `counter`, then answers `answer`.
+fn counting_program(counter: string, answer: int) -> string {
+    "use @std.io.{read_text, write_text}\nuse @std.text.{parse_int}\nlet n = parse_int(read_text(\"${counter}\") catch \"0\") ?? 0\nlet _ = write_text(\"${counter}\", \"\${n + 1}\")\n${answer}\n"
+}
+
+/// A spec file of one case that adds one to the count at `counter`.
+fn counting_spec(counter: string) -> string {
+    "use @std.io.{read_text, write_text}\nuse @std.text.{parse_int}\nuse lib.{double}\n\nspec \"double\" {\n    then \"doubles\" {\n        let n = parse_int(read_text(\"${counter}\") catch \"0\") ?? 0\n        let _ = write_text(\"${counter}\", \"\${n + 1}\")\n        double(2) == 4\n    }\n}\n"
+}
+
+/// The runs a counter holds.
+fn runs_at(counter: string) -> int { parse_int(read_text(counter) catch "0") ?? 0 }
+
+/// What `avra test` over `root` said, and whether it ended clean, its green legs pooled at `proofs` when
+/// one is named.
+fn proofs_tested(root: string, proofs: string?) -> Tested {
+    let pooled = if proofs != null { ["--proofs", proofs!] } else { [] }
+    match avra_ran_in(root, ["test"].concat(pooled).concat(["."])) {
+        .Ok(o) -> Tested { said: "${o.out.stdout}\n${o.out.stderr}", clean: exit_is_zero(o.exit) },
+        .Err(_) -> Tested { said: "", clean: false },
+    }
+}
+
+/// A fresh place for a counter and a pool, named for one case, made.
+fn place(name: string) -> string {
+    let at = "${scratch_dir()}/pooled_proofs/${name}-${stamp()}-place"
+    let _ = make_dirs(at)
+    at
+}
+
+spec "avra test --proofs — a leg held by what it judges" {
+    given "a program test run once with its legs pooled" {
+        then "a second run over the same pool runs no leg" {
+            let at = place("held")
+            let root = counting_package("held", "${at}/count", 42)
+            let first = proofs_tested(root, "${at}/proofs")
+            let ran = runs_at("${at}/count")
+            let second = proofs_tested(root, "${at}/proofs")
+            first.clean && second.clean && ran == 2 && runs_at("${at}/count") == 2
+        }
+        then "with no pool named, the native leg runs again" {
+            let at = place("unpooled")
+            let root = counting_package("unpooled", "${at}/count", 42)
+            let first = proofs_tested(root, "${at}/proofs")
+            let again = proofs_tested(root, null)
+            first.clean && again.clean && runs_at("${at}/count") == 3
+        }
+        then "the same program built cold at another place is held by the first one's native run" {
+            let at = place("placed")
+            let first = proofs_tested(
+                counting_package("placed-a", "${at}/count", 42),
+                "${at}/proofs",
+            )
+            let elsewhere = proofs_tested(
+                counting_package("placed-b", "${at}/count", 42),
+                "${at}/proofs",
+            )
+            first.clean && elsewhere.clean && runs_at("${at}/count") == 3
+        }
+        then "a pool another program's run kept holds nothing for this one" {
+            let at = place("moved")
+            let first = proofs_tested(
+                counting_package("moved-a", "${at}/count", 42),
+                "${at}/proofs",
+            )
+            let other = proofs_tested(
+                counting_package("moved-b", "${at}/count", 43),
+                "${at}/proofs",
+            )
+            first.clean && other.clean && runs_at("${at}/count") == 4
+        }
+    }
+    given "a spec suite run once with its legs pooled" {
+        then "a second run runs no case, and says what the green run said" {
+            let at = place("suite")
+            let root = counting_package("suite", "${at}/count", 42)
+            let first = proofs_tested(root, "${at}/proofs")
+            let second = proofs_tested(root, "${at}/proofs")
+            first.clean &&
+                second.clean &&
+                runs_at("${at}/count-suite") == 1 &&
+                second.said.contains("1/1 tests passed")
+        }
+    }
+}
