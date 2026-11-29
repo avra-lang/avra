@@ -199,24 +199,24 @@ jobs() {
 }
 
 # THE GATE'S JOBS, dealt from what each slice measured (tools/gate/slice.cpu): `lead`, the slices the build job
-# runs with the machine to itself (fmt, the clocked keepers); `census`, every slice the census compiler runs;
-# and `test-1` … `test-<n>`, the rest, heaviest first onto the least loaded, ties by name, so a tree deals one
-# way. A slice whose peak passes 40% of a runner (`peak_cap`) shares no job with another such, and the
-# matrix's laid parts ride one item behind the answers they lay (`+` joins an item's slices, run in turn).
+# runs with the machine to itself (fmt, the clocked keepers); `census`, every cost slice, the matrix's laid parts
+# riding one item behind the answers they lay (`+` joins an item's slices, run in turn); and `test-1` …
+# `test-<n>`, the rest, heaviest first onto the least loaded, ties by name, so a tree deals one way. A slice
+# whose peak passes 40% of a runner (`peak_cap`) shares no job with another such.
 deal() {
     n=${1:-4}
     slices | awk '{ print $1 }' | awk -v n="$n" -v cap="${GATE_PEAK_CAP_MB:-6400}" '
-        NR == FNR { if ($0 !~ /^#/ && NF == 3) { cpu[$1] = $2; peak[$1] = $3 }; next }
+        NR == FNR { if ($0 !~ /^#/ && NF == 4) { cpu[$1] = $2; peak[$1] = $3 }; next }
         $1 ~ /^(fmt|keepers-clock|keepers-alone-[0-9]+)$/ { lead = lead " " $1; next }
         $1 == "cost-answers" || $1 == "cost-laid" { claid[$1] = 1; next }
-        $1 ~ /^cost-/ && $1 !~ /^cost-matrix-/ && $1 != "cost-answers-gen2" { census = census " " $1; next }
         $1 == "cost-answers-gen2" || $1 ~ /^cost-matrix-.*-laid(-[0-9]+)?$/ { laid[++nl] = $1; next }
+        $1 ~ /^cost-/ { census = census " " $1; next }
         { m++; name[m] = $1; w[m] = ($1 in cpu) ? cpu[$1] : 300; pk[m] = ($1 in peak) ? peak[$1] : 2000 }
         END {
             if (nl) {
-                item = "cost-answers-gen2"; wsum = 0; psum = 0
-                for (i = 1; i <= nl; i++) { if (laid[i] != "cost-answers-gen2") item = item "+" laid[i]; wsum += (laid[i] in cpu) ? cpu[laid[i]] : 300; if (peak[laid[i]] > psum) psum = peak[laid[i]] }
-                m++; name[m] = item; w[m] = wsum; pk[m] = psum
+                item = "cost-answers-gen2"
+                for (i = 1; i <= nl; i++) if (laid[i] != "cost-answers-gen2") item = item "+" laid[i]
+                census = census " " item
             }
             for (i = 1; i <= m; i++) for (j = i + 1; j <= m; j++)
                 if (w[j] > w[i] || (w[j] == w[i] && name[j] < name[i])) { t = w[i]; w[i] = w[j]; w[j] = t; t = name[i]; name[i] = name[j]; name[j] = t; t = pk[i]; pk[i] = pk[j]; pk[j] = t }
@@ -262,10 +262,84 @@ kept() {
     echo "$k_line"
 }
 
+# THE SHIM'S MEMORY POOL, as runtime/avra_pool.c sizes it: 60% of the machine (or AVRA_MEM_POOL_MB) in
+# 256 MB slots, each held by a flock in the user's pool directory. pool_mb: the pool in MB; pool_free_mb
+# <pool>: what no process holds of it.
+pool_mb() {
+    if [ -n "${AVRA_MEM_POOL_MB:-}" ]; then echo $((AVRA_MEM_POOL_MB / 256 * 256)); return; fi
+    awk '/^MemTotal:/ { print int($2 / 1024 * 60 / 100 / 256) * 256 }' /proc/meminfo 2> /dev/null || echo 4096
+}
+pool_free_mb() {
+    pf_held=0; pf_dir=/tmp/avra-$(id -u)/avra-pool
+    [ ! -d "/run/user/$(id -u)" ] || pf_dir=/run/user/$(id -u)/avra-pool
+    for pf in "${AVRA_MEM_POOL_DIR:-$pf_dir}"/slot-*; do
+        [ -f "$pf" ] || continue
+        flock -n "$pf" true 2> /dev/null || pf_held=$((pf_held + 1))
+    done
+    echo $(($1 - pf_held * 256))
+}
+
+# share_item_says <item> <column>: an item's measured peak MB (3) or cores (4) — its slices' largest
+# (tools/gate/slice.cpu), a slice not named peaking at 2000 and using 2.
+share_item_says() {
+    echo "$1" | tr '+' '\n' | awk -v c="$2" 'NR == FNR { if ($0 !~ /^#/ && NF == 4) v[$1] = $c; next } { m = ($1 in v) ? v[$1] : (c == 3 ? 2000 : 2); if (m > max) max = m } END { print max + 0 }' "$root/tools/gate/slice.cpu" -
+}
+
+# share_live <kind>: how many of the share's items marked `<kind>.<n>` still run.
+share_live() {
+    for f in "$sh_dir"/$1.*; do [ -f "$f" ] && kill -0 "$(cat "$f")" 2> /dev/null && echo x; done | wc -l | tr -d ' '
+}
+
+# share_admits <item>: whether the item may start now. Nothing live admits anything. A slice held to a clock
+# starts only when nothing runs, and nothing starts beside it; every cost run measures at one place
+# (tools/cost.sh's `place`), so one item that runs it is live at a time. Otherwise the cores the live items
+# use must leave the item's own, and the shim's pool must have room for its peak beside what the live ones
+# have yet to take — their peaks less what the pool holds, whoever holds it.
+share_admits() {
+    case "$1" in keepers-clock | keepers-alone-*) sa_alone=1 ;; *) sa_alone=0 ;; esac
+    case "$1" in *cost-*) [ "$(share_live place)" = 0 ] || return 1 ;; esac
+    [ "$(share_live live)" != 0 ] || return 0
+    [ "$sa_alone" = 0 ] && [ "$(share_live alone)" = 0 ] || return 1
+    sa_used=0; sa_owed=0
+    for f in "$sh_dir"/live.*; do
+        [ -f "$f" ] && kill -0 "$(cat "$f")" 2> /dev/null || continue
+        sa_used=$((sa_used + $(cat "${f%/*}/par.${f##*.}"))); sa_owed=$((sa_owed + $(cat "${f%/*}/peak.${f##*.}")))
+    done
+    sa_free=$(pool_free_mb "$sh_pool")
+    sa_owed=$((sa_owed - (sh_pool - sa_free))); [ "$sa_owed" -ge 0 ] || sa_owed=0
+    [ $((sa_used + $(share_item_says "$1" 4))) -le "$sh_cores" ] && [ $((sa_free - sa_owed)) -ge "$(share_item_says "$1" 3)" ]
+}
+
+# share_started <n> <item>: the item run in a tree of its own, its slices in turn, each one's words in
+# logs/<n>.<slice>.out and what it keeps in gate-kept/, marked live (and alone, and placed) while it runs.
+share_started() {
+    ss_n=$1; ss_item=$2
+    (
+        sh_tree="$sh_dir/tree.$ss_n"
+        mkdir -p "$sh_tree" && (cd "$root" && tar -cf - --exclude=./gate-kept .) | (cd "$sh_tree" && tar -xf -)
+        sh_st=0
+        for sh_s in $(echo "$ss_item" | tr '+' ' '); do
+            sh_one=0
+            # A SLICE THAT JUDGES A DIFF JUDGES THE BRANCH'S: from its merge-base with program
+            case "$sh_s" in fmt | keepers-alone-*) sh_base=$sh_merge ;; *) sh_base= ;; esac
+            (cd "$sh_tree" && sh tools/gate.sh --seeded "$sh_dir/warm" "$sh_s" $sh_base) > "$sh_dir/logs/$ss_n.$sh_s.out" 2>&1 || sh_one=$?
+            kept "$sh_s" "$sh_tree" "$root/gate-kept" "$sh_dir/logs/$ss_n.$sh_s.out" "$sh_one" > /dev/null
+            [ "$sh_one" = 0 ] || sh_st=1
+        done
+        echo "$sh_st" > "$sh_dir/status.$ss_n"
+        find "$sh_tree" -delete 2> /dev/null
+    ) &
+    echo $! > "$sh_dir/live.$ss_n"
+    share_item_says "$ss_item" 4 > "$sh_dir/par.$ss_n"; share_item_says "$ss_item" 3 > "$sh_dir/peak.$ss_n"
+    case "$ss_item" in keepers-clock | keepers-alone-*) echo $! > "$sh_dir/alone.$ss_n" ;; esac
+    case "$ss_item" in *cost-*) echo $! > "$sh_dir/place.$ss_n" ;; esac
+}
+
 # A JOB'S SHARE, RUN SIDE BY SIDE: the job's items (`deal`) each in a tree of its own, copied from this one
 # once it is warm — one check of the cli and of std-avrac fills the packages' stores and a machine store,
-# and each slice's own machine store is seeded from that one (`--seeded`) — as many at once as the cores,
-# each past the first only while the machine has the memory its slice measured (tools/gate/slice.cpu). An
+# and each slice's own machine store is seeded from that one (`--seeded`). Each past the first starts only
+# while the cores the live ones use leave its own, and the shim's memory pool — the one every compile here
+# waits on — has room for its peak beside what the live ones have yet to take (tools/gate/slice.cpu). An
 # item's slices run in turn in its tree. Its words are said in item order, whatever order they ended in,
 # and what each slice keeps lands in gate-kept/. Answers 1 where any slice failed.
 share() {
@@ -285,43 +359,14 @@ share() {
         echo "gate: $sh_job warmed in $(( $(date +%s) - sh_t0 )) s — $(du -sm "$sh_dir/warm" | cut -f1) MB of machine store" ;;
     esac
     sh_cores=$(nproc 2> /dev/null || sysctl -n hw.ncpu)
-    sh_n=0
-    for sh_item in $sh_items; do
-        sh_n=$((sh_n + 1))
-        sh_peak=$(echo "$sh_item" | tr '+' '\n' | awk 'NR == FNR { if ($0 !~ /^#/ && NF == 3) p[$1] = $3; next } { m = ($1 in p) ? p[$1] : 2000; if (m > max) max = m } END { print max + 0 }' "$root/tools/gate/slice.cpu" -)
-        # A SLICE HELD TO A CLOCK RUNS WITH THE MACHINE TO ITSELF: it starts when nothing else runs, and nothing
-        # starts beside it
-        case "$sh_item" in keepers-clock | keepers-alone-*) sh_alone=1 ;; *) sh_alone=0 ;; esac
-        # EVERY COST RUN MEASURES AT ONE PLACE (tools/cost.sh's `place`), so one item that runs it is live at a time
-        case "$sh_item" in *cost-*) sh_place=1 ;; *) sh_place=0 ;; esac
-        while :; do
-            sh_live=$(for f in "$sh_dir"/live.*; do [ -f "$f" ] && kill -0 "$(cat "$f")" 2> /dev/null && echo x; done | wc -l | tr -d ' ')
-            sh_held=$(for f in "$sh_dir"/alone.*; do [ -f "$f" ] && kill -0 "$(cat "$f")" 2> /dev/null && echo x; done | wc -l | tr -d ' ')
-            sh_placed=$(for f in "$sh_dir"/place.*; do [ -f "$f" ] && kill -0 "$(cat "$f")" 2> /dev/null && echo x; done | wc -l | tr -d ' ')
-            [ "$sh_place" = 0 ] || [ "$sh_placed" = 0 ] || { sleep 2; continue; }
-            sh_free=$(awk '/^MemAvailable:/ { print int($2 / 1024) }' /proc/meminfo 2> /dev/null || echo 999999)
-            if [ "$sh_live" = 0 ]; then break; fi
-            if [ "$sh_alone" = 0 ] && [ "$sh_held" = 0 ] && [ "$sh_live" -lt "$sh_cores" ] && [ "$sh_free" -gt "$sh_peak" ]; then break; fi
-            sleep 2
-        done
-        (
-            sh_tree="$sh_dir/tree.$sh_n"
-            mkdir -p "$sh_tree" && (cd "$root" && tar -cf - --exclude=./gate-kept .) | (cd "$sh_tree" && tar -xf -)
-            sh_st=0
-            for sh_s in $(echo "$sh_item" | tr '+' ' '); do
-                sh_one=0
-                # A SLICE THAT JUDGES A DIFF JUDGES THE BRANCH'S: from its merge-base with program
-                case "$sh_s" in fmt | keepers-alone-*) sh_base=$sh_merge ;; *) sh_base= ;; esac
-                (cd "$sh_tree" && sh tools/gate.sh --seeded "$sh_dir/warm" "$sh_s" $sh_base) > "$sh_dir/logs/$sh_n.$sh_s.out" 2>&1 || sh_one=$?
-                kept "$sh_s" "$sh_tree" "$root/gate-kept" "$sh_dir/logs/$sh_n.$sh_s.out" "$sh_one" > /dev/null
-                [ "$sh_one" = 0 ] || sh_st=1
-            done
-            echo "$sh_st" > "$sh_dir/status.$sh_n"
-            find "$sh_tree" -delete 2> /dev/null
-        ) &
-        echo $! > "$sh_dir/live.$sh_n"
-        [ "$sh_alone" = 0 ] || echo $! > "$sh_dir/alone.$sh_n"
-        [ "$sh_place" = 0 ] || echo $! > "$sh_dir/place.$sh_n"
+    sh_pool=$(pool_mb)
+    # an item's number is its place in the deal, so its words are said in deal order whatever order it ran in
+    sh_todo=$(echo $sh_items | tr ' ' '\n' | awk '{ print NR, $0 }')
+    while [ -n "$sh_todo" ]; do
+        sh_next=$(echo "$sh_todo" | while read -r sh_n sh_item; do share_admits "$sh_item" && { echo "$sh_n $sh_item"; break; }; done)
+        if [ -z "$sh_next" ]; then sleep 2; continue; fi
+        share_started $sh_next
+        sh_todo=$(echo "$sh_todo" | awk -v n="${sh_next%% *}" '$1 != n')
     done
     wait
     sh_fail=0
