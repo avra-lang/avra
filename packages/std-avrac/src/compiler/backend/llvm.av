@@ -136,7 +136,7 @@ fn once_slot_name(sym: string) -> string {
 /// `whole` is a WHOLE-PROGRAM module — one that carries every name, which
 /// is what a lone module must do and the only shape there was before the
 /// split. It is a field rather than an absent value so no caller guards.
-type Refs = { whole: bool, bodies: Map<string, bool>, hosted: Map<string, bool>, statics: Map<string, bool> }
+type Refs = { whole: bool, bodies: Set<string>, hosted: Set<string>, statics: Set<string> }
 
 /// A whole-program module: every name is carried, so the lists are unread.
 fn every_name() -> Refs { Refs { whole: true, bodies: {}, hosted: {}, statics: {} } }
@@ -150,7 +150,7 @@ export type EmitIndex = {
     at: Map<string, List<int>>,
     homed: Map<string, List<int>>,
     homeless: List<int>,
-    hosted: Map<string, bool>,
+    hosted: Set<string>,
     static_at: Map<string, List<int>>,
     buckets: Cell<Map<string, List<List<int>>>>,
 }
@@ -159,12 +159,12 @@ export fn emit_index(l: Lowered) -> EmitIndex {
     mut at: Map<string, List<int>> = {}
     mut homed: Map<string, List<int>> = {}
     mut homeless: List<int> = []
-    mut hosted: Map<string, bool> = {}
+    mut hosted: Set<string> = {}
     for i, bd in l.fns {
         at.set(bd.name, (at.get(bd.name) ?? []).concat([i]))
         let home = home_of(bd)
         if home == null { homeless.push(i) } else { homed.set("${home!.index}", (homed.get("${home!.index}") ?? []).concat([i])) }
-        if bd.hosted { hosted.set(bd.name, true) }
+        if bd.hosted { hosted.add(bd.name) }
     }
     mut static_at: Map<string, List<int>> = {}
     for i, st in l.statics { static_at.set(st.name, (static_at.get(st.name) ?? []).concat([i])) }
@@ -288,7 +288,7 @@ fn in_read_order(statics: List<Static>, bodies: List<Body>, refs: Refs, ix: Emit
 
 /// Does this module carry the name? Every name in a whole-program module;
 /// only what its own bodies named in a split one.
-fn carries(r: Refs, named: Map<string, bool>, name: string) -> bool { r.whole || named.get(name) != null }
+fn carries(r: Refs, named: Set<string>, name: string) -> bool { r.whole || named.has(name) }
 
 /// The whole program as verified `.ll` text; null means written, a string is
 /// the failure.
@@ -466,8 +466,8 @@ fn emit_mode(l: Lowered, ix: EmitIndex, path: string, which: Owned, form: Writte
     let scanned: List<Body> = if which.carries_entry() { own.concat([l.entry]) } else { own }
     let wasm = is_wasm(target)
     let refs: Refs = if which is .Whole || which.shares_statics() { every_name() } else { refs_of(scanned, l.statics, ix) }
-    mut mine: Map<string, bool> = {}
-    for bd in own { mine.set(bd.name, true) }
+    mut mine: Set<string> = {}
+    for bd in own { mine.add(bd.name) }
     declare_runtime(lc, m)
     declare_externs(lc, m, l.externs, refs, ix.hosted, wasm)
     let named_at = if refs.whole { [i for i in 0..l.fns.length] } else { ix.body_positions(refs.bodies.keys()) }
@@ -642,17 +642,17 @@ export fn program_opens(l: Lowered) -> List<string> { opens_among(l, l.fns.conca
 /// What `bodies` call and `statics` hold that `l` won't declare, as `program_opens` says it of `l`'s
 /// own: a program grown from a closed one is closed once what it added is, so only that is read.
 export fn opens_among(l: Lowered, bodies: List<Body>, statics: List<Static>) -> List<string> {
-    mut declared: Map<string, bool> = {}
-    for bd in l.fns.concat([l.entry]) { declared.set(bd.name, true) }
+    mut declared: Set<string> = {}
+    for bd in l.fns.concat([l.entry]) { declared.add(bd.name) }
     for d in l.deferred {
-        declared.set(d.callee.symbol, true)
-        if d.wrapper != null { declared.set(d.wrapper!.symbol, true) }
+        declared.add(d.callee.symbol)
+        if d.wrapper != null { declared.add(d.wrapper!.symbol) }
     }
-    for row in rt_sigs().concat(l.externs) { declared.set(row.name, true) }
+    for row in rt_sigs().concat(l.externs) { declared.add(row.name) }
     mut opens: List<string> = []
     for s in flatten([static_code_syms(st.boxes) for st in statics]) {
         if declared.get(s) == null {
-            declared.set(s, true)
+            declared.add(s)
             opens.push(s)
         }
     }
@@ -660,7 +660,7 @@ export fn opens_among(l: Lowered, bodies: List<Body>, statics: List<Static>) -> 
         for i in bd.ins {
             for named in some_list(body_symbol(i)).concat(some_list(hosted_symbol(i))) {
                 if declared.get(named) == null {
-                    declared.set(named, true)
+                    declared.add(named)
                     opens.push(named)
                 }
             }
@@ -884,14 +884,7 @@ fn host_import(name: string) -> bool { rt_index().get(name) == null }
 /// TARGET they are the HOST IMPORTS: a wasm module has no package C to define
 /// one, so each crosses as an import from `avra:rt` under its own symbol — the
 /// module the browser host implements beside WASI.
-fn declare_externs(
-    lc: ptr,
-    m: ptr,
-    rows: List<RtSig>,
-    refs: Refs,
-    own: Map<string, bool>,
-    wasm: bool,
-) {
+fn declare_externs(lc: ptr, m: ptr, rows: List<RtSig>, refs: Refs, own: Set<string>, wasm: bool) {
     for s in rows {
         if host_import(s.name) && carries(refs, refs.hosted, s.name) {
             declare(m, s.name, ll_rt_kind(lc, s.ret), [ll_rt_kind(lc, k) for k in s.params], false)

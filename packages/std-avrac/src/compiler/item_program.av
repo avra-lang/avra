@@ -538,7 +538,7 @@ impl WalkFold {
     }
 
     /// The names of every body the walk met or went past.
-    fn held_names() -> Map<string, bool> {
+    fn held_names() -> Set<string> {
         names_wanted(
             [u.called.symbol for u in self.walk.units]
                 .concat([m.symbol for m in self.walk.unlowered]),
@@ -594,7 +594,7 @@ impl WalkFold {
     /// The bodies the walk lets go once the calls of the bodies at `cut` are no longer made: of the
     /// bodies they reached and all those reach, each no body outside them, a body met anew or the
     /// entry reaches now. Absent where one of them is a host fn its file gives.
-    fn let_go(cut: List<int>, after: Moves, roots: Map<string, bool>) -> List<bool>? {
+    fn let_go(cut: List<int>, after: Moves, roots: Set<string>) -> List<bool>? {
         let count = self.walk.units.length
         mut out = [false for _at in 0..count]
         if cut.is_empty() { return out }
@@ -695,10 +695,10 @@ impl WalkFold {
     fn files_kept(gone: List<bool>) -> bool {
         let let_go = places_marked(gone)
         if let_go.is_empty() { return true }
-        mut read: Map<string, bool> = {}
-        for at, u in self.walk.units { if !gone[at] { read.set(spelled_file(u.called.file), true) } }
-        for e in self.walk.externs { read.set(spelled_file(e.file), true) }
-        for m in self.walk.unlowered { read.set(spelled_file(m.file), true) }
+        mut read: Set<string> = {}
+        for at, u in self.walk.units { if !gone[at] { read.add(spelled_file(u.called.file)) } }
+        for e in self.walk.externs { read.add(spelled_file(e.file)) }
+        for m in self.walk.unlowered { read.add(spelled_file(m.file)) }
         for at in let_go {
             let f = self.walk.units[at].called.file
             if !read.has(spelled_file(f)) && !hosted_in(self.engine, f, self.program).is_empty() { return false }
@@ -994,11 +994,11 @@ export fn refusal_shape(engine: QueryEngine, file: SourceFileAddress) -> Refusal
 
 /// `all` each once, in the order each first stands.
 fn files_once(all: List<SourceFileAddress>) -> List<SourceFileAddress> {
-    mut seen: Map<string, bool> = {}
+    mut seen: Set<string> = {}
     mut out: List<SourceFileAddress> = []
     for f in all {
         if !seen.has(spelled_file(f)) {
-            seen.set(spelled_file(f), true)
+            seen.add(spelled_file(f))
             out.push(f)
         }
     }
@@ -1105,14 +1105,14 @@ export fn program_calls(engine: QueryEngine, file: SourceFileAddress) -> Program
     for i, u in reached.units { at_symbol.set(u.called.symbol, i) }
     mut calls = [WasmCall { caller: ENTRY, symbol: n } for n in called_in_order(root)]
     mut queue = called_in_order(root)
-    mut met: Map<string, bool> = {}
+    mut met: Set<string> = {}
     mut at = 0
     while at < queue.length {
         let i = at_symbol.get(queue[at])
         at = at + 1
         if i == null || met.has(queue[at - 1]) { continue }
         let unit = reached.units[i!].called
-        met.set(unit.symbol, true)
+        met.add(unit.symbol)
         let caller = spoken_fn(unit)
         // LICENSED loops.push_loop: the walk's own worklist grows while it is walked; a `concat` copies it per body
         for n in named[i!] {
@@ -1340,7 +1340,7 @@ impl ShapeFold {
 
     /// The names nothing answers that the program stands a body in for: its stand-ins and the code
     /// hashes it calls.
-    fn open_names() -> Map<string, bool> {
+    fn open_names() -> Set<string> {
         names_wanted(
             [s.symbol for s in self.shape.stand_ins]
                 .concat([code_hash_symbol(h.target) for h in self.shape.hashed]),
@@ -1375,9 +1375,9 @@ fn calls_text(calls: List<CalledFn>) -> string { [called_text(c) for c in calls]
 fn missed_text(missed: List<Missed>) -> string { [content_text(m.saved_bytes()) for m in missed].join(",") }
 
 /// `names` as a set.
-fn names_wanted(names: List<string>) -> Map<string, bool> {
-    mut out: Map<string, bool> = {}
-    for n in names { out.set(n, true) }
+fn names_wanted(names: List<string>) -> Set<string> {
+    mut out: Set<string> = {}
+    for n in names { out.add(n) }
     out
 }
 
@@ -1550,14 +1550,14 @@ fn lifted_seen(l: LiftedBody) -> BodySeen { BodySeen { name: l.symbol, seats: l.
 /// Each name the program names that no body of `bodies` and no row of `rows` answers, in the order
 /// `named` first names it.
 fn opens_of(named: List<List<string>>, bodies: List<BodySeen>, rows: List<RtSig>) -> List<string> {
-    mut answered: Map<string, bool> = {}
-    for b in bodies { answered.set(b.name, true) }
-    for r in rt_sigs().concat(rows) { answered.set(r.name, true) }
+    mut answered: Set<string> = {}
+    for b in bodies { answered.add(b.name) }
+    for r in rt_sigs().concat(rows) { answered.add(r.name) }
     mut opens: List<string> = []
     for names in named {
         for n in names {
             if answered.has(n) { continue }
-            answered.set(n, true)
+            answered.add(n)
             opens.push(n)
         }
     }
@@ -1758,8 +1758,8 @@ export fn keyed_objects(
     let program_wide = [content_text(h.saved_bytes()) for h in hashes]
         .concat([content_text(h.saved_bytes()) for h in shape.hashed()])
         .concat([content_text(s.saved_bytes()) for s in shape.stand_ins()])
-    mut occupied: Map<string, bool> = {}
-    for b in by_home.concat(wrapped_in).concat([0, entry_home, last]) { occupied.set("${b}", true) }
+    mut occupied: Set<string> = {}
+    for b in by_home.concat(wrapped_in).concat([0, entry_home, last]) { occupied.add("${b}") }
     [bucket_made(
         b,
         digest_of(
@@ -1779,8 +1779,8 @@ export fn keyed_objects(
 /// The body each of `wrappers` calls as the bodies naming it see it (`BodySeen`, its consumed seats
 /// among it), by name, read off `declared`; the first body of a name stands, as `seen_bodies` says.
 fn wrapped_seen(declared: List<BodySeen>, wrappers: List<FnWrapper>) -> Map<string, string> {
-    mut wanted: Map<string, bool> = {}
-    for w in wrappers { wanted.set(w.target, true) }
+    mut wanted: Set<string> = {}
+    for w in wrappers { wanted.add(w.target) }
     mut seen: Map<string, string> = {}
     for d in declared {
         if wanted.has(d.name) && !seen.has(d.name) { seen.set(d.name, content_text(d.saved_bytes())) }
@@ -2207,7 +2207,7 @@ type NodeMove = { name: string, reaching: List<int>, was: List<int>, now: List<i
 
 /// What folding the code hashes forward reads: the engine, the root package the hashes leave unnamed,
 /// the last hashes, the targets a reference stops at, and every name a row answers.
-type HashFold = { engine: QueryEngine, root: string, last: CodeHashes, guarded: Map<string, bool>, known: Map<string, bool> }
+type HashFold = { engine: QueryEngine, root: string, last: CodeHashes, guarded: Set<string>, known: Set<string> }
 
 impl HashFold {
     /// The moves of each node of the body whose code `m` read, absent where its change moves more
@@ -2648,8 +2648,8 @@ fn walked_from(
 fn walked(
     survey: TaskSurvey,
     start: List<CalledFn>,
-    seen_before: Map<string, bool>,
-    held_before: Map<string, bool>,
+    seen_before: Set<string>,
+    held_before: Set<string>,
     checks: TaskChecks,
     missed: Cell<List<Missed>>?,
     going_past: bool,
@@ -2667,9 +2667,9 @@ fn walked(
     mut deferred: List<CalledFn> = []
     mut seen = seen_before
     mut held_as_value = held_before
-    mut read: Map<string, bool> = {}
-    if home != null { read.set(spelled_file(home!), true) }
-    mut bodiless: Map<string, bool> = {}
+    mut read: Set<string> = {}
+    if home != null { read.add(spelled_file(home!)) }
+    mut bodiless: Set<string> = {}
     let least = CallsHeld { texts: map_cell(), calls: map_cell() }
     mut stretch = 0
     engine.kept_times()?.opened("the walk", TimedSide.Outside, Pass.Lower)
@@ -2692,14 +2692,14 @@ fn walked(
                 continue
             }
             if !read.has(spelled_file(c.file)) {
-                read.set(spelled_file(c.file), true)
+                read.add(spelled_file(c.file))
                 let hosts = hosted_in(engine, c.file, if hosted { program } else { null })
                 // LICENSED loops.push_loop: the walk's own worklist grows while it is walked
                 if !hosts.is_empty() { queue.push(Calls.Held(hosts)) }
             }
             if c.external {
                 if !bodiless.has(c.symbol) {
-                    bodiless.set(c.symbol, true)
+                    bodiless.add(c.symbol)
                     externs.push(c)
                     least.met(c)
                 } else {
@@ -2707,7 +2707,7 @@ fn walked(
                 }
                 continue
             }
-            seen.set(c.symbol, true)
+            seen.add(c.symbol)
             least.met(c)
             if c.hosted { externs.push(c) }
             if lazy && held_as_value.has(c.symbol) {
@@ -2788,9 +2788,9 @@ impl CallsHeld {
 fn generic_call(c: CalledFn) -> bool { c.type_params > 0 || !c.fills.is_empty() }
 
 /// The fns `wrappers` hold as values, by symbol.
-fn held_of(wrappers: List<FnWrapper>) -> Map<string, bool> {
-    mut held: Map<string, bool> = {}
-    for w in wrappers { held.set(w.target, true) }
+fn held_of(wrappers: List<FnWrapper>) -> Set<string> {
+    mut held: Set<string> = {}
+    for w in wrappers { held.add(w.target) }
     held
 }
 
@@ -2947,8 +2947,8 @@ export fn made_late(
 ) -> Lowered? {
     let d? = have.deferred.find(it.callee.symbol == symbol || it.wrapper?.symbol == symbol) else { return null }
     let made = [b for b in have.fns if !b.ins.is_empty()].concat([have.entry])
-    mut seen: Map<string, bool> = {}
-    for b in made { seen.set(b.name, true) }
+    mut seen: Set<string> = {}
+    for b in made { seen.add(b.name) }
     let held = held_of(
         [w! for x in have.deferred if x.callee.symbol != d.callee.symbol for w in [x.wrapper] if w != null],
     )
@@ -3124,8 +3124,8 @@ type CalledShape = { seats: List<Layout>, answer: Layout }
 /// How each of `symbols` is called in `l`, at its first call, in one walk; a name nothing calls has
 /// no entry.
 fn called_shapes(l: Lowered, symbols: List<string>) -> Map<string, CalledShape> {
-    mut wanted: Map<string, bool> = {}
-    for s in symbols { wanted.set(s, true) }
+    mut wanted: Set<string> = {}
+    for s in symbols { wanted.add(s) }
     mut out: Map<string, CalledShape> = {}
     for b in l.fns.concat([l.entry]) {
         for i in b.ins {
