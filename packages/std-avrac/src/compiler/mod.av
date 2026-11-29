@@ -45,6 +45,7 @@ use features.{
     reserved_words,
     soft_word_defects,
     builder_index,
+    CodeTable,
     code_defects,
     LanguageRows,
     Dispatch,
@@ -141,7 +142,8 @@ export fn assemble(features: List<LanguageFeature>) -> Language {
     // neither — and the defects the assembly gates on ARE that
     // validation, asked a single time.
     let rd = ready(bound.g, avra_known_terminals())
-    let codes = code_registry(features)
+    let tables = code_tables(features)
+    let codes = flatten([t.codes for t in tables])
     let defects = flatten(
         [
             rd.defects,
@@ -149,7 +151,7 @@ export fn assemble(features: List<LanguageFeature>) -> Language {
             template_defects(bound.g, rows),
             builder_defects(features, g),
             computed_defects(g, rows),
-            code_defects(codes),
+            code_defects(tables),
             wording_defects(wordings, worded_nodes),
             soft_word_defects(features),
         ],
@@ -302,10 +304,14 @@ fn unassembled(features: List<LanguageFeature>, defects: List<Diagnostic>) -> La
 }
 
 /// Built-in codes plus every feature's registered codes, in feature
-/// order — the registry `avra docs` walks.
-fn code_registry(features: List<LanguageFeature>) -> List<DiagCode> {
-    flatten([builtin_codes].concat([f.diags for f in features]))
+/// order — the registry `avra docs` walks — each table beside whose it is.
+fn code_tables(features: List<LanguageFeature>) -> List<CodeTable> {
+    [CodeTable { owner: BUILTIN_OWNER, codes: builtin_codes }]
+        .concat([CodeTable { owner: "`${f.name}`", codes: f.diags } for f in features])
 }
+
+/// Whose the built-in codes are, as a registration is named.
+const BUILTIN_OWNER: string = "the compiler's own codes"
 
 /// The Avra language: its features, in the order that defines it —
 /// feature order is branch order is the language.
@@ -436,7 +442,17 @@ export fn language_features() -> List<LanguageFeature> {
 /// whole run shares.
 export once fn avra() -> Language {
     let lang = avra_assembled()
+    let refused = assembly_refused(lang)
+    if refused != null { wreck(refused!) }
     lang with { untold: generated_parse(lang) }
+}
+
+/// What a language that did not assemble says of itself: every defect its assembly found, in the
+/// order found; absent for one that assembled. A compiler holding such a language reads no program,
+/// so it refuses before it reads one rather than answer every program with nothing.
+export fn assembly_refused(lang: Language) -> string? {
+    if lang.syntax != null && lang.diagnostics.is_empty() { return null }
+    unassembled_words([d.message for d in lang.diagnostics])
 }
 
 /// The language as its grammar alone, read by the engine: the GENERATOR's own input (`avra
@@ -480,4 +496,9 @@ fn no_computed_fn(by: string) -> string {
 
 fn computes_two_nodes(by: string) -> string {
     "`${by}` computes two different nodes, or one from two sets of labels — a `@computed` fn computes the one node its rules name, from one set"
+}
+
+/// The language did not assemble, for `defects`.
+fn unassembled_words(defects: List<string>) -> string {
+    "the language does not assemble — ${defects.length} defect(s) in its features:\n${defects.join("\n")}"
 }

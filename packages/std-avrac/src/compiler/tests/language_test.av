@@ -2,7 +2,15 @@
 // parse through one fn, recovery holes are VISIBLE Stmt.Error nodes,
 // and lex errors ride the same diagnostics list.
 use @std.avrac.core.{scoped}
-use @std.avrac.compiler.{avra, assemble, language_features, parse_source, project, builtin_codes}
+use @std.avrac.compiler.{
+    avra,
+    assemble,
+    assembly_refused,
+    language_features,
+    parse_source,
+    project,
+    builtin_codes,
+}
 use @std.avrac.testing.{shown, judged}
 use @std.grammar.{
     Diagnostic,
@@ -37,6 +45,15 @@ fn clashing() -> LanguageFeature {
     feature("clash", clash_gram()) with { diags: rows }
 }
 
+/// A feature registering the kind `sets.twice` under the name `name`, its grammar `g`.
+fn twice(name: string, g: Grammar) -> LanguageFeature {
+    let rows = table<DiagCode> {
+        kind         | summary
+        "sets.twice" | "one kind, registered by two features"
+    }
+    feature(name, g) with { diags: rows }
+}
+
 spec "language" {
     given "the canonical language" {
         then "it assembles with no defects and the builtin registry" {
@@ -55,8 +72,26 @@ spec "language" {
             lang.syntax == null &&
                 lang.diagnostics.length == 1 &&
                 lang.diagnostics[0].kind == "language.defect" &&
-                lang.diagnostics[0].message == "`lex.error`: diagnostic kind is registered more than once"
+                lang.diagnostics[0].message == "`lex.error`: diagnostic kind is registered twice — by the compiler's own codes, and again by `clash`"
         }
+        then "a kind two features register names both" {
+            let lang = assemble(
+                language_features()
+                    .concat([twice("first", clash_gram()), twice("second", twice_gram())]),
+            )
+            lang.diagnostics.length == 1 &&
+                lang.diagnostics[0].message == "`sets.twice`: diagnostic kind is registered twice — by `first`, and again by `second`"
+        }
+        then "a language that did not assemble refuses, saying every defect" {
+            let refused = assembly_refused(assemble(language_features().concat([clashing()]))) ?? ""
+            refused
+                    .starts_with("the language does not assemble — 1 defect(s) in its features:\n") &&
+                refused
+                    .contains(
+                        "`lex.error`: diagnostic kind is registered twice — by the compiler's own codes, and again by `clash`",
+                    )
+        }
+        then "the canonical language is refused nothing" { assembly_refused(avra()) == null }
         then "a real parse error checks end to end" {
             let expected = """error[parse.expected]: expected NAME while parsing `stmt`
   ╭─[<source>:2:5]
@@ -181,5 +216,11 @@ spec "language — a keyword is never a callee" {
 fn clash_gram() -> Grammar {
     grammar {
         clash_rule = NAME
+    }
+}
+
+fn twice_gram() -> Grammar {
+    grammar {
+        twice_rule = NAME
     }
 }
