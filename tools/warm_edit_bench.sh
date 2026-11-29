@@ -143,12 +143,7 @@ grown=0
 edit() { # <word>
     cp "$orig" "$file"
     grown=$((grown + 1))
-    python3 - "$file" "$lit" "$1$nonce$(printf '%*s' "$grown" '' | tr ' ' 'x')" <<'PY'
-import sys
-path, lit, word = sys.argv[1:4]
-text = open(path, encoding="utf-8").read()
-open(path, "w", encoding="utf-8").write(text.replace(lit, lit + " " + word, 1))
-PY
+    sh ./wisp edit -- "$file" "$lit" "$lit $1$nonce$(printf '%*s' "$grown" '' | tr ' ' 'x')"
 }
 
 scratch_dir raw; raw="$raw/file"; : > "$raw"
