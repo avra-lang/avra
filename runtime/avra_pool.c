@@ -270,9 +270,12 @@ int64_t avra_pool_allowed(int64_t in_use) {
 
 // The use at or under which this process holds a slot it does not fill: one slot gone still
 // leaves a whole slot of room, twice the half `avra_pool_allowed` asks for, so a run hovering at
-// a boundary neither takes nor gives back on every look. INT64_MIN while it holds none.
+// a boundary neither takes nor gives back on every look. INT64_MIN while it holds none, or while
+// the floor it was admitted at fills the slot: no use under the floor gives a slot back.
 int64_t avra_pool_spare_at(void) {
-    return g_held_count > 0 ? FREE_BYTES + (int64_t)(g_held_count - 2) * SLOT_BYTES : INT64_MIN;
+    if (g_held_count <= 0) return INT64_MIN;
+    int64_t spare = FREE_BYTES + (int64_t)(g_held_count - 2) * SLOT_BYTES;
+    return spare < g_floor ? INT64_MIN : spare;
 }
 
 // The slots this process holds that `in_use` does not fill, given back to the machine; what it
