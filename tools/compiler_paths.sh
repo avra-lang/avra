@@ -8,7 +8,8 @@
 #   sh tools/compiler_paths.sh --key [<root>]    # a hash of what git holds there
 #
 # A package's tests/ are never the compiler's: a build never reads them, and
-# the key leaves them out. The key reads the INDEX, so it names a commit's
+# the key leaves them out. So the walk reads no test source, and an edge is a
+# `use` that begins a line: a program quoted in a string imports nothing. The key reads the INDEX, so it names a commit's
 # tree; a caller hashing a dirty tree walks the paths itself.
 set -eu
 key=0
@@ -19,7 +20,7 @@ cd "${1:-.}"
 sources() {
     if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
         # one `cat` for the whole list: a file git tracks and the tree no longer holds says nothing
-        git ls-files -z -- "$1/*.av" | xargs -0 cat 2>/dev/null || :
+        git ls-files -z -- "$1/*.av" ':(exclude,glob)**/tests/**' | xargs -0 cat 2>/dev/null || :
     else
         find "$1" -name '*.av' -type f -exec cat {} +
     fi
@@ -33,7 +34,7 @@ paths() {
         case " $seen " in *" $d "*) continue ;; esac
         seen="$seen $d"
         [ -d "packages/$d/src" ] || continue
-        for dep in $(sources "packages/$d/src" | grep -hoE 'use +@std\.[A-Za-z0-9_]+' | sed -E 's/^use +@std\.//' | sort -u); do
+        for dep in $(sources "packages/$d/src" | grep -hoE '^[[:space:]]*use +@std\.[A-Za-z0-9_]+' | sed -E 's/^[[:space:]]*use +@std\.//' | sort -u); do
             pending="$pending std-$dep"
         done
     done
