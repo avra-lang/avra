@@ -7,7 +7,7 @@
 //! before the language grew able to say them; a sibling shape not
 //! yet landed is noted at its rule, not silently dropped
 //! (avra-8sb5.25.16).
-use core.{TypeRef, flatten, Known}
+use core.{OwnType, own_among, TypeRef, flatten, Known, own_type_named}
 use features.{ArmBind, ArmInfo, Code, Syntax, Fix, Scan, FnHead, RuleType, fact_rule, rule, said}
 use @std.meta.{name}
 
@@ -738,7 +738,7 @@ export fact_rule trait_family { quote { ${lit} } if hand_rolled_eq(lit) -> hand_
 fn hand_rolled_eq(lit: Code) -> bool {
     let params? = lit.fn_params() else { return false }
     let head? = lit.fn_head() else { return false }
-    if params.length != 2 || head.answer != "bool" || !is_top_level(lit) { return false }
+    if params.length != 2 || !own_among(head.answer, [OwnType.Bool]) || !is_top_level(lit) { return false }
     if head.name != "same" && !head.name.starts_with("same_") { return false }
     let a? = params[0].decl_type() else { return false }
     let b? = params[1].decl_type() else { return false }
@@ -1934,6 +1934,65 @@ export fact_rule identity_by_word {
     quote { ${w} == ${s} } if worded(s, w) -> identity_by_word_found(s),
     quote { ${w} != ${s} } if worded(s, w) -> identity_by_word_found(s),
     quote { ${xs}.contains(${s}) } if words_held(xs, s) -> identity_by_word_found(s),
+}
+
+/// A BUILT-IN TYPE IS ITS `OwnType`, NEVER ITS WORD: a law in the compiler that asks whether a type
+/// is the language's own `int`, `Bytes` or `List` asks `own_among(word, [OwnType.Int])` (or a
+/// `TypeRef`'s `names_builtin`, a `SignedType`'s `owns`), so each built-in's spelling lives in
+/// `OwnType.word` alone. The subject is text compared to a literal that spells a built-in, or a list
+/// of them holding it.
+@keeps("own_among(word, [OwnType.Int])")
+@keeps("word == \"x\"")
+@says("which `OwnType`s the word stands for is the author's to name")
+export fact_rule builtin_by_word {
+    quote { ${s} == ${w} } if builtin_worded(s, w) -> builtin_by_word_found(s),
+    quote { ${s} != ${w} } if builtin_worded(s, w) -> builtin_by_word_found(s),
+    quote { ${w} == ${s} } if builtin_worded(s, w) -> builtin_by_word_found(s),
+    quote { ${w} != ${s} } if builtin_worded(s, w) -> builtin_by_word_found(s),
+    quote { ${xs}.contains(${s}) } if builtin_words(xs, s) -> builtin_by_word_found(s),
+}
+
+/// Whether text `s`, in the compiler's own code, is compared to a literal spelling a built-in type.
+fn builtin_worded(s: Code, w: Code) -> bool { compiler_text(s) && spells_builtin(w) }
+
+/// Whether text `s`, in the compiler's own code, is asked of a list literal spelling built-in types.
+fn builtin_words(xs: Code, s: Code) -> bool {
+    let kids = xs.kids()
+    compiler_text(s) &&
+        xs.text().starts_with("[") &&
+        !kids.is_empty() &&
+        kids.all(spells_builtin(it))
+}
+
+/// Whether `s` is text the compiler's own code reads, outside a test.
+fn compiler_text(s: Code) -> bool {
+    host_packages.contains(s.package()) &&
+        !s.of.view.source.file.contains("/tests/") &&
+        worded_text(s)
+}
+
+/// Whether `w` is a string literal spelling a type the language owns.
+/// Whether `s` is text, or a nullable that carries text.
+fn worded_text(s: Code) -> bool {
+    let t? = s.type() else { return false }
+    t.is_text() || t.carried()?.is_text() ?? false
+}
+
+fn spells_builtin(w: Code) -> bool {
+    let v? = w.str_lit_value() else { return false }
+    own_type_named(v) != null
+}
+
+fn builtin_by_word_found(s: Code) -> Fix {
+    Fix
+        .Say(
+            said(
+                s.loc(),
+                "`${s.text()}` is a built-in type's word — the language owns each built-in once, as its `OwnType`",
+                "a word",
+                "ask the type: `own_among(word, [OwnType.Int])`, a `TypeRef`'s `names_builtin` or a `SignedType`'s `owns`",
+            ),
+        )
 }
 
 /// Whether `s` reads a carrier's identifying word and `w` is a word the law knows.
