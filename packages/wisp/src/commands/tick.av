@@ -1,0 +1,231 @@
+//! `wisp tick <object|threads> [--self-test]` — the tick's two keepers.
+//!
+//! `object`: the hosted source object (`runtime/host/avra_tick.c`, built as build/avra_tick.o) may
+//! call its sleep, its pipe and the scheduler's three shared bytes, and NOTHING ELSE. A fork in a
+//! two-thread process can inherit a libc lock another thread held at the fork; a thread body that
+//! allocates or takes a lock can be that thread, so its undefined symbols are held to the no-lock
+//! set. This is a property of the THREAD, and the object's symbol list is the closest the linker can
+//! see: every extra name here is a new place a forked child could inherit a lock.
+//!
+//! `threads`: the scheduler's own `runtime/*.c` names no thread and no thread-local (the footprint
+//! door D7). A thread lives in its own object, never in the scheduler, so a kernel with no threads
+//! still builds it.
+//!
+//! The two are separate verbs because one reads a built object and the other reads the tree.
+//! `--self-test` first holds the rules to fixtures, a real object among them. Exit 0 clean, 1
+//! refused, 2 usage.
+use @std.cli.{CliResult, Runnable, arg, command, flag}
+use @std.io.{exists, list_dir, make_dirs, read_text, write_text}
+use @std.process.{cmd, inherited, tool, tool_from_env}
+use commands.host_events.{sorted_texts}
+use commands.symbols.{nm_said}
+
+/// The hosted source object the `object` verb reads.
+const OBJECT: string = "build/avra_tick.o"
+
+/// What the source object may name, each with why it is here. Anything else is refused by name.
+export type Allowed = { name: string, why: string }
+
+export const ALLOWED: List<Allowed> = [
+    Allowed { name: "nanosleep", why: "the period it sleeps" },
+    Allowed { name: "clock_nanosleep", why: "the same on a monotonic clock" },
+    Allowed { name: "poll", why: "the park on the wake pipe" },
+    Allowed { name: "read", why: "draining the wake pipe" },
+    Allowed { name: "write", why: "waking a parked source" },
+    Allowed { name: "pipe", why: "the wake pipe itself" },
+    Allowed { name: "fcntl", why: "the wake pipe's non-blocking read end" },
+    Allowed { name: "close", why: "dropping a forked parent's pipe" },
+    Allowed { name: "pthread_create", why: "starting the thread, on the scheduler's own thread" },
+    Allowed {
+        name: "pthread_atfork",
+        why: "registering the child handler that clears the owner, on the scheduler's thread",
+    },
+    Allowed { name: "pthread_sigmask", why: "the source thread's own mask, set once as it starts" },
+    Allowed {
+        name: "sigfillset",
+        why: "every signal blocked in the source thread, so none spends its default action there",
+    },
+    Allowed { name: "getpid", why: "telling a forked child from its parent, once per cold arm" },
+    Allowed { name: "avra_tick", why: "the byte the source sets" },
+    Allowed { name: "avra_tick_wanted", why: "what the scheduler stores for the source to read" },
+    Allowed { name: "avra_tick_us", why: "the period the scheduler read once" },
+]
+
+type TickCmd = {}
+
+impl Runnable for TickCmd {
+    fn run(args: CliResult) -> int {
+        if args.has_flag("self_test") && tick_self_test() != 0 { return 1 }
+        match args.arg("verb") {
+            "object" -> object_check(OBJECT),
+            "threads" -> threads_check(),
+            "" -> if args.has_flag("self_test") { 0 } else { usage() },
+            _ -> {
+                eprintln("tick: no verb `${args.arg("verb")}`")
+                2
+            },
+        }
+    }
+}
+
+export command tick {
+    description: "The tick's two keepers: the hosted source's undefined symbols (`object`), no thread in the scheduler (`threads`)"
+    arg verb { description: "`object` or `threads`" }
+    flag self_test { description: "hold the rules to their fixtures first, a real object among them" }
+    run: TickCmd {}
+}
+
+fn usage() -> int {
+    eprintln("usage: wisp tick object|threads [--self-test]")
+    2
+}
+
+// ── object ──
+
+/// The names `nm -u` lists, each without its leading underscores: GNU types each `U` beside its name
+/// (an address sometimes before it), Mach-O prints the bare name alone.
+export fn undefined_in(nm_text: string) -> List<string> {
+    [unscored(parts.last()!) for l in nm_text.split("\n") for parts in [l.split(" ").filter(it != "")] if is_undefined(parts)]
+}
+
+fn is_undefined(parts: List<string>) -> bool {
+    !parts.is_empty() &&
+        (parts[0] == "U" || parts.length >= 2 && parts[1] == "U" || parts.length == 1)
+}
+
+/// The undefined names the object may not carry, sorted, each once.
+export fn lock_refused(names: List<string>) -> List<string> {
+    let allowed = ALLOWED.map(it.name)
+    sorted_texts(once_each([unscored(n) for n in names if !allowed.contains(unscored(n))]))
+}
+
+fn object_check(path: string) -> int {
+    let listing? = (if exists(path) { nm_said(["-u", path]) } else { null }) else {
+        println("tick-object: no object at ${path} — build the runtime first")
+        return 1
+    }
+    let names = undefined_in(listing)
+    let bad = lock_refused(names)
+    if !bad.is_empty() {
+        println(
+            "tick-object: the source names what it may not — ${bad.map("`${it}`").join(", ")}",
+        )
+        return 1
+    }
+    println(
+        "tick-object: clean — ${once_each(names).length} undefined symbol(s), all in the no-lock set",
+    )
+    0
+}
+
+// ── threads ──
+
+/// Whether a line names a thread: `pthread_` or `thrd_` starting a word, or the whole word
+/// `__thread`, `_Thread_local` or `thread_local`.
+export fn names_thread(line: string) -> bool {
+    (0..line.length).any(thread_at(line, it))
+}
+
+fn thread_at(line: string, i: int) -> bool {
+    if i > 0 && c_word_char(line.char_code(i - 1)) { return false }
+    ["pthread_", "thrd_"].any((w) -> line.substring(i, line.length).starts_with(w)) ||
+        ["__thread", "_Thread_local", "thread_local"].any((w) -> whole_word_at(line, i, w))
+}
+
+fn whole_word_at(line: string, i: int, w: string) -> bool {
+    let end = i + w.length
+    line.substring(i, line.length).starts_with(w) &&
+        (end >= line.length || !c_word_char(line.char_code(end)))
+}
+
+fn c_word_char(c: int) -> bool { c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 95 || c >= 128 }
+
+/// The scheduler's own C files, in byte order.
+fn source_files() -> List<string> {
+    ["runtime/${f}" for f in sorted_texts(list_dir("runtime") catch []) if f.ends_with(".c")]
+}
+
+fn threads_check() -> int {
+    let files = source_files()
+    let hits = [hit for f in files for hit in thread_hits(f, read_text(f) catch "")]
+    if !hits.is_empty() {
+        println("no-threads: the scheduler's own files name a thread — ${hits.join("; ")}")
+        return 1
+    }
+    println(
+        "no-threads: clean — ${files.length} runtime/*.c file(s), no thread and no thread-local",
+    )
+    0
+}
+
+/// Each line of a file that names a thread, as `<file>:<line>: <text>`.
+export fn thread_hits(file: string, text: string) -> List<string> {
+    ["${file}:${i + 1}: ${l.trim()}" for i, l in text.split("\n") if names_thread(l)]
+}
+
+// ── the self-test ──
+
+/// A fixture: what it holds, and whether it held.
+type TickFixture = { what: string, held: bool }
+
+fn tick_self_test() -> int {
+    let real = real_fixture()
+    let checks = [
+        TickFixture {
+            what: "an unknown call is refused",
+            held: lock_refused(["_nanosleep", "_malloc", "_write"]) == ["malloc"],
+        },
+        TickFixture {
+            what: "the no-lock set is accepted",
+            held: lock_refused(ALLOWED.map("_${it.name}")).is_empty(),
+        },
+        TickFixture {
+            what: "pthread is a thread",
+            held: names_thread("pthread_create(&t, 0, f, 0)"),
+        },
+        TickFixture { what: "__thread is a thread", held: names_thread("static __thread int x;") },
+        TickFixture {
+            what: "a word containing thread is not",
+            held: !names_thread("a threadsafe name"),
+        },
+        TickFixture { what: "the real-object fixture builds", held: real != null },
+        TickFixture {
+            what: "a real object's undefined malloc is read",
+            held: (real ?? []).contains("malloc"),
+        },
+        TickFixture {
+            what: "a real object's malloc is refused",
+            held: lock_refused(real ?? []).contains("malloc"),
+        },
+    ]
+    let failed = checks.filter(!it.held)
+    for c in failed { println("tick self-test: ${c.what} — it did not hold") }
+    if !failed.is_empty() { return 1 }
+    println("tick self-test: ${checks.length} fixture(s) held")
+    0
+}
+
+/// A tiny REAL object that calls `malloc`, so the self-test reads `nm`'s own output rather than a list
+/// written beside it: the names the parser saw, or null when it cannot build.
+fn real_fixture() -> List<string>? {
+    let at = "build/tick-fixture"
+    let made = make_dirs(at)
+    if made is .Err { return null }
+    let src = "${at}/malloc_user.c"
+    let obj = "${at}/malloc_user.o"
+    let wrote = write_text(src, "#include <stdlib.h>\nvoid* leak(void) { return malloc(8); }\n")
+    if wrote is .Err { return null }
+    let cc? = match tool_from_env("CC", "cc") { .Ok(t) -> t, .Err(_) -> null } else { return null }
+    let built = (cmd(cc, ["-O0", "-c", "-o", obj, src]) with { env: inherited() }).run()
+    if built is .Err { return null }
+    let listing? = nm_said(["-u", obj]) else { return null }
+    undefined_in(listing)
+}
+
+fn unscored(s: string) -> string {
+    mut i = 0
+    while i < s.length && s.char_code(i) == 95 { i = i + 1 }
+    s.substring(i, s.length)
+}
+
+fn once_each(xs: List<string>) -> List<string> { [xs[i] for i in 0..xs.length if xs.index_of(xs[i]) == i] }
