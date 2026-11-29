@@ -892,7 +892,7 @@ keeper_wants() {
         tool-witnesses) [ -x build/avra-try ] || cp build/avra build/avra-try ;;
     esac
 }
-# each keeper named, a row, under the words `keeper_via` names before its make; an owed one (tools/gate/keepers.owed) is judged by its line, not its run
+# each keeper named, a row, under the words `keeper_via` names before its `wisp keepers` run; an owed one (tools/gate/keepers.owed) is judged by its line, not its run
 keepers_run() {
     for k in "$@"; do
         keeper_wants "$k" || { judged "keeper-$k-wants" 1; continue; }
@@ -912,13 +912,13 @@ keepers_run() {
         fi
         owed=$(awk -v k="$k" '$1 == k { print $2; exit }' "$root/tools/gate/keepers.owed")
         if [ -z "$owed" ]; then
-            row "keeper-$k" env AVRA_NO_SUPERVISOR_TESTS=1 UI_BROWSER_ENGINES="firefox webkit webkit-iphone" $(keeper_env "$k") ${keeper_via:-} make -s -o avra "$k"
+            row "keeper-$k" env AVRA_NO_SUPERVISOR_TESTS=1 UI_BROWSER_ENGINES="firefox webkit webkit-iphone" $(keeper_env "$k") ${keeper_via:-} ./wisp keepers "$k"
             continue
         fi
         # OWED: run as any keeper, its words kept; red is the owner's debt, green means strike the line
         rows=$((rows + 1))
         t0=$(date +%s)
-        if sh tools/bounded.sh "$ROW_SECS" env AVRA_NO_SUPERVISOR_TESTS=1 UI_BROWSER_ENGINES="firefox webkit webkit-iphone" $(keeper_env "$k") ${keeper_via:-} make -s -o avra "$k" >"$out/keeper-$k.log" 2>&1; then
+        if sh tools/bounded.sh "$ROW_SECS" env AVRA_NO_SUPERVISOR_TESTS=1 UI_BROWSER_ENGINES="firefox webkit webkit-iphone" $(keeper_env "$k") ${keeper_via:-} ./wisp keepers "$k" >"$out/keeper-$k.log" 2>&1; then
             # a share of an owed keeper that passes owes nothing here: its line is struck when every share passes
             if [ -n "${keeper_share:-}" ]; then
                 echo "row keeper-$k OWED $(( $(date +%s) - t0 ))s (share $keeper_share passes; $owed owes the others)" >>"$out/rows"

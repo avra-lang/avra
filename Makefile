@@ -1094,12 +1094,6 @@ idioms-accept:
 fmt-lossless:
 	@sh tools/fmt_lossless.sh
 
-# AN ITEM PARSED ALONE IS THE FILE PARSED WHOLE: every file of every package read off its items'
-# tapes under its file's words, held statement for statement to one parse of its whole text
-# (tools/item_parse.sh, `avra tapes <package> --parsed`).
-item-parse:
-	@sh tools/item_parse.sh
-
 # The survivor baseline: a mutant `avra attack` accepts is a decision,
 # never a silent pass — a NEW one is refused (tools/attack.baseline).
 attack:
@@ -1298,7 +1292,7 @@ bash-parse:
 	@sh tools/bash_parse.sh --self-test
 	@sh tools/bash_parse.sh
 
-.PHONY: item-parse scratch-law compiler compiler-files store-witnesses cache-attacks-w keepers keepers-alone keepers-a keepers-a1 keepers-a2 keepers-b keepers-wasm keepers-static keepers-pr bash-parse ci-invariants pkgs-witness
+.PHONY: scratch-law compiler compiler-files store-witnesses cache-attacks-w keepers keepers-alone keepers-a keepers-a1 keepers-a2 keepers-b keepers-wasm keepers-static keepers-pr bash-parse ci-invariants pkgs-witness
 # THE CODEC SCAN: every encoder/decoder-shaped pair in the tree is one
 # compiler/codecs.av's registry names (tools/codecs.py). It needs no
 # compiler, so a pull request reaching the compiler's source hears an

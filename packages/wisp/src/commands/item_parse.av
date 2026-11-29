@@ -1,0 +1,77 @@
+//! `wisp item_parse [package…]` — AN ITEM PARSED ALONE IS THE FILE PARSED WHOLE: every file of every
+//! package under packages/, read off its items' tapes under its file's words, is held statement for
+//! statement and refusal for refusal to one parse of its whole text under the same words (`avra tapes
+//! <package> --parsed`). Each package's count and times are said, and each file that differs. Exit 0
+//! held, 1 refused.
+use @std.cli.{CliResult, Runnable, arg, command, option}
+use @std.io.{env, is_file, list_dir}
+use @std.path.{joined_path}
+use @std.process.{cmd, inherited, tool_at}
+use @std.time.{mins}
+
+type ItemParseCmd = {}
+
+impl Runnable for ItemParseCmd {
+    fn run(args: CliResult) -> int {
+        let avra = parse_compiler(args.option("avra"))
+        let named = args.args_of("packages")
+        let packages = if named.is_empty() { packages_held() } else { named }
+        let refused = [p for p in packages if !package_agrees(avra, p)]
+        if refused.is_empty() {
+            println(items_agree(packages.length))
+            0
+        } else {
+            println(items_differ(refused))
+            1
+        }
+    }
+}
+
+export command item_parse {
+    description: "Hold every file read off its item tapes to the file parsed whole under its words, in every package"
+    arg packages {
+        description: "the packages to hold; none holds every one under packages/"
+        variadic: true
+    }
+    option avra { description: "the compiler that reads them (else AVRA_BIN, else build/avra)" }
+    run: ItemParseCmd {}
+}
+
+/// The compiler named, else the one the keepers run with, else the tree's own.
+fn parse_compiler(named: string) -> string {
+    if !named.is_empty() { return named }
+    env("AVRA_BIN") ?? "build/avra"
+}
+
+/// Every package under packages/, in name order: a directory holding a manifest.
+fn packages_held() -> List<string> {
+    [joined_path("packages", n) for n in sorted_texts(list_dir("packages") catch []) if is_file(joined_path("packages", "${n}/avra.toml"))]
+}
+
+/// Whether every file of `package` reads off its tapes as it parses whole, its words said.
+fn package_agrees(avra: string, package: string) -> bool {
+    let c = cmd(tool_at("avra", avra), ["tapes", package, "--parsed"]) with { env: inherited(), timeout: mins(10), ok_exits: [0, 1] }
+    match c.outcome() {
+        .Ok(o) -> {
+            let said = o
+                .out
+                .stdout
+                .split("\n")
+                .filter(it.starts_with("parsed: ") || it.starts_with("differs: "))
+            for line in said { println("${package}: ${line}") }
+            o.exit is .Clean && said.any(it.starts_with("parsed: ") && it.contains(" 0 differing;"))
+        },
+        .Err(e) -> {
+            println(package_unread(package, e.describe().message))
+            false
+        },
+    }
+}
+
+// ── voices ──
+
+fn items_agree(count: int) -> string { "item_parse: ${count} packages, every item read alone is its file parsed whole" }
+
+fn items_differ(packages: List<string>) -> string { "item_parse: items read alone differ from the whole parse in ${packages.join(" ")}" }
+
+fn package_unread(package: string, why: string) -> string { "item_parse: ${package} was not read: ${why}" }
