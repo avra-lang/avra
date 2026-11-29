@@ -4,28 +4,13 @@
 //! `..` every field must be named. A record is one shape, so a record
 //! pattern whose field patterns refuse nothing covers its subject.
 use core.{PatId, TypeId, Reg, Type, FieldsParts, flatten}
-use features.{PatSemantics, LowerCx, StructSig, slot_want, pat_semantics_of}
+use features.{PatSemantics, StructSig, slot_want, pat_semantics_of}
 use diagnostics.{Voice, said_as}
 
 export type FieldPatSemantics = {}
 
 impl PatSemantics for FieldPatSemantics {
 
-    fn pat_accepts(mut cx: LowerCx, p: PatId, v: Reg, vty: TypeId) -> Reg {
-        let parts? = cx.view.store.fields_parts(p) else {
-            cx.defect("a pattern that is no record pattern reached the record test")
-            return cx.const_bool(false)
-        }
-        fields_accept(cx, parts, v, vty)
-    }
-
-    fn pat_binds(mut cx: LowerCx, p: PatId, v: Reg, vty: TypeId) -> List<Reg> {
-        let parts? = cx.view.store.fields_parts(p) else {
-            cx.defect("a pattern that is no record pattern reached the record binds")
-            return []
-        }
-        fields_binds(cx, parts, v, vty)
-    }
 }
 
 // ── typing ──
@@ -35,71 +20,7 @@ fn repeats(fields: List<string>, f: string) -> bool { [g for g in fields if g ==
 
 // ── lowering ──
 
-/// Every field pattern that looks accepts its field — `a && b` as the
-/// lazy region, so a later field is read only when the earlier ones
-/// accepted.
-fn fields_accept(mut cx: LowerCx, parts: FieldsParts, v: Reg, vty: TypeId) -> Reg {
-    let sig? = cx.fields_of(vty) else {
-        no_record(cx)
-        return cx.const_bool(false)
-    }
-    mut acc = cx.const_bool(true)
-    for j, a in parts.args {
-        if looks_inside(cx, a) { acc = field_accepts(cx, acc, a, sig, parts.fields[j], v, vty) }
-    }
-    acc
-}
-
-/// Whether a pattern looks at its field: a wildcard or a name that
-/// binds never refuses.
-fn looks_inside(cx: LowerCx, a: PatId) -> bool {
-    !(cx.view.store.irrefutable(a) && cx.names.compared(cx.view.store, a) == null)
-}
-
-fn field_accepts(
-    mut cx: LowerCx,
-    acc: Reg,
-    a: PatId,
-    sig: StructSig,
-    field: string,
-    v: Reg,
-    vty: TypeId,
-) -> Reg {
-    let slot = sig.slot_of(field) ?? 0
-    cx
-        .region_as(acc, cx.type(bool)) { cx -> sub_accepts(cx, a, cx.field_read(v, vty, slot, sig.types[slot]), sig.types[slot]) } else { cx -> cx.const_bool(false) }
-}
-
-fn sub_accepts(mut cx: LowerCx, a: PatId, r: Reg, ty: TypeId) -> Reg {
-    pat_semantics_of(cx.dispatch, cx.view.store.pat(a)).pat_accepts(cx, a, r, ty)
-}
-
-/// The registers each field pattern binds, in pattern order.
-fn fields_binds(mut cx: LowerCx, parts: FieldsParts, v: Reg, vty: TypeId) -> List<Reg> {
-    let sig? = cx.fields_of(vty) else {
-        no_record(cx)
-        return []
-    }
-    flatten([field_binds(cx, a, sig, parts.fields[j], v, vty) for j, a in parts.args])
-}
-
-/// One field's pattern binds, read at the field's slot.
-fn field_binds(mut cx: LowerCx, a: PatId, sig: StructSig, field: string, v: Reg, vty: TypeId) -> List<
-    Reg,
-> {
-    let slot = sig.slot_of(field) ?? 0
-    sub_binds(cx, a, cx.field_read(v, vty, slot, sig.types[slot]), sig.types[slot])
-}
-
-fn sub_binds(mut cx: LowerCx, a: PatId, r: Reg, ty: TypeId) -> List<Reg> {
-    pat_semantics_of(cx.dispatch, cx.view.store.pat(a)).pat_binds(cx, a, r, ty)
-}
-
 // ── voices ──
-
-fn no_record(mut cx: LowerCx) {
-    cx.defect("a record pattern over a value that is no record survived typing")
-}
 
 /// A record pattern `name { … }` over a value of `found`, which is no record.
 export fn record_pattern_unrecorded(name: string, found: string) -> Voice {

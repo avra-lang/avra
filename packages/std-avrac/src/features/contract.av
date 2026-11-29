@@ -302,100 +302,6 @@ export type Gathering = { bars: int, want: TypeId? = null, values: List<ExprId> 
 /// lowering.
 export type NarrowFrame = { key: int, inner: TypeId, opt: TypeId }
 
-/// Lowering capabilities: `reg_of` lowers a child at first request —
-/// a region's branches lower inside its brackets. `result` mints the
-/// fresh register for a node, typed from the type pass; take every
-/// child's register FIRST — registers mint in instruction order —
-/// then `emit` the instruction that defines it. A desugar's SCRATCH
-/// register is `mint_ty(cx.type_at(e))` — spelled as what it is,
-/// never a second name for the answer.
-///
-/// The context IS the pass's state — one per BODY: the emitter, the
-/// body's registers and slots, the body's instantiation and declared
-/// answer (fields, not stacks: a body is lowered whole), the mono
-/// worklist every named body enqueues through. The walk's verbs — a
-/// child lowered on request, a block, the statement loop, a
-/// binding's register (a fn value mints a wrapper), a lambda lifted,
-/// captures packed, a declaration's body named as instantiated at a
-/// site — are its methods, written where the walk lives.
-export type LowerCx = {
-    view: FileView,
-    names: NameFacts,
-    facts: TypeFacts,
-    // the per-declaration QUERY of the state places a declaration reaches,
-    // asked by a body only for the declarations it names
-    decl_places: fn(DeclId) -> List<int>,
-    // the same query for the places read at paint time that no reading
-    // answers for
-    decl_structural: fn(DeclId) -> List<int>,
-    // THE FRAME'S ROOTS: the expressions this body's own code is, for the
-    // places it reads at paint time. None for a body whose code is not one
-    // expression (the entry's statements), which is read as opaque.
-    roots: List<ExprId>? = null,
-    dispatch: Dispatch,
-    out: Emitter,
-    body: BodyRegs,
-    sub: Sub?,
-    // THE UNIT'S SETTLED SEATS: the values its `const` seats were
-    // called with, so a `const` in the body folds to them. Empty for
-    // a plain body.
-    seats: List<SeatValue>,
-    // The register each seeded seat was materialized into — a scalar
-    // is its own seat's index, an aggregate spans several, so a read
-    // asks here. Empty for a body whose seats are its runtime params.
-    seat_regs: List<Reg>,
-    // THE ENCLOSING FN'S DECLARED MARKS, by seat — a `const` seat is
-    // legal to read (a unit supplies it); any other parameter is a
-    // run-time value a const cannot depend on.
-    seat_marks: List<SeatMark>,
-    fn_ret: TypeId?,
-    jobs: Jobs,
-    // THE BODY'S OWN FRAME: the static `Frame` an unwind out of this
-    // body pushes, one per body. Absent for a body the compiler
-    // synthesized (a wrapper) — it names no source frame.
-    frame: BodyFrame? = null,
-    // THE FRAMES: every `defer` registered in an open frame — a
-    // statement list's — with that frame's depth; a frame's close
-    // runs and drops its own, an early exit runs them all
-    deferred: List<Deferred>,
-    depth: int,
-    // the cleanup regions this body has opened: the next one's `id`
-    cleanups: int = 0,
-    // the open `collect`s' lists, innermost last — a lambda's body is
-    // its own context, so none reaches through one
-    gathers: List<Reg> = [],
-    // the open loops, innermost last — what a `break` aims at
-    loops: List<LoopMark> = [],
-    // the open `within` landing loops, innermost last — where an
-    // unwind is caught at its own scope's landing
-    within_loops: List<WithinMark> = [],
-    // THE LAMBDAS LOWERED IN PLACE: a lambda literal at a verb seat
-    // lowers its body here instead of lifting a closure, so its
-    // params resolve to the registers the site hands them.
-    inline_seats: List<InlineSeat> = [],
-    // a deferred body is being lowered: it runs whole, so its calls
-    // carry no test after them
-    deferring: bool = false,
-    // what an early exit answers where the body's answer is not its
-    // declared one — a task's, the cell its answer rides
-    exit: TypeId? = null,
-    // an `@unbroken` fn's own `while`s carry NO back-edge check: nothing
-    // may run between its test and its park, so a checked back-edge
-    // would break the law it promises
-    unbroken: bool = false,
-    // whether a `while` back-edge carries its tick check at all. A
-    // COMPILE-TIME RUN emits none (it links no source), and so does a
-    // program the cancel pass says links no scheduler.
-    checks: bool = true,
-    // THE PRODUCER'S SINK: inside a `produce` body's lift, the register
-    // its channel's `Sink<T>` was read into — what a `yield` sends
-    // into. Null outside a producer.
-    producer_sink: Reg? = null,
-    // THE BODY'S `once` SLOT: where every exit that answers keeps its
-    // answer. Null for a body that is not `once`.
-    once_slot: OnceSlot? = null,
-}
-
 /// A `once` body's slot: the symbol that addresses it, the answer it
 /// keeps, and whether that answer rides a one-cell box — the slot's
 /// own null means only "not yet".
@@ -465,7 +371,6 @@ export type Deferred = { work: Deferral, depth: int, on_error: bool, cleanup: in
 @delegates(Expr)
 export trait Meaning {
     fn resolve(mut cx: ResolveCx, e: ExprId)
-    fn lower(mut cx: LowerCx, e: ExprId) -> Reg
 
     /// What the node means, written once as the template it expands to —
     /// read where it is written and never run on a program's values; null
@@ -497,9 +402,6 @@ export trait StmtSemantics {
     fn resolve_stmt(mut cx: ResolveCx, s: StmtId) {
         nothing()
     }
-    fn lower_stmt(mut cx: LowerCx, s: StmtId) -> Reg? {
-        null
-    }
 }
 
 /// The semantics of one PATTERN KIND — the pattern ladder's twin of
@@ -511,12 +413,7 @@ export trait StmtSemantics {
 /// THE RECURSION GOES THROUGH THE SEAM. A nested pattern is reached
 /// by asking `pat_semantics_of` again, never by a local call — that
 /// is what lets one feature's pattern sit inside another's.
-export trait PatSemantics {
-    /// A bool register: does the value match?
-    fn pat_accepts(mut cx: LowerCx, p: PatId, v: Reg, vty: TypeId) -> Reg
-    /// The registers this pattern's binds read, in pattern order.
-    fn pat_binds(mut cx: LowerCx, p: PatId, v: Reg, vty: TypeId) -> List<Reg>
-}
+export trait PatSemantics {}
 
 /// The written-out nothing — a pass method that deliberately does no
 /// work says so by calling this.
@@ -553,24 +450,6 @@ export fn declared_more_than_once(owner: string, member: string) -> Voice {
         message: "`${owner}` declares `${member}` more than once",
         label: "in this declaration",
         help: "rename one of them",
-    }
-}
-
-impl LowerCx {
-    /// A lowering defect: record it and stand on a fresh register — the
-    /// driver refuses the whole build afterward. THE answer when a
-    /// payload the dispatch GUARANTEES comes back absent; never a
-    /// plausible default, which would compile a wrong program silently.
-    mut fn lower_defect(e: ExprId, what: string) -> Reg {
-        self.defect("${what} in `${self.view.source.file}` at expression ${e.index}")
-        self.result(e)
-    }
-
-    /// A node another feature owns reached this one's lowering: the
-    /// dispatch map is wrong, and the answer is a recorded defect on a
-    /// fresh register — never a silent register with nothing behind it.
-    mut fn foreign_node(e: ExprId) -> Reg {
-        self.lower_defect(e, hole_defect)
     }
 }
 
@@ -684,14 +563,6 @@ export fn build_a_record(tname: string) -> string {
 /// A variant that typing accepted and lowering cannot find: the
 /// two lowering paths that construct one share the words.
 export const variant_defect: string = "an undeclared variant survived typing"
-
-impl LowerCx {
-    /// The statement's value, lowered — null when it carries none.
-    mut fn lower_value(s: StmtId) -> Reg? {
-        let v? = self.view.store.stmt_value(s) else { return null }
-        self.reg_of(v)
-    }
-}
 
 /// One optional bind as an arm's bind list — "" names nothing.
 export fn named_bind(b: string) -> List<string> {

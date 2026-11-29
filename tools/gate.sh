@@ -192,7 +192,7 @@ splits() {
     cat <<'EOF'
 avrac|18|test packages/std-avrac — every test-holding dir and file of src/ (avrac_units), dealt by what their spec files cost in the suite pack's last landing (dealt_by_costs)
 cli|8|test packages/cli, a row a test, dealt by their measured seconds (tools/gate/path.seconds), failing names held to tools/gate/cli.names
-program|6|the rows of program_rows — std-program, std-relation, rt-header, rt-ns and each runtime test (runtime/tests/*.c) — dealt in turn
+program|6|the rows of program_rows — std-program, std-relation, rt-header and each runtime test (runtime/tests/*.c) — dealt in turn
 refusal|8|witness_program_refusal over its cases, dealt in turn
 needs|6|witness_program_needs over every package and refusal witness, dealt in turn
 witness-b|5|the witnesses and attacks of witness_b_rows, dealt in turn
@@ -1080,7 +1080,6 @@ program_rows() {
 tested std-program packages/std-program
 tested std-relation packages/std-relation
 row rt-header make rt-header
-row rt-ns make rt-ns
 EOF
     # every runtime test a row of its own, so a part holds a share of them and a slow one is named
     for t in runtime/tests/*.c; do t=${t##*/}; echo "row runtime-${t%.c} make -s runtime-test-${t%.c}"; done
@@ -1343,7 +1342,7 @@ rows_dealt() {
 # checks.yml runs it (`make -s -o avra <name>`), in the slice of its own list. Those another slice
 # already runs, as the same target over the same tree, are its rows and are not run twice; speed-ratchet
 # is the one keeper no slice runs, which keepers-clock says every gate.
-KEEPERS_RUN_ELSEWHERE="speed-ratchet cost flow-trace rt-header rt-ns ui-host ui-host-test ui-board"
+KEEPERS_RUN_ELSEWHERE="speed-ratchet cost flow-trace rt-header ui-host ui-host-test ui-board"
 # the keepers the registry's set `$1` names (`./wisp keepers --sets`), those run elsewhere left out, one a line
 keepers_of() {
     ./wisp keepers --sets | awk -v v="$1" '$1 == v && $2 == "=" { $1 = ""; $2 = ""; print; exit }' | tr ' ' '\n' | grep . |
