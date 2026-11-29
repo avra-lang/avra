@@ -1,0 +1,76 @@
+// A handle at the C crossing, in the IR: an extern answering `Handle<R>` is its C call and then
+// `avra_handle_made`, handed the resource's closer, its name, and whether a zero is no handle; a
+// `Handle<R>` seat is handed `avra_handle_raw`; `close()` is `avra_handle_close`.
+use @std.avrac.testing.{held_at, vendored_meta, Judged}
+use compiler.backend.{render_ir}
+
+const HANDLE_PATH: string = "/w/src/main.av"
+
+/// The program that opens, reads and closes one mapping.
+const HANDLE_SOURCE: List<string> = [
+    "use @std.meta.{resource}",
+    "",
+    "extern fn avra_mmap_close(mapping: ptr)",
+    "extern fn avra_mmap_open(path: string) -> Handle<Mapping>?",
+    "extern fn avra_mmap_len(mapping: Handle<Mapping>) -> int",
+    "",
+    "@resource(avra_mmap_close)",
+    "type Mapping = { }",
+    "",
+    "fn measured(path: string) -> int {",
+    "    let m? = avra_mmap_open(path) else { return 0 }",
+    "    let n = avra_mmap_len(m)",
+    "    m.close()",
+    "    n",
+    "}",
+    "",
+    "measured(\"/bin/sh\")",
+    "",
+]
+
+/// That program, judged in a package that depends on `@std/meta`.
+fn handle_judged() -> Judged {
+    held_at(
+        vendored_meta(
+            {
+                "/w/avra.toml": "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\n\"@std/meta\" = { path = \"vendor/meta\" }\n",
+                HANDLE_PATH: HANDLE_SOURCE.join("\n"),
+            },
+        ),
+        "/w",
+    )
+        .judged_at(HANDLE_PATH)
+}
+
+/// That program as `avra ir` prints it.
+fn handle_ir() -> string {
+    render_ir(handle_judged().lowered())
+}
+
+spec "compiler/handles — the crossing" {
+    then "the program is judged clean" { handle_judged().diagnostics.length == 0 }
+    then "an opener's answer is wrapped by `avra_handle_made`, naming the closer and the resource" {
+        handle_ir()
+            .contains(
+                [
+                    "    r1 = call avra_mmap_open(r0)",
+                    "    r2 = str \"avra_mmap_close\"",
+                    "    r3 = str \"Mapping\"",
+                    "    r4 = int 1",
+                    "    r5 = call avra_handle_made(r1, r2, r3, r4)",
+                ]
+                    .join("\n"),
+            )
+    }
+    then "a `Handle` seat is handed `avra_handle_raw`, and `close()` is `avra_handle_close`" {
+        handle_ir()
+            .contains(
+                [
+                    "    r11 = call avra_handle_raw(r10)",
+                    "    r12 = call avra_mmap_len(r11)",
+                    "    call avra_handle_close(r10)",
+                ]
+                    .join("\n"),
+            )
+    }
+}
