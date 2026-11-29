@@ -6,6 +6,14 @@ use @std.time.{secs, ms, sleep}
 /// How many lookup threads are still resolving.
 extern fn avra_net_lookups_running() -> int
 
+/// What a descriptor is: 0 not open, 1 a socket, 2 a pipe, 3 an epoll
+/// poller, 4 a file, 5 anything else.
+extern fn avra_net_fd_kind(fd: int) -> int
+
+extern fn avra_net_peer_port(fd: int) -> int
+
+extern fn avra_net_local_port(fd: int) -> int
+
 /// The highest of sixteen descriptors taken at once, each returned:
 /// the kernel hands out the lowest free, so one left behind anywhere
 /// below pushes the answer up.
@@ -45,30 +53,59 @@ fn settled(tries: int) {
     settled(tries - 1)
 }
 
+/// The descriptors open below `top`.
+fn open_below(top: int) -> List<int> { [fd for fd in 0..top if avra_net_fd_kind(fd) != 0] }
+
+/// A descriptor in words: its number and kind, a socket with its ports.
+fn described(fd: int) -> string {
+    match avra_net_fd_kind(fd) {
+        1 -> "${fd} socket (${peer_of(fd)}, local ${avra_net_local_port(fd)})",
+        2 -> "${fd} pipe",
+        3 -> "${fd} epoll",
+        4 -> "${fd} file",
+        0 -> "${fd} closed",
+        _ -> "${fd} other",
+    }
+}
+
+/// A socket's peer port in words, or that it has none (a listener's).
+fn peer_of(fd: int) -> string {
+    let p = avra_net_peer_port(fd)
+    if p < 0 { "no peer" } else { "peer ${p}" }
+}
+
+/// The descriptors open now that were not among `standing`, in words.
+fn extra(standing: List<int>, top: int) -> string {
+    [described(fd) for fd in open_below(top) if !standing.contains(fd)].join(", ")
+}
+
 /// Whether the cuts left the table where it was: `true`, or `false` with
 /// the reach it started from and each reach asked after, so a table that
-/// stayed high says how high. Each reach is read with every lookup thread
-/// done, and asked again up to `tries` times: what a task leaves on its way
-/// out comes back, a leak never does.
-fn kept(before: int, tries: int, seen: string = "") -> Result<string, NetError> {
+/// stayed high says how high, and every descriptor open beyond `standing`
+/// named by kind. Each reach is read with every lookup thread done, and
+/// asked again up to `tries` times: what a task leaves on its way out
+/// comes back, a leak never does.
+fn kept(before: int, standing: List<int>, tries: int, seen: string = "") -> Result<string, NetError> {
     sleep(ms(200))
     settled(200)
     let r = reach()?
     if r < before + 4 { return .Ok("true") }
-    if tries < 2 { return .Ok("false (from ${before}:${seen} ${r})") }
-    kept(before, tries - 1, "${seen} ${r}")
+    if tries < 2 { return .Ok("false (from ${before}:${seen} ${r}; beyond: ${extra(standing, r + 16)})") }
+    kept(before, standing, tries - 1, "${seen} ${r}")
 }
 
 fn run() -> Result<string, NetError> {
     let l = listen("127.0.0.1", 0)?
     resolve("127.0.0.1", secs(2))?
     let b0 = reach()?
+    let s0 = open_below(b0 + 16)
     let _ = [lookup_cut(i) for i in 0..20]
-    let lookups = kept(b0, 25)?
+    let lookups = kept(b0, s0, 25)?
     settled(200)
     let b1 = reach()?
+    let s1 = open_below(b1 + 16)
     let _ = [connect_cut(l.port) for i in 0..20]
-    let connects = kept(b1, 25)?
+    let connects = kept(b1, s1, 25)?
     l.close()?
     .Ok("lookups kept: ${lookups} | connects kept: ${connects}")
 }
