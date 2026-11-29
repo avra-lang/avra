@@ -2623,14 +2623,17 @@ Runtime facts, ours to ratify:
   reader away for a receipt in front of them (the two-hats law's
   sqlite half). Mixing the two silently is how a file of receipts
   decays into claims, and even the true lines stop being trusted.
-- A COUNT FROM A PACKAGE SWEEP IS LINES, NOT SITES. Checking one
-  package reports its DEPENDENCIES' warnings too, so summing the
-  twelve counts every shared site once per package that reaches it:
-  F2040 read 361 by the sum and 191 deduped by `file:line`, and a
-  single package's figure quoted as "the tree" is a third number
-  again. DEDUP BY IDENTITY BEFORE A NUMBER ENTERS A LEDGER — a count
-  is a claim, and this one bit two lanes the same day, in opposite
-  directions, one of them while correcting the other's scope.
+- A COUNT FROM A PACKAGE SWEEP IS LINES, NOT SITES — WHILE A CHECK
+  SAYS MORE THAN ITS OWN, and it says its own alone now. `check <pkg>`
+  judges and reports the findings of the package's own items only;
+  what a dependency's laws find — refusals, warnings, rule sites — is
+  that dependency's own check's, and the check says so on stderr in
+  one line naming how many it left and which: `avra: the laws of N
+  dependencies are judged by their own checks — avra check <dep>
+  (…)`. So a sweep of every package counts each site once, under the
+  package that holds it, and one package's figure is that package's,
+  never the tree's. A count is still a claim: say which packages it
+  summed.
   THE GENERAL FORM: A MEASUREMENT GENERALISED PAST WHAT IT MEASURED
   IS A CLAIM, NOT A FINDING. The sqlite lane measured a PROGRAM,
   where an entry exists, and reported that a LIBRARY never lowers its
