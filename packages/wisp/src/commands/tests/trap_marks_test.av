@@ -1,0 +1,96 @@
+use commands.{CBody, CFile, TrapRow, bodies_in, reaches, stray_licences, trap_judged, trap_rows_of}
+
+fn b(name: string, text: string) -> CBody { CBody { name: name, file: "x.c", text: text } }
+
+/// A synthetic runtime: a direct trap, a chain through a helper, a clean body, a call out, a licensed
+/// sink, and a marker with no sink.
+fn synthetic() -> List<CBody> {
+    [
+        b("row_direct", "if (i < 0) avra_trap_bounds(i, n);"),
+        b("row_chain", "return helper(a);"),
+        b("helper", "if (!a) abort();"),
+        b("row_clean", "return a->len + strlen(s);"),
+        b("row_out", "hook(a);"),
+        b(
+            "row_licensed",
+            "if (!p) avra_trap(\"oom\"); // LICENSED traps.process_limit: out of memory",
+        ),
+        b("stray", "int n = 1; // LICENSED traps.defect: nothing here"),
+    ]
+}
+
+fn chain(row: string) -> string { (reaches(row, synthetic()) ?? []).join(" ") }
+
+spec "trap_marks — what a row reaches" {
+    then "a direct trap is found" { chain("row_direct") == "row_direct avra_trap_bounds" }
+    then "a chain through a helper is found" { chain("row_chain") == "row_chain helper abort" }
+    then "a clean body is quiet" { reaches("row_clean", synthetic()) == null }
+    then "a call out is a trap the keeper cannot rule out" { chain("row_out") == "row_out hook (a call out)" }
+    then "a licensed sink is excused" { reaches("row_licensed", synthetic()) == null }
+}
+
+spec "trap_marks — the verdicts" {
+    then "rows marked as they reach hold" {
+        trap_judged(
+            [
+                TrapRow { name: "row_chain", traps: true },
+                TrapRow { name: "row_clean", traps: false },
+            ],
+            synthetic(),
+        )
+            .is_empty()
+    }
+    then "a row that traps unmarked is refused" { trap_judged([TrapRow { name: "row_chain", traps: false }], synthetic()).length == 1 }
+    then "a marked row that reaches no trap is refused" {
+        trap_judged([TrapRow { name: "row_clean", traps: true }], synthetic()) == ["traps: row_clean says `traps: true` and reaches no trap"]
+    }
+    then "a row with no body is refused" {
+        trap_judged([TrapRow { name: "row_gone", traps: false }], synthetic()) == ["traps: row_gone has no C body this keeper can read"]
+    }
+    then "a marker on a line with no sink is refused" { stray_licences(synthetic()).length == 1 }
+}
+
+spec "trap_marks — reading the header and the C" {
+    then "the rows are the host table's, marked by the trapping list" {
+        let h = "    &avra_rt_held_avra_a,\n    &avra_rt_held_avra_b,\n#define AVRA_RT_TRAPPING(X) \\\n    X(avra_b) \\\n    /* the last row */\n"
+        trap_rows_of(h).map("${it.name}=${it.traps}").join(" ") == "avra_a=false avra_b=true"
+    }
+    then "a definition's body is found, attributes and a type before its name" {
+        let text = "__attribute__((unused)) static int64_t avra_x(int a) {\n    return helper(a);\n}\nvoid helper(int a) { if (a) { abort(); } }\n"
+        bodies_in([CFile { path: "x.c", text: text }]).map(it.name).join(" ") == "avra_x helper"
+    }
+    then "a call in a string or a comment is no call" {
+        chain_of("row", "x = strlen(\"abort()\"); // abort()") == "" &&
+            chain_of("row", "return 0; /* exit(1) */") == ""
+    }
+}
+
+fn chain_of(row: string, text: string) -> string { (reaches(row, [b(row, text)]) ?? []).join(" ") }
+
+/// A map's probe under each key path: a plain row, a described row, one handed a computed path, and each
+/// through a forwarded `kp`.
+fn keyed() -> List<CBody> {
+    [
+        b("row_plain", "return probe(m, KEYS_PLAIN);"),
+        b("row_described", "return probe(m, KEYS_DESCRIBED);"),
+        b("row_asked", "return probe(m, path_of(m));"),
+        b("row_plain_deep", "return forward(m, KEYS_PLAIN);"),
+        b("row_described_deep", "return forward(m, KEYS_DESCRIBED);"),
+        b("probe", "if (kp == KEYS_DESCRIBED) return ops(a);\nreturn 0;"),
+        b("forward", "return leaf(m, kp);"),
+        b("leaf", "if (kp == KEYS_DESCRIBED) return same(a, b);\nreturn a == b;"),
+        b("path_of", "return m->cls;"),
+    ]
+}
+
+fn keyed_chain(row: string) -> string { (reaches(row, keyed()) ?? []).join(" ") }
+
+spec "trap_marks — a map's key path" {
+    then "a plain probe never runs the described path's guarded line" { reaches("row_plain", keyed()) == null }
+    then "a described probe reaches the guarded call" { keyed_chain("row_described") == "row_described probe ops (a call out)" }
+    then "a computed path may take either" { keyed_chain("row_asked") == "row_asked probe ops (a call out)" }
+    then "a plain path forwarded through `kp` stays plain" { reaches("row_plain_deep", keyed()) == null }
+    then "a described path forwarded through `kp` stays described" {
+        keyed_chain("row_described_deep") == "row_described_deep forward leaf same (a call out)"
+    }
+}

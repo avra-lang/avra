@@ -1395,9 +1395,9 @@ externs:
 	@python3 tools/externs.py
 
 # THE TRAPS COLUMN'S KEEPER: a row marked `traps: false` reaches no trap the
-# language raises (tools/traps.py).
+# language raises (`wisp trap_marks`, reading the rows from runtime/avra_rt.h).
 trap-marks:
-	@python3 tools/traps.py
+	@./wisp trap_marks
 
 # THE WIDTH WITNESS. C bodies that answer NARROWER than 64 bits, read
 # twice from ONE object — by Avra through the extern seam, and by a C

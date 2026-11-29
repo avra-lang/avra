@@ -1,0 +1,606 @@
+//! `wisp trap_marks` — THE TRAPS COLUMN, HELD TO THE C. `RtSig.traps` says whether a runtime row can raise
+//! a trap a guard catches; a row that cannot is declared `nounwind`, so a call of it gets no unwind edge and
+//! the frame's cleanups are skipped when it traps. A WRONG `false` IS SILENT: the trap is still caught and
+//! the frame's deferred calls never run.
+//!
+//! The rows, and which of them trap, are read from the generated runtime/avra_rt.h (the host's table and
+//! its `AVRA_RT_TRAPPING` list, which rt-header holds to `rt_sigs()`), never from the Avra that declares
+//! them. Each row's C body is held to its mark in BOTH directions: a row that reaches a trap without the
+//! mark is refused with the chain that reaches it, and a marked row that reaches none is refused.
+//!
+//! A row reaches a trap through any C fn its body calls that calls `avra_trap` or a sibling, `abort` or
+//! `exit`; or a name this keeper cannot classify (a function pointer, a hook, a host import), which may run
+//! Avra code and so may trap. `SAFE` names the rest. A sink that is fatal by design carries its decision
+//! where the call is, as a C line comment naming `traps.process_limit` (a limit), `traps.defect` (the runtime's
+//! own layout found corrupt), `traps.ended` (the program asked its process to end) — and a marker on a
+//! line that calls no sink is refused, so it cannot outlive the call it excuses. Exit 0 held, 1 refused.
+//!
+//! A map's probe is ONE chain for every key class, and the row fixes which path it takes: a call naming
+//! `KEYS_PLAIN` or `KEYS_DESCRIBED` walks its callee under that path, and one that forwards `kp` keeps the
+//! caller's. Under `KEYS_PLAIN` a line guarded `kp == KEYS_DESCRIBED` is never run, so its calls are not
+//! reached. A callee handed a path computed from the map is walked as though it might take either.
+use @std.cli.{CliResult, Runnable, command}
+use @std.io.{read_text, list_dir}
+use @std.text.{repeat, text_before}
+
+const HEADER: string = "runtime/avra_rt.h"
+const RUNTIME: string = "runtime"
+const LICENCES: List<string> = ["process_limit", "defect", "ended"]
+const KEYWORDS: List<string> = [
+    "if",
+    "while",
+    "for",
+    "switch",
+    "return",
+    "sizeof",
+    "defined",
+    "__builtin_expect",
+    "__builtin_unreachable",
+    "__builtin_offsetof",
+    "_Static_assert",
+    "typeof",
+    "__typeof__",
+]
+
+/// Callees that run no Avra code and raise no language trap: the C library, the compiler's builtins, the
+/// runtime's own macros, the two C fn-pointer params (`text`, `source`) that only ever name C fns, the
+/// core's hooks the scheduler names (`avra_unwind_running`, `avra_shield_entered`, `avra_shield_left`),
+/// `WORDS` (a message placed in a section of its own), the memory pool's table (`AvraPool`), which only
+/// names runtime/avra_pool.c's own C fns, and `proc_pidinfo`, macOS libproc's read of a process's record.
+/// A callee not here and not defined in the runtime is a call out, which may trap.
+const SAFE: List<string> = [
+    "__atomic_add_fetch",
+    "__atomic_compare_exchange_n",
+    "__atomic_load_n",
+    "__atomic_store_n",
+    "__builtin_bswap64",
+    "__builtin_add_overflow",
+    "__builtin_ctzll",
+    "__builtin_memcpy",
+    "__builtin_mul_overflow",
+    "__builtin_return_address",
+    "__builtin_sub_overflow",
+    "_dyld_get_image_header",
+    "_dyld_image_count",
+    "_dyld_get_image_vmaddr_slide",
+    "atoi",
+    "atoll",
+    "calloc",
+    "clock_gettime",
+    "close",
+    "closedir",
+    "confstr",
+    "dirfd",
+    "dl_iterate_phdr",
+    "epoll_wait",
+    "fclose",
+    "fcntl",
+    "fflush",
+    "flock",
+    "fopen",
+    "fork",
+    "fprintf",
+    "fputc",
+    "fputs",
+    "fread",
+    "free",
+    "fseek",
+    "fstat",
+    "fstatat",
+    "ftell",
+    "ftruncate",
+    "fwrite",
+    "getenv",
+    "geteuid",
+    "getpid",
+    "getsectiondata",
+    "isfinite",
+    "kevent",
+    "kill",
+    "longjmp",
+    "madvise",
+    "mallinfo2",
+    "malloc",
+    "malloc_size",
+    "malloc_trim",
+    "malloc_usable_size",
+    "malloc_zone_pressure_relief",
+    "malloc_zone_statistics",
+    "memchr",
+    "memcmp",
+    "memcpy",
+    "memmem",
+    "memmove",
+    "memset",
+    "mkdir",
+    "mmap",
+    "munmap",
+    "nanosleep",
+    "open",
+    "opendir",
+    "pipe",
+    "pread",
+    "proc_pidinfo",
+    "pwrite",
+    "qsort",
+    "raise",
+    "read",
+    "readdir",
+    "realloc",
+    "sched_getaffinity",
+    "sched_yield",
+    "setjmp",
+    "snprintf",
+    "strchr",
+    "strcmp",
+    "strerror",
+    "strlen",
+    "strtod",
+    "strtoll",
+    "sysconf",
+    "sysctlbyname",
+    "utimes",
+    "va_arg",
+    "va_end",
+    "va_start",
+    "waitpid",
+    "write",
+    "AVRA_CALLER",
+    "CENSUS",
+    "CPU_COUNT",
+    "IS_IMMORTAL",
+    "KIND_IMMORTAL",
+    "KIND_SHAPE",
+    "MB",
+    "S_ISDIR",
+    "S_ISLNK",
+    "S_ISREG",
+    "WEXITSTATUS",
+    "WIFEXITED",
+    "WIFSIGNALED",
+    "WTERMSIG",
+    "volatile",
+    "text",
+    "source",
+    "avra_unwind_running",
+    "avra_shield_entered",
+    "avra_shield_left",
+    "WORDS",
+    "allowed",
+    "let_go",
+    "spare_at",
+    "held",
+    "free_bytes",
+    "forked",
+    "refused",
+]
+
+/// One runtime row and whether its mark says it traps.
+export type TrapRow = { name: string, traps: bool }
+
+/// One C fn: its name, the file it stands in, its body's text.
+export type CBody = { name: string, file: string, text: string }
+
+/// The key path a map's probe walks: the row names one, or a computed path may take either.
+export enum KeyPath { Either, Plain, Described }
+
+/// What a call hands its callee's key path: one it names, the caller's own, or one it computes.
+export enum Hand { Names(KeyPath), Forwards, Computes }
+
+/// One call in a body: its callee, whether its line carries a traps licence, the key path it hands, and
+/// whether its line runs only on the described path.
+export type CCall = { callee: string, trap_licensed: bool, hands: Hand, described_only: bool }
+
+/// One word of a line's code and where it starts.
+type Word = { text: string, at: int }
+
+/// A walk's step: the chain that reached a fn and the key path it walks under.
+type Walk = { chain: List<string>, path: KeyPath }
+
+type TrapMarksCmd = {}
+
+impl Runnable for TrapMarksCmd {
+    fn run(_args: CliResult) -> int {
+        let rows = trap_rows_of(read_text(HEADER) catch "")
+        if rows.is_empty() {
+            eprintln(no_rows())
+            return 1
+        }
+        let bodies = runtime_bodies()
+        let refused = trap_judged(rows, bodies).concat(stray_licences(bodies))
+        if !refused.is_empty() {
+            for r in refused { println(r) }
+            println("traps: ${refused.length} refusal(s)")
+            return 1
+        }
+        let says = rows.filter(it.traps).length
+        println(
+            "traps: ${rows.length} row(s) read, ${says} say `traps: true` and reach a trap, ${rows.length - says} reach none (${bodies.length} C fn(s) read)",
+        )
+        0
+    }
+}
+
+export command trap_marks {
+    description: "Hold each runtime row's `traps` mark to its C body: a row that traps says so, one that says so traps"
+    run: TrapMarksCmd {}
+}
+
+// ── the rows, from the generated header ──
+
+/// Every row the header's host table holds, in its order, each marked by the `AVRA_RT_TRAPPING` list.
+export fn trap_rows_of(header: string) -> List<TrapRow> {
+    let lines = header.split("\n")
+    let held = [after(l.trim(), "&avra_rt_held_", ",") for l in lines if l.trim().starts_with("&avra_rt_held_")]
+    let start = lines.index_of("#define AVRA_RT_TRAPPING(X) \\")
+    let trapping = if start < 0 {
+        []
+    } else {
+        [after(l.trim(), "X(", ")") for l in lines.drop(start + 1).take_while(it.trim().starts_with("X("))]
+    }
+    held.map((n) -> TrapRow { name: n, traps: trapping.contains(n) })
+}
+
+fn after(s: string, open: string, close: string) -> string {
+    let rest = s.substring(open.length, s.length)
+    let end = rest.index_of(close)
+    if end < 0 { rest } else { rest.substring(0, end) }
+}
+
+// ── the C ──
+
+fn runtime_bodies() -> List<CBody> {
+    let files = sorted_names(
+        (list_dir(RUNTIME) catch []).filter(it.ends_with(".c") || it.ends_with(".h")),
+    )
+    bodies_in(
+        [CFile { path: "${RUNTIME}/${n}", text: read_text("${RUNTIME}/${n}") catch "" } for n in files],
+    )
+}
+
+export type CFile = { path: string, text: string }
+
+/// Every fn definition in the files, the first of each name kept: a line-start run of words, spaces and
+/// stars (attributes before it skipped) whose last word is followed by `(`, then a parameter list with no
+/// `;`, `{` or `}`, then the `{` that opens the body, which runs to its matching `}`.
+export fn bodies_in(files: List<CFile>) -> List<CBody> {
+    mut out: List<CBody> = []
+    mut seen: Map<string, bool> = {}
+    for f in files {
+        let t = f.text
+        mut i = 0
+        while i < t.length {
+            let line_start = i == 0 || t.char_code(i - 1) == 10
+            let m = if line_start { head_at(t, i) } else { null }
+            let h? = m else {
+                i = i + 1
+                continue
+            }
+            if !KEYWORDS.contains(h.name) && !seen.has(h.name) {
+                seen.set(h.name, true)
+                out
+                    .push(
+                        CBody {
+                            name: h.name,
+                            file: f.path,
+                            text: t.substring(h.end, body_end(t, h.end)),
+                        },
+                    )
+            }
+            i = h.end
+        }
+    }
+    out
+}
+
+type Head = { name: string, end: int }
+
+/// A definition's head at `i`: its name and the offset just past its `{`; null where none starts here.
+fn head_at(t: string, i: int) -> Head? {
+    let s = past_attributes(t, i)
+    if s >= t.length || !word_start(t.char_code(s)) { return null }
+    mut j = s
+    while j < t.length && head_char(t.char_code(j)) {
+        if j > s && word_start(t.char_code(j)) && !word_char(t.char_code(j - 1)) {
+            let w_end = word_end(t, j)
+            let k = past_space(t, w_end)
+            if k < t.length && t.char_code(k) == 40 {
+                let open = open_brace(t, k + 1)
+                if open >= 0 { return Head { name: t.substring(j, w_end), end: open + 1 } }
+            }
+        }
+        j = j + 1
+    }
+    null
+}
+
+/// The `{` after a parameter list that holds no `;`, `{` or `}` and closes with a `)` before it; -1 where
+/// none.
+fn open_brace(t: string, from: int) -> int {
+    mut j = from
+    mut closed = -1
+    while j < t.length {
+        let c = t.char_code(j)
+        if c == 59 || c == 125 { return -1 }
+        if c == 123 { return if closed >= 0 { j } else { -1 } }
+        if c == 41 { closed = j }
+        j = j + 1
+    }
+    -1
+}
+
+fn past_attributes(t: string, i: int) -> int {
+    let a = "__attribute__(("
+    if !t.substring(i, t.length).starts_with(a) { return i }
+    mut depth = 2
+    mut j = i + a.length
+    while j < t.length && depth > 0 {
+        let c = t.char_code(j)
+        if c == 40 { depth = depth + 1 }
+        if c == 41 { depth = depth - 1 }
+        j = j + 1
+    }
+    past_attributes(t, past_space(t, j))
+}
+
+fn body_end(t: string, from: int) -> int {
+    mut depth = 1
+    mut j = from
+    while j < t.length && depth > 0 {
+        let c = t.char_code(j)
+        if c == 123 { depth = depth + 1 }
+        if c == 125 { depth = depth - 1 }
+        j = j + 1
+    }
+    if depth == 0 { j - 1 } else { j }
+}
+
+fn word_start(c: int) -> bool { c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 95 }
+
+fn head_char(c: int) -> bool { word_char(c) || space_char(c) || c == 42 }
+
+fn word_end(t: string, i: int) -> int {
+    mut j = i
+    while j < t.length && word_char(t.char_code(j)) { j = j + 1 }
+    j
+}
+
+fn past_space(t: string, i: int) -> int {
+    mut j = i
+    while j < t.length && space_char(t.char_code(j)) { j = j + 1 }
+    j
+}
+
+// ── a body's calls ──
+
+/// A body's lines, block comments blanked with their newlines kept.
+export fn c_lines_of(body: string) -> List<string> {
+    mut out = ""
+    mut rest = body
+    while true {
+        let open = rest.index_of("/*")
+        if open < 0 { break }
+        let close = rest.substring(open + 2, rest.length).index_of("*/")
+        if close < 0 { break }
+        let comment = rest.substring(open, open + 2 + close + 2)
+        out = out + rest.substring(0, open) + repeat("\n", comment.split("\n").length - 1)
+        rest = rest.substring(open + 2 + close + 2, rest.length)
+    }
+    (out + rest).split("\n")
+}
+
+/// A line's code: string and char literals emptied, the line comment dropped.
+export fn c_code_of(line: string) -> string {
+    mut out = ""
+    mut i = 0
+    while i < line.length {
+        let c = line.char_code(i)
+        let end = if c == 34 || c == 39 { literal_end(line, i) } else { -1 }
+        if end > 0 {
+            out = out + "\"\""
+            i = end
+            continue
+        }
+        if c == 47 && i + 1 < line.length && line.char_code(i + 1) == 47 { return out }
+        out = out + line.substring(i, i + 1)
+        i = i + 1
+    }
+    out
+}
+
+/// Past the literal opened at `i`, its escapes read; -1 where it never closes, so its quote stands.
+fn literal_end(line: string, i: int) -> int {
+    let q = line.char_code(i)
+    mut j = i + 1
+    while j < line.length {
+        let c = line.char_code(j)
+        if c == 92 {
+            j = j + 2
+            continue
+        }
+        if c == q { return j + 1 }
+        j = j + 1
+    }
+    -1
+}
+
+/// Every name a line's code calls: a word followed by `(`, keywords left out.
+export fn calls_in(code: string) -> List<string> {
+    mut out: List<string> = []
+    mut i = 0
+    while i < code.length {
+        if word_start(code.char_code(i)) && (i == 0 || !word_char(code.char_code(i - 1))) {
+            let e = word_end(code, i)
+            let k = past_space(code, e)
+            if k < code.length &&
+                code.char_code(k) == 40 &&
+                !KEYWORDS.contains(code.substring(i, e)) { out.push(code.substring(i, e)) }
+            i = e
+        } else {
+            i = i + 1
+        }
+    }
+    out
+}
+
+fn trap_licensed(line: string) -> bool { LICENCES.any((l) -> licence_at(line, l)) }
+
+/// Whether `line` carries `LICENSED traps.<l>`, whole-worded.
+fn licence_at(line: string, l: string) -> bool {
+    let at = line.index_of("LICENSED")
+    if at < 0 { return false }
+    let rest = line.substring(at + 8, line.length).trim()
+    let word = "traps.${l}"
+    rest.starts_with(word) &&
+        (rest.length == word.length || !word_char(rest.char_code(word.length)))
+}
+
+/// Every call in a body, by line, each with whether its line is trap_licensed, the key path it hands and
+/// whether its line runs only on the described path.
+export fn body_calls(body: string) -> List<CCall> {
+    [c for line in c_lines_of(body) for c in line_calls(line)]
+}
+
+fn line_calls(line: string) -> List<CCall> {
+    let code = c_code_of(line)
+    let words = words_of(code)
+    let licensed = trap_licensed(line)
+    let hands = hand_of(words)
+    let only = described_only(code, words)
+    [CCall { callee: c, trap_licensed: licensed, hands: hands, described_only: only } for c in calls_in(code)]
+}
+
+/// Every whole word of a line's code, in order.
+fn words_of(code: string) -> List<Word> {
+    mut out: List<Word> = []
+    mut i = 0
+    while i < code.length {
+        if word_start(code.char_code(i)) && (i == 0 || !word_char(code.char_code(i - 1))) {
+            let e = word_end(code, i)
+            out.push(Word { text: code.substring(i, e), at: i })
+            i = e
+        } else {
+            i = i + 1
+        }
+    }
+    out
+}
+
+/// The key path a line hands its calls: the first it names, else the caller's where it forwards `kp`.
+fn hand_of(words: List<Word>) -> Hand {
+    let named? = words.find(it.text == "KEYS_PLAIN" || it.text == "KEYS_DESCRIBED") else {
+        return if words.any(it.text == "kp") { Hand.Forwards } else { Hand.Computes }
+    }
+    Hand.Names(if named.text == "KEYS_PLAIN" { KeyPath.Plain } else { KeyPath.Described })
+}
+
+/// Whether a line is guarded `kp == KEYS_DESCRIBED`.
+fn described_only(code: string, words: List<Word>) -> bool {
+    words.any((w) -> w.text == "kp" && guards_described(code, w.at + 2, words))
+}
+
+fn guards_described(code: string, from: int, words: List<Word>) -> bool {
+    let at = past_space(code, from)
+    let k = past_space(code, at + 2)
+    code.substring(at, at + 2) == "==" && words.any(it.at == k && it.text == "KEYS_DESCRIBED")
+}
+
+/// The key path a callee walks under, handed `h` by a caller walking under `path`.
+fn handed(h: Hand, path: KeyPath) -> KeyPath {
+    match h { .Names(p) -> p, .Forwards -> path, .Computes -> KeyPath.Either }
+}
+
+/// Whether a walk under `p` may run a line guarded to the described path.
+fn runs_described(p: KeyPath) -> bool {
+    match p { .Either or .Described -> true, .Plain -> false }
+}
+
+fn path_word(p: KeyPath) -> string {
+    match p { .Either -> "either", .Plain -> "plain", .Described -> "described" }
+}
+
+fn is_sink(name: string) -> bool { name.starts_with("avra_trap") || name == "abort" || name == "exit" || name == "_exit" }
+
+// ── the verdicts ──
+
+/// The first way `row` reaches a trap, as a chain, or null: a sink not trap_licensed where it stands, or a
+/// callee neither defined here nor `SAFE`.
+export fn reaches(row: string, bodies: List<CBody>) -> List<string>? {
+    mut seen: Map<string, bool> = {}
+    mut stack: List<Walk> = [Walk { chain: [row], path: KeyPath.Either }]
+    while !stack.is_empty() {
+        let w = stack.last()!
+        stack = stack.take(stack.length - 1)
+        let chain = w.chain
+        let fn_name = chain.last()!
+        let key = "${fn_name} ${path_word(w.path)}"
+        if seen.has(key) { continue }
+        let b? = bodies.find(it.name == fn_name) else { continue }
+        seen.set(key, true)
+        for call in body_calls(b.text) {
+            if call.described_only && !runs_described(w.path) { continue }
+            if is_sink(call.callee) {
+                if !call.trap_licensed { return chain.concat([call.callee]) }
+            } else if bodies.any(it.name == call.callee) {
+                stack
+                    .push(
+                        Walk {
+                            chain: chain.concat([call.callee]),
+                            path: handed(call.hands, w.path),
+                        },
+                    )
+            } else if !SAFE.contains(call.callee) {
+                return chain.concat(["${call.callee} (a call out)"])
+            }
+        }
+    }
+    null
+}
+
+/// Every refusal of the rows over the bodies, in name order.
+export fn trap_judged(rows: List<TrapRow>, bodies: List<CBody>) -> List<string> {
+    flatten_texts([row_refusals(r, bodies) for r in sorted_rows(rows)])
+}
+
+fn row_refusals(r: TrapRow, bodies: List<CBody>) -> List<string> {
+    if !bodies.any(it.name == r.name) { return [no_body(r.name)] }
+    let chain = reaches(r.name, bodies)
+    if chain != null && !r.traps { return [unmarked(r.name, chain!)] }
+    if r.traps && chain == null { return [marked_clean(r.name)] }
+    []
+}
+
+/// A traps licence on a line that calls no sink.
+export fn stray_licences(bodies: List<CBody>) -> List<string> {
+    [stray(b, line) for b in bodies for line in c_lines_of(b.text) if trap_licensed(line) && !calls_in(c_code_of(line)).any(is_sink(it))]
+}
+
+fn sorted_rows(rows: List<TrapRow>) -> List<TrapRow> {
+    let first? = rows.first() else { return [] }
+    let rest = rows.drop(1)
+    sorted_rows(rest.filter(text_before(it.name, first.name)))
+        .concat([first])
+        .concat(sorted_rows(rest.filter(!text_before(it.name, first.name))))
+}
+
+fn sorted_names(xs: List<string>) -> List<string> {
+    let first? = xs.first() else { return [] }
+    let rest = xs.drop(1)
+    sorted_names(rest.filter(text_before(it, first)))
+        .concat([first])
+        .concat(sorted_names(rest.filter(!text_before(it, first))))
+}
+
+// ── voices ──
+
+fn no_rows() -> string { "traps: ${HEADER} names no row — regenerate it: ./avra runtime-header > ${HEADER}" }
+
+fn no_body(row: string) -> string { "traps: ${row} has no C body this keeper can read" }
+
+fn unmarked(row: string, chain: List<string>) -> string { "traps: ${row} reaches a trap and does not say `traps: true`: ${chain.join(" -> ")}" }
+
+fn marked_clean(row: string) -> string { "traps: ${row} says `traps: true` and reaches no trap" }
+
+fn stray(b: CBody, line: string) -> string {
+    "traps: ${b.file}: a LICENSED traps marker in `${b.name}` sits on a line that calls no trap: ${line.trim().substring(0, if line.trim().length < 80 { line.trim().length } else { 80 })}"
+}

@@ -50,6 +50,7 @@ A running list: each entry is gone from the tree, named with the train that remo
 - **wisp defects (ported):** `tools/defects.py`, `tools/defects_previous.py`, `AVRA_DEFECT_STALL`, `AVRA_DEFECT_TIMEOUT`, `AVRA_DEFECT_WARM`, `AVRA_DEFECT_WARM_CLOCK`, `AVRA_DEFECT_WORKERS` (now flags).
 - **wisp release (ported):** `tools/compiler_release.py` — publish is the binary's, the reads are the shim's.
 - **wisp libs (ported):** `tools/libs.py` — the manifest half is `avra explain --libs`, the build `wisp libs`.
+- **wisp trap_marks (ported):** `tools/traps.py` — the `RtSig.traps` column is projected into runtime/avra_rt.h, the C half is `wisp trap_marks`.
 - **Earlier (S1 corrections, d7cd84d9):** `make check/run/ir/emit/build-native` still stand, owed by S1's "dead" half, which was split out of the rename.
 
 ## Findings now
@@ -389,7 +390,6 @@ A running list: each entry is gone from the tree, named with the train that remo
 | tls_renegotiation.sh | h2spec.sh, main.av | internal | merge: keepers |  |
 | tls_renegotiation/ | h2spec.sh, tls_renegotiation.sh | internal | merge: keepers | NO CALLER |
 | tool_witnesses.sh | Makefile | internal | merge: fixtures |  |
-| traps.py | Makefile, ir.av | internal | merge: oracle |  |
 | traps.sh | Makefile, sqlite_adversarial_test.av, externs.py +1 | internal | merge: oracle |  |
 | two_compilers_attack.sh | gate.sh | internal | merge: oracle |  |
 | type_named_cache_attack.sh | type_named_test.av, gathered_cache_attack.sh | internal | merge: oracle |  |
