@@ -1,0 +1,493 @@
+//! `wisp footprint [--self-test] [--compiler <avra>]` — THE FOOTPRINT KEEPER: a program that spawns
+//! nothing links no scheduler.
+//!
+//! The runtime is an archive, one object per `runtime/*.c`, and a link takes only the members a
+//! program reaches. This holds that to account on real binaries.
+//!
+//! THE SCHEDULER is the archive's SCHEDULER members: every global one of them defines is banned from
+//! a program that never spawns. The names are read from the archive the programs link, never from a
+//! list. WHAT A TASK CARRIES (TASK_STATE) wears the scheduler's prefix and is the core runtime's by
+//! design: main's own slots and id, read where no scheduler is linked; the shield a cold exit raises,
+//! which shields nothing until a scheduler names its own; and the task stack an unoptimised binary
+//! asks for, which a scheduler reads once linked. Any OTHER scheduler-named global outside the
+//! scheduler members is refused, so a moved fn or a new object asks here.
+//!
+//! THE PROGRAMS ARE THE TREE'S: every package under tools/footprint/ spawns nothing and must carry
+//! no scheduler, and every one under tools/footprint/refused/ is a witness the gate must refuse (a
+//! spawn written plainly, and one only a value-called closure makes). tools/footprint/read.c only
+//! reads the runtime's unwind byte, which the tree cannot spell in Avra yet: it proves that read links
+//! the core runtime and no scheduler member. THE SIZE is the ledger's (tools/footprint_bytes.sh).
+//! Exit 0 clean, 1 refused.
+use @std.cli.{CliResult, Runnable, command, flag, option}
+use @std.io.{is_dir, is_file, list_dir, make_dirs, read_text, write_text}
+use @std.path.{dir_of}
+use @std.process.{Outcome, ProcessError, Tool, cmd, inherited, tool, tool_at, tool_from_env}
+use commands.host_events.{sorted_texts}
+use commands.symbols.{nm}
+
+/// Where the programs stand.
+const FIXTURES: string = "tools/footprint"
+
+/// Where each program is built, a copy of it apiece.
+const WORK: string = "build/footprint-work"
+
+/// The archive members that are the scheduler.
+const SCHEDULER: List<string> = ["avra_fiber.o", "avra_cores.o", "avra_tick.o"]
+
+/// The prefixes a scheduler's global wears.
+const SCHEDULER_NAMED: List<string> = [
+    "avra_fiber",
+    "avra_wait_",
+    "avra_gate_",
+    "avra_vgate_",
+    "avra_vtask",
+    "avra_task_",
+    "avra_tasks_",
+    "avra_sched_",
+    "avra_cores",
+    "avra_tick",
+]
+
+/// What a task carries: scheduler-named, and the core runtime's by design.
+const TASK_STATE: List<string> = [
+    "avra_task_slot",
+    "avra_task_slot_set",
+    "avra_task_id",
+    "avra_task_local",
+    "avra_fiber_shield_enter",
+    "avra_fiber_shield_leave",
+    "avra_task_stack_bytes",
+    "avra_task_stack_unoptimised",
+]
+
+/// One archive member: its name, the globals it defines, the names it needs.
+export type Member = { name: string, defines: List<string>, wants: List<string> }
+
+/// A banned global and the member that defines it.
+export type Banned = { name: string, member: string }
+
+type FootprintCmd = {}
+
+impl Runnable for FootprintCmd {
+    fn run(args: CliResult) -> int {
+        if args.has_flag("self_test") { return footprint_self_test() }
+        footprint_gate(
+            if args.option("compiler") == "" { "build/avra" } else { args.option("compiler") },
+        )
+    }
+}
+
+export command footprint {
+    description: "The footprint keeper: a program that spawns nothing links no scheduler, held on real binaries"
+    flag self_test { description: "the rules held to fixtures, with no compiler" }
+    option compiler { description: "the compiler that builds the programs (build/avra when not named)" }
+    run: FootprintCmd {}
+}
+
+fn say(words: string) { println("footprint: ${words}") }
+
+// ── the rules ──
+
+/// `nm` over an archive, read as its members: each one's defined globals and its undefined names.
+/// A member's head is `name.o:` (ELF) or `lib.a(name.o):` (Mach-O); on Darwin a symbol's leading
+/// underscore is dropped.
+export fn members_of(listing: string, darwin: bool) -> List<Member> {
+    mut out: List<Member> = []
+    for raw in listing.split("\n") {
+        let line = raw.trim()
+        let head = member_head(line)
+        if head != "" {
+            if !out.any(it.name == head) { out.push(Member { name: head, defines: [], wants: [] }) }
+            continue
+        }
+        let parts = line.split(" ").filter(it != "")
+        if out.is_empty() || parts.length < 2 { continue }
+        let kind = parts[parts.length - 2]
+        let name = c_spelled(parts.last()!, darwin)
+        let at = out.length - 1
+        if kind == "U" {
+            out = out.take(at).concat([out[at] with { wants: out[at].wants.concat([name]) }])
+        } else if upper_word(kind) {
+            out = out.take(at).concat([out[at] with { defines: out[at].defines.concat([name]) }])
+        }
+    }
+    out
+}
+
+/// The member a head line names, or "": `[\w.-]+\.o` closing the line before its `:`, after a `(`
+/// when one stands.
+export fn member_head(line: string) -> string {
+    if !line.ends_with(":") { return "" }
+    let body = line.substring(0, line.length - 1)
+    let inner = if body.ends_with(")") && body.contains("(") { body.substring(last_open(body) + 1, body.length - 1) } else { body }
+    if inner.ends_with(".o") &&
+        inner.length > 2 &&
+        (0..inner.length).all((i) -> member_char(inner.char_code(i))) { inner } else { "" }
+}
+
+fn last_open(s: string) -> int { (0..s.length).fold(-1, (at, i) -> if s.char_code(i) == 40 { i } else { at }) }
+
+fn member_char(c: int) -> bool { c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 95 || c == 46 || c == 45 }
+
+fn upper_word(s: string) -> bool { !s.is_empty() && (0..s.length).all((i) -> s.char_code(i) >= 65 && s.char_code(i) <= 90) }
+
+/// A symbol as C spells it: Mach-O leads every one with an underscore.
+fn c_spelled(name: string, darwin: bool) -> string {
+    if darwin && name.starts_with("_") { name.substring(1, name.length) } else { name }
+}
+
+/// The scheduler's globals, each beside the member that defines it.
+export fn banned_of(members: List<Member>) -> List<Banned> {
+    [b for s in SCHEDULER for m in members if m.name == s for b in globals_of(m)]
+}
+
+/// Each global a member defines, beside the member.
+fn globals_of(m: Member) -> List<Banned> { m.defines.map(Banned { name: it, member: m.name }) }
+
+fn banned_key(b: Banned) -> string { "${b.name}\t${b.member}" }
+
+/// Scheduler-named globals outside the scheduler that are not what a task carries, in byte order.
+export fn strays(members: List<Member>) -> List<Banned> {
+    let found = [b for m in members if !SCHEDULER.contains(m.name) for b in globals_of(m) if scheduler_named(b.name) && !TASK_STATE.contains(b.name)]
+    [found.find(banned_key(it) == key)! for key in sorted_texts(found.map(banned_key(it)))]
+}
+
+export fn scheduler_named(name: string) -> bool { SCHEDULER_NAMED.any((p) -> name.starts_with(p)) }
+
+/// The banned names a binary carries, in byte order.
+export fn scheduler_carried(symbols: List<string>, banned: List<Banned>) -> List<string> {
+    sorted_texts(names_once(symbols.filter((s) -> banned.any(it.name == s))))
+}
+
+/// Every name a binary's `nm` lists, each once.
+export fn binary_names(listing: string, darwin: bool) -> List<string> {
+    names_once(
+        [c_spelled(parts.last()!, darwin) for l in listing.split("\n") for parts in [l.split(" ").filter(it != "")] if parts.length >= 2],
+    )
+}
+
+/// Who reaches the scheduler: the program's own calls, else the linked members that name it.
+export fn pulled_by(found: List<string>, banned: List<Banned>, members: List<Member>, ir: string) -> string {
+    let lines = ir.split("\n")
+    let own = sorted_texts([b.name for b in banned if lines.any((l) -> ir_calls(l, b.name))])
+    if !own.is_empty() {
+        return "the program's own code calls `${own.take(3).join("`, `")}`${if own.length > 3 { " …" } else { "" }}"
+    }
+    let by = sorted_texts([m.name for m in members if m.wants.any((w) -> found.contains(w))])
+    if by.is_empty() { "reached from an object outside the runtime archive" } else { "reached from ${by.join(", ")}" }
+}
+
+/// Whether an IR line calls `name`: the word `call`, then `@name(` later on the line.
+export fn ir_calls(line: string, name: string) -> bool {
+    let at = line.index_of("@${name}(")
+    at >= 0 && (0..at).any(call_word_at(line, it))
+}
+
+fn call_word_at(line: string, i: int) -> bool {
+    line.substring(i, line.length).starts_with("call") &&
+        (i == 0 || !word_char(line.char_code(i - 1))) &&
+        (i + 4 >= line.length || !word_char(line.char_code(i + 4)))
+}
+
+/// Carried scheduler symbols as words: the count, the first three, their members.
+export fn shown_carried(found: List<string>, banned: List<Banned>) -> string {
+    let some = found
+        .take(3)
+        .map("`${it}` (${banned.find((b) -> b.name == it)?.member ?? ""})")
+        .join(", ")
+    "${found.length} scheduler symbol(s): ${some}${if found.length > 3 { " …" } else { "" }}"
+}
+
+fn names_once(xs: List<string>) -> List<string> {
+    mut seen: Map<string, bool> = {}
+    mut out: List<string> = []
+    for x in xs {
+        if !seen.has(x) {
+            seen.set(x, true)
+            out.push(x)
+        }
+    }
+    out
+}
+
+// ── the machine ──
+
+fn darwin() -> bool {
+    let t? = match tool("uname") { .Ok(x) -> x, .Err(_) -> null } else { return false }
+    match cmd(t, ["-s"]).run() { .Ok(o) -> o.stdout.trim() == "Darwin", .Err(_) -> false }
+}
+
+/// The programs under `dir` that are packages, by name, in byte order.
+fn programs_in(dir: string) -> List<string> {
+    [n for n in sorted_texts(list_dir(dir) catch []) if is_file("${dir}/${n}/avra.toml")]
+}
+
+/// A program the gate builds: its name, where it stands, and whether it is a witness to refuse.
+type Program = { name: string, from: string, witness: bool }
+
+/// A program built as it ships, `--release`: its binary and its IR, or the build's own words. A
+/// footprint is the shipped binary's: a dev build is a loader over layers, whose symbols it never holds.
+type BuiltProgram = { binary: string?, said: string }
+
+fn built_program(avra: string, from: string, name: string) -> BuiltProgram {
+    let at = "${WORK}/${name}"
+    if !copied(from, at) { return program_made(null, "${from} could not be copied to ${at}") }
+    let made = (cmd(tool_at_path(avra), ["build", "--release", at]) with { env: inherited() })
+        .outcome()
+    let binary = "${at}/src/main"
+    if !made_clean(made) || !is_file(binary) { return program_made(null, words_of(made)) }
+    let ir = match (cmd(tool_at_path(avra), ["emit", at]) with { env: inherited() }).outcome() {
+        .Ok(o) -> o.out.stdout,
+        .Err(_) -> "",
+    }
+    program_made(binary, ir)
+}
+
+fn tool_at_path(path: string) -> Tool { tool_at("avra", path) }
+
+fn program_made(binary: string?, said: string) -> BuiltProgram { BuiltProgram { binary: binary, said: said } }
+
+fn made_clean(made: Result<Outcome, ProcessError>) -> bool { match made { .Ok(o) -> o.exit is .Clean, .Err(_) -> false } }
+
+/// What a run said, both streams, or why it did not.
+fn words_of(made: Result<Outcome, ProcessError>) -> string {
+    match made { .Ok(o) -> (o.out.stdout + o.out.stderr).trim(), .Err(_) -> "it did not start" }
+}
+
+/// A program's files copied, its built binary and its store left behind.
+fn copied(from: string, to: string) -> bool {
+    if make_dirs(to) is .Err { return false }
+    for n in list_dir(from) catch [] {
+        if n == "main" || n == ".avra-cache" { continue }
+        let src = "${from}/${n}"
+        if is_dir(src) {
+            if !copied(src, "${to}/${n}") { return false }
+        } else {
+            let text = read_text(src) catch { return false }
+            if write_text("${to}/${n}", text) is .Err { return false }
+        }
+    }
+    true
+}
+
+/// The flag-read program, linked against the archive: its binary, or the link's words.
+fn built_read(archive: string) -> BuiltProgram {
+    let binary = "${WORK}/read"
+    let cc? = match tool_from_env("CC", "cc") { .Ok(t) -> t, .Err(_) -> null } else { return program_made(null, "no cc") }
+    let made = (cmd(cc, ["-O2", "${FIXTURES}/read.c", archive, "-o", binary]) with { env: inherited() })
+        .outcome()
+    if !made_clean(made) || !is_file(binary) { return program_made(null, words_of(made)) }
+    program_made(binary, "")
+}
+
+fn footprint_gate(avra: string) -> int {
+    let archive = "${dir_of(avra)}/libavra_runtime.a"
+    for need in [avra, archive] {
+        if !is_file(need) {
+            say("nothing at ${need} — build it first")
+            return 1
+        }
+    }
+    let mac = darwin()
+    let members = members_of(nm([archive]), mac)
+    let banned = banned_of(members)
+    let absent = SCHEDULER.filter((s) -> !members.any(it.name == s))
+    if !absent.is_empty() || banned.is_empty() {
+        say(
+            "the archive names no scheduler (${if absent.is_empty() { "no globals" } else { absent.join(", ") }}) — nothing would be refused",
+        )
+        return 1
+    }
+    mut failed = false
+    for s in strays(members) {
+        say(
+            "`${s.name}` wears the scheduler's name in ${s.member} — move it, or name it in TASK_STATE",
+        )
+        failed = true
+    }
+    say(
+        "${members.length} runtime member(s), ${banned.length} scheduler global(s) in ${SCHEDULER.join(" + ")}; what a task carries (${TASK_STATE.length} name(s)) is the core runtime's",
+    )
+    let clean = programs_in(FIXTURES)
+    let refused = programs_in("${FIXTURES}/refused")
+    mut read = 0
+    for p in clean
+        .map(Program { name: it, from: "${FIXTURES}/${it}", witness: false })
+        .concat(refused.map(Program { name: it, from: "${FIXTURES}/refused/${it}", witness: true })) {
+        let name = p.name
+        let witness = p.witness
+        let b = built_program(avra, p.from, "${if witness { "refused-" } else { "" }}${name}")
+        let binary? = b.binary else {
+            say("${name} did not build:\n${b.said}")
+            failed = true
+            continue
+        }
+        let symbols = binary_names(nm([binary]), mac)
+        read = read + symbols.length
+        if symbols.is_empty() {
+            say("${name} names no symbol — a stripped binary proves nothing")
+            failed = true
+            continue
+        }
+        let found = scheduler_carried(symbols, banned)
+        if witness {
+            if found.is_empty() {
+                say(
+                    "${name} spawns a task and carries no scheduler symbol — the gate cannot see one",
+                )
+                failed = true
+            } else {
+                say(
+                    "witness: ${name} is refused — it carries ${shown_carried(found, banned)}; ${pulled_by(found, banned, members, b.said)}",
+                )
+            }
+            continue
+        }
+        if !found.is_empty() {
+            say(
+                "${name} spawns nothing and carries ${shown_carried(found, banned)}; ${pulled_by(found, banned, members, b.said)}",
+            )
+            failed = true
+        }
+    }
+    let r = built_read(archive)
+    let read_binary? = r.binary else {
+        say("the flag read did not link:\n${r.said}")
+        return refused_gate()
+    }
+    let symbols = binary_names(nm([read_binary]), mac)
+    read = read + symbols.length
+    if symbols.is_empty() {
+        say("the flag read names no symbol — a stripped binary proves nothing")
+        failed = true
+    } else {
+        let found = scheduler_carried(symbols, banned)
+        if found.is_empty() {
+            say("a program that reads the flag and spawns nothing carries no scheduler symbol")
+        } else {
+            say(
+                "a program that reads the flag and spawns nothing carries ${shown_carried(found, banned)}; ${pulled_by(found, banned, members, "")}",
+            )
+            failed = true
+        }
+    }
+    if failed { return refused_gate() }
+    say(
+        "clean — ${clean.length} Avra program(s) and the C flag read carry no scheduler, ${refused.length} witness(es) refused, ${read} symbol(s) read",
+    )
+    0
+}
+
+fn refused_gate() -> int {
+    say("REFUSED")
+    1
+}
+
+// ── the rules, on fixtures ──
+
+/// A rule and whether it held.
+type FootprintRule = { what: string, held: bool }
+
+/// The rules over fixtures, with no compiler: every one that did not hold.
+export fn footprint_misses() -> List<string> { [r.what for r in footprint_rules() if !r.held] }
+
+/// Every rule over fixtures, each beside whether it held.
+fn footprint_rules() -> List<FootprintRule> {
+    let elf = "avra_fiber.o:\n0000 T avra_task_spawn\n0000 t park\n     U malloc\n\navra_runtime.o:\n0000 T avra_task_id\n0000 T avra_str_len\n     U avra_rc_retain\n\navra_cores.o:\n0000 T avra_cores_fork\n     U avra_task_spawn\n"
+    let members = members_of(elf, false)
+    let banned = banned_of(members)
+    let rules = [
+        FootprintRule {
+            what: "an ELF archive's members",
+            held: sorted_texts(members.map(it.name)) == ["avra_cores.o", "avra_fiber.o", "avra_runtime.o"],
+        },
+        FootprintRule {
+            what: "a Mach-O member head",
+            held: members_of("lib.a(avra_fiber.o):\n0000 T avra_task_spawn\n", false).map(it.name) == ["avra_fiber.o"],
+        },
+        FootprintRule {
+            what: "globals are banned, statics are not",
+            held: sorted_texts(banned.map("${it.name} ${it.member}")) == ["avra_cores_fork avra_cores.o", "avra_task_spawn avra_fiber.o"],
+        },
+        FootprintRule {
+            what: "a program without them is clean",
+            held: scheduler_carried(["main", "avra_str_len", "avra_task_id"], banned).is_empty(),
+        },
+        FootprintRule {
+            what: "a program with one is refused by name",
+            held: scheduler_carried(["main", "avra_task_spawn"], banned) == ["avra_task_spawn"],
+        },
+        FootprintRule { what: "what a task carries is no stray", held: strays(members).is_empty() },
+        FootprintRule {
+            what: "a scheduler name in the core runtime is a stray",
+            held: strays(members_of(elf + "\navra_hot.o:\n0000 T avra_wait_fd\n", false)) == [Banned { name: "avra_wait_fd", member: "avra_hot.o" }],
+        },
+        FootprintRule {
+            what: "the tick's own object is the scheduler's",
+            held: strays(members_of(elf + "\navra_tick.o:\n0000 T avra_tick_armed\n", false)).is_empty(),
+        },
+        FootprintRule {
+            what: "each scheduler prefix is read",
+            held: [
+                "avra_fiber_yield",
+                "avra_wait_fd",
+                "avra_gate_new",
+                "avra_vgate_open",
+                "avra_vtask_new",
+                "avra_task_join",
+                "avra_tasks_push",
+                "avra_sched_polls",
+                "avra_cores_fork",
+                "avra_tick_cold",
+            ]
+                .all(scheduler_named(it)),
+        },
+        FootprintRule {
+            what: "a core name is not the scheduler's",
+            held: !scheduler_named("avra_array_push"),
+        },
+        FootprintRule {
+            what: "the program's own call is named",
+            held: pulled_by(["avra_task_spawn"], banned, members, "call ptr @avra_task_spawn(ptr %f)") == "the program's own code calls `avra_task_spawn`",
+        },
+        FootprintRule {
+            what: "a longer name is not that call",
+            held: !pulled_by(["avra_task_spawn"], banned, members, "call ptr @avra_task_spawn_all()")
+                .contains("own code"),
+        },
+        FootprintRule {
+            what: "a declaration is not a call",
+            held: !pulled_by(["avra_task_spawn"], banned, members, "declare ptr @avra_task_spawn(ptr)")
+                .contains("own code"),
+        },
+        FootprintRule {
+            what: "a member that reaches it is named",
+            held: pulled_by(["avra_task_spawn"], banned, members, "") == "reached from avra_cores.o",
+        },
+        FootprintRule {
+            what: "three are shown, the rest counted",
+            held: shown_carried(
+                ["a", "b", "c", "d"],
+                ["a", "b", "c", "d"].map(Banned { name: it, member: "m.o" }),
+            )
+                .ends_with("`c` (m.o) …"),
+        },
+        FootprintRule {
+            what: "a binary's names are read",
+            held: sorted_texts(binary_names("0000 T main\n     U malloc\n", false)) == ["main", "malloc"],
+        },
+        FootprintRule {
+            what: "the read fixture reads the flag",
+            held: (read_text("${FIXTURES}/read.c") catch "").contains("avra_unwinding"),
+        },
+    ]
+    rules
+}
+
+fn footprint_self_test() -> int {
+    let missed = footprint_misses()
+    for m in missed { say("self-test failed: ${m}") }
+    if !missed.is_empty() { return 1 }
+    say("self-test: ${footprint_rules().length} rule(s) hold")
+    0
+}
