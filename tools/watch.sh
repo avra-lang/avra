@@ -105,11 +105,12 @@ rss_sum() {
 # evaluator's `run(8)`, a test that forks workers) shares its copy-on-write pages, and each
 # process's RSS counts every shared page again — eight workers over a 500 MB parent read as
 # 4 GB and trip a cap nothing came near. PSS gives each shared page to its sharers in
-# proportion, so the tree's sum is the memory it takes, and a real allocation counts in full.
+# proportion, so the tree's sum is the memory it takes, and a real allocation counts in full; a
+# clean mapped page the kernel takes back counts not at all (memcap.sh --charged).
 # Linux only (smaps_rollup); macOS keeps ps's RSS, whose footprint poll is the honest number.
 tree_pss() {
     pids=$(ps -eo pid=,pgid= | tree_pids "$1")
-    for p in $pids; do echo "/proc/$p/smaps_rollup"; done | xargs cat 2>/dev/null | awk '/^Pss:/ { s += $2 } END { print int(s / 1024) }'
+    for p in $pids; do echo "/proc/$p/smaps_rollup"; done | xargs cat 2>/dev/null | sh "$(dirname "$0")/memcap.sh" --charged
 }
 tree_rss() {
     if [ -r /proc/self/smaps_rollup ]; then
