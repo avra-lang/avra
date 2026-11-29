@@ -1,0 +1,229 @@
+//! `wisp symsize <binary> [<before>]` — bytes of code per symbol, grouped by package, as markdown
+//! tables: one binary's packages and largest symbols, or with a `before` binary, both sizes and the
+//! delta. A symbol's size is the distance to the next text symbol's address (`nm -n --defined-only`),
+//! which counts padding and outlined code with the symbol before it. The binary's own file size heads
+//! the table. Exit 0 sized, 1 refused, 2 usage.
+use @std.cli.{CliResult, Runnable, arg, command}
+use @std.io.{is_file, read_bytes}
+use @std.program.sorted.{sorted_by}
+use @std.text.{text_before}
+use commands.bench_numbers.{fixed}
+use commands.symbols.{Symbol, nm, symbols_of}
+
+/// How many rows each table shows.
+const TOP: int = 15
+
+/// One table's row: what it weighs, before and after.
+export type Moved = { name: string, before: int, after: int }
+
+type SymsizeCmd = {}
+
+impl Runnable for SymsizeCmd {
+    fn run(args: CliResult) -> int {
+        let binary = args.arg("binary")
+        let before = args.arg("before")
+        let binaries = [binary, before].filter(it != "")
+        mut weighed: List<Map<string, int>> = []
+        for b in binaries {
+            if !is_file(b) { return refused("no binary at ${b}") }
+            let s = sizes_of(nm(["-n", "--defined-only", b]))
+            if s.keys().length < 2 { return refused("${b} has no text symbols to size (stripped?)") }
+            weighed.push(s)
+        }
+        let lines = if before == "" {
+            sized_one(binary, file_bytes(binary), weighed[0])
+        } else {
+            sized_two(
+                binary,
+                before,
+                file_bytes(binary),
+                file_bytes(before),
+                weighed[0],
+                weighed[1],
+            )
+        }
+        for l in lines { println(l) }
+        0
+    }
+}
+
+export command symsize {
+    description: "Bytes of code per symbol, grouped by package, as markdown tables; with a second binary, the delta"
+    arg binary {
+        description: "the binary to weigh"
+        required: true
+    }
+    arg before { description: "a binary to weigh it against" }
+    run: SymsizeCmd {}
+}
+
+fn refused(why: string) -> int {
+    eprintln("symsize: ${why}")
+    1
+}
+
+fn file_bytes(path: string) -> int { match read_bytes(path) { .Ok(b) -> b.length, .Err(_) -> 0 } }
+
+// ── the weights ──
+
+/// Every text symbol's size: the distance from its address to the next one's, in nm's order. A name
+/// listed twice weighs as its last listing and stands where it was first.
+export fn sizes_of(nm_text: string) -> Map<string, int> {
+    let syms = symbols_of(nm_text, ["T", "t"])
+    mut bytes: Map<string, int> = {}
+    for i in 0..syms.length - 1 { bytes.set(syms[i].name, syms[i + 1].at - syms[i].at) }
+    bytes
+}
+
+/// Where a symbol comes from: its `@std` package (the compiler's own by directory module), the
+/// runtime, or the program. A mangled name does not say whether a segment is a module or a type, so a
+/// package is the unit.
+export fn module_of(name: string) -> string {
+    let one = if name.starts_with("_") { name.substring(1, name.length) } else { name }
+    let std = "av_\$40std\$2E"
+    if one.starts_with(std) {
+        let rest = one.substring(std.length, one.length)
+        let pkg = up_to_dollar(rest)
+        let after = rest.substring(pkg.length, rest.length)
+        if !pkg.is_empty() && after.starts_with("\$2E") {
+            let module = up_to_dollar(after.substring(3, after.length))
+            if !module.is_empty() { return if pkg == "avrac" { "avrac.${module}" } else { pkg } }
+        }
+    }
+    let stripped = unscored(name)
+    when {
+        stripped.starts_with("avra_") -> "runtime (C)"
+        stripped.starts_with("av_") -> "program"
+        _ -> "other (libc, sqlite, outlined)"
+    }
+}
+
+/// A text up to its first `$`.
+fn up_to_dollar(s: string) -> string {
+    let cut = s.index_of("\$")
+    if cut < 0 { s } else { s.substring(0, cut) }
+}
+
+fn unscored(name: string) -> string {
+    mut i = 0
+    while i < name.length && name.char_code(i) == 95 { i = i + 1 }
+    name.substring(i, name.length)
+}
+
+/// Each group's bytes, the groups in the order their first symbol came.
+export fn by_module(s: Map<string, int>) -> Map<string, int> {
+    mut bytes: Map<string, int> = {}
+    for n, b in s {
+        let g = module_of(n)
+        bytes.set(g, (bytes.get(g) ?? 0) + b)
+    }
+    bytes
+}
+
+/// A mangled name as the source spells it; a specialization's key is elided.
+export fn spelled_symbol(name: string) -> string {
+    let stripped = unscored(name)
+    let cut = stripped.index_of("\$24")
+    let base = if cut < 0 { stripped } else { stripped.substring(0, cut) }
+    let named = unmangled(base)
+    if cut >= 0 && cut + 3 < stripped.length { "${named} (specialized)" } else { named }
+}
+
+fn total(s: Map<string, int>) -> int { s.values().fold(0, (acc, b) -> acc + b) }
+
+/// The `TOP` heaviest of a weighing, ties in their listed order.
+fn heaviest(s: Map<string, int>) -> List<string> {
+    sorted_by(s.keys(), (a, b) -> s.get(a) ?? 0 > s.get(b) ?? 0).take(TOP)
+}
+
+/// The `TOP` rows that moved most, ties in name order.
+fn most_moved(rows: List<Moved>) -> List<Moved> {
+    sorted_by(
+        rows,
+        (a, b) -> moved(a) > moved(b) || moved(a) == moved(b) && text_before(a.name, b.name),
+    )
+        .take(TOP)
+}
+
+fn moved(m: Moved) -> int {
+    let d = m.after - m.before
+    if d < 0 { 0 - d } else { d }
+}
+
+/// Every name either side holds, each beside its two weights.
+fn paired(a: Map<string, int>, b: Map<string, int>) -> List<Moved> {
+    let names = a.keys().concat(b.keys().filter((n) -> !a.has(n)))
+    [Moved { name: n, before: a.get(n) ?? 0, after: b.get(n) ?? 0 } for n in names]
+}
+
+// ── the tables ──
+
+export fn sized_one(binary: string, file: int, syms: Map<string, int>) -> List<string> {
+    let groups = by_module(syms)
+    let all = total(groups)
+    let share = if all == 0 { 1 } else { all }
+    [
+        "`${binary}`: file ${sized_kb(file)}, text symbols ${sized_kb(total(syms))}, ${syms.keys().length} symbols",
+        "",
+        "| package | bytes | share |",
+        "|---|---|---|",
+    ]
+        .concat(
+            ["| ${g} | ${comma_int(groups.get(g) ?? 0)} | ${fixed(100.0 * (groups.get(g) ?? 0).float() / share.float(), 1)}% |" for g in heaviest(groups)],
+        )
+        .concat(["", "| largest symbols | bytes |", "|---|---|"])
+        .concat(["| `${spelled_symbol(n)}` | ${comma_int(syms.get(n) ?? 0)} |" for n in heaviest(syms)])
+}
+
+export fn sized_two(
+    binary: string,
+    before: string,
+    file: int,
+    file_before: int,
+    after_syms: Map<string, int>,
+    before_syms: Map<string, int>,
+) -> List<string> {
+    let a = before_syms
+    let b = after_syms
+    [
+        "`${before}` -> `${binary}`: file ${sized_kb(file_before)} -> ${sized_kb(file)}, text symbols ${sized_kb(total(a))} -> ${sized_kb(total(b))} (${signed_bytes(total(b) - total(a))})",
+        "",
+        "| package | before | after | delta |",
+        "|---|---|---|---|",
+    ]
+        .concat([row(m) for m in most_moved(paired(by_module(a), by_module(b)))])
+        .concat(["", "| symbol | before | after | delta |", "|---|---|---|---|"])
+        .concat([row(m with { name: "`${spelled_symbol(m.name)}`" }) for m in most_moved(paired(a, b))])
+}
+
+fn row(m: Moved) -> string { "| ${m.name} | ${comma_int(m.before)} | ${comma_int(m.after)} | ${signed_bytes(m.after - m.before)} |" }
+
+// ── the numbers ──
+
+/// `{:,.1f} KB` of a byte count.
+export fn sized_kb(n: int) -> string {
+    let t = fixed(n.float() / 1024.0, 1)
+    let dot = t.index_of(".")
+    "${comma_digits(t.substring(0, dot))}${t.substring(dot, t.length)} KB"
+}
+
+/// `{:,}`: an int, thousands grouped by commas.
+export fn comma_int(n: int) -> string { comma_digits("${n}") }
+
+/// `{:+,} B`: a signed byte delta.
+export fn signed_bytes(n: int) -> string { "${if n >= 0 { "+" } else { "" }}${comma_int(n)} B" }
+
+fn comma_digits(t: string) -> string {
+    let negative = t.starts_with("-")
+    let ds = if negative { t.substring(1, t.length) } else { t }
+    let head = ds.length % 3
+    let groups = [ds.substring(head + 3 * k, head + 3 * k + 3) for k in 0..(ds.length - head) / 3]
+    if negative { "-" } else { "" } +
+        [ds.substring(0, head)].filter(!it.is_empty()).concat(groups).join(",")
+}
+
+/// A base name without `av_`, its `@` and `.` decoded.
+fn unmangled(base: string) -> string {
+    let plain = if base.starts_with("av_") { base.substring(3, base.length) } else { base }
+    plain.replace("\$40", "@").replace("\$2E", ".")
+}

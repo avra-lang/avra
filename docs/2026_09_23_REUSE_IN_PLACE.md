@@ -722,7 +722,7 @@ growth was squarely in registration tables, not error branches, so the
 whole-fn attribute on the fact the backend already computes
 (`body_symbol`, `is_once`) was the cheaper, sufficient lever.
 
-**Size ledger** (`tools/symsize.py`, `nm -n --defined-only`, size =
+**Size ledger** (`wisp symsize`, `nm -n --defined-only`, size =
 next symbol's address minus this one; Mac arm64, build/avra.pre =
 tree at 10f8a9b, build/avra = this change, two-generation build
 ladder, gen2 == gen3 byte-identical):
@@ -1332,7 +1332,7 @@ see the working-discipline note below):
 
 The symbol count barely moves because a thunk KEEPS its symbol —
 almost every byte saved is a duplicate's BODY shrinking to 4 bytes,
-not a symbol disappearing (`tools/symsize.py`'s per-symbol diff is
+not a symbol disappearing (`wisp symsize`'s per-symbol diff is
 noisy here for the same reason: a merge into a fresh `private` shared
 body, which `nm` never lists by name, misattributes its bytes to
 whatever named symbol sorts next to it — read the TOTAL, not the
