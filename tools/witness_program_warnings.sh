@@ -50,6 +50,8 @@ cold
 if wanted builds || wanted cold || wanted edit; then
     held cold
     [ -s "$tmp/cold.new" ] || { echo "witness_program_warnings: the program layer said no warning" >&2; exit 1; }
+    # the cold build's findings, where the gate names a file for them (wisp determinism --findings)
+    [ -z "${GATE_FINDINGS:-}" ] || "$root/wisp" determinism --findings-of "$tmp/err" --ran build --root "$root" >"$GATE_FINDINGS"
     echo "witness_program_warnings: cold — $(wc -l < "$tmp/cold.new" | tr -d ' ') warning(s)"
 fi
 if wanted builds || wanted cold; then

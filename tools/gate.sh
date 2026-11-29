@@ -394,6 +394,12 @@ cli_built() {
     c1=$(date +%s)
     row cli-build-warm env -u AVRA_STORE_KEPT_HERE build/avra build packages/cli || return 1
     echo "cli build: cold $((c1 - c0))s, warm $(( $(date +%s) - c1 ))s" >>"$out/seconds"
+    # THE SLICE'S FINDINGS, for the verdict to hold to every other build's (wisp determinism --findings):
+    # the cold build's, and the warm build's must be them
+    ./wisp determinism --findings-of "$out/cli-build-cold.log" --ran build --root "$root" >"$out/findings"
+    ./wisp determinism --findings-of "$out/cli-build-warm.log" --ran build --root "$root" >"$out/findings.warm"
+    cmp -s "$out/findings" "$out/findings.warm"
+    judged cli-build-findings $?
     # the warm build's heir waited out, before a row after empties the store it saves
     build/avra build packages/cli >/dev/null 2>&1 || :
 }
@@ -883,6 +889,7 @@ keepers_of() {
 keeper_env() {
     case $1 in
         speed-ratchet) mkdir -p .avra-cache && echo SPEED_HOST=ci-warm ;;
+        determinism) echo "GATE_FINDINGS=$out/findings" ;;
     esac
 }
 # what a keeper wants built before it: dev-server serves a page, so the wasm runtime and packages
@@ -1029,7 +1036,7 @@ part_of() {
 }
 
 # the warnings witness's part `$1`
-warnings_part() { row warnings-witness env WITNESS_ONLY="$1" sh tools/witness_program_warnings.sh build/avra; }
+warnings_part() { row warnings-witness env WITNESS_ONLY="$1" GATE_FINDINGS="$out/findings" sh tools/witness_program_warnings.sh build/avra; }
 
 # the edit witness's edits `$1`
 # THE WALK IS CHECKED WHERE IT IS WRITTEN: every warm build an edit witness makes checks a frontier

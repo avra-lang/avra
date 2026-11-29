@@ -50,10 +50,12 @@ enum Plant {
 /// One leg: its name, how its check spreads, and whether its compiler is one byte longer.
 type WitnessLeg = { name: string, spread: Spread, longer: bool }
 
-/// The legs, the first the one every other is held to: the axes no other slice of the gate varies. A
-/// check over the machine's spread and one held to one process are made by the slices that check and
-/// build the cli; their findings meet these in `--findings`.
+/// The legs, the first the one every other is held to: the axes no other slice of the gate varies over
+/// the tree's own source — one process, two and four, and a compiler a byte longer at the machine's
+/// spread. The slices that build the cli meet each other in `--findings`; the cost slices check a pinned
+/// snapshot, never the tree, so they meet nothing here.
 const LEGS: List<WitnessLeg> = [
+    WitnessLeg { name: "serial", spread: Spread.Serial, longer: false },
     WitnessLeg { name: "forked-2", spread: Spread.Cores(2), longer: false },
     WitnessLeg { name: "forked-4", spread: Spread.Cores(4), longer: false },
     WitnessLeg { name: "longer", spread: Spread.Machine, longer: true },
@@ -69,6 +71,8 @@ impl Runnable for DeterminismCmd {
     fn run(args: CliResult) -> int {
         let findings = args.option("findings")
         if !findings.is_empty() { return findings_compared(findings) }
+        let of = args.option("findings_of")
+        if !of.is_empty() { return findings_said(of, args.option("ran"), args.option("root")) }
         let plants? = plants_named(args.option("plant")) else { return plant_unnamed(args.option("plant")) }
         let avra = args.option("avra")
         if !exists(avra) { return no_compiler(avra) }
@@ -117,6 +121,15 @@ export command determinism {
     }
     option findings {
         description: "a directory of findings files, every one a slice's: those of one command must be one"
+    }
+    option findings_of {
+        description: "a file a run of the cli wrote its diagnostics to: its findings file said, for `--ran` and `--root`"
+    }
+    option ran {
+        description: "the command the run `--findings-of` reads made: `check` or `build`"
+    }
+    option root {
+        description: "the tree the run `--findings-of` reads stood in, said of no path"
     }
     run: DeterminismCmd {}
 }
@@ -237,6 +250,31 @@ fn findings_compared(dir: string) -> int {
         println(findings_line(c, of.length, differing.length))
     }
     if apart == 0 { 0 } else { 1 }
+}
+
+/// The findings file of the run that wrote `file`, a run of `ran` in the tree at `root`: the command,
+/// then every diagnostic it said, each path inside the tree said without the tree. Exit 0; 1 where
+/// the file reads nothing or the command is neither a check nor a build.
+fn findings_said(file: string, ran: string, root: string) -> int {
+    if ran != "check" && ran != "build" { return ran_unnamed(ran) }
+    let text = read_text(file) catch ""
+    if text.is_empty() { return findings_unread(file) }
+    println("command: ${ran}")
+    for line in diagnostics_in(text, root) { println(line) }
+    0
+}
+
+/// THE DIAGNOSTICS A RUN SAID: each block from its `warning[` or `error[` line to the blank line after
+/// it, every path inside `root` said without `root` — never a time, a count or a product's name.
+export fn diagnostics_in(text: string, root: string) -> List<string> {
+    mut kept: List<string> = []
+    mut inside = false
+    for line in text.split("\n") {
+        if line.starts_with("warning[") || line.starts_with("error[") { inside = true }
+        if line.trim().is_empty() { inside = false }
+        if inside { kept.push(if root.is_empty() { line } else { line.replace("${root}/", "") }) }
+    }
+    kept
 }
 
 /// A text's lines, none empty.
@@ -397,6 +435,11 @@ fn plant_unnamed(word: string) -> int {
 fn leg_unnamed(name: string) -> int {
     eprintln("determinism: no leg is named `${name}`")
     2
+}
+
+fn ran_unnamed(ran: string) -> int {
+    eprintln("determinism: `--ran` is `check` or `build`, not `${ran}`")
+    1
 }
 
 fn findings_unread(dir: string) -> int {
