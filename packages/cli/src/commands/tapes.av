@@ -10,7 +10,10 @@ use @std.cli.{CliResult, Runnable, command, flag, option}
 use stage.{judged, refuse_eval_words}
 use @std.avrac.compiler.backend.{emit_modes, host_kept_words, inlines_runtime}
 use @std.avrac.compiler.{
+    caches_cleared,
+    caches_said,
     entry_files,
+    engine_let_go,
     default_opt,
     program_unset_holes,
     FileWarned,
@@ -2309,22 +2312,38 @@ fn suite_children_wrong(s: SuiteRead) -> string? {
     wrong
 }
 
+/// THE SUITE'S BUILD OWNS ITS ENGINE: the binary built and placed at `binary`, then what the build
+/// learned kept and its store saved, so the engine and every answer it holds go before the binary
+/// runs and the proofs open their own; the code that ends the run where the build was refused.
+fn suite_built(s: SuiteRead, binary: string, timed: bool) -> int? {
+    let worked = suite_worked(s.disk)
+    let refused = suite_placed(worked.engine, s.disk, s.specs, binary, timed)
+    worked.engine.frontier_kept()
+    let _ = worked.store.saved()
+    engine_let_go(worked.engine)
+    refused
+}
+
 /// The suite proved: its spec cases' binary run, then the program tests `printing` that print, each
 /// made through one engine over the suite's store, which is saved and let go once the last is proved;
 /// 0 where every case and program holds, else the code it was judged by. A code that ends the run at
 /// once, where the binary could not be made.
 fn suite_proved(s: SuiteRead, printing: List<ProgramTest>, timed: bool) -> Result<int, int> {
     s.disk.entered()
-    let worked = suite_worked(s.disk)
     let binary = joined_path(s.disk.root, "build/suite")
     let status = if s.specs.is_empty() {
         0
     } else {
-        match suite_ran(worked.engine, s.disk, s.specs, binary, timed) {
-            .Ok(status) -> status,
-            .Err(code) -> { return .Err(code) },
+        let refused = suite_built(s, binary, timed)
+        if refused != null { return .Err(refused!) }
+        if env("AVRA_PROBE_EXIT") != null {
+            eprintln(caches_said())
+            caches_cleared(env("AVRA_PROBE_CLEAR") ?? "")
+            return .Err(0)
         }
+        match suite_run(binary) { .Ok(status) -> status, .Err(code) -> { return .Err(code) } }
     }
+    let worked = suite_worked(s.disk)
     let stands = suite_stands(worked.engine, s, printing)
     let tally = ran_in(
         worked.engine,
@@ -2461,15 +2480,16 @@ fn disk_evaluated(disk: Disk, entry: SourceFileAddress, path: string, live: bool
     }
 }
 
-/// The suite of every case `files` write, made on the program layer, built at `binary` and run at
-/// the terminal: the status it left by, or the exit its refusal spoke.
-fn suite_ran(
+/// The suite of `files` built for the package on `disk` and placed at `binary`, the binary a
+/// build of the same sources kept taken where one stands; the code that ends the run where it
+/// could be neither built nor placed.
+fn suite_placed(
     engine: QueryEngine,
     disk: Disk,
     files: List<SourceFileAddress>,
     binary: string,
     timed: bool,
-) -> Result<int, int> {
+) -> int? {
     let packaged = linking(engine, disk)
     let kept = joined_path(
         disk.root,
@@ -2478,14 +2498,19 @@ fn suite_ran(
     let stood = exists_at(kept)
     if !stood {
         let refused = suite_made(engine, disk, files, kept, packaged)
-        if refused != null { return .Err(refused!) }
+        if refused != null { return refused }
     }
     if timed { eprintln(hit_line(stood)) }
     let _ = make_dirs(dir_of(binary))
     if !file_placed(kept, binary) {
         eprintln("avra: the suite couldn't be placed: ${binary}")
-        return .Err(1)
+        return 1
     }
+    null
+}
+
+/// The suite placed at `binary` run: the status it ended with, or the code the host refused it with.
+fn suite_run(binary: string) -> Result<int, int> {
     match run_binary(binary) {
         .Ok(exit) -> .Ok(match exit { .Clean -> 0, .Code(n) -> n, .Signal(_, _) -> 2 }),
         .Err(e) -> .Err(refused_by_host(e)),
