@@ -814,11 +814,11 @@ void avra_pool_forked(void) {
 #endif
 }
 
-int64_t avra_pool_admitted(const char* key) {
+int64_t avra_pool_admitted(const char* where) {
 #if AVRA_MEASURES_MEMORY
-    if (g_pool) return g_pool->admitted(key);
+    if (g_pool) return g_pool->admitted(where);
 #endif
-    (void)key;
+    (void)where;
     return 0;
 }
 

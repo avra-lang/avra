@@ -24,13 +24,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <dirent.h>
 #include <sys/file.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 #if defined(__APPLE__)
+#include <mach-o/dyld.h>
 #include <sys/sysctl.h>
 #endif
 #include "avra_door.h"
@@ -67,6 +67,9 @@ static char g_key[PATH_BYTES];
 static int g_child = 0;
 // The most cores this process forked at once.
 static int64_t g_cores = 0;
+// A fork's resident high-water mark as it began: what it shares of its parent, which its own peak
+// never counts as its own.
+static int64_t g_forked_at = 0;
 // Whether this process is inside an admitted compile — forked from it, or started by a compile
 // holding its slot: its memory is among that compile's, held by it, so it asks the pool nothing.
 static int g_inside = 0;
@@ -85,6 +88,8 @@ static int64_t machine_bytes(void) {
 // A forked child holds none of its parent's slots: its memory is its own, and the parent's copy
 // of each descriptor keeps the parent's lock. The child asks this itself, first, while the
 // numbers are still the slots'.
+static int64_t peak_of(int who);
+
 static void pool_forked(void) {
     for (int i = 0; i < g_held_count; i++) close(g_held[i]);
     g_held_count = 0;
@@ -92,6 +97,7 @@ static void pool_forked(void) {
     g_floor = 0;
     g_child = 1;
     g_cores = 0;
+    g_forked_at = peak_of(RUSAGE_SELF);
 }
 
 // The pool's size and directory, settled on first use. No pool when it's turned off, sized to
@@ -325,24 +331,6 @@ static void peak_kept(const char* path, int64_t bytes) {
     if (!whole || rename(staged, path) != 0) unlink(staged);
 }
 
-// The heaviest compile this machine has measured, by its tree's peak; 0 for none.
-static int64_t heaviest_measured(void) {
-    char dir[PATH_BYTES + 8];
-    snprintf(dir, sizeof dir, "%s/peaks", g_dir);
-    DIR* d = opendir(dir);
-    if (!d) return 0;
-    int64_t most = 0;
-    for (struct dirent* e = readdir(d); e; e = readdir(d)) {
-        if (e->d_name[0] == '.' || strchr(e->d_name, '.')) continue;
-        char path[PATH_BYTES + 300];
-        snprintf(path, sizeof path, "%s/%s", dir, e->d_name);
-        int64_t bytes = peak_read(path);
-        if (bytes > most) most = bytes;
-    }
-    closedir(d);
-    return most;
-}
-
 // The resident high-water mark of `who` (`RUSAGE_SELF`, or `RUSAGE_CHILDREN`: the largest child
 // waited for, a tool it ran among them), in bytes.
 static int64_t peak_of(int who) {
@@ -355,15 +343,16 @@ static int64_t peak_of(int who) {
 #endif
 }
 
-// The peak this process reached, kept under its compile's key: a child's own, a parent's as its
-// tree — its own, beside its most cores at once, each at the heaviest child measured, or the
-// largest tool it ran, whichever is heavier.
+// The peak this process reached, kept under its compile's key: a child's own growth past what it
+// shared of its parent at the fork, a parent's as its tree — its own, beside its most cores at
+// once, each at the heaviest child's growth, or the largest tool it ran, whichever is heavier.
 static void peak_recorded(void) {
     if (!g_key[0]) return;
     char path[PATH_BYTES + 64];
     if (g_child) {
         peak_name(path, sizeof path, g_key, ".child");
-        peak_kept(path, peak_of(RUSAGE_SELF));
+        int64_t grown = peak_of(RUSAGE_SELF) - g_forked_at;
+        peak_kept(path, grown > 0 ? grown : 0);
         return;
     }
     char child[PATH_BYTES + 64];
@@ -373,27 +362,38 @@ static void peak_recorded(void) {
     peak_kept(path, peak_of(RUSAGE_SELF) + (cores > tools ? cores : tools));
 }
 
-// Admitted as the compile `key`: the floor set at its measured tree peak — or, never measured, at
-// the heaviest compile this machine has measured or half the pool, whichever is heavier — never
-// past the pool, and the slots that cover it taken, waiting in turn while the pool cannot give
-// them. What it holds.
-static int64_t pool_admitted(const char* key) {
+int64_t avra_selfhost_argc(void);
+const char* avra_selfhost_get_arg_cstr(int64_t i);
+
+// Admitted as the compile its command word and `where` name, by this compiler: the floor set at its
+// measured tree peak — or, never measured, at half the pool — never past the pool, and the slots
+// that cover it taken, waiting in turn while the pool cannot give them. What it holds. A compiler is
+// named by its own binary's size and time, so a new one measures afresh.
+static int64_t pool_admitted(const char* where) {
     pool_settled();
-    if (g_inside || g_slot_count <= 0 || !key || !*key) return 0;
+    if (g_inside || g_slot_count <= 0 || !where || !*where) return 0;
+    if (g_key[0]) return FREE_BYTES + (int64_t)g_held_count * SLOT_BYTES;
+    const char* word = avra_selfhost_argc() > 1 ? avra_selfhost_get_arg_cstr(1) : "";
+    char exe[PATH_BYTES] = "/proc/self/exe";
+#if defined(__APPLE__)
+    uint32_t room = sizeof exe;
+    if (_NSGetExecutablePath(exe, &room) != 0) exe[0] = 0;
+#endif
+    struct stat self;
+    long long size = 0, at = 0;
+    if (exe[0] && stat(exe, &self) == 0) { size = (long long)self.st_size; at = (long long)self.st_mtime; }
+    char key[PATH_BYTES];
+    snprintf(key, sizeof key, "%s %s %lld-%lld", word ? word : "", where, size, at);
     char dir[PATH_BYTES + 8];
     snprintf(dir, sizeof dir, "%s/peaks", g_dir);
     if (mkdir(dir, 0700) != 0 && errno != EEXIST) return 0;
-    int first = !g_key[0];
     snprintf(g_key, sizeof g_key, "%s", key);
-    if (first) atexit(peak_recorded);
+    atexit(peak_recorded);
     char path[PATH_BYTES + 64];
     peak_name(path, sizeof path, key, "");
     int64_t pool_bytes = (int64_t)g_slot_count * SLOT_BYTES;
     int64_t peak = peak_read(path);
-    if (peak <= 0) {
-        int64_t heaviest = heaviest_measured();
-        peak = heaviest > pool_bytes / 2 ? heaviest : pool_bytes / 2;
-    }
+    if (peak <= 0) peak = pool_bytes / 2;
     g_floor = peak < pool_bytes ? peak : pool_bytes - SLOT_BYTES;
     int64_t held = avra_pool_allowed(0);
     const char* slot = getenv(AVRA_SET_COMPILE_SLOT);
