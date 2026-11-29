@@ -279,6 +279,15 @@ SLICE_SECS=${GATE_SLICE_SECS:-$slice_budget}
 if [ -z "${GATE_IN_BUDGET:-}" ] && [ "$slice" != pack ]; then
     started=$(date +%s)
     token="$slice-$$"
+    # A SLICE STOPPED FROM OUTSIDE STOPS WHOLE: the slice runs as a process of its own under its
+    # budget, so a signal that ends this one is sent on to every process that carries its token
+    budget_ended() {
+        for p in /proc/[0-9]*; do
+            tr '\0' '\n' < "$p/environ" 2> /dev/null | grep -qx "GATE_IN_BUDGET=$token" && kill -TERM "${p#/proc/}" 2> /dev/null
+        done
+        return 0
+    }
+    scratch_also budget_ended
     GATE_IN_BUDGET=$token sh "$root/tools/bounded.sh" "$SLICE_SECS" sh "$root/tools/gate.sh" "$slice" "$@"
     st=$?
     case $st in
@@ -394,6 +403,28 @@ tree_mb() {
         }'
 }
 
+# the process `$1` and every process under it, one a line
+tree_pids() {
+    ps -A -o pid= -o ppid= 2>/dev/null | awk -v root="$1" '
+        { up[$1] = $2 }
+        END {
+            inside[root] = 1
+            do { grew = 0; for (p in up) if (!(p in inside) && (up[p] in inside)) { inside[p] = 1; grew = 1 } } while (grew)
+            for (p in inside) print p
+        }'
+}
+
+# EVERY ROW STILL RUNNING WHEN THE RUN ENDS ENDS WITH IT, its whole tree: a run a signal or its bound
+# ends would otherwise leave the rows it launched running on, unjudged
+rows_abandoned() {
+    for r_pf in "$out"/.beside/*.pid; do
+        [ -f "$r_pf" ] || continue
+        r_tree=$(tree_pids "$(cat "$r_pf")")
+        [ -z "$r_tree" ] || kill -TERM $r_tree 2>/dev/null
+    done
+    return 0
+}
+
 # a row's command, bounded, its words to `$1`, its peak in MB — the most its process tree held at
 # once, sampled each second beside it — written to `$2`: its status
 measured() {
@@ -423,6 +454,7 @@ row_beside() {
     name=$1; shift
     rows=$((rows + 1))
     if [ -z "${slots:-}" ]; then
+        [ -n "${rows_armed:-}" ] || { scratch_also rows_abandoned; rows_armed=1; }
         mkdir -p "$out/.beside"
         slots=$out/.beside/slots
         mkfifo "$slots"
@@ -443,6 +475,7 @@ row_beside() {
         r_i=0
         while [ "$r_i" -lt "$r_w" ]; do echo >&9; r_i=$((r_i + 1)); done
     ) </dev/null &
+    echo "$!" >"$out/.beside/$r_id.pid"
 }
 
 # every row launched beside the others waited out, each judged in the order it was named
