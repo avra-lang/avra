@@ -1,0 +1,324 @@
+//! `wisp gen unicode --ucd <dir> [--categories <dir>] [--check]` — writes packages/std-text/src/unicode.av:
+//! one run table over every code point, each run's class folding the grapheme break, the conjunct
+//! break, the emoji flags and the terminal width.
+//!
+//! THE PROPERTIES ARE READ FROM THE UNICODE CHARACTER DATABASE'S OWN FILES under `--ucd`
+//! (GraphemeBreakProperty.txt, DerivedCoreProperties.txt, emoji-data.txt, EastAsianWidth.txt), and
+//! the general categories, which decide the width, from the UnicodeData.txt under `--categories`
+//! (the same directory when not named). Each directory's version is its ReadMe.txt's, and the table
+//! says both. `--check` writes nothing and fails when the file differs. Exit 0 written or the same, 1
+//! refused or different, 2 usage.
+use @std.cli.{CliResult, Runnable, arg, command, flag, option}
+use @std.io.{read_text, write_text}
+use @std.program.sorted.{sorted_by}
+use commands.symbols.{hex_value}
+
+/// Where the table is written.
+const OUT: string = "packages/std-text/src/unicode.av"
+
+/// The last code point.
+const LAST: int = 1114111
+
+/// The grapheme break values in the order a class numbers them; `Other` is 0.
+const GCB: List<string> = [
+    "Other",
+    "CR",
+    "LF",
+    "Control",
+    "Extend",
+    "ZWJ",
+    "Regional_Indicator",
+    "Prepend",
+    "SpacingMark",
+    "L",
+    "V",
+    "T",
+    "LV",
+    "LVT",
+]
+
+/// Unassigned code points are wide only inside the ideograph blocks (EastAsianWidth.txt).
+const UNASSIGNED_WIDE: List<CodeSpan> = [
+    CodeSpan { lo: 13312, hi: 19903, value: 1 },
+    CodeSpan { lo: 19968, hi: 40959, value: 1 },
+    CodeSpan { lo: 63744, hi: 64255, value: 1 },
+    CodeSpan { lo: 131072, hi: 196605, value: 1 },
+    CodeSpan { lo: 196608, hi: 262141, value: 1 },
+]
+
+/// The general categories whose characters take no cell.
+const ZERO_WIDTH: List<string> = ["Cc", "Cf", "Mn", "Me", "Zl", "Zp"]
+
+/// A run of code points `lo..=hi` holding one value.
+export type CodeSpan = { lo: int, hi: int, value: int }
+
+/// Every source a class reads, each as address-ordered spans: a value 0 is never listed.
+export type UnicodeSources = {
+    gcb: List<CodeSpan>,
+    pict: List<CodeSpan>,
+    consonant: List<CodeSpan>,
+    linker: List<CodeSpan>,
+    incb_extend: List<CodeSpan>,
+    emoji: List<CodeSpan>,
+    wide: List<CodeSpan>,
+    emoji_presentation: List<CodeSpan>,
+    // 1 a category that takes no cell, 2 any other assigned one; absent is unassigned
+    category: List<CodeSpan>,
+}
+
+/// The table's runs: where each begins and its class.
+export type UnicodeRuns = { starts: List<int>, classes: List<int> }
+
+type GenCmd = {}
+
+impl Runnable for GenCmd {
+    fn run(args: CliResult) -> int {
+        let ucd = args.option("ucd")
+        if args.arg("what") != "unicode" || ucd == "" { return usage() }
+        let categories = if args.option("categories") == "" { ucd } else { args.option("categories") }
+        let text = match unicode_generated(ucd, categories) {
+            .Ok(t) -> t,
+            .Err(why) -> {
+                eprintln("gen: ${why}")
+                return 1
+            },
+        }
+        if args.has_flag("check") { return if (read_text(OUT) catch "") == text { 0 } else { 1 } }
+        match write_text(OUT, text) {
+            .Ok(_) -> {
+                println("${OUT}: ${run_count(text)} runs")
+                0
+            },
+            .Err(_) -> {
+                eprintln("gen: ${OUT} could not be written")
+                1
+            },
+        }
+    }
+}
+
+export command gen {
+    description: "Generate a committed table from its sources: `unicode`, std-text's run table from the Unicode Character Database"
+    arg what { description: "`unicode`" }
+    option ucd { description: "the UCD directory the properties are read from" }
+    option categories { description: "the UCD directory UnicodeData.txt is read from (the `--ucd` one when not named)" }
+    flag check { description: "write nothing, and fail when the committed file differs" }
+    run: GenCmd {}
+}
+
+fn usage() -> int {
+    eprintln("usage: wisp gen unicode --ucd <dir> [--categories <dir>] [--check]")
+    2
+}
+
+fn run_count(text: string) -> int { text.split("\n").filter(it.starts_with("    ")).length / 2 }
+
+// ── the sources ──
+
+fn unicode_generated(ucd: string, categories: string) -> Result<string, string> {
+    let emoji = read(ucd, "emoji-data.txt")?
+    let core = read(ucd, "DerivedCoreProperties.txt")?
+    let widths = read(ucd, "EastAsianWidth.txt")?
+    let s = UnicodeSources {
+        gcb: gcb_spans(read(ucd, "GraphemeBreakProperty.txt")?),
+        pict: property_spans(emoji, ["Extended_Pictographic"]),
+        consonant: property_spans(core, ["InCB", "Consonant"]),
+        linker: property_spans(core, ["InCB", "Linker"]),
+        incb_extend: property_spans(core, ["InCB", "Extend"]),
+        emoji: property_spans(emoji, ["Emoji"]),
+        wide: by_lo(property_spans(widths, ["W"]).concat(property_spans(widths, ["F"]))),
+        emoji_presentation: property_spans(emoji, ["Emoji_Presentation"]),
+        category: category_spans(read(categories, "UnicodeData.txt")?),
+    }
+    let header = table_header(
+        ucd_version(read(ucd, "ReadMe.txt")?),
+        ucd_version(read(categories, "ReadMe.txt")?),
+    )
+    .Ok(unicode_rendered(header, runs_of(s)))
+}
+
+fn read(dir: string, file: string) -> Result<string, string> {
+    match read_text("${dir}/${file}") { .Ok(t) -> t, .Err(_) -> { fail "no ${file} under ${dir}" } }
+}
+
+/// A UCD ReadMe's version: the words after "for Version " up to the next space.
+export fn ucd_version(readme: string) -> string {
+    let at = readme.index_of("for Version ")
+    if at < 0 { return "?" }
+    let rest = readme.substring(at + 12, readme.length)
+    let end = rest.index_of(" ")
+    if end < 0 { rest } else { rest.substring(0, end) }
+}
+
+/// A data line's fields: `<range> ; <field> …`, its comment cut, each field trimmed; none for a blank
+/// or comment line.
+fn fields_of(line: string) -> List<string> {
+    let hash = line.index_of("#")
+    let body = if hash < 0 { line } else { line.substring(0, hash) }.trim()
+    if body.is_empty() { [] } else { body.split(";").map(it.trim()) }
+}
+
+/// A `XXXX` or `XXXX..YYYY` field as a span holding `value`.
+export fn span_of(range: string, value: int) -> CodeSpan {
+    let dots = range.index_of("..")
+    if dots < 0 {
+        let c = hex_value(range)
+        return CodeSpan { lo: c, hi: c, value: value }
+    }
+    CodeSpan {
+        lo: hex_value(range.substring(0, dots)),
+        hi: hex_value(range.substring(dots + 2, range.length)),
+        value: value,
+    }
+}
+
+/// The spans of a property file whose fields after the range are `wanted`, each holding 1.
+export fn property_spans(text: string, wanted: List<string>) -> List<CodeSpan> {
+    by_lo(
+        [span_of(f[0], 1) for l in text.split("\n") for f in [fields_of(l)] if f.length == wanted.length + 1 && f.drop(1) == wanted],
+    )
+}
+
+/// GraphemeBreakProperty's spans, each holding its value's place in `GCB`.
+fn gcb_spans(text: string) -> List<CodeSpan> {
+    by_lo(
+        [span_of(f[0], GCB.index_of(f[1])) for l in text.split("\n") for f in [fields_of(l)] if f.length == 2 && GCB.index_of(f[1]) > 0],
+    )
+}
+
+/// UnicodeData's categories as spans: 1 for a category that takes no cell, 2 for any other; a
+/// `<…, First>` line and its `Last>` are one span.
+export fn category_spans(text: string) -> List<CodeSpan> {
+    let listed = listed_categories(text)
+    let head? = listed.first() else { return [] }
+    mut out: List<CodeSpan> = []
+    mut open = head
+    for s in listed.drop(1) {
+        if open.hi + 1 == s.lo && open.value == s.value {
+            open = open with { hi: s.hi }
+        } else {
+            out.push(open)
+            open = s
+        }
+    }
+    out.push(open)
+    out
+}
+
+/// One row of UnicodeData: its code point, its name and its category.
+type CategoryRow = { code: int, name: string, category: string }
+
+/// Each listed code point as its own span, a `First>` row reaching to the `Last>` row after it.
+fn listed_categories(text: string) -> List<CodeSpan> {
+    let rows = [CategoryRow { code: hex_value(f[0]), name: f[1], category: f[2] } for l in text.split("\n") for f in [l.split(";")] if f.length >= 3]
+    [CodeSpan {
+        lo: r.code,
+        hi: if r.name.ends_with("First>") { rows[i + 1].code } else { r.code },
+        value: if ZERO_WIDTH.contains(r.category) { 1 } else { 2 },
+    } for i, r in rows if !r.name.ends_with("Last>")]
+}
+
+fn by_lo(xs: List<CodeSpan>) -> List<CodeSpan> { sorted_by(xs, (a, b) -> a.lo < b.lo) }
+
+/// The value a span list holds at `c`, 0 where none does.
+export fn value_at(xs: List<CodeSpan>, c: int) -> int {
+    mut lo = 0
+    mut hi = xs.length
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if xs[mid].lo <= c { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { return 0 }
+    let s = xs[lo - 1]
+    if c <= s.hi { s.value } else { 0 }
+}
+
+// ── the classes ──
+
+/// A code point's class: the grapheme break, then 16 Extended_Pictographic, 32 InCB Consonant, 64
+/// Linker, 128 Extend, 256 Emoji, and the width from bit 9. A surrogate's is 0.
+export fn class_at(s: UnicodeSources, c: int) -> int {
+    if c >= 55296 && c <= 57343 { return 0 }
+    value_at(s.gcb, c) +
+        16 * value_at(s.pict, c) +
+        32 * value_at(s.consonant, c) +
+        64 * value_at(s.linker, c) +
+        128 * value_at(s.incb_extend, c) +
+        256 * value_at(s.emoji, c) +
+        512 * width_at(s, c)
+}
+
+/// A code point's terminal cells: 0, 1 or 2.
+fn width_at(s: UnicodeSources, c: int) -> int {
+    if c == 173 { return 1 }
+    let category = value_at(s.category, c)
+    if category == 1 || c >= 4448 && c <= 4607 { return 0 }
+    if category == 0 { return if value_at(UNASSIGNED_WIDE, c) == 1 { 2 } else { 1 } }
+    if value_at(s.wide, c) == 1 || value_at(s.emoji_presentation, c) == 1 { 2 } else { 1 }
+}
+
+/// Every run of equal classes over all code points. A class can change only where some source's
+/// span begins or ends, so each is asked once per such edge.
+export fn runs_of(s: UnicodeSources) -> UnicodeRuns {
+    let fixed = [
+        CodeSpan { lo: 55296, hi: 57343, value: 1 },
+        CodeSpan { lo: 173, hi: 173, value: 1 },
+        CodeSpan { lo: 4448, hi: 4607, value: 1 },
+    ]
+    let every = [
+        s.gcb,
+        s.pict,
+        s.consonant,
+        s.linker,
+        s.incb_extend,
+        s.emoji,
+        s.wide,
+        s.emoji_presentation,
+        s.category,
+        UNASSIGNED_WIDE,
+        fixed,
+    ]
+    let edges = sorted_edges(
+        [0].concat([e for xs in every for sp in xs for e in [sp.lo, sp.hi + 1] if e <= LAST]),
+    )
+    mut starts: List<int> = []
+    mut classes: List<int> = []
+    for e in edges {
+        let v = class_at(s, e)
+        if classes.is_empty() || classes.last()! != v {
+            starts.push(e)
+            classes.push(v)
+        }
+    }
+    UnicodeRuns { starts: starts, classes: classes }
+}
+
+fn sorted_edges(xs: List<int>) -> List<int> {
+    let sorted = sorted_by(xs, (a, b) -> a < b)
+    [sorted[i] for i in 0..sorted.length if i == 0 || sorted[i] != sorted[i - 1]]
+}
+
+// ── the file ──
+
+fn table_header(properties: string, categories: string) -> string {
+    [
+        "//! Generated by `wisp gen unicode` from the Unicode Character Database — do not edit. Its",
+        "//! properties are Unicode ${properties}'s; the general categories, which decide the width, are",
+        "//! ${categories}'s.",
+        "//!",
+        "//! One run table over every code point: `run_starts[i]` begins a run whose",
+        "//! class is `run_classes[i]`. A class folds, from the low bit up: the grapheme",
+        "//! break (4 bits), Extended_Pictographic (16), InCB Consonant (32), Linker (64),",
+        "//! Extend (128), Emoji (256) and the terminal width, 0..2 (from bit 9).",
+    ]
+        .join("\n")
+}
+
+/// The table as the formatter writes it: one value a line.
+export fn unicode_rendered(header: string, r: UnicodeRuns) -> string {
+    "${header}\n\n${table_rows("run_starts", r.starts)}\n${table_rows("run_classes", r.classes)}"
+}
+
+fn table_rows(name: string, xs: List<int>) -> string {
+    "const ${name}: List<int> = [\n${xs.map("    ${it},\n").join("")}]\n"
+}
