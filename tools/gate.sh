@@ -14,6 +14,8 @@
 #   sh tools/gate.sh pkgs-suites [<base>]   the suites the pkgs family runs over the diff from <base> (every one, with none)
 #   sh tools/gate.sh seconds <log…>     each suite row's measured seconds (`fact path <path> <n>`) kept in
 #                                       tools/gate/path.seconds, which the cli's shares are dealt by
+#   sh tools/gate.sh peaks <log…>       each row's measured peak (`fact peak <row> <MB>`) kept in
+#                                       tools/gate/row.peaks, which the slots a row holds beside others are weighed by
 #   sh tools/gate.sh <slice> [arg]      one slice; the idioms slices take the base sha their diff starts at
 #   sh tools/gate.sh seed               build/gate/compiler-<sha8>.tar.gz: HEAD's compiler of generation 2,
 #                                       built here first where none of HEAD's stands, and every object a
@@ -249,6 +251,15 @@ if [ "$slice" = seconds ]; then
     echo "gate: $(grep -vc '^#' "$kept") path(s) in tools/gate/path.seconds"
     exit 0
 fi
+if [ "$slice" = peaks ]; then
+    [ $# -ge 1 ] || { echo "gate: peaks names the gate logs it reads" >&2; exit 2; }
+    kept="$root/tools/gate/row.peaks"
+    { grep '^#' "$kept"; { grep -v '^#' "$kept"; cat "$@" | sed -n 's/.*gate: fact peak \([^ ]*\) \([0-9][0-9]*\)$/\1 \2/p'; } |
+        awk '{ w[$1] = $2 } END { for (p in w) print p, w[p] }' | LC_ALL=C sort; } > "$kept.new"
+    mv "$kept.new" "$kept"
+    echo "gate: $(grep -vc '^#' "$kept") row(s) in tools/gate/row.peaks"
+    exit 0
+fi
 if [ "$slice" = unpack ]; then unpacked "$@"; fi
 # the seed keeps the rungs it climbs where `--ladder-cache <dir>` says, and takes up what is kept there
 ladder_cache=
@@ -324,13 +335,14 @@ row() {
     rows=$((rows + 1))
     t0=$(date +%s)
     echo "$name" >"$out/.running"
-    if sh tools/bounded.sh "$ROW_SECS" "$@" >"$out/$name.log" 2>&1; then
-        echo "row $name pass $(( $(date +%s) - t0 ))s" >>"$out/rows"
-        return 0
-    fi
+    rm -f "$out/.peak"
+    if measured "$out/$name.log" "$out/.peak" "$@"; then v=pass; else v=FAIL; fi
+    echo "row $name $v $(( $(date +%s) - t0 ))s" >>"$out/rows"
+    p=$(cat "$out/.peak" 2>/dev/null || echo 0)
+    [ "$p" = 0 ] || echo "fact peak $name $p" >>"$out/rows"
+    [ "$v" = pass ] && return 0
     failed=$((failed + 1))
     failures="$failures $name"
-    echo "row $name FAIL $(( $(date +%s) - t0 ))s" >>"$out/rows"
     return 1
 }
 
@@ -346,14 +358,67 @@ rows_beside() {
     avail=$(awk '/^MemAvailable:/ { print int($2 / 1024) }' /proc/meminfo 2>/dev/null)
     n=$(( ${avail:-0} / ${AVRA_SLOT_MB:-3500} ))
     [ "$n" -ge 1 ] || n=1
-    [ "$n" -le 1 ] || make -s -o avra objects >"$out/beside-prerequisites.log" 2>&1 || :
+    if [ "$n" -gt 1 ]; then
+        make -s -o avra objects >"$out/beside-prerequisites.log" 2>&1 || :
+        case $slice in keepers-wasm) make -s -o avra wasm-runtime wasm-packages >>"$out/beside-prerequisites.log" 2>&1 || : ;; esac
+    fi
     echo "$n"
 }
 
-# a row launched beside the others once one of the `beside` slots is free: its words whole in its own
-# log, its verdict kept for `rows_joined` under its place in the order the rows were named. The slots
-# are tokens in a pipe (fd 9) — a row takes one to start and gives it back when it ends — so a row
-# waits on a read, never on a clock.
+# ROWS THAT WRITE WHAT OTHER ROWS READ, OR READ A STOPWATCH, RUN ALONE where rows run beside one another:
+# wasm-tasks-mutations swaps each break into the shared wasm runtime archive for one build, and
+# warm-edit edits a source file, sets the tree's store aside and times what it runs.
+ROWS_ALONE=" keeper-wasm-tasks-mutations keeper-warm-edit "
+
+# the slots the row `$1` holds while it runs beside others: every one for a row that runs alone, else
+# its measured peak (tools/gate/row.peaks, `measured`) in AVRA_SLOT_MB slots, at least one and at most `beside`
+row_weight() {
+    case $ROWS_ALONE in *" $1 "*) echo "$beside"; return ;; esac
+    slot=${AVRA_SLOT_MB:-3500}
+    peak=$(awk -v n="$1" '$1 == n { print $2; exit }' "$root/tools/gate/row.peaks" 2>/dev/null)
+    w=$(( (${peak:-0} + slot - 1) / slot ))
+    [ "$w" -ge 1 ] || w=1
+    [ "$w" -le "$beside" ] || w=$beside
+    echo "$w"
+}
+
+# the resident megabytes of the process `$1` and every process under it, now
+tree_mb() {
+    ps -A -o pid= -o ppid= -o rss= 2>/dev/null | awk -v root="$1" '
+        { up[$1] = $2; kb[$1] = $3 }
+        END {
+            inside[root] = 1
+            do { grew = 0; for (p in up) if (!(p in inside) && (up[p] in inside)) { inside[p] = 1; grew = 1 } } while (grew)
+            for (p in inside) sum += kb[p]
+            print int(sum / 1024)
+        }'
+}
+
+# a row's command, bounded, its words to `$1`, its peak in MB — the most its process tree held at
+# once, sampled each second beside it — written to `$2`: its status
+measured() {
+    m_log=$1; m_peak=$2; shift 2
+    sh tools/bounded.sh "$ROW_SECS" "$@" >"$m_log" 2>&1 9>&- &
+    m_cmd=$!
+    ( m_most=0
+      while kill -0 "$m_cmd" 2>/dev/null; do
+          m_now=$(tree_mb "$m_cmd")
+          [ "${m_now:-0}" -le "$m_most" ] || { m_most=$m_now; echo "$m_most" >"$m_peak"; }
+          sleep 1
+      done ) 9>&- &
+    m_sampler=$!
+    wait "$m_cmd"
+    m_st=$?
+    kill "$m_sampler" 2>/dev/null
+    wait "$m_sampler" 2>/dev/null
+    return "$m_st"
+}
+
+# a row launched beside the others once its slots are free (`row_weight`): its words whole in its own
+# log, its verdict and peak kept for `rows_joined` under its place in the order the rows were named.
+# The slots are tokens in a pipe (fd 9) — a row takes its slots to start and gives them back when it
+# ends — so a row waits on a read, never on a clock. Only this shell takes tokens, one row at a time,
+# so a row waiting for several never holds some while another waits.
 row_beside() {
     name=$1; shift
     rows=$((rows + 1))
@@ -365,15 +430,18 @@ row_beside() {
         i=0
         while [ "$i" -lt "$beside" ]; do echo >&9; i=$((i + 1)); done
     fi
-    read -r _ <&9
+    w=$(row_weight "$name")
+    i=0
+    while [ "$i" -lt "$w" ]; do read -r _ <&9; i=$((i + 1)); done
     beside_n=$(( ${beside_n:-0} + 1 ))
     id=$(printf '%05d' "$beside_n")
     echo "$name" >>"$out/.running"
     (
         t0=$(date +%s)
-        if sh tools/bounded.sh "$ROW_SECS" "$@" >"$out/$name.log" 2>&1 9>&-; then v=pass; else v=FAIL; fi
-        echo "$name $v $(( $(date +%s) - t0 ))" >"$out/.beside/$id.done"
-        echo >&9
+        if measured "$out/$name.log" "$out/.beside/$id.peak" "$@"; then v=pass; else v=FAIL; fi
+        echo "$name $v $(( $(date +%s) - t0 )) $(cat "$out/.beside/$id.peak" 2>/dev/null || echo 0)" >"$out/.beside/$id.done"
+        i=0
+        while [ "$i" -lt "$w" ]; do echo >&9; i=$((i + 1)); done
     ) </dev/null &
 }
 
@@ -382,8 +450,9 @@ rows_joined() {
     wait
     for d in "$out"/.beside/*.done; do
         [ -f "$d" ] || continue
-        read -r n v s <"$d"
+        read -r n v s p <"$d"
         echo "row $n $v ${s}s" >>"$out/rows"
+        [ "${p:-0}" = 0 ] || echo "fact peak $n $p" >>"$out/rows"
         [ "$v" = pass ] || { failed=$((failed + 1)); failures="$failures $n"; }
     done
     if [ -n "${slots:-}" ]; then exec 9>&-; slots=; fi
