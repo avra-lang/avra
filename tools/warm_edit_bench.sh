@@ -29,7 +29,8 @@
 # so loudly. On macOS the measurement goes to the lane's Sprite
 # (`tools/work run`), as `speed-ratchet` does — a loaded Mac supplies no
 # number, and a worktree with no Sprite refuses rather than passing.
-# A cold run clears the tree's `.avra-cache`; the machine store lives there too, or "cold" would read the machine's rows.
+# A cold run sets aside the tree's `.avra-cache`, where the machine store lives, and the target package's own
+# store beside it, or "cold" would read rows a run before it kept.
 . "$(dirname "$0")/lib/scratch.sh"
 export AVRA_CACHE_DIR="$(cd "$(dirname "$0")/.." && pwd)/.avra-cache"
 # a store is copied, counted or emptied here between builds, so each build saves its own before it answers
@@ -101,20 +102,32 @@ wall() { # [net] -> "<ms> <status>"; an answer that never came reads as 0 ms and
 
 # A CEILING IS READ FROM A STORE THE COMPILER UNDER TEST WROTE. A store restored from elsewhere
 # (CI's cache, another compiler's run) holds answers this compiler did not make, and an edit over
-# it prices their holds, not this compiler's edit path. The tree's own store is set aside, warmed
-# here by one unchanged check, and put back when the run ends, so what follows still has it.
+# it prices their holds, not this compiler's edit path. The tree's store and the target package's
+# own are set aside, warmed here by one unchanged check, and put back when the run ends, so what
+# follows still has them. A check keeps its package's answers beside the package, so a store left
+# there makes a warming check no cold one.
+pkg="$target/.avra-cache"
+aside() { # <dir>: the tree's store and the target package's own, moved under <dir>
+    mkdir -p "$1"
+    [ ! -d .avra-cache ] || mv .avra-cache "$1/tree"
+    [ ! -d "$pkg" ] || mv "$pkg" "$1/package"
+}
+back() { # <dir>: what `aside` moved there, put back
+    [ ! -d "$1/tree" ] || mv "$1/tree" .avra-cache
+    [ ! -d "$1/package" ] || mv "$1/package" "$pkg"
+}
 scratch_dir held
 scratch_dir orig; orig="$orig/file"; : > "$orig"
 cp "$file" "$orig"
 restore() {
     cp "$orig" "$file"
     rm -f "$orig"
-    [ ! -d .avra-cache ] || mv .avra-cache "$held/measured"
-    [ ! -d "$held/kept" ] || mv "$held/kept" .avra-cache
+    aside "$held/measured"
+    back "$held/kept"
     find "$held" -delete
 }
 scratch_also restore
-[ ! -d .avra-cache ] || mv .avra-cache "$held/kept"
+aside "$held/kept"
 # warmed with the net on, so its old check's store is as warm as the layer's for `net_wall`
 set -- $(wall 1)
 [ "${2:-1}" = 0 ] || { echo "warm_edit_bench: the warming check exited ${2:-1} — not measured" >&2; exit 1; }
@@ -161,7 +174,7 @@ set -- $(wall)
 printf 'warm first-edit %s\n' "${1:-0}" >> "$raw"
 cp "$orig" "$file"
 scratch_dir first
-mv .avra-cache "$first/timed"
+aside "$first/timed"
 set -- $(wall 1)
 [ "${2:-1}" = 0 ] || { echo "warm_edit_bench: the second warming check exited ${2:-1} — not measured" >&2; exit 1; }
 edit "first-counted"
