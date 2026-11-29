@@ -840,6 +840,7 @@ slice_ui_browser() {
     row ui-board sh tools/ui_board.sh
     row ui-board-native sh tools/ui_board_native.sh
     judged ui-board-ran "$(grep -c 'SKIPPED' "$out/ui-board.log")"
+    dev_built
     row ui-browser env CI=true sh tools/ui_board_browser.sh
     row board-dev env CI=true sh tools/witness_board_dev.sh build/avra
 }
@@ -850,6 +851,7 @@ slice_ui_browser() {
 slice_storyboard() {
     cold std-ui_gallery
     tested test-std-ui_gallery packages/std-ui_gallery
+    dev_built
     row storyboard-browser env CI=true sh tools/storyboard_browser.sh
 }
 
@@ -942,11 +944,16 @@ keeper_wants() {
         tool-witnesses) [ -x build/avra-try ] || cp build/avra build/avra-try ;;
     esac
 }
+# the dev server beside the compiler, its own row: what drives `avra dev` then waits on serving, never
+# on the first use's build
+dev_built() {
+    row dev-built make -s -o avra dev
+}
 # what a package's suite wants built before it: the dev server's tests run `avra dev`, which is the
 # dev server's own binary beside the compiler
 suite_wants() {
     case $1 in
-        dev) row dev-built make -s -o avra dev ;;
+        dev) dev_built ;;
     esac
 }
 # each keeper named, a row, under the words `keeper_via` names before its make; an owed one (tools/gate/keepers.owed) is judged by its line, not its run
