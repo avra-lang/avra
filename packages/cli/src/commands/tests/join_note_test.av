@@ -1,0 +1,47 @@
+//! A scope's end joining a task that waits on a signal alone holds until the signal arrives, and
+//! says so: the program's own run, built and run, names the task it joins on its stderr, then ends
+//! once a signal its watcher waits for comes.
+use @std.io.{make_dirs, write_text}
+use @std.time.{stamp}
+
+/// A program whose scope's end joins a watcher of SIGTERM, which a background shell sends two seconds
+/// after it starts.
+fn signal_joined_program() -> string {
+    [
+        "use @std.process.{cmd, tool}\n",
+        "use @std.task.{Signals, signals}\n",
+        "fn parked(sent: Signals) {\n    let _ = sent.next()\n}\n",
+        "fn joined() {\n",
+        "    let sent: Signals = signals([.Term])\n",
+        "    let sh = match tool(\"sh\") { .Ok(t) -> t, .Err(_) -> { return } }\n",
+        "    let _ = cmd(sh, [\"-c\", \"(sleep 2; kill -TERM \$PPID) >/dev/null 2>&1 &\"]).run()\n",
+        "    let _ = spawn parked(sent)\n",
+        "    println(\"joining\")\n",
+        "}\n",
+        "joined()\n",
+    ]
+        .join("")
+}
+
+/// A package minted fresh holding the program; answers its entry.
+fn signal_joined_package() -> string {
+    let root = "${scratch_dir()}/join_note_${stamp()}"
+    let _ = make_dirs("${root}/src")
+    let _ = write_text("${root}/avra.toml", "[package]\nname = \"joined\"\nversion = \"0.1.0\"\n")
+    let _ = write_text("${root}/src/main.av", signal_joined_program())
+    "${root}/src/main.av"
+}
+
+spec "a scope's end joining a task that waits on a signal alone" {
+    given "a watcher of SIGTERM spawned in a scope that then ends" {
+        then "the run names the task it joins, and ends once the signal comes" {
+            match avra_ran(["run", signal_joined_package()]) {
+                .Ok(o) -> exit_is_zero(o.exit) &&
+                    o.out.stdout == "joining\n" &&
+                    o.out.stderr.contains("a scope's end is joining task 1, spawned at ") &&
+                    o.out.stderr.contains("waits on signal 15"),
+                .Err(_) -> false,
+            }
+        }
+    }
+}
