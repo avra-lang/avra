@@ -99,14 +99,7 @@ verdict() { # name out
 
 c_break() { # name old new
     tried=$((tried + 1))
-    python3 - "$tree/runtime/avra_fiber.c" "$work/mut.c" "$2" "$3" <<'PY' || { say "$1: its line is not in the source"; fail=1; return 0; }
-import sys
-src, out, old, new = sys.argv[1:5]
-text = open(src).read()
-if text.count(old) != 1:
-    sys.exit(1)
-open(out, "w").write(text.replace(old, new))
-PY
+    sh "$tree/wisp" edit --unique --to "$work/mut.c" -- "$tree/runtime/avra_fiber.c" "$2" "$3" 2>/dev/null || { say "$1: its line is not in the source"; fail=1; return 0; }
     clang --target=wasm32-wasip1 -DAVRA_INSTRUMENTS=0 -I"$tree/runtime" -Oz -Wno-deprecated -ffunction-sections -fdata-sections \
         -D_WASI_EMULATED_MMAN -D_WASI_EMULATED_SIGNAL -D_WASI_EMULATED_GETPID -c -o "$work/avra_fiber.o" "$work/mut.c" 2>/dev/null \
         || { say "$1: does not build"; fail=1; return 0; }
@@ -121,14 +114,7 @@ js_break() { # name old new
     h=$work/jshost$tried
     mkdir -p "$h/tools" "$h/runtime/dom"
     cp "$here/wasm-node.mjs" "$h/tools/"
-    python3 - "$tree/runtime/dom/tasks.js" "$h/runtime/dom/tasks.js" "$2" "$3" <<'PY' || { say "$1: its line is not in the source"; fail=1; return 0; }
-import sys
-src, out, old, new = sys.argv[1:5]
-text = open(src).read()
-if text.count(old) != 1:
-    sys.exit(1)
-open(out, "w").write(text.replace(old, new))
-PY
+    sh "$tree/wisp" edit --unique --to "$h/runtime/dom/tasks.js" -- "$tree/runtime/dom/tasks.js" "$2" "$3" 2>/dev/null || { say "$1: its line is not in the source"; fail=1; return 0; }
     verdict "$1" "$(observe "$h" "j$tried")"
 }
 
