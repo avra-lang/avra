@@ -35,8 +35,9 @@ cd "$root" || exit 1
 unset AVRA_PROGRAM AVRA_PROGRAM_MODE
 export AVRA_SUITE_ALL=1
 # wisp is built once, by HEAD's compiler, the one this gate seeds: ./wisp would otherwise
-# take main's published compiler on a Linux runner, a stranger to this tree's laws
-./wisp --compiler "$root/build/avra" --path >/dev/null || :
+# take main's published compiler on a Linux runner, a stranger to this tree's laws. The seed is
+# where HEAD's compiler is made, so it builds wisp only once that compiler stands.
+[ "${1:-}" = seed ] || ./wisp --compiler "$root/build/avra" --path >/dev/null || :
 
 # the bound of one row, and of a compiler build
 ROW_SECS=${GATE_ROW_SECS:-2400}
