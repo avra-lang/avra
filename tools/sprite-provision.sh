@@ -5,7 +5,7 @@
 # A Sprite is a stock Ubuntu image. This installs what the checks'
 # machine installs and points the tree's LLVM root at the distro's, so
 # `make` and `./avra` run with no environment setup. A run that
-# tools/sp starts is provisioned by tools/sprite-remote.sh instead.
+# `tools/work run --sprite` starts is provisioned by tools/sprite-remote.sh instead.
 #
 # Linux-only; on macOS the Homebrew toolchain already satisfies the
 # tree, so this is a no-op.
