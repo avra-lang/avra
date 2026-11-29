@@ -1,6 +1,6 @@
 # Identity and permissions — probe sources
 
-The sources behind docs/2026_11_27_AUTH.md §3 and §7, each run as a one-file `[bin]` package by the `gate-builder` compiler built from `program` at b2d72c7. The answers are quoted in the proposal.
+The sources behind docs/2026_11_27_AUTH.md §3 and §5, each run as a `[bin]` package by the `gate-builder` compiler built from `program` at b2d72c7. The trait was first probed as `Guarded`; every source here was re-run as `Policy`, with the same answers.
 
 ## `doc_example.av`
 
@@ -9,7 +9,7 @@ export enum BoardRole { Owner, Editor, Commenter, Viewer }
 
 type Seat<R> = { who: int, role: R, share: int = 0, version: int = 0 }
 
-trait Guarded<R> {
+trait Policy<R> {
     fn reads(m: Seat<R>) -> bool
     fn creates(m: Seat<R>) -> bool
     fn writes(m: Seat<R>, next: Self) -> bool
@@ -20,7 +20,7 @@ type Board = { id: int = 0, name: string, link: BoardRole? = null }
 
 type Card = { id: int = 0, board: int, author: int, title: string, done: bool = false }
 
-impl Guarded<BoardRole> for Card {
+impl Policy<BoardRole> for Card {
     fn reads(m: Seat<BoardRole>) -> bool { true }
     fn creates(m: Seat<BoardRole>) -> bool {
         match m.role {
@@ -54,7 +54,7 @@ impl Board {
     }
 }
 
-fn readable<T: Guarded<BoardRole>>(m: Seat<BoardRole>, rows: List<T>) -> List<T> { rows.filter(it.reads(m)) }
+fn readable<T: Policy<BoardRole>>(m: Seat<BoardRole>, rows: List<T>) -> List<T> { rows.filter(it.reads(m)) }
 
 let c = Card { board: 1, author: 7, title: "a" }
 let commenter = Seat { who: 7, role: BoardRole.Commenter }
@@ -72,12 +72,12 @@ println("readable: ${readable(commenter, [c, c]).length}")
 ```avra
 enum BoardRole { Owner, Viewer }
 type Seat<R> = { who: int, role: R }
-trait Guarded<R> {
+trait Policy<R> {
     fn reads(m: Seat<R>) -> bool
     fn removes(m: Seat<R>) -> bool
 }
 type Card = { id: int = 0, author: int }
-impl Guarded<BoardRole> for Card {
+impl Policy<BoardRole> for Card {
     fn reads(m: Seat<BoardRole>) -> bool { true }
 }
 println("${Card { author: 1 }.reads(Seat { who: 1, role: BoardRole.Viewer })}")
@@ -158,28 +158,28 @@ println("${writes(.Viewer)}")
 ```avra
 enum BoardRole { Owner, Editor, Viewer }
 type Member<R> = { who: int, role: R }
-trait Guarded<R> {
+trait Policy<R> {
     fn reads(m: Member<R>) -> bool
 }
 type Card = { id: int = 0, board: int, author: int, title: string }
-impl Guarded<BoardRole> for Card {
+impl Policy<BoardRole> for Card {
     fn reads(m: Member<BoardRole>) -> bool { true }
 }
 let c = Card { board: 1, author: 7, title: "a" }
 println("${c.reads(Member { who: 7, role: BoardRole.Viewer })}")
 ```
 
-## `generic_rule.av`
+## `generic_policy.av`
 
 ```avra
 enum BoardRole { Owner, Editor, Viewer }
 type Seat = { who: int, role: BoardRole }
-trait Guarded {
+trait Policy {
     fn reads(m: Seat) -> bool
 }
 type Card = { id: int = 0, author: int }
-impl Guarded for Card { fn reads(m: Seat) -> bool { self.author == m.who } }
-fn visible<T: Guarded>(m: Seat, rows: List<T>) -> List<T> { rows.filter(it.reads(m)) }
+impl Policy for Card { fn reads(m: Seat) -> bool { self.author == m.who } }
+fn visible<T: Policy>(m: Seat, rows: List<T>) -> List<T> { rows.filter(it.reads(m)) }
 let rows = [Card { author: 1 }, Card { author: 2 }, Card { author: 1 }]
 println("${visible(Seat { who: 1, role: .Viewer }, rows).length}")
 ```
@@ -189,11 +189,11 @@ println("${visible(Seat { who: 1, role: .Viewer }, rows).length}")
 ```avra
 enum BoardRole { Owner, Editor, Viewer }
 type Seat = { who: int, role: BoardRole }
-trait Guarded {
+trait Policy {
     fn writes(m: Seat, next: Self) -> bool
 }
 type Card = { id: int = 0, author: int }
-impl Guarded for Card {
+impl Policy for Card {
     fn writes(m: Seat, next: Self) -> bool { self.author == m.who }
 }
 println("${Card { author: 1 }.writes(Seat { who: 1, role: .Viewer }, Card { author: 1 })}")
@@ -826,4 +826,301 @@ const card_policy: List<BoardPermit> = table<BoardPermit> {
 type Card = { id: int = 0, author: int }
 
 println("${card_policy.length}")
+```
+
+## v2: the `policy` block and its spelling today
+
+### `owner_form.av`
+
+```avra
+enum BoardRole { Owner, Editor, Commenter, Viewer }
+type Card = { id: int = 0, author: int }
+
+policy Card for BoardRole {
+    owner: author
+    role       | reads | creates | writes | removes
+    .Owner     | yes   | yes     | yes    | yes
+    .Editor    | yes   | yes     | yes    | own
+    .Commenter | yes   | own     | own    | own
+    .Viewer    | yes   | no      | no     | no
+}
+println("x")
+```
+
+### `semicolon.av`
+
+```avra
+type P = { a: int }
+let p = P { a: 1 }; println("x")
+```
+
+### `comp_body.av`
+
+```avra
+use @std.meta.{Code}
+enum BoardRole { Owner, Editor, Commenter, Viewer }
+type Card = { id: int = 0, author: int }
+
+component policy(over: Code) {
+    body: Code
+    fn expand() -> Code { quote { 1 } }
+}
+
+policy Card {
+    owner: author
+    role       | reads | creates | writes | removes
+    .Owner     | yes   | yes     | yes    | yes
+}
+println("x")
+```
+
+### `comp_head.av`
+
+```avra
+use @std.meta.{Code}
+type Card = { id: int = 0, author: int }
+
+component policy(over: Code) {
+    body: Code
+    fn expand() -> Code { quote { 1 } }
+}
+
+policy Card {
+    println("in body")
+}
+println("x")
+```
+
+### `comp_named.av`
+
+```avra
+enum BoardRole { Owner, Editor, Commenter, Viewer }
+enum Allow { Yes, No, Own }
+const yes: Allow = Allow.Yes
+const no: Allow = Allow.No
+const own: Allow = Allow.Own
+type Permit = { role: BoardRole, reads: Allow, creates: Allow, writes: Allow, removes: Allow }
+type Card = { id: int = 0, author: int }
+
+component policy {
+    owner: fn(Card) -> int
+    rows: List<Permit> = []
+}
+
+policy card_policy {
+    owner: (c: Card) -> c.author
+    rows: table<Permit> {
+        role       | reads | creates | writes | removes
+        .Owner     | yes   | yes     | yes    | yes
+        .Editor    | yes   | yes     | yes    | own
+        .Commenter | yes   | own     | own    | own
+        .Viewer    | yes   | no      | no     | no
+    }
+}
+
+println("${card_policy.rows.length} ${(card_policy.owner)(Card { author: 7 })} ${card_policy.rows[1].removes == own}")
+```
+
+### `comp_generic.av`
+
+```avra
+enum BoardRole { Owner, Editor, Commenter, Viewer }
+enum Allow { Yes, No, Own }
+const yes: Allow = Allow.Yes
+const no: Allow = Allow.No
+const own: Allow = Allow.Own
+type Permit<R> = { role: R, reads: Allow, creates: Allow, writes: Allow, removes: Allow }
+alias BoardPermit = Permit<BoardRole>
+type Card = { id: int = 0, author: int }
+
+component policy<T, R> {
+    owner: fn(T) -> int
+    rows: List<Permit<R>> = []
+}
+
+policy card_policy {
+    owner: (c: Card) -> c.author
+    rows: table<BoardPermit> {
+        role       | reads | creates | writes | removes
+        .Owner     | yes   | yes     | yes    | yes
+        .Viewer    | yes   | no      | no     | no
+    }
+}
+println("${card_policy.rows.length}")
+```
+
+### `comp_generic_q.av`
+
+```avra
+enum BoardRole { Owner, Editor, Commenter, Viewer }
+enum Allow { Yes, No, Own }
+const yes: Allow = Allow.Yes
+const no: Allow = Allow.No
+const own: Allow = Allow.Own
+type Permit<R> = { role: R, reads: Allow, creates: Allow, writes: Allow, removes: Allow }
+alias BoardPermit = Permit<BoardRole>
+type Card = { id: int = 0, author: int }
+
+component policy<T, R> {
+    owner: fn(T) -> int
+    rows: List<Permit<R>> = []
+}
+
+policy card_policy {
+    owner: (c: Card) -> c.author
+    rows: table<BoardPermit> {
+        role       | reads | creates | writes | removes
+        BoardRole.Owner | yes   | yes     | yes    | yes
+        BoardRole.Viewer | yes   | no      | no     | no
+    }
+}
+println("${card_policy.rows.length}")
+```
+
+### `lower_cells.av`
+
+```avra
+enum BoardRole { Owner, Viewer }
+enum Allow { Yes, No, Own }
+const yes: Allow = Allow.Yes
+const no: Allow = Allow.No
+const own: Allow = Allow.Own
+type Permit = { role: BoardRole, reads: Allow, writes: Allow }
+const card_policy: List<Permit> = table<Permit> {
+    role    | reads | writes
+    .Owner  | yes   | own
+    .Viewer | yes   | no
+}
+println("${card_policy[0].writes == own}")
+```
+
+### `trait_default.av`
+
+```avra
+enum BoardRole { Owner, Viewer }
+type Seat = { who: int, role: BoardRole }
+trait Policy {
+    fn reads(m: Seat) -> bool { true }
+    fn writes(m: Seat) -> bool { false }
+}
+type Card = { id: int = 0, author: int }
+impl Policy for Card {
+    fn writes(m: Seat) -> bool { self.author == m.who }
+}
+let c = Card { author: 1 }
+println("${c.reads(Seat { who: 2, role: .Viewer })} ${c.writes(Seat { who: 1, role: .Viewer })}")
+```
+
+### `per_verb.av`
+
+```avra
+// library half
+enum Allow { Yes, No, Own }
+const yes: Allow = Allow.Yes
+const no: Allow = Allow.No
+const own: Allow = Allow.Own
+type Permit<R> = { role: R, reads: Allow, creates: Allow, writes: Allow, removes: Allow }
+type Seat<R> = { who: int, role: R, permit: Permit<R> }
+
+fn allows(a: Allow, owner: int, who: int) -> bool {
+    match a {
+        .Yes -> true
+        .No -> false
+        .Own -> owner == who
+    }
+}
+
+trait Policy<R> {
+    fn owner() -> int
+    fn reads(m: Seat<R>) -> bool { allows(m.permit.reads, self.owner(), m.who) }
+    fn removes(m: Seat<R>) -> bool { allows(m.permit.removes, self.owner(), m.who) }
+}
+
+// author half
+enum BoardRole { Owner, Editor, Commenter, Viewer }
+alias BoardPermit = Permit<BoardRole>
+type Card = { id: int = 0, author: int, done: bool = false }
+
+const card_table: List<BoardPermit> = table<BoardPermit> {
+    role       | reads | creates | writes | removes
+    .Owner     | yes   | yes     | yes    | yes
+    .Editor    | yes   | yes     | yes    | own
+    .Commenter | yes   | own     | own    | own
+    .Viewer    | yes   | no      | no     | no
+}
+
+impl Policy<BoardRole> for Card {
+    fn owner() -> int { self.author }
+    // the per-verb hatch: removes is the table's, except nobody removes a done card but an owner
+    fn removes(m: Seat<BoardRole>) -> bool {
+        match m.role {
+            .Owner -> true
+            .Editor or .Commenter or .Viewer -> !self.done && allows(m.permit.removes, self.author, m.who)
+        }
+    }
+}
+
+fn seat(who: int, r: BoardRole) -> Seat<BoardRole> { Seat { who: who, role: r, permit: card_table.find(it.role == r)! } }
+
+let open = Card { author: 7 }
+let shut = open with { done: true }
+println("viewer reads: ${open.reads(seat(7, .Viewer))}, editor removes own open: ${open.removes(seat(7, .Editor))}, own done: ${shut.removes(seat(7, .Editor))}, owner removes done: ${shut.removes(seat(1, .Owner))}")
+```
+
+### `lib_half.av`
+
+```avra
+enum Allow { Yes, No, Own }
+const yes: Allow = Allow.Yes
+const no: Allow = Allow.No
+const own: Allow = Allow.Own
+
+impl Allow {
+    fn allows(owner: int, who: int) -> bool {
+        match self {
+            .Yes -> true
+            .No -> false
+            .Own -> owner == who
+        }
+    }
+}
+
+type Permit<R> = { role: R, reads: Allow, creates: Allow, writes: Allow, removes: Allow }
+type Seat<R> = { who: int, role: R, share: int = 0, version: int = 0, permit: Permit<R> }
+
+trait Policy<R> {
+    fn owner() -> int
+    fn reads(m: Seat<R>) -> bool { m.permit.reads.allows(self.owner(), m.who) }
+    fn creates(m: Seat<R>) -> bool { m.permit.creates.allows(self.owner(), m.who) }
+    fn writes(m: Seat<R>, next: Self) -> bool { m.permit.writes.allows(self.owner(), m.who) && next.owner() == self.owner() }
+    fn removes(m: Seat<R>) -> bool { m.permit.removes.allows(self.owner(), m.who) }
+}
+
+enum BoardRole { Owner, Editor, Commenter, Viewer }
+alias BoardPermit = Permit<BoardRole>
+type Card = { id: int = 0, author: int, done: bool = false }
+
+const card_policy: List<BoardPermit> = table<BoardPermit> {
+    role       | reads | creates | writes | removes
+    .Owner     | yes   | yes     | yes    | yes
+    .Editor    | yes   | yes     | yes    | own
+    .Commenter | yes   | own     | own    | own
+    .Viewer    | yes   | no      | no     | no
+}
+
+impl Policy<BoardRole> for Card {
+    fn owner() -> int { self.author }
+    fn removes(m: Seat<BoardRole>) -> bool {
+        match m.role {
+            .Owner -> true
+            .Editor or .Commenter or .Viewer -> !self.done && m.permit.removes.allows(self.author, m.who)
+        }
+    }
+}
+
+fn seat(who: int, r: BoardRole) -> Seat<BoardRole> { Seat { who: who, role: r, permit: card_policy.find(it.role == r)! } }
+
+let c = Card { author: 7 }
+println("commenter writes own: ${c.writes(seat(7, .Commenter), c with { done: true })}, steals it: ${c.writes(seat(7, .Commenter), c with { author: 8 })}, viewer writes: ${c.writes(seat(7, .Viewer), c)}")
+println("editor removes own open: ${c.removes(seat(7, .Editor))}, own done: ${(c with { done: true }).removes(seat(7, .Editor))}, viewer reads: ${c.reads(seat(9, .Viewer))}")
 ```
