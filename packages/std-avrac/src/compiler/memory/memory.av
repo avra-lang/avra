@@ -751,8 +751,30 @@ fn changes_cell(defs: List<int>, ins: List<Ins>, i: Ins, slot: Reg, identity: bo
     match i {
         .CallRt(_, callee, args) -> writes_arg(callee, args, slot),
         .CallRtVoid(callee, args) -> writes_arg(callee, args, slot) || aliased_write(defs, ins, callee, args, slot),
-        .Call(_, _, _) or .CallPtr(_, _, _) -> identity || reads_reg(i, slot),
+        .Call(_, _, args) or .CallPtr(_, _, args) -> identity || reads_reg(i, slot) || hands_opened(defs, ins, args, slot),
         rest -> reads_reg(i, slot),
+    }
+}
+
+/// WHETHER A CALL IS HANDED THE BOX `slot` RIDES, OPENED FOR WRITING: an
+/// argument a writing row answered over a stable identity `slot` traces
+/// back to (`avra_cell_thawed` over the cell `slot` was loaded from). The
+/// callee writes through that seat IN PLACE, so a part of the box read
+/// before the call may be gone after it.
+fn hands_opened(defs: List<int>, ins: List<Ins>, args: List<Reg>, slot: Reg) -> bool {
+    let roots = cell_roots(defs, ins, slot)
+    args.any((a) -> opened_over(defs, ins, a, roots))
+}
+
+/// Whether `a` is a writing row's answer over a box one of `roots` names.
+fn opened_over(defs: List<int>, ins: List<Ins>, a: Reg, roots: List<Reg>) -> bool {
+    let d = defs[a.index]
+    if d < 0 { return false }
+    match ins[d] {
+        .CallRt(_, callee, seats) -> rt_writes(callee, 0) &&
+            !seats.is_empty() &&
+            cell_roots(defs, ins, seats[0]).any((s) -> roots.any(same_reg(it, s))),
+        _ -> false,
     }
 }
 

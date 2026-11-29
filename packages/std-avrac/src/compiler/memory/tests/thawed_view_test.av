@@ -1,0 +1,47 @@
+// A part of a `mut` local read before a call that writes through the local's seat, read again
+// after it, holds its own reference: the callee writes the box in place.
+use @std.avrac.core.{Ins}
+use @std.avrac.testing.{ir_of}
+
+/// The program of compiler/memory/tests/thawed_view, one fn each.
+const VIEWS: string = "type Holder = { items: List<string>, n: int }\ntype Outer = { inner: Holder, tag: string }\n\nfn emptied(mut h: Holder) { h.items = [\"gone\"] }\n\nfn wiped(mut o: Outer) { o.inner = Holder { items: [\"new\"], n: 9 } }\n\nfn counted(h: Holder) -> int { h.items.length + h.n }\n\nimpl Holder {\n    mut fn wipe() { self.items = [\"w\"] }\n}\n\nfn field_past(xs: List<string>) -> string {\n    mut out = Holder { items: [\"\${xs.length}\"], n: 0 }\n    let before = out.items\n    emptied(out)\n    \"\${before.join(\"\")}\${out.items.join(\"\")}\"\n}\n\nfn element_past(xs: List<string>) -> string {\n    mut out = Holder { items: [\"e\${xs.length}\"], n: 0 }\n    let first = out.items[0]\n    emptied(out)\n    \"\${first}\${out.items[0]}\"\n}\n\nfn nested_past(xs: List<string>) -> string {\n    mut out = Outer { inner: Holder { items: [\"n\${xs.length}\"], n: 0 }, tag: \"t\${xs.length}\" }\n    let before = out.inner.items\n    let tag = out.tag\n    wiped(out)\n    \"\${before.join(\"\")}\${tag}\${out.inner.items.join(\"\")}\"\n}\n\nfn path_seat_past(xs: List<string>) -> string {\n    mut out = Outer { inner: Holder { items: [\"p\${xs.length}\"], n: 0 }, tag: \"t\" }\n    let before = out.inner.items\n    emptied(out.inner)\n    \"\${before.join(\"\")}\${out.inner.items.join(\"\")}\"\n}\n\nfn method_past(xs: List<string>) -> string {\n    mut out = Holder { items: [\"m\${xs.length}\"], n: 0 }\n    let before = out.items\n    out.wipe()\n    \"\${before.join(\"\")}\${out.items.join(\"\")}\"\n}\n\nfn looped_past(xs: List<string>) -> string {\n    mut out = Holder { items: [\"l\"], n: 0 }\n    mut seen: List<string> = []\n    for x in xs {\n        let before = out.items\n        emptied(out)\n        out.items = [\"\${x}\${before.length}\"]\n        seen.push(before.join(\"\"))\n    }\n    \"\${seen.join(\",\")}\${out.items.join(\"\")}\"\n}\n\nfn read_only(xs: List<string>) -> string {\n    let out = Holder { items: [\"q\${xs.length}\"], n: 0 }\n    let before = out.items\n    let n = counted(out)\n    \"\${before.join(\"\")}\${n}\"\n}\n\nfn handed_on(xs: List<string>) -> string {\n    mut out = Holder { items: [\"h\${xs.length}\"], n: 0 }\n    let before = out.items\n    emptied(out)\n    before.join(\"+\")\n}\n\n\"\${field_past([\"a\"])} \${element_past([\"a\"])} \${nested_past([\"a\"])} \${path_seat_past([\"a\"])} \${method_past([\"a\"])} \${looped_past([\"a\", \"b\"])} \${handed_on([\"a\"])} \${read_only([\"a\"])}\"\n"
+
+/// How many owned reads the fn `name` makes.
+fn owned_reads(name: string) -> int {
+    let b = ir_of(VIEWS).fns.find(it.name.ends_with(".${name}"))!
+    b.ins.filter(owned_read(it)).length
+}
+
+fn owned_read(i: Ins) -> bool {
+    match i {
+        .CallRt(_, callee, _) -> callee == "avra_slot_get_owned" || callee == "avra_array_get_owned",
+        _ -> false,
+    }
+}
+
+spec "compiler/memory — a part of a local read across a call writing through its seat" {
+    given "a field of the local read across the call" {
+        then "the read owns" { owned_reads("field_past") >= 1 }
+    }
+    given "an element of its field read across the call" {
+        then "the read owns" { owned_reads("element_past") >= 1 }
+    }
+    given "a field two records down read across the call" {
+        then "the read owns" { owned_reads("nested_past") >= 1 }
+    }
+    given "a field, the seat a path below the local read across the call" {
+        then "the read owns" { owned_reads("path_seat_past") >= 1 }
+    }
+    given "a field, the seat a `mut fn`'s `self` read across the call" {
+        then "the read owns" { owned_reads("method_past") >= 1 }
+    }
+    given "a field, inside a loop read across the call" {
+        then "the read owns" { owned_reads("looped_past") >= 1 }
+    }
+    given "a field, its last read the answer read across the call" {
+        then "the read owns" { owned_reads("handed_on") >= 1 }
+    }
+    given "a field read across a call handed the local to read" {
+        then "the read stays a borrow" { owned_reads("read_only") == 0 }
+    }
+}
