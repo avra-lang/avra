@@ -935,6 +935,11 @@ keepers_run() {
 # a keeper list that names nothing fails: a renamed set keeps nothing silently
 keepers_list() {
     judged keepers-owed-lines "$(awk '!/^#/ && NF > 0 && NF < 3' "$root/tools/gate/keepers.owed" | wc -l | tr -d ' ')"
+    # AN OWED LINE NAMES A KEEPER, or it owes nothing and never runs: one the registry's sets do not name fails, by name
+    unnamed=$(awk '!/^#/ && NF > 0 { print $1 }' "$root/tools/gate/keepers.owed" |
+        grep -vxF "$(./wisp keepers --sets | awk '$2 == "=" { for (i = 3; i <= NF; i++) print $i }')" || :)
+    for k in $unnamed; do echo "fact tools/gate/keepers.owed: \`$k\` names no keeper the sets hold — fix the line or strike it" >>"$out/rows"; done
+    judged keepers-owed-named "$(printf '%s\n' $unnamed | grep -c . || :)"
     names=$(keepers_of "$1")
     [ -n "$names" ] || { judged "keepers-$1-named" 1; return; }
     keepers_run $names
