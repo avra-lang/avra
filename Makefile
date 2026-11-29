@@ -155,7 +155,7 @@ PACKAGE_OBJS := $(TREE_STEM_LAW)$(shell sh tools/manifest_objects.sh)
 # vendored amalgamation takes its author's whole flag set, which its
 # own suite asks the LIBRARY to confirm.
 CFLAGS_avra_tick := -Iruntime
-CFLAGS_llvm_wrapper := -I$(LLVM_PREFIX)/include
+CFLAGS_llvm_wrapper := -I$(LLVM_PREFIX)/include '-DAVRA_LLVM_PREFIX="$(LLVM_PREFIX)"'
 CFLAGS_ffi := -Iruntime
 CFLAGS_std_io := -Iruntime
 CFLAGS_sqlite3 = $(SQLITE_FLAGS)
@@ -720,7 +720,7 @@ SHA_SRC_avra_runtime := runtime/avra_runtime.c runtime/avra_box.h runtime/avra_r
 SHA_SRC_avra_hot := runtime/avra_hot.c runtime/avra_hot.h runtime/avra_box.h
 SHA_SRC_avra_fiber := runtime/avra_fiber.c runtime/avra_box.h runtime/avra_fiber.h runtime/avra_runtime.h
 SHA_SRC_avra_tick := runtime/host/avra_tick.c runtime/avra_fiber.h
-SHA_SRC_llvm_wrapper := backend/llvm_wrapper.c runtime/avra_box.h runtime/avra_hot.c runtime/avra_hot.h
+SHA_SRC_llvm_wrapper := backend/llvm_wrapper.c backend/llvm_wrapper.h runtime/avra_box.h runtime/avra_hot.c runtime/avra_hot.h
 SHA_SRC_ffi := packages/std-avrac/src/c/ffi.c runtime/avra_rt.h
 
 # EVERY STAMP IN ONE PROCESS, SETTLED WHILE MAKE READS THIS FILE:
