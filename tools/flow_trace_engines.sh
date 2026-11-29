@@ -106,6 +106,9 @@ for program in $PROGRAMS; do
         fails=$((fails + 1)); continue
     fi
     echo x | AVRA_FLOW_TRACE="$dir/compiled.trace" "$dir/src/main" > "$dir/compiled.out" 2>&1 || true
+    # The compiler's own work (a header read runs clang) is done first, untraced, in the store the
+    # evaluated leg reads, so its trace holds the program's events alone.
+    ./avra check "$dir" > "$dir/check.out" 2>&1 || true
     echo x | AVRA_FLOW_TRACE="$dir/evaluated.trace" build/avra run --eval "$dir" > "$dir/evaluated.out" 2>&1 || true
     for engine in compiled evaluated; do
         held "$engine" "$dir/$engine.trace" "$program.shape" || fails=$((fails + 1))
