@@ -722,10 +722,15 @@ jobs:
           rows="$(echo "$moved" | wc -l | tr -d ' ') row(s): $(echo "$moved" | cut -d' ' -f1-2 | tr '\n' ',' | sed 's/,$//; s/,/, /g')"
           cause="${{ needs.seed.outputs.sha8 }} (run $GITHUB_RUN_ID): ${why:-CAUSE} — $rows"
           printf '%s\n' "$cause" > accept/cause
+          # A RUN THAT COUNTED NOTHING HAS NO ROW TO RECORD: an answers or agree run keeps candidates and
+          # verdicts, never counts, so it is read for its candidates and neither recorded nor judged
+          unrecorded=
           for t in costruns/*.tar.gz; do
             d="accept-runs/$(basename "$t" .tar.gz)"
             mkdir -p "$d" && tar -xzf "$t" -C "$d"
-            ./wisp cost accept "$d/cost" "$cause" > "$d.said" 2>&1 || echo "accept: $(basename "$t" .tar.gz) did not record — $(tail -1 "$d.said")"
+            ls "$d/cost" | grep -qE '^rows$|\.out$|^edit-.*\.census$' || { echo "accept: $(basename "$d") counted nothing — read for its candidates alone"; continue; }
+            touch "$d.counted"
+            ./wisp cost accept "$d/cost" "$cause" > "$d.said" 2>&1 || { echo "accept: $(basename "$d") did not record — $(tail -1 "$d.said")"; unrecorded="$unrecorded $(basename "$d")"; }
           done
           heard=$(cat accept-runs/*/cost/candidates.txt 2> /dev/null | awk '$1 == "candidate:" { print $2 " " $4 }' | LC_ALL=C sort -u)
           if [ -n "$heard" ]; then
@@ -734,7 +739,9 @@ jobs:
           git diff -- cost tools/cost.candidates > accept/cost.patch
           echo "accept: $(echo "$moved" | wc -l | tr -d ' ') moved row(s), $(grep -c '^diff --git' accept/cost.patch) file(s) in accept/cost.patch"
           [ -n "$why" ] || { echo "accept: the compiler's source moved and no commit over program names a \`Cost:\` cause — the train holds"; exit 0; }
+          [ -z "$unrecorded" ] || { echo "accept: a counted run did not record (${unrecorded# }) — the train holds"; exit 0; }
           for d in accept-runs/*/; do
+            [ -e "${d%/}.counted" ] || continue
             ./wisp cost judge "${d}cost" > "${d%/}.judged" 2>&1 || { echo "accept: $(basename "$d") does not judge clean against the record it wrote — $(tail -1 "${d%/}.judged")"; exit 0; }
           done
           train=${GITHUB_REF_NAME#gate/}
@@ -817,5 +824,6 @@ jobs:
         run: |
           [ "${{ needs.seed.result }}" = success ] || exit 1
           [ "${{ steps.table.outputs.failed }}" = 0 ] && { echo "gate: every slice passed"; exit 0; }
-          [ "${{ steps.table.outputs.others }}" = 0 ] && [ -n "${{ steps.accept.outputs.sha }}" ] || { echo "gate: ${{ steps.table.outputs.failed }} slice(s) failed"; exit 1; }
+          [ "${{ steps.table.outputs.others }}" = 0 ] || { echo "gate: ${{ steps.table.outputs.failed }} slice(s) failed"; exit 1; }
+          [ -n "${{ steps.accept.outputs.sha }}" ] || { echo "gate: only cost slices failed, and no accept was pushed — the accept step says why"; exit 1; }
           echo "gate: every slice but cost passed, and cost's moves are accepted in ${{ steps.accept.outputs.sha }} (accept/${GITHUB_REF_NAME#gate/}) — land that"
