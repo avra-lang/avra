@@ -151,14 +151,21 @@ counted() { # <scenario>: `counts <scenario> <counter> <n>` rows from one check,
     printf '%s\n' "$out" | grep '^counts:' | tail -n 1 | tr ' ' '\n' | grep = \
         | while IFS== read -r name n; do printf 'counts %s %s %s\n' "$1" "$name" "$n"; done
 }
-# THE FIRST EDIT AFTER A COLD BUILD: one fresh edit over the store the warming check alone left,
-# timed and counted in one run, so it stands on what the cold check and its work-ahead workers kept
-# and on nothing a later round settles; then the file is put back for the rounds that follow.
+# THE FIRST EDIT AFTER A COLD BUILD: one fresh edit over the store the warming check alone left, so it
+# stands on what the cold check and its work-ahead workers kept and on nothing a later round settles.
+# Timed by a plain check, as every round is; counted from a first edit of its own, over a store warmed
+# again, since a check after the timed one would be a store hit and `--counts` is no plain check's price.
 edit "first"
-s=$(now)
+set -- $(wall)
+[ "${2:-1}" = 0 ] || { echo "warm_edit_bench: the first edit's check exited ${2:-1} — not measured" >&2; exit 1; }
+printf 'warm first-edit %s\n' "${1:-0}" >> "$raw"
+cp "$orig" "$file"
+scratch_dir first
+mv .avra-cache "$first/timed"
+set -- $(wall 1)
+[ "${2:-1}" = 0 ] || { echo "warm_edit_bench: the second warming check exited ${2:-1} — not measured" >&2; exit 1; }
+edit "first-counted"
 counted first-edit >> "$raw"
-e=$(now)
-printf 'warm first-edit %s\n' "$(((e - s) / 1000000))" >> "$raw"
 cp "$orig" "$file"
 
 # UNCHANGED rounds first and contiguous: the store is already holding this
