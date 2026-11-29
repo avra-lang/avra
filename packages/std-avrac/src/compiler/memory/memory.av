@@ -251,7 +251,7 @@ fn memory_ins(
     let last = last_reads(layouts.length, ins)
     let defs = def_sites(layouts.length, ins)
     let next_barrier = Barriers { next: barrier_positions(ins), still: still, layouts: layouts }
-    let twins = twin_table(defs, next_barrier, layouts, ins, declines)
+    let twins = twin_table(last, defs, next_barrier, layouts, ins, declines)
     let immortal = immortal_regs(layouts.length, ins)
     let life = Lives {
         layouts: layouts,
@@ -264,6 +264,8 @@ fn memory_ins(
         death: death_points(twins, ins, last),
         exits: next_exits(ins),
         taking: Cell.new([]),
+        tails_out: level_tails(ins, true),
+        tails_in: level_tails(ins, false),
     }
     for at, raw in ins {
         let i = owned_form(twins, layouts, immortal, at, raw)
@@ -440,7 +442,18 @@ fn memory_ins(
             .Load(dst, slot) -> {
                 out.push(i)
                 if layouts[dst.index].counted() &&
-                    borrow_outlives(twins, defs, next_barrier, layouts, ins, at, dst, slot, false) {
+                    borrow_outlives(
+                        twins,
+                        last,
+                        defs,
+                        next_barrier,
+                        layouts,
+                        ins,
+                        at,
+                        dst,
+                        slot,
+                        false,
+                    ) {
                     noted("retain: a load that outlives its cell", 1)
                     out.push(Ins.Retain(dst))
                     manages(layouts, open_scopes, i)
@@ -573,6 +586,7 @@ fn memory_ins(
 /// retaining is a dangling store whether the read owns or not.
 fn borrow_outlives(
     twins: List<bool>,
+    lasts: List<int>,
     defs: List<int>,
     next_barrier: Barriers,
     layouts: List<Layout>,
@@ -584,21 +598,30 @@ fn borrow_outlives(
 ) -> bool {
     mut views: List<Reg> = [dst]
     mut last = at
+    // nothing past every view's last read reads one
+    mut reach = lasts[dst.index]
     mut j = at + 1
-    while j < ins.length {
+    while j <= reach && j < ins.length {
         let i = ins[j]
         if reads_any(i, views) {
             if gives_upward(i) { return true }
             last = j
-            let d: Reg? = view_of(i)
-            // a child that takes its OWN reference rides nobody's
-            if d != null && layouts[d!.index].counted() && !twins[j] {
+            let d = counted_rider(layouts, twins[j], view_of(i))
+            if d != null {
                 views.push(d!)
+                reach = [reach, lasts[d!.index]].max() ?? reach
             }
         }
         j = j + 1
     }
     leaves_or_changes(defs, next_barrier, ins, at, last, slot, identity)
+}
+
+/// The view `d` a step takes where it rides the reference it reads: a counted one, unless the step
+/// takes its owned twin — a child that takes its OWN reference rides nobody's.
+fn counted_rider(layouts: List<Layout>, twinned: bool, d: Reg?) -> Reg? {
+    let r? = d else { return null }
+    if layouts[r.index].counted() && !twinned { r } else { null }
 }
 
 /// WHETHER THE CELL'S REFERENCE MAY NOT STAND for the whole stretch a borrow is
@@ -1270,6 +1293,7 @@ fn owned_form(twins: List<bool>, layouts: List<Layout>, immortal: List<bool>, at
 /// callee; one that would then stay a borrow owns only because a callee it
 /// calls may write a cell — a candidate for `writes_no_cell` to say more of.
 fn twin_table(
+    lasts: List<int>,
     defs: List<int>,
     next_barrier: Barriers,
     layouts: List<Layout>,
@@ -1281,9 +1305,10 @@ fn twin_table(
     // LICENSED loops.index_walk: a REVERSE walk — a read's answer reads the answers after it
     mut k = ins.length - 1
     while k >= 0 {
-        if takes_twin(out, defs, next_barrier, layouts, ins, k, ins[k]) {
+        if takes_twin(out, lasts, defs, next_barrier, layouts, ins, k, ins[k]) {
             out.set(k, true)
-            if declines != null && !takes_twin(out, defs, any_callee, layouts, ins, k, ins[k]) {
+            if declines != null &&
+                !takes_twin(out, lasts, defs, any_callee, layouts, ins, k, ins[k]) {
                 declines!
                     .push(
                         InsDeclined {
@@ -1308,6 +1333,7 @@ fn twin_table(
 /// position after `at`.
 fn takes_twin(
     twins: List<bool>,
+    lasts: List<int>,
     defs: List<int>,
     next_barrier: Barriers,
     layouts: List<Layout>,
@@ -1319,7 +1345,7 @@ fn takes_twin(
         .CallRt(dst, callee, args) -> rt_owned_twin(callee) != null &&
             layouts[dst.index].counted() &&
             (!rt_lends(callee) ||
-                read_outlives(twins, defs, next_barrier, layouts, ins, at, dst, args)),
+                read_outlives(twins, lasts, defs, next_barrier, layouts, ins, at, dst, args)),
         rest -> false,
     }
 }
@@ -1340,6 +1366,7 @@ fn takes_twin(
 /// only scalars.
 fn read_outlives(
     twins: List<bool>,
+    lasts: List<int>,
     defs: List<int>,
     next_barrier: Barriers,
     layouts: List<Layout>,
@@ -1351,6 +1378,7 @@ fn read_outlives(
     let subject? = args.first() else { return true }
     borrow_outlives(
         twins,
+        lasts,
         defs,
         next_barrier,
         layouts,
@@ -1459,6 +1487,10 @@ type Lives = {
     exits: List<int>,
     // each open region's TAKEN values: what its arms own in turn, the enclosing scope having let go
     taking: Cell<List<List<Reg>>>,
+    /// Where a path read past every read stops from each position at its own level, walking out
+    /// through blocks and not.
+    tails_out: LevelTails,
+    tails_in: LevelTails,
 }
 
 impl Lives {
@@ -1675,11 +1707,22 @@ impl Lives {
         let views = self.views(r, at)
         if reads_any(self.ins[at], views) { return null }
         let family = [r].concat(views)
+        let reach = family.fold(-1, (m: int, x: Reg) -> [m, self.last[x.index]].max() ?? m)
         mut depth = 0
         mut loops = 0
         mut out = 0
         mut k = at + 1
         while k < self.ins.length {
+            if k > reach && depth == 0 && loops == 0 {
+                let stop = if blocks { self.tails_out.stops[k] } else { self.tails_in.stops[k] }
+                if stop == NO_STOP { return null }
+                if stop != WALKED {
+                    return PathStop {
+                        at: stop,
+                        out: out + if blocks { self.tails_out.outs[k] } else { self.tails_in.outs[k] },
+                    }
+                }
+            }
             let i = self.ins[k]
             if reads_any(i, family) || leaves_loops(i, loops) { return null }
             let walks_out = blocks && depth == 0 && i is .ScopeExit
@@ -1750,6 +1793,7 @@ impl Lives {
         let slot? = loaded_slot(self.ins[d]) else { return null }
         if borrow_outlives(
             self.twins,
+            self.last,
             self.defs,
             self.next_barrier,
             self.layouts,
@@ -1954,6 +1998,89 @@ fn leaves_loops(i: Ins, opened: int) -> bool {
 
 /// Where a path stops, and how many blocks it walked out of on the way.
 type PathStop = { at: int, out: int }
+
+/// THE TAIL OF A PATH THAT READS NOTHING MORE, from each position at its own level with no loop it
+/// opened still open, as `Lives.path_from` walks it: `stops[k]` is where it stops, having walked out
+/// of `outs[k]` blocks, `NO_STOP` where it never does, and `WALKED` where only a walk can say.
+type LevelTails = { stops: List<int>, outs: List<int> }
+
+/// A tail that never stops.
+const NO_STOP: int = 0 - 1
+
+/// A tail only a walk can say.
+const WALKED: int = 0 - 2
+
+/// How the tail from a position goes on: it stops there, it never stops, only a walk can say, or it
+/// is the tail from `at` walked out of `out` blocks more.
+enum TailStep {
+    Here
+    Never
+    Walked
+    Next(at: int, out: int)
+}
+
+/// Every position's tail: a reverse walk, each read off the tail after it or after the region it
+/// opens.
+fn level_tails(ins: List<Ins>, blocks: bool) -> LevelTails {
+    mut stops = [NO_STOP for _j in ins]
+    mut outs = [0 for _j in ins]
+    // LICENSED loops.index_walk: a REVERSE walk — each tail reads the tails after it
+    mut k = ins.length - 1
+    while k >= 0 {
+        let t = tail_of(stops, outs, k, tail_step(ins, k, blocks))
+        stops.set(k, t.at)
+        outs.set(k, t.out)
+        k = k - 1
+    }
+    LevelTails { stops: stops, outs: outs }
+}
+
+/// The tail from `k`, as its step says, every tail past it in `stops` and `outs`.
+fn tail_of(stops: List<int>, outs: List<int>, k: int, step: TailStep) -> PathStop {
+    match step {
+        .Here -> PathStop { at: k, out: 0 },
+        .Never -> unstopped(NO_STOP),
+        .Walked -> unstopped(WALKED),
+        .Next(at, out) -> when {
+            at >= stops.length -> unstopped(NO_STOP)
+            stops[at] < 0 -> unstopped(stops[at])
+            _ -> PathStop { at: stops[at], out: outs[at] + out }
+        },
+    }
+}
+
+/// A tail that stops nowhere, as `mark` says: `NO_STOP` or `WALKED`.
+fn unstopped(mark: int) -> PathStop { PathStop { at: mark, out: 0 } }
+
+/// How the tail from `k` goes on, at its own level.
+fn tail_step(ins: List<Ins>, k: int, blocks: bool) -> TailStep {
+    let i = ins[k]
+    if leaves_loops(i, 0) { return TailStep.Never }
+    if blocks && i is .ScopeExit { return TailStep.Next(k + 1, 1) }
+    if closes(i) || turns(i) || i is .LoopJump || i is .FnExit { return TailStep.Here }
+    if !opens(i) { return TailStep.Next(k + 1, 0) }
+    region_past(ins, k)
+}
+
+/// How a walk into the region opened at `k` goes on: from its level again past its close, every loop
+/// it opened closed; never, where a jump inside leaves a loop the walk stood in or the body ends
+/// first; or by a walk, where a loop it opened stands open.
+fn region_past(ins: List<Ins>, k: int) -> TailStep {
+    mut depth = 1
+    mut loops = if ins[k] is .LoopStart { 1 } else { 0 }
+    mut j = k + 1
+    while j < ins.length {
+        let i = ins[j]
+        if leaves_loops(i, loops) { return TailStep.Never }
+        if opens(i) { depth = depth + 1 }
+        if closes(i) { depth = depth - 1 }
+        if i is .LoopStart { loops = loops + 1 }
+        if i is .LoopEnd { loops = loops - 1 }
+        if depth == 0 { return if loops == 0 { TailStep.Next(j + 1, 0) } else { TailStep.Walked } }
+        j = j + 1
+    }
+    TailStep.Never
+}
 
 /// A reference a scope gave up on one path alone: `r`, the depth of the scope that held it, and the
 /// `FnExit` that path leaves by.
