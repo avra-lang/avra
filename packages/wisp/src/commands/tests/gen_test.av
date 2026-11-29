@@ -1,0 +1,79 @@
+use commands.{
+    CodeSpan,
+    UnicodeSources,
+    UnicodeRuns,
+    category_spans,
+    class_at,
+    property_spans,
+    runs_of,
+    span_of,
+    ucd_version,
+    unicode_rendered,
+    value_at,
+}
+
+fn one(lo: int, hi: int) -> List<CodeSpan> { [CodeSpan { lo: lo, hi: hi, value: 1 }] }
+
+fn no_sources() -> UnicodeSources {
+    UnicodeSources {
+        gcb: [],
+        pict: [],
+        consonant: [],
+        linker: [],
+        incb_extend: [],
+        emoji: [],
+        wide: [],
+        emoji_presentation: [],
+        category: [],
+    }
+}
+
+spec "gen unicode — the database read" {
+    then "a range field is one code point or a span" {
+        span_of("0915..0939", 1) == CodeSpan { lo: 2325, hi: 2361, value: 1 } &&
+            span_of("00AD", 3) == CodeSpan { lo: 173, hi: 173, value: 3 }
+    }
+    then "a property's lines are kept by every field after the range, comments cut" {
+        let text = "# head\n0915..0939    ; InCB; Consonant # Lo\n094D ; InCB; Linker # Mn\n0041 ; Emoji # So\n"
+        property_spans(text, ["InCB", "Consonant"]) == [CodeSpan { lo: 2325, hi: 2361, value: 1 }] &&
+            property_spans(text, ["Emoji"]).length == 1
+    }
+    then "categories run together, a First/Last pair is one span, and a mark takes no cell" {
+        let text = "0041;A;Lu;0;L;;;;;N;;;;;\n0042;B;Lu;0;L;;;;;N;;;;;\n0300;GRAVE;Mn;230;NSM;;;;;N;;;;;\n3400;<CJK, First>;Lo;0;L;;;;;N;;;;;\n4DBF;<CJK, Last>;Lo;0;L;;;;;N;;;;;\n"
+        category_spans(text) == [
+            CodeSpan { lo: 65, hi: 66, value: 2 },
+            CodeSpan { lo: 768, hi: 768, value: 1 },
+            CodeSpan { lo: 13312, hi: 19903, value: 2 },
+        ]
+    }
+    then "a value is read where a span holds, 0 elsewhere" {
+        value_at(one(10, 20), 15) == 1 &&
+            value_at(one(10, 20), 21) == 0 &&
+            value_at(one(10, 20), 3) == 0
+    }
+    then "a ReadMe names its version" {
+        ucd_version(
+            "…for the Unicode Character Database, for Version 17.0.0 of the Unicode Standard.",
+        ) == "17.0.0"
+    }
+}
+
+spec "gen unicode — the classes" {
+    then "an unassigned code point is one cell, wide inside the ideograph blocks, a surrogate 0" {
+        class_at(no_sources(), 65) == 512 &&
+            class_at(no_sources(), 13312) == 1024 &&
+            class_at(no_sources(), 55296) == 0
+    }
+    then "a mark takes no cell, and the soft hyphen one" {
+        let s = no_sources() with { category: [CodeSpan { lo: 173, hi: 173, value: 1 }, CodeSpan { lo: 768, hi: 768, value: 1 }] }
+        class_at(s, 768) == 0 && class_at(s, 173) == 512
+    }
+    then "runs break only where a class changes" {
+        let s = no_sources() with { category: [CodeSpan { lo: 0, hi: 1114111, value: 2 }], wide: one(100, 199) }
+        let r = runs_of(s)
+        r.starts.take(4) == [0, 100, 173, 174] && r.classes.take(4) == [512, 1024, 512, 1024]
+    }
+    then "the table is one value a line" {
+        unicode_rendered("//! h", UnicodeRuns { starts: [0, 5], classes: [512, 0] }) == "//! h\n\nconst run_starts: List<int> = [\n    0,\n    5,\n]\n\nconst run_classes: List<int> = [\n    512,\n    0,\n]\n"
+    }
+}
