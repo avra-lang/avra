@@ -127,7 +127,7 @@ needs|6|witness_program_needs over every package and refusal witness, dealt in t
 witness-b|5|the witnesses and attacks of witness_b_rows, dealt in turn
 idioms|4|check --baseline tools/idioms.baseline on every package root the manifests name but std-avrac and cli, dealt in turn; a root tools/gate/checks.owed names is judged by its line
 pkgs|2|test every package's suite no slice above names, of the packages the diff from <base> reaches (tools/affected_packages.sh; every one where there is no <base>), dealt by their measured seconds; an owed one (tools/gate/suites.owed) judged by its line
-cost-warm|7|make cost, COST_PART=warm: the cli's cold check, then the warm edits (COST_EDITS) dealt in turn, the noop in every part
+cost-warm|1|make cost, COST_PART=warm: the cli's cold check once, then every warm edit over the store it leaves, each meeting the store the one before it left
 cost-matrix-build-bare|4|cost.sh --uncounted, COST_PART=matrix-build-bare: the warm-edit matrix met by a warm build, each part the cold build and a share of the edits (COST_EDITS) dealt in turn
 cost-matrix-check-laid|2|cost.sh --uncounted, COST_PART=matrix-check-laid: the warm-edit matrix met by a warm check, generation 2's std answers (cost-answers-gen2) laid beside it, each part the cold check and a share of the edits (COST_EDITS) dealt in turn
 cost-matrix-build-laid|4|cost.sh --uncounted, COST_PART=matrix-build-laid: the same, generation 2's std answers laid
