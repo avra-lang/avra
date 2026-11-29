@@ -3927,13 +3927,22 @@ static int64_t over_schedules(const char* what, const char* label, int64_t (*one
 }
 
 int avra_case_shard_skips(void);
+int avra_case_shard_kept(int64_t code);
 void avra_case_shard_verdict(char kind, int64_t passed);
+void avra_case_shard_cases_run(int64_t (*run)(int64_t code, const char* label));
 FILE* avra_case_shard_note(const char* kind);
 
-int64_t avra_case_verdict(int64_t code, const char* label) {
-    if (avra_case_shard_skips()) return 1;
+// A case's body run under its schedules: whether it passed, a failure said under its own line.
+static int64_t case_worked(int64_t code, const char* label) {
     g_case_body = (uint8_t (*)(void))(uintptr_t)code;
     int64_t passed = over_schedules("", label, case_under);
+    if (!passed) printf("    ✗ %s\n", label);
+    return passed;
+}
+
+int64_t avra_case_verdict(int64_t code, const char* label) {
+    if (avra_case_shard_kept(code) || avra_case_shard_skips()) return 1;
+    int64_t passed = case_worked(code, label);
     avra_case_shard_verdict('c', passed);
     return passed;
 }
@@ -4100,6 +4109,7 @@ static void note_done(FILE* f) {
 }
 
 void avra_case_schedules_said(void) {
+    avra_case_shard_cases_run(case_worked);
     if (g_any_failed && g_case_clock_virtual) {
         FILE* out = note_to("clock");
         fputs("avra: the cases ran on the virtual clock — " CLOCK_SETTING "=real runs them on the wall's\n", out);

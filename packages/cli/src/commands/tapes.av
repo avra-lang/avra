@@ -2656,8 +2656,10 @@ fn nothing_owed() -> SuiteAfter { SuiteAfter { lines: [], programs: 0, proved: 0
 fn binary_ran(binary: string) -> Result<int, int> {
     let shards = ahead_count()
     let dir = joined_path(dir_of(dir_of(binary)), SHARDS_KEPT)
+    let costs = joined_path(dir_of(dir_of(binary)), UNIT_COSTS_KEPT)
     for name in names_at(dir) ?? [] { let _ = remove(joined_path(dir, name)) }
     let _ = make_dirs(dir)
+    let _ = write_text(joined_path(dir, "order"), longest_first(text_at(costs) ?? ""))
     let ran = shards > 1 &&
         each_apart(
             null,
@@ -2668,7 +2670,47 @@ fn binary_ran(binary: string) -> Result<int, int> {
             (k: int) -> joined_path(dir, "status.${k}"),
         )
     if !ran { return whole_status(run_binary(binary)) }
-    .Ok(shards_said(dir, [shard_kept(joined_path(dir, "status.${k}")) for k in 0..shards]))
+    let said = shards_said(dir, [shard_kept(joined_path(dir, "status.${k}")) for k in 0..shards])
+    let _ = write_text(costs, unit_costs(dir))
+    .Ok(said)
+}
+
+/// Where a suite's last run keeps how long each of its units took, under its package's root: what
+/// the next run's shards start the longest of first.
+const UNIT_COSTS_KEPT: string = ".avra-cache/tapes-build/unit-costs"
+
+/// The units `costs` names — a unit and its nanoseconds a line — longest first, one a line: the order
+/// a suite's shards take them in.
+fn longest_first(costs: string) -> string {
+    let timed = [unit_timed(l)! for l in costs.split("\n") if unit_timed(l) != null]
+    ["${u.unit}\n" for u in sorted_by(timed, (a, b) -> a.ns > b.ns)].join("")
+}
+
+/// One unit of a suite and how long it took.
+type UnitTimed = { unit: int, ns: int }
+
+/// A line of `<unit> <nanoseconds>`; absent where it reads as none.
+fn unit_timed(line: string) -> UnitTimed? {
+    let w = line.split(" ")
+    if w.length != 2 { return null }
+    let unit? = parse_int(w[0]) else { return null }
+    let ns? = parse_int(w[1]) else { return null }
+    UnitTimed { unit: unit, ns: ns }
+}
+
+/// How long each unit the shards under `dir` worked took, summed over its items: a unit and its
+/// nanoseconds a line, in the units' order.
+fn unit_costs(dir: string) -> string {
+    mut by_unit: Map<string, int> = {}
+    for n in names_at(dir) ?? [] {
+        if !n.ends_with(".v") { continue }
+        let lines = (text_at(joined_path(dir, n)) ?? "").split("\n")
+        if lines.length < 4 { continue }
+        let ns? = parse_int(lines[1]) else { continue }
+        by_unit.set(lines[3], (by_unit.get(lines[3]) ?? 0) + ns)
+    }
+    let timed = [UnitTimed { unit: parse_int(u) ?? 0, ns: ns } for u, ns in by_unit]
+    ["${t.unit} ${t.ns}\n" for t in sorted_by(timed, (a, b) -> a.unit < b.unit)].join("")
 }
 
 /// Where a suite's shards keep their items' words and verdicts, under its package's root; the
