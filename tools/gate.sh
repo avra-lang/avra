@@ -86,6 +86,7 @@ keepers-clock clock-holds, the keeper that reads a stopwatch, alone on its runne
 keepers-heavy-1 witness_place_kill, a tools witness too long to share (892 s on train35), alone, its budget 1500 s
 keepers-heavy-2 witness_machine_store, a tools witness too long to share (412-712 s), alone
 keepers-determinism determinism, the cli checked cold and warm as seven legs that must agree to the line, alone
+keepers-warm-cold warm-cold and work-moved, a warm check held to what its edit reached, alone
 EOF
     splits | while IFS='|' read -r family parts what; do
         n=1
@@ -1418,6 +1419,7 @@ if compiler; then
         keepers-heavy-1) [ -x build/avra-try ] || cp build/avra build/avra-try; row witness-place-kill env AVRA_NO_SUPERVISOR_TESTS=1 sh tools/witness_place_kill.sh; planted_row witness-place-kill ;;
         keepers-heavy-2) [ -x build/avra-try ] || cp build/avra build/avra-try; row witness-machine-store env AVRA_NO_SUPERVISOR_TESTS=1 sh tools/witness_machine_store.sh; planted_row witness-machine-store ;;
         keepers-determinism) keepers_run determinism ;;
+        keepers-warm-cold) keepers_run warm-cold work-moved ;;
         keepers-clock)
             keepers_run clock-holds
             planted_row clock-holds
