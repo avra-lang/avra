@@ -7,6 +7,10 @@
 #     --edits <kind…>                     the warm edits by name, the noop with them (one word, spaces apart)
 #     --builder-gen1                      a census compiler built at generation 1 of this tree is held,
 #                                         and every count it makes is said to be its
+#     --place <dir>                       where the run measures (/tmp/avra-cost by default): a place of its
+#                                         own lets two runs share a machine, the counts being the same at
+#                                         every place
+#     --core <n>                          the one core the run's processes are held to (0 by default)
 #   COST_SNAPSHOT=<sha> sh tools/cost.sh  another snapshot (what `make cost-accept` records)
 #   COST_COMPILER=<file> sh tools/cost.sh a census compiler already built from this tree
 #     --uncounted                         the matrix and its answers by this tree's own compiler of
@@ -30,6 +34,8 @@ cause=
 edits_named=
 builder_gen1=
 uncounted=
+place=/tmp/avra-cost
+core=0
 while [ "$#" -gt 0 ]; do
     case $1 in
         judge | accept) verdict=$1 ;;
@@ -37,7 +43,9 @@ while [ "$#" -gt 0 ]; do
         --edits) edits_named=${2:?cost: --edits names the warm edits}; shift ;;
         --builder-gen1) builder_gen1=1 ;;
         --uncounted) uncounted=1 ;;
-        *) echo "cost: \`sh tools/cost.sh\` takes judge, accept --cause <what moved the rows>, --edits <kinds>, --builder-gen1 and --uncounted, never $1"; exit 2 ;;
+        --place) place=${2:?cost: --place names where the run measures}; shift ;;
+        --core) core=${2:?cost: --core names the core the run is held to}; shift ;;
+        *) echo "cost: \`sh tools/cost.sh\` takes judge, accept --cause <what moved the rows>, --edits <kinds>, --builder-gen1, --uncounted, --place <dir> and --core <n>, never $1"; exit 2 ;;
     esac
     shift
 done
@@ -164,7 +172,6 @@ fi
 # keeps and splits, so a checkout at another depth (a runner's /__w/avra/avra beside a sandbox's
 # /work/x) moves the counts. One run holds the directory at a time; a second refuses while the
 # first lives.
-place=/tmp/avra-cost
 if ! mkdir "$place.held" 2> /dev/null; then
     holder=$(cat "$place.held/pid" 2> /dev/null || :)
     if [ -n "$holder" ] && kill -0 "$holder" 2> /dev/null; then echo "cost: run $holder measures in $place"; exit 1; fi
@@ -201,7 +208,7 @@ counted() {
         { [ "${census:-deaths}" = deaths ] || unset AVRA_CENSUS_DEATHS; } && \
         { [ "${census:-deaths}" != none ] || unset AVRA_CENSUS_SITES; } && \
         HOME="$cache/home" AVRA_MACHINE_STORE=$machine AVRA_MEM_STATS=1 AVRA_CENSUS_TOP=1000000 AVRA_WORK_AHEAD_OFF=1 AVRA_PROGRAM_NET=0 AVRA_CACHE_DIR="$cache" AVRA_STORE_KEPT_HERE=1 \
-        sh "$root/tools/memcap.sh" "${COST_CAP_MB:-8000}" taskset -c 0 build/avra "$@" \
+        sh "$root/tools/memcap.sh" "${COST_CAP_MB:-8000}" taskset -c "$core" build/avra "$@" \
         > "$root/$out/$name.stdout" 2> "$root/$out/$name.out") || {
         tail -20 "$out/$name.out"; echo "cost: $name failed ($*)"; exit 1; }
     echo "cost: $name $(($(date +%s) - started)) s"
@@ -219,7 +226,7 @@ plain() {
     # shellcheck disable=SC2086
     (cd "$src" && unset AVRA_MACHINE_STORE_DIR && \
         env HOME="$cache/home" AVRA_MACHINE_STORE=0 AVRA_WORK_AHEAD_OFF=1 AVRA_PROGRAM_NET=0 AVRA_CACHE_DIR="$cache" AVRA_STORE_KEPT_HERE=1 $adds \
-        sh "$root/tools/memcap.sh" "${COST_CAP_MB:-8000}" taskset -c 0 build/avra "$@" \
+        sh "$root/tools/memcap.sh" "${COST_CAP_MB:-8000}" taskset -c "$core" build/avra "$@" \
         > "$root/$out/$name.stdout" 2> "$root/$out/$name.out") || {
         tail -20 "$out/$name.out"; echo "cost: $name failed ($*)"; exit 1; }
     echo "cost: $name $(($(date +%s) - started)) s"
@@ -281,7 +288,7 @@ ledgered() {
     started=$(date +%s)
     (cd "$src" && unset AVRA_MACHINE_STORE_DIR && \
         HOME="$cache/home" AVRA_MACHINE_STORE=$machine AVRA_WORK_AHEAD_OFF=1 AVRA_PROGRAM_NET=0 AVRA_CACHE_DIR="$cache" AVRA_STORE_KEPT_HERE=1 \
-        taskset -c 0 build/avra "$sub" --passes --passes-rows "$@" > /dev/null 2> "$root/$out/$ran.ledger") || {
+        taskset -c "$core" build/avra "$sub" --passes --passes-rows "$@" > /dev/null 2> "$root/$out/$ran.ledger") || {
         tail -20 "$out/$ran.ledger"; echo "cost: $ran's ledger run failed"; exit 1; }
     # its pass rows, and the work it did — the queries it computed, the answers an edit worked out again
     # — which its counted twin did too, to the one (`wisp cost`, `same_work`)
@@ -469,7 +476,7 @@ cell() {
     st=0
     (cd "$src" && unset AVRA_MACHINE_STORE_DIR && \
         HOME="$cache/home" AVRA_MACHINE_STORE=$machine AVRA_WORK_AHEAD_OFF=1 AVRA_PROGRAM_NET=0 AVRA_CACHE_DIR="$cache" AVRA_STORE_KEPT_HERE=1 \
-        taskset -c 0 build/avra "$@" > /dev/null 2> "$root/$out/$ran.ledger") || st=$?
+        taskset -c "$core" build/avra "$@" > /dev/null 2> "$root/$out/$ran.ledger") || st=$?
     cell_ms=$((($(date +%s%N) - t0) / 1000000))
     if grep '^pass-row' "$out/$ran.ledger" > "$out/$ran.out"; then echo "$ran" >> "$out/workloads"; else rm -f "${out:?}/${ran:?}.out"; fi
     [ "$st" = 0 ] || cell_said=" (refused, exit $st)"

@@ -1051,8 +1051,9 @@ wall-accept:
 # `wisp cost`, packages/wisp/src/commands/cost.av). Any move fails until `make cost-accept CAUSE="<what
 # moved the rows, and why>"` records it, the cause on each file it moved: the record's diff is the
 # review. `COST_SNAPSHOT=<sha> make cost-accept CAUSE=...` moves the snapshot and records every count.
+# COST_FLAGS: cost.sh's own words for where it measures (`--place <dir> --core <n>`)
 cost:
-	@sh tools/cost.sh judge
+	@sh tools/cost.sh judge $(COST_FLAGS)
 cost-accept:
 	@COST_ACCEPTING=1 sh tools/cost.sh accept --cause "$(CAUSE)"
 # THE PINNED SNAPSHOT STILL CHECKS: its cli checked by this tree's compiler, so a law change that

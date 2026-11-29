@@ -198,6 +198,143 @@ jobs() {
         }' "$root/tools/gate/slice.seconds" -
 }
 
+# THE GATE'S JOBS, dealt from what each slice measured (tools/gate/slice.cpu): `lead`, the slices the build job
+# runs with the machine to itself (fmt, the clocked keepers); `census`, every slice the census compiler runs;
+# and `test-1` … `test-<n>`, the rest, heaviest first onto the least loaded, ties by name, so a tree deals one
+# way. A slice whose peak passes 40% of a runner (`peak_cap`) shares no job with another such, and the
+# matrix's laid parts ride one item behind the answers they lay (`+` joins an item's slices, run in turn).
+deal() {
+    n=${1:-4}
+    slices | awk '{ print $1 }' | awk -v n="$n" -v cap="${GATE_PEAK_CAP_MB:-6400}" '
+        NR == FNR { if ($0 !~ /^#/ && NF == 3) { cpu[$1] = $2; peak[$1] = $3 }; next }
+        $1 ~ /^(fmt|keepers-clock|keepers-alone-[0-9]+)$/ { lead = lead " " $1; next }
+        $1 == "cost-answers" || $1 == "cost-laid" { claid[$1] = 1; next }
+        $1 ~ /^cost-/ && $1 !~ /^cost-matrix-/ && $1 != "cost-answers-gen2" { census = census " " $1; next }
+        $1 == "cost-answers-gen2" || $1 ~ /^cost-matrix-.*-laid(-[0-9]+)?$/ { laid[++nl] = $1; next }
+        { m++; name[m] = $1; w[m] = ($1 in cpu) ? cpu[$1] : 300; pk[m] = ($1 in peak) ? peak[$1] : 2000 }
+        END {
+            if (nl) {
+                item = "cost-answers-gen2"; wsum = 0; psum = 0
+                for (i = 1; i <= nl; i++) { if (laid[i] != "cost-answers-gen2") item = item "+" laid[i]; wsum += (laid[i] in cpu) ? cpu[laid[i]] : 300; if (peak[laid[i]] > psum) psum = peak[laid[i]] }
+                m++; name[m] = item; w[m] = wsum; pk[m] = psum
+            }
+            for (i = 1; i <= m; i++) for (j = i + 1; j <= m; j++)
+                if (w[j] > w[i] || (w[j] == w[i] && name[j] < name[i])) { t = w[i]; w[i] = w[j]; w[j] = t; t = name[i]; name[i] = name[j]; name[j] = t; t = pk[i]; pk[i] = pk[j]; pk[j] = t }
+            for (i = 1; i <= m; i++) {
+                best = 0
+                for (b = 1; b <= n; b++) {
+                    if (pk[i] > cap && big[b]) continue
+                    if (best == 0 || load[b] < load[best]) best = b
+                }
+                if (best == 0) for (b = 1; b <= n; b++) if (best == 0 || load[b] < load[best]) best = b
+                load[best] += w[i]; held[best] = held[best] " " name[i]; if (pk[i] > cap) big[best] = 1
+            }
+            if ("cost-answers" in claid) census = " cost-answers" (("cost-laid" in claid) ? "+cost-laid" : "") census
+            else if ("cost-laid" in claid) census = " cost-laid" census
+            if (lead != "") print "lead" lead
+            if (census != "") print "census" census
+            for (b = 1; b <= n; b++) if (held[b] != "") print "test-" b held[b]
+        }' "$root/tools/gate/slice.cpu" -
+}
+
+# WHAT A SLICE KEEPS, into <kept> (verdict/ and failed/), from the tree it ran in: its GATE line (one is made
+# where it printed none), its cost words, rows and candidates, its ledgers, its keyed keepers' rows, a rung
+# train's seed, and a failing slice's words. kept <slice> <tree> <kept> <log> <exit>
+kept() {
+    k_s=$1; k_t=$2; k_k=$3; k_log=$4; k_st=$5
+    mkdir -p "$k_k/verdict" "$k_k/failed"
+    k_line=$(grep '^GATE ' "$k_log" | tail -1)
+    [ -n "$k_line" ] || k_line="GATE $k_s $(git -C "$k_t" rev-parse --short=8 HEAD) FAIL rows=0 failed=0 0s (no GATE line, exit $k_st)"
+    echo "$k_line" > "$k_k/verdict/$k_s"
+    case "$k_s" in cost-*)
+        cat "$k_t"/build/gate/"$k_s"/cost-*.log 2> /dev/null | grep '^cost: ' > "$k_k/verdict/$k_s.cost" || :
+        [ ! -f "$k_t/build/cost/snapshot" ] || (cd "$k_t" && ./wisp cost rows build/cost) > "$k_k/verdict/$k_s.rows" || :
+        [ ! -f "$k_t/build/cost/candidates.txt" ] || cp "$k_t/build/cost/candidates.txt" "$k_k/verdict/$k_s.candidates"
+        [ ! -f "$k_t/build/cost/snapshot" ] || { mkdir -p "$k_k/costrun" && tar -czf "$k_k/costrun/$k_s.tar.gz" -C "$k_t/build" cost; } ;;
+    esac
+    # WHAT A LANDING PUBLISHES BESIDE THE BUILDER: the build slice's stores, and the answers the census made
+    [ "$k_s" != build ] || [ ! -f "$k_t/build/gate/builder-store.tar.gz" ] || cp "$k_t/build/gate/builder-store.tar.gz" "$k_k/builder-store.tar.gz"
+    [ "$k_s" != cost-answers ] || [ "$k_st" != 0 ] || [ ! -d "$k_t/build/cost-answers" ] || tar -czf "$k_k/cost-answers.tar.gz" -C "$k_t/build" cost-answers
+    case "$k_s" in cost-ledger-* | cost-matrix-*) [ ! -f "$k_t/build/cost/ledger.md" ] || cp "$k_t/build/cost/ledger.md" "$k_k/verdict/$k_s.md" ;; esac
+    for k_r in "$k_t"/build/ledger/*/rows; do [ ! -f "$k_r" ] || cp "$k_r" "$k_k/verdict/$k_s.$(basename "$(dirname "$k_r")").rows"; done
+    for k_f in seed.ll.gz seed.sources; do [ ! -f "$k_t/build/gate/$k_s/$k_f" ] || cp "$k_t/build/gate/$k_s/$k_f" "$k_k/verdict/$k_f"; done
+    if [ "$k_st" != 0 ] && [ -d "$k_t/build/gate/$k_s" ]; then cp -a "$k_t/build/gate/$k_s" "$k_k/failed/$k_s"; fi
+    echo "$k_line"
+}
+
+# A JOB'S SHARE, RUN SIDE BY SIDE: the job's items (`deal`) each in a tree of its own, copied from this one
+# once it is warm — one check of the cli and of std-avrac fills the packages' stores and a machine store,
+# and each slice's own machine store is seeded from that one (`--seeded`) — as many at once as the cores,
+# each past the first only while the machine has the memory its slice measured (tools/gate/slice.cpu). An
+# item's slices run in turn in its tree. Its words are said in item order, whatever order they ended in,
+# and what each slice keeps lands in gate-kept/. Answers 1 where any slice failed.
+share() {
+    sh_job=$1
+    sh_items=$(deal "${GATE_TEST_JOBS:-4}" | awk -v j="$sh_job" '$1 == j { $1 = ""; print }')
+    [ -n "$sh_items" ] || { echo "gate: deal names no job $sh_job"; return 1; }
+    sh_dir=$(cd "$root/.." && pwd)/gate-share
+    find "$sh_dir" -delete 2> /dev/null; mkdir -p "$sh_dir/warm" "$sh_dir/logs" "$root/gate-kept"
+    sh_t0=$(date +%s)
+    git -C "$root" fetch -q --unshallow origin 2> /dev/null || :
+    git -C "$root" fetch -q origin +refs/heads/program:refs/remotes/origin/program 2> /dev/null || :
+    sh_merge=$(git -C "$root" merge-base origin/program HEAD 2> /dev/null || :)
+    # a test job's checks read what this tree's compiler made; the lead's and the census's slices make their own
+    case "$sh_job" in test-*)
+        AVRA_CACHE_DIR="$sh_dir/warm" AVRA_STORE_KEPT_HERE=1 build/avra check packages/std-avrac > "$sh_dir/logs/warm.out" 2>&1 || :
+        AVRA_CACHE_DIR="$sh_dir/warm" AVRA_STORE_KEPT_HERE=1 build/avra check packages/cli >> "$sh_dir/logs/warm.out" 2>&1 || :
+        echo "gate: $sh_job warmed in $(( $(date +%s) - sh_t0 )) s — $(du -sm "$sh_dir/warm" | cut -f1) MB of machine store" ;;
+    esac
+    sh_cores=$(nproc 2> /dev/null || sysctl -n hw.ncpu)
+    sh_n=0
+    for sh_item in $sh_items; do
+        sh_n=$((sh_n + 1))
+        sh_peak=$(echo "$sh_item" | tr '+' '\n' | awk 'NR == FNR { if ($0 !~ /^#/ && NF == 3) p[$1] = $3; next } { m = ($1 in p) ? p[$1] : 2000; if (m > max) max = m } END { print max + 0 }' "$root/tools/gate/slice.cpu" -)
+        # A SLICE HELD TO A CLOCK RUNS WITH THE MACHINE TO ITSELF: it starts when nothing else runs, and nothing
+        # starts beside it
+        case "$sh_item" in keepers-clock | keepers-alone-*) sh_alone=1 ;; *) sh_alone=0 ;; esac
+        # EVERY COST RUN MEASURES AT ONE PLACE (tools/cost.sh's `place`), so one item that runs it is live at a time
+        case "$sh_item" in *cost-*) sh_place=1 ;; *) sh_place=0 ;; esac
+        while :; do
+            sh_live=$(for f in "$sh_dir"/live.*; do [ -f "$f" ] && kill -0 "$(cat "$f")" 2> /dev/null && echo x; done | wc -l | tr -d ' ')
+            sh_held=$(for f in "$sh_dir"/alone.*; do [ -f "$f" ] && kill -0 "$(cat "$f")" 2> /dev/null && echo x; done | wc -l | tr -d ' ')
+            sh_placed=$(for f in "$sh_dir"/place.*; do [ -f "$f" ] && kill -0 "$(cat "$f")" 2> /dev/null && echo x; done | wc -l | tr -d ' ')
+            [ "$sh_place" = 0 ] || [ "$sh_placed" = 0 ] || { sleep 2; continue; }
+            sh_free=$(awk '/^MemAvailable:/ { print int($2 / 1024) }' /proc/meminfo 2> /dev/null || echo 999999)
+            if [ "$sh_live" = 0 ]; then break; fi
+            if [ "$sh_alone" = 0 ] && [ "$sh_held" = 0 ] && [ "$sh_live" -lt "$sh_cores" ] && [ "$sh_free" -gt "$sh_peak" ]; then break; fi
+            sleep 2
+        done
+        (
+            sh_tree="$sh_dir/tree.$sh_n"
+            mkdir -p "$sh_tree" && (cd "$root" && tar -cf - --exclude=./gate-kept .) | (cd "$sh_tree" && tar -xf -)
+            sh_st=0
+            for sh_s in $(echo "$sh_item" | tr '+' ' '); do
+                sh_one=0
+                # A SLICE THAT JUDGES A DIFF JUDGES THE BRANCH'S: from its merge-base with program
+                case "$sh_s" in fmt | keepers-alone-*) sh_base=$sh_merge ;; *) sh_base= ;; esac
+                (cd "$sh_tree" && sh tools/gate.sh --seeded "$sh_dir/warm" "$sh_s" $sh_base) > "$sh_dir/logs/$sh_n.$sh_s.out" 2>&1 || sh_one=$?
+                kept "$sh_s" "$sh_tree" "$root/gate-kept" "$sh_dir/logs/$sh_n.$sh_s.out" "$sh_one" > /dev/null
+                [ "$sh_one" = 0 ] || sh_st=1
+            done
+            echo "$sh_st" > "$sh_dir/status.$sh_n"
+            find "$sh_tree" -delete 2> /dev/null
+        ) &
+        echo $! > "$sh_dir/live.$sh_n"
+        [ "$sh_alone" = 0 ] || echo $! > "$sh_dir/alone.$sh_n"
+        [ "$sh_place" = 0 ] || echo $! > "$sh_dir/place.$sh_n"
+    done
+    wait
+    sh_fail=0
+    sh_n=0
+    for sh_item in $sh_items; do
+        sh_n=$((sh_n + 1))
+        for sh_s in $(echo "$sh_item" | tr '+' ' '); do cat "$sh_dir/logs/$sh_n.$sh_s.out" 2> /dev/null; done
+        [ "$(cat "$sh_dir/status.$sh_n" 2> /dev/null)" = 0 ] || sh_fail=1
+    done
+    echo "gate: $sh_job — $sh_n item(s) in $(( $(date +%s) - sh_t0 )) s"
+    return "$sh_fail"
+}
+
 # held <package> <log> <status>: whether a suite run of `package` that exited `status` holds as a gate's
 # row holds it — `wisp test`, the one judgement of a row and the one reader of its pin files
 # (packages/wisp/src/commands/test_row.av). Each pinned failure is said with its debt, and each case that
@@ -227,11 +364,28 @@ pkgs_suites() {
     comm -12 "$2.all" "$2.reached" | comm -23 - "$2.named" >"$2"
 }
 
+# --seeded <dir>: the slice's own machine store starts as a copy of <dir>, a job's warm one (`share`);
+# --place <dir> and --core <n>: where a cost run measures and the core it is held to (tools/cost.sh's own)
+seeded=
+cost_place=
+cost_core=
+while :; do
+    case "${1:-}" in
+        --seeded) seeded=$2; shift 2 ;;
+        --place) cost_place=$2; shift 2 ;;
+        --core) cost_core=$2; shift 2 ;;
+        *) break ;;
+    esac
+done
+# cost.sh's words for where this slice's cost runs measure
+cost_where() { echo ${cost_place:+--place "$cost_place"} ${cost_core:+--core "$cost_core"}; }
 [ $# -ge 1 ] || { echo "gate: name a slice, or \`list\`" >&2; exit 2; }
 slice=$1
 shift
 if [ "$slice" = list ]; then slices; exit 0; fi
 if [ "$slice" = jobs ]; then jobs; exit 0; fi
+if [ "$slice" = deal ]; then deal "$@"; exit 0; fi
+if [ "$slice" = share ]; then share "$@"; exit $?; fi
 if [ "$slice" = held ]; then held "$@"; exit $?; fi
 if [ "$slice" = pkgs-suites ]; then
     scratch_dir out
@@ -306,6 +460,7 @@ export AVRA_CACHE_DIR="$out/machine"
 # answers; the build slice's timing rows alone leave the save to an heir, as a user's build does
 export AVRA_STORE_KEPT_HERE=1
 mkdir -p "$AVRA_CACHE_DIR"
+[ -z "$seeded" ] || cp -R "$seeded/." "$AVRA_CACHE_DIR/"
 # THE SEED'S GENERATION 1 READS THE BUILDER'S OWN STORES where the landing kept them (gate.yml lays them at
 # build/gate/builder-store): the cli's in place, the machine's into this run's
 if [ "$slice" = pack ] && [ -d build/gate/builder-store ]; then
@@ -710,7 +865,7 @@ slice_sound() {
 # the seed's compiler of generation 2 (tools/cost.sh refuses one less), or the one it already holds
 slice_cost() {
     census_stands || census_made || return 1
-    row "cost-$1" env COST_PART="$1" COST_EDITS="${2:-}" COST_COMPILER=build/avra.census make -s -o avra cost
+    row "cost-$1" env COST_PART="$1" COST_EDITS="${2:-}" COST_COMPILER=build/avra.census make -s -o avra cost COST_FLAGS="$(cost_where)"
     st=$?
     # each workload's seconds and the std answers', as cost.sh says them: what a cost split is dealt by
     grep -E '^cost: [^ ]+ [0-9]+ s$|^cost: the snapshot.s std answers [0-9]+ s$' "$out/cost-$1.log" | sed 's/^cost: /fact cost /' >>"$out/rows"
@@ -721,7 +876,7 @@ slice_cost() {
 # its rows are pass rows, which every compiler prints alike (cost-rows-agree)
 slice_uncounted() {
     gen2_made
-    row "cost-$1" env COST_PART="$1" COST_EDITS="${2:-}" sh tools/cost.sh judge --uncounted
+    row "cost-$1" env COST_PART="$1" COST_EDITS="${2:-}" sh tools/cost.sh judge --uncounted $(cost_where)
 }
 
 # build/avra of generation 2, this tree's compiler built by this tree's compiler — as it stands where it
@@ -1148,17 +1303,17 @@ if compiler; then
         cost-cold-b) slice_cost cold-b ;;
         cost-answers)
             census_stands || census_made || { judged census 1; return; }
-            row cost-answers env COST_PART=answers COST_COMPILER=build/avra.census sh tools/cost.sh
+            row cost-answers env COST_PART=answers COST_COMPILER=build/avra.census sh tools/cost.sh $(cost_where)
             grep -E '^cost: the snapshot.s std answers [0-9]+ s$' "$out/cost-answers.log" | sed 's/^cost: /fact cost /' >>"$out/rows"
             ;;
         cost-answers-gen2)
             gen2_made
-            row cost-answers-gen2 env COST_PART=answers sh tools/cost.sh --uncounted
+            row cost-answers-gen2 env COST_PART=answers sh tools/cost.sh --uncounted $(cost_where)
             ;;
         cost-rows-agree)
             gen2_made
             census_stands || census_made || { judged census 1; return; }
-            row cost-rows-agree env COST_PART=agree COST_COMPILER=build/avra.census sh tools/cost.sh
+            row cost-rows-agree env COST_PART=agree COST_COMPILER=build/avra.census sh tools/cost.sh $(cost_where)
             ;;
         cost-laid) slice_cost laid ;;
         cost-ledger-cold-a) slice_cost ledger-cold-a ;;
