@@ -5,8 +5,9 @@
 # Every law not skipped is asked alike either way, so here each law skipped is asked of each item of
 # each package's program it was skipped for, in one process per package (`avra tapes --needs`): one
 # that finds something there is named with its item, and fails the witness. How many items each
-# package held is said. Every package under packages/ and every refusal witness under
-# tools/program-refusals/ is a case; the gate deals them across its `needs` slices.
+# package held is said. Every package under packages/ is a case; the gate deals them across its
+# `needs` slices. A refusal witness under tools/program-refusals/ is judged by its own build there
+# (tools/witness_program_refusal.sh: `build --needs-to` writes this verdict), so it is built once.
 #   sh tools/witness_program_needs.sh [compiler] [--jobs J] [package…]
 #   sh tools/witness_program_needs.sh --cases    (every case, one per line)
 #   (default build/avra-try; J defaults to 3; with no package, every case)
@@ -16,7 +17,7 @@ set -u
 export AVRA_STORE_KEPT_HERE=1
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
-cases() { ls -d packages/*/ tools/program-refusals/*/ | sed 's#/$##'; }
+cases() { ls -d packages/*/ | sed 's#/$##'; }
 if [ "${1:-}" = --cases ]; then cases; exit 0; fi
 avra=build/avra-try
 jobs=3
