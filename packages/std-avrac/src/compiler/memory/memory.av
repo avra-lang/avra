@@ -123,7 +123,7 @@ fn body_ins(
             [i for i in memory_ins(
                 layouts,
                 ins,
-                standing_regs(immortal, ins, seats, marks),
+                footing(immortal, ins, seats, marks),
                 consuming_seats(seats, marks),
                 by_name,
                 still,
@@ -144,7 +144,7 @@ export fn memory_declines(layouts: List<Layout>, ins: List<Ins>, seats: int, mar
     let _ = memory_ins(
         layouts,
         ins,
-        standing_regs(immortal, ins, seats, marks),
+        footing(immortal, ins, seats, marks),
         consuming_seats(seats, marks),
         {},
         still_names([]),
@@ -153,21 +153,57 @@ export fn memory_declines(layouts: List<Layout>, ins: List<Ins>, seats: int, mar
     declines.get()
 }
 
+/// WHAT A BODY STANDS ON: `standing`, by register, and `firm`, by each
+/// region's opener — whether that region's merge is FIRM.
+type Footing = { standing: List<bool>, firm: List<bool> }
+
 /// THE REGISTERS THAT STAND FOR ANY CALL THEY ARE HANDED TO, whoever owns them: a
 /// param (the caller's caller keeps it for this whole body), the binary's own
 /// data, and a cell's load — a cell never leaves its body, so no callee changes
 /// it. What is left is a VIEW into a box, which a callee may empty. A CONSUMING
 /// param (R3) stands for nothing: the caller already handed this body its own
 /// reference, seeded owned instead (`consuming_seats`) — never both.
-fn standing_regs(immortal: List<bool>, ins: List<Ins>, seats: int, marks: List<SeatMark>) -> List<
-    bool,
-> {
-    mut out = [immortal[j] || j < seats && !consumed_mark(marks, j) for j in 0..immortal.length]
+///
+/// A FIRM MERGE stands too: a region whose every arm that falls through
+/// yields what stands for the WHOLE body — a param, the binary's own data,
+/// another firm merge, never a load, whose cell may change. Its value is
+/// one of those on every path, so no arm counts it and no scope owns it.
+fn footing(immortal: List<bool>, ins: List<Ins>, seats: int, marks: List<SeatMark>) -> Footing {
+    mut whole = [immortal[j] || j < seats && !consumed_mark(marks, j) for j in 0..immortal.length]
+    mut firm = [false for k in 0..ins.length]
+    // an inner region opens after its outer one, so walking back judges it first
+    for back in 0..ins.length {
+        let k = ins.length - 1 - back
+        if opens_region(ins[k]) && firm_arms(ins, k, whole) {
+            firm.set(k, true)
+            let dst? = region_dst(ins[region_exit(ins, k)]) else { continue }
+            whole.set(dst.index, true)
+        }
+    }
+    mut standing = whole
     for i in ins {
         let d: Reg? = loaded_dst(i)
-        if d != null { out.set(d!.index, true) }
+        if d != null { standing.set(d!.index, true) }
     }
-    out
+    Footing { standing: standing, firm: firm }
+}
+
+/// Whether every arm of the region opened at `k` that falls through
+/// yields a register `whole` holds, and at least one does.
+fn firm_arms(ins: List<Ins>, k: int, whole: List<bool>) -> bool {
+    mut at = k
+    mut yields = false
+    while true {
+        let exit = arm_exit(ins, at + 1)
+        if !exit.diverges {
+            let g = arm_gives(ins[exit.boundary])
+            if g.index < 0 || !whole[g.index] { return false }
+            yields = true
+        }
+        at = exit.boundary
+        if ins[at] is .RegionEnd { break }
+    }
+    yields
 }
 
 /// The param registers a consuming seat mark names — what the entry
@@ -233,7 +269,7 @@ fn immortal_rc_op(i: Ins, immortal: List<bool>) -> bool {
 fn memory_ins(
     layouts: List<Layout>,
     ins: List<Ins>,
-    standing: List<bool>,
+    foot: Footing,
     consuming: List<Reg>,
     by_name: Map<string, List<SeatMark>>,
     still: StillNames,
@@ -246,6 +282,8 @@ fn memory_ins(
     mut floors: List<int> = []
     // each open region's HANDED yields: what its arms give the merge on the enclosing scope's count
     mut handing: List<List<Reg>> = []
+    // each open region's merge, whether FIRM
+    mut firming: List<bool> = []
     // what moved on a path that leaves, owned again past that path's exit
     let parted: Cell<List<Parted>> = Cell.new([])
     let last = last_reads(layouts.length, ins)
@@ -300,6 +338,7 @@ fn memory_ins(
                 let took = life.arm_owned(open_scopes, at, life.taking.get().last() ?? [])
                 for r in took { disowns(open_scopes, r) }
                 life.taking.push(took)
+                firming.push(foot.firm[at])
                 // LICENSED compiler.bracket_ritual: a scope STACK walked by the pass, not a bracket body
                 open_scopes.push(nested_scope(open_scopes) with { managed: took })
                 out.push(i)
@@ -314,7 +353,15 @@ fn memory_ins(
                 // LICENSED loops.push_loop: the pass's OUTPUT is written by one verb, `push`, at every site
                 for s in noted_all("a region's close", scope.settled(gives)) { out.push(s) }
                 // LICENSED loops.push_loop: the pass's OUTPUT accumulates
-                for s in arm_handed(layouts, scope, gives, handing.last() ?? []) { out.push(s) }
+                for s in arm_handed(
+                    layouts,
+                    scope,
+                    gives,
+                    handing.last() ?? [],
+                    firming.last() ?? false,
+                ) {
+                    out.push(s)
+                }
                 // LICENSED compiler.bracket_ritual: a scope STACK walked by the pass, not a bracket body
                 open_scopes
                     .push(nested_scope(open_scopes) with { managed: life.taking.get().last() ?? [] })
@@ -324,12 +371,13 @@ fn memory_ins(
                 let scope = open_scopes.pop() ?? empty_scope()
                 let handed = handing.pop()
                 life.taking.set(life.taking.get().take(life.taking.get().length - 1))
+                let firm = firming.pop() ?? false
                 // LICENSED loops.push_loop: the pass's OUTPUT is written by one verb, `push`, at every site
                 for s in noted_all("a region's close", scope.settled(gives)) { out.push(s) }
                 // LICENSED loops.push_loop: the pass's OUTPUT accumulates
-                for s in arm_handed(layouts, scope, gives, handed) { out.push(s) }
+                for s in arm_handed(layouts, scope, gives, handed, firm) { out.push(s) }
                 for r in handed { disowns(open_scopes, r) }
-                manages(layouts, open_scopes, i)
+                if !firm { manages(layouts, open_scopes, i) }
                 out.push(i)
             },
             // THE CALLER KEEPS ITS ARGUMENTS STANDING, and most stand already.
@@ -351,7 +399,7 @@ fn memory_ins(
             // a standing/scope-owned argument is excluded from either way.
             .Call(_, _, _) or .CallPtr(_, _, _) -> {
                 let lent = [ar for ar in lent_args(i) if layouts[ar.index].counted() &&
-                    !standing[ar.index] &&
+                    !foot.standing[ar.index] &&
                     !owned_open(open_scopes, ar) &&
                     root_handed(life, i, ar)]
                 noted("retain+release: a view held across a call", lent.length)
@@ -436,13 +484,20 @@ fn memory_ins(
             // A managed LOAD is a BORROW of the cell's reference —
             // it earns its own +1 only when it must OUTLIVE it.
             // Retain and ownership travel together: a borrow the
-            // scope does not own is a release it must not emit.
+            // scope does not own is a release it must not emit. The
+            // cell's LAST read takes the cell's own reference instead.
             .Load(dst, slot) -> {
                 out.push(i)
                 if layouts[dst.index].counted() &&
                     borrow_outlives(twins, defs, next_barrier, layouts, ins, at, dst, slot, false) {
-                    noted("retain: a load that outlives its cell", 1)
-                    out.push(Ins.Retain(dst))
+                    if life.last_touch(slot, dst, at) {
+                        noted("moved: a cell's last read", 1)
+                        out.push(cell_forget(slot))
+                        lets_go_cell(open_scopes, slot)
+                    } else {
+                        noted("retain: a load that outlives its cell", 1)
+                        out.push(Ins.Retain(dst))
+                    }
                     manages(layouts, open_scopes, i)
                 }
             },
@@ -1142,12 +1197,18 @@ fn moved_out(layouts: List<Layout>, scope: Scope, gives: Reg?) -> List<Ins> {
 /// out — released after the arm's own yield took its count, which may ride that value. An arm
 /// that already holds a count of its own for the value (a nested scope's yield took one) gives
 /// that count to the merge, and the enclosing scope's dies on its way out like any other arm's.
-fn arm_handed(layouts: List<Layout>, scope: Scope, gives: Reg, handed: List<Reg>) -> List<Ins> {
+fn arm_handed(layouts: List<Layout>, scope: Scope, gives: Reg, handed: List<Reg>, firm: bool) -> List<
+    Ins,
+> {
     if handed.any(same_reg(it, gives)) && !scope.managed.any(same_reg(it, gives)) {
         noted("moved: an arm's yield into the merge", 1)
         return [Ins.Release([r]) for r in handed if !same_reg(r, gives)]
     }
-    let kept = noted_all(YIELD_NOT_OWNED, moved_out(layouts, scope, gives))
+    let kept: List<Ins> = if firm {
+        []
+    } else {
+        noted_all(YIELD_NOT_OWNED, moved_out(layouts, scope, gives))
+    }
     noted("release: a value another arm hands to the merge", handed.length)
     kept.concat([Ins.Release([r]) for r in handed])
 }
@@ -1202,6 +1263,13 @@ fn holds_cell(mut open_scopes: Stack<Scope>, r: Reg) {
     let top = held
     let grown = top with { cells: top.cells.concat([r]) }
     open_scopes.rewrite_top(grown)
+}
+
+/// The innermost scope no longer settles `slot`: the cell was emptied,
+/// and nothing fills it again.
+fn lets_go_cell(mut open_scopes: Stack<Scope>, slot: Reg) {
+    let top? = open_scopes.top() else { return }
+    open_scopes.rewrite_top(top with { cells: [c for c in top.cells if !same_reg(c, slot)] })
 }
 
 /// A scope owning nothing — what an unbalanced stream would pop,
@@ -1810,6 +1878,20 @@ impl Lives {
         same_reg(s, slot) &&
             !same_reg(d, r) &&
             (self.last[d.index] >= at || self.views(d, at).any(self.last[it.index] >= at))
+    }
+
+    /// WHETHER THE LOAD OF `r` AT `at` IS ITS CELL'S LAST TOUCH, so the
+    /// cell's reference MOVES to it rather than being counted twice: the
+    /// cell is a local, the load runs once per run of the cell (it stands
+    /// at the cell's own nesting), nothing reads the cell after it, and no
+    /// earlier load of the cell is read past it.
+    fn last_touch(slot: Reg, r: Reg, at: int) -> bool {
+        let c = self.defs[slot.index]
+        c >= 0 &&
+            self.ins[c] is .Alloca &&
+            level_span(self.ins, c, at) &&
+            !(at + 1..self.ins.length).any((k) -> reads_reg(self.ins[k], slot)) &&
+            !self.borrowed_past(slot, r, at)
     }
 }
 
