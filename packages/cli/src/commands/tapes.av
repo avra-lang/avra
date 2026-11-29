@@ -35,6 +35,7 @@ use @std.avrac.compiler.{
     made_suite,
     program_externs,
     writes_specs,
+    file_cases,
     file_rule_findings,
     waits_held,
     WaitsHeld,
@@ -2427,15 +2428,43 @@ fn agreement_kept(proof: string, reads: string?, heard: List<Ran>) {
     let _ = text_published(proof, kept)
 }
 
+/// Which suite a test run makes of a package, and whether it runs it.
+export enum SuiteShape {
+    /// The suite of the run's paths' own spec files, run.
+    Scoped
+    /// The package's whole suite, run over the cases the run's paths write.
+    Whole
+    /// The package's whole suite, made and kept, nothing run.
+    MadeOnly
+}
+
+impl SuiteShape {
+    /// Whether the suite is the package's whole one.
+    fn whole() -> bool {
+        match self { .Scoped -> false, .Whole or .MadeOnly -> true }
+    }
+
+    /// Whether the run proves anything once its suite is made.
+    fn runs() -> bool {
+        match self { .Scoped or .Whole -> true, .MadeOnly -> false }
+    }
+}
+
 /// `avra test` of `paths`, all of one package, on the program layer: every program test the suites
 /// run at or under them, made there and run in both engines, each said as the suite says it, then
 /// how many proved. What the layer can't prove yet — a suite's spec cases, a test run as a child —
-/// refuses the whole run, named, before anything runs.
-export fn program_tested(paths: List<string>, timed: bool = false) -> int {
+/// refuses the whole run, named, before anything runs. `shape` says which suite is made: the paths'
+/// own, or the package's whole one — kept by its key, so every share of one tree makes it once — run
+/// over the paths' share of its cases, or made and kept and nothing run.
+export fn program_tested(
+    paths: List<string>,
+    timed: bool = false,
+    shape: SuiteShape = SuiteShape.Scoped,
+) -> int {
     let first = rooted(paths[0])
     let root = if is_a_dir(first) { package_root(first) ?? first } else { file_home(first) ?? dir_of(first) }
     let scope = if paths.length == 1 && rooted(paths[0]) == root { [] } else { [p for p in paths] }
-    let tests = [t for t in program_tests(root, root, "") if in_scope(scope, t.path)]
+    let tests = if shape.runs() { [t for t in program_tests(root, root, "") if in_scope(scope, t.path)] } else { [] }
     let roots = [r for r in suite_roots(root) if r == root || in_scope(scope, r) || scope.any(under_dir(it, r))]
     mut suites: List<SuiteRead> = []
     for r in roots {
@@ -2454,19 +2483,25 @@ export fn program_tested(paths: List<string>, timed: bool = false) -> int {
         let engine = worked.engine
         let refused = manifests_door(engine, disk)
         if refused != null { return refused! }
-        let specs = [disk.file_at(f) for f in package_sources(engine, disk.name, "src") if in_scope(scope, joined_path(r, f)) && writes_specs(engine, disk.file_at(f))]
+        let written = [disk.file_at(f) for f in package_sources(engine, disk.name, "src") if writes_specs(engine, disk.file_at(f))]
+        let scoped = (f: SourceFileAddress) -> in_scope(scope, joined_path(r, f.path_in_package))
+        // a whole suite's units are the files that write a case, in its order; a run claims those
+        // outside its scope before it starts, so no shard of it works them
+        let cased = if shape.whole() { [f for f in written if !file_cases(engine, f).cases.is_empty()] } else { [] }
         suites
             .push(
                 SuiteRead {
                     disk: disk,
                     store: store,
                     engine: engine,
-                    specs: specs,
+                    specs: if shape.whole() { written } else { written.filter(scoped(it)) },
+                    claims: written.any(scoped(it)),
+                    apart: [u for u, f in cased if !scoped(f)],
                     tests: tests.filter(it.root == r),
                 },
             )
     }
-    if tests.is_empty() && suites.all(it.specs.is_empty()) { return if scope.is_empty() { no_tests_here() } else { names_no_test(paths[0]) } }
+    if shape.runs() && tests.is_empty() && !suites.any(it.claims) { return if scope.is_empty() { no_tests_here() } else { names_no_test(paths[0]) } }
     let children = flatten([[t.child! for t in s.tests if t.child != null] for s in suites])
     if !children.is_empty() {
         for s in suites {
@@ -2487,13 +2522,28 @@ export fn program_tested(paths: List<string>, timed: bool = false) -> int {
     mut handed: List<string> = []
     for s in suites {
         let printing = s.tests.filter(it.expected != null)
-        if printing.is_empty() && s.specs.is_empty() { continue }
+        // a share that owns none of a whole suite's cases runs none of it
+        let specs = if s.claims || !shape.runs() { s.specs } else { [] }
+        if printing.is_empty() && specs.is_empty() { continue }
         s.disk.entered()
         let binary = joined_path(s.disk.root, "build/suite")
         let run = run_placement(binary)
-        if !s.specs.is_empty() {
-            let refused = suite_placed(s.engine, s.disk, s.specs, binary, timed)
+        if !specs.is_empty() {
+            let refused = suite_placed(
+                s.engine,
+                s.disk,
+                specs,
+                binary,
+                timed,
+                shape.whole() && shape.runs(),
+            )
             if refused != null { return refused! }
+        }
+        if !shape.runs() {
+            s.engine.frontier_kept()
+            let _ = s.store.saved()
+            let _ = remove(run)
+            continue
         }
         let stands = suite_stands(s, printing)
         let tally = ran_in(
@@ -2520,6 +2570,7 @@ export fn program_tested(paths: List<string>, timed: bool = false) -> int {
             programs: printing.length,
             proved: tally.proved.length,
             binary: binary,
+            apart: s.apart,
         }
         let _ = make_dirs(dir_of(run))
         if write_bytes("${run}.after", after.encoded_in(indexed_scope())) is .Err { return record_unkept(run) }
@@ -2580,8 +2631,17 @@ fn manifest_and_c(home: string) -> List<string> {
 once fn compiler_identity() -> string { "${own_print() ?? unnamed_print()} emits ${emit_modes()}" }
 
 /// One suite a test run proves: its package as the program layer reads it, the store and engine it
-/// is read through, the files whose specs it holds and its program tests.
-type SuiteRead = { disk: Disk, store: LayeredStore, engine: QueryEngine, specs: List<SourceFileAddress>, tests: List<ProgramTest> }
+/// is read through, the files whose specs its suite is made of, whether the run's scope holds any of
+/// them, the units of its suite outside that scope, and its program tests.
+type SuiteRead = {
+    disk: Disk,
+    store: LayeredStore,
+    engine: QueryEngine,
+    specs: List<SourceFileAddress>,
+    claims: bool,
+    apart: List<int>,
+    tests: List<ProgramTest>,
+}
 
 /// The first of `children` — program tests run as a child, each proved by how it ends — that ends
 /// otherwise than its marker says, in either engine, said; absent when every one holds. Each is made
@@ -2686,13 +2746,15 @@ fn disk_evaluated(disk: Disk, entry: SourceFileAddress, path: string, live: bool
 }
 
 /// The suite of every case `files` write, made on the program layer and placed at `binary`; absent
-/// where it was, else the exit its refusal spoke.
+/// where it was, else the exit its refusal spoke. A share of a whole suite (`shared`) that found
+/// none kept under its key, and so made it itself, says so.
 fn suite_placed(
     engine: QueryEngine,
     disk: Disk,
     files: List<SourceFileAddress>,
     binary: string,
     timed: bool,
+    shared: bool,
 ) -> int? {
     let packaged = linking(engine, disk)
     let kept = joined_path(
@@ -2707,6 +2769,7 @@ fn suite_placed(
         if refused != null { return refused! }
     }
     if timed { eprintln(hit_line(stood)) }
+    if shared && !stood { eprintln(whole_made_here()) }
     if !file_placed(run, binary) {
         let _ = remove(run)
         eprintln("avra: the suite couldn't be placed: ${binary}")
@@ -2717,9 +2780,9 @@ fn suite_placed(
 
 /// What a suite's run owes after its binary has run, kept beside the run's placement by the phase
 /// that made it: the lines its program tests said, how many it ran and how many proved, and the name
-/// its binary is published under.
+/// its binary is published under, and the units of it no shard works.
 @codec
-type SuiteAfter = { lines: List<string>, programs: int, proved: int, binary: string }
+type SuiteAfter = { lines: List<string>, programs: int, proved: int, binary: string, apart: List<int> }
 
 /// How a suite's run came out: its status and the name its binary is published under.
 export type SuiteHeard = { status: int, binary: string }
@@ -2729,13 +2792,13 @@ export type SuiteHeard = { status: int, binary: string }
 /// status, a red one where a program test failed under green cases. The placement, and all its run
 /// kept beside it, is gone once it has run.
 export fn suite_heard(run: string) -> Result<SuiteHeard, int> {
+    let after = suite_after_kept("${run}.after")
     let status = if exists_at(run) {
-        match binary_ran(run) { .Ok(s) -> s, .Err(code) -> { return .Err(code) } }
+        match binary_ran(run, after.apart) { .Ok(s) -> s, .Err(code) -> { return .Err(code) } }
     } else {
         0
     }
     let _ = remove(run)
-    let after = suite_after_kept("${run}.after")
     for l in after.lines { println(l) }
     let proved = after.proved == after.programs
     if status == 0 && proved && after.programs > 0 { println("${counted(after.programs, "program")} proved") }
@@ -2753,12 +2816,14 @@ fn suite_after_kept(path: string) -> SuiteAfter {
 }
 
 /// A suite that owes nothing after its cases.
-fn nothing_owed() -> SuiteAfter { SuiteAfter { lines: [], programs: 0, proved: 0, binary: "" } }
+fn nothing_owed() -> SuiteAfter { SuiteAfter { lines: [], programs: 0, proved: 0, binary: "", apart: [] } }
 
 /// The suite placed at `run`, run: as shards across the processes a build works ahead across, its
 /// items' words then said in their order as one run of it says them, else whole; its verdict. The
-/// shards keep their items beside the placement, and those are gone once said.
-fn binary_ran(run: string) -> Result<int, int> {
+/// units `apart` are claimed before any shard starts, so none works them, and a run with any apart
+/// is a shard even alone. The shards keep their items beside the placement, and those are gone once
+/// said.
+fn binary_ran(run: string, apart: List<int>) -> Result<int, int> {
     let shards = ahead_count()
     let dir = "${run}.shards"
     let costs = joined_path(dir_of(dir_of(run)), UNIT_COSTS_KEPT)
@@ -2767,6 +2832,7 @@ fn binary_ran(run: string) -> Result<int, int> {
     let _ = write_text(joined_path(dir, "order"), longest_first(text_at(costs) ?? ""))
     let _ = write_text(joined_path(dir, "budget"), "${shards_budget_mb()}\n")
     let _ = write_text(joined_path(dir, "peaks"), text_at(peaks) ?? "")
+    for u in apart { let _ = write_text(joined_path(dir, "unit-${u}.claim"), "") }
     let ran = shards > 1 &&
         each_apart(
             null,
@@ -2776,11 +2842,12 @@ fn binary_ran(run: string) -> Result<int, int> {
                 .encoded_in(indexed_scope()),
             (k: int) -> joined_path(dir, "status.${k}"),
         )
-    if !ran {
+    if !ran && apart.is_empty() {
         shards_gone(dir)
         return whole_status(run_binary(run))
     }
-    let said = shards_said(dir, [shard_kept(joined_path(dir, "status.${k}")) for k in 0..shards])
+    let statuses = if ran { [shard_kept(joined_path(dir, "status.${k}")) for k in 0..shards] } else { [shard_status(run, 0, 1, dir)] }
+    let said = shards_said(dir, statuses)
     let _ = text_published(costs, unit_costs(dir))
     let _ = text_published(peaks, unit_peaks(dir))
     shards_gone(dir)
@@ -3016,6 +3083,9 @@ fn record_unkept(run: string) -> int {
     )
     1
 }
+
+/// A share of a package's whole suite that found none kept under the suite's key.
+fn whole_made_here() -> string { "avra: no whole suite was kept under its key — this share made it" }
 
 /// WHAT A SUITE BINARY IS MADE OF, as one key: this compiler, by its own binary's digest; the spec
 /// files it runs; the text of every file the package reads; whether the runtime's hot leaves are
