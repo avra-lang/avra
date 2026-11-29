@@ -2,11 +2,15 @@
 //!
 //!     wisp measure spent <log> -- <command…>   one command's wall, user CPU and peak, with the compiler's
 //!                                              last `time:` line; its words go to the log
+//!     wisp measure store-diff <a> <b>          two stores written over one source: which keys stand on
+//!                                              one side only, and which common keys differ
 //!
 //! Exit 0 measured, 1 refused, 2 usage.
 use @std.cli.{CliResult, Runnable, arg, command}
-use @std.io.{read_text}
+use @std.io.{is_dir, list_dir, read_bytes, read_text}
 use @std.process.{cmd, children_spent, inherited, status_of, tool}
+use @std.text.{codepoints, from_codepoints, pad_left, pad_right}
+use commands.host_events.{sorted_texts}
 
 type MeasureCmd = {}
 
@@ -15,26 +19,27 @@ impl Runnable for MeasureCmd {
         let rest = args.args_of("rest")
         match args.arg("verb") {
             "spent" -> if rest.length >= 2 { spent(rest[0], rest.drop(1)) } else { usage() },
+            "store-diff" -> if rest.length == 2 { store_diff(rest[0], rest[1]) } else { usage() },
             _ -> usage(),
         }
     }
 }
 
 export command measure {
-    description: "The database benchmarks' instruments: `spent <log> -- <command…>`"
+    description: "The database benchmarks' instruments: `spent <log> -- <command…>`, `store-diff <a> <b>`"
     arg verb {
-        description: "`spent`"
+        description: "`spent` or `store-diff`"
         required: true
     }
     arg rest {
-        description: "for `spent`, the log and the command"
+        description: "for `spent`, the log and the command; for `store-diff`, the two stores"
         variadic: true
     }
     run: MeasureCmd {}
 }
 
 fn usage() -> int {
-    eprintln("usage: wisp measure spent <log> -- <command…>")
+    eprintln("usage: wisp measure spent <log> -- <command…> | store-diff <a> <b>")
     2
 }
 
@@ -76,4 +81,226 @@ export fn spent_line(wall_ms: int, user_ms: int, peak_kb: int, status: int, time
 /// A log's last line that begins `time:`, trimmed, or "".
 export fn last_timed(text: string) -> string {
     [l.trim() for l in text.split("\n") if l.starts_with("time:")].last() ?? ""
+}
+
+// ── store-diff ──
+
+/// One store read whole: each key in the order the walk met it, and its bytes.
+export type KeptStore = { keys: List<string>, values: Map<string, Bytes> }
+
+/// Every file under a store's root keyed by its path below the compiler's own directory, the
+/// `compilers` tree and every `.users` file left out. A directory's files come before its
+/// directories, each in byte order.
+fn loaded(root: string) -> KeptStore {
+    mut keys: List<string> = []
+    mut values: Map<string, Bytes> = {}
+    for rel in walked(root, []) {
+        if rel[0] == "compilers" || rel.last() == ".users" { continue }
+        let key = rel.drop(1).join("/")
+        if !values.has(key) { keys.push(key) }
+        values.set(key, read_bytes("${root}/${rel.join("/")}") catch { continue })
+    }
+    KeptStore { keys: keys, values: values }
+}
+
+/// Every file below `root`/`at`, as its path's segments from `root`.
+fn walked(root: string, at: List<string>) -> List<List<string>> {
+    let dir = [root].concat(at).join("/")
+    let names = sorted_texts(list_dir(dir) catch [])
+    let dirs = names.filter(is_dir("${dir}/${it}"))
+    [at.concat([n]) for n in names if !dirs.contains(n)]
+        .concat(walked_all(root, [at.concat([d]) for d in dirs]))
+}
+
+fn walked_all(root: string, ats: List<List<string>>) -> List<List<string>> {
+    ats.fold([], (acc, at) -> acc.concat(walked(root, at)))
+}
+
+fn kind_of(key: string) -> string { key.split("/").first() ?? "" }
+
+fn store_diff(a_root: string, b_root: string) -> int {
+    for l in compared(loaded(a_root), loaded(b_root)) { println(l) }
+    0
+}
+
+/// What two stores hold apart: a table per kind, the names that carry a process-local index, and the
+/// keys that differ or stand on one side, each shown in part.
+export fn compared(a: KeptStore, b: KeptStore) -> List<string> {
+    let kinds = sorted_texts(distinct(a.keys.concat(b.keys).map(kind_of(it))))
+    let differ = [k for k in a.keys if b.values.has(k) && a.values.get(k) != b.values.get(k)]
+    let only_a = a.keys.filter((k) -> !b.values.has(k))
+    let only_b = b.keys.filter((k) -> !a.values.has(k))
+    let head = "${pad_right("kind", 6)} ${pad_left("in A", 7)} ${pad_left("in B", 7)} ${pad_left("only A", 8)} ${pad_left("only B", 8)} ${pad_left("differ", 8)}"
+    let per_kind = [kind_row(kd, a, b, only_a, only_b, differ) for kd in kinds]
+    [head]
+        .concat(per_kind)
+        .concat([carried("A", a), carried("B", b)])
+        .concat(diffs(kinds, a, b, differ))
+        .concat(onlies(kinds, a, b, only_a, only_b))
+}
+
+fn kind_row(
+    kd: string,
+    a: KeptStore,
+    b: KeptStore,
+    only_a: List<string>,
+    only_b: List<string>,
+    differ: List<string>,
+) -> string {
+    let n = (xs: List<string>) -> xs.filter(kind_of(it) == kd).length
+    "${pad_right(kd, 6)} ${pad_left("${n(a.keys)}", 7)} ${pad_left("${n(b.keys)}", 7)} ${pad_left("${n(only_a)}", 8)} ${pad_left("${n(only_b)}", 8)} ${pad_left("${n(differ)}", 8)}"
+}
+
+fn distinct(xs: List<string>) -> List<string> {
+    mut seen: Map<string, bool> = {}
+    mut out: List<string> = []
+    for x in xs {
+        if !seen.has(x) {
+            seen.set(x, true)
+            out.push(x)
+        }
+    }
+    out
+}
+
+/// How many names carrying a process-local index each kind's keys and values hold, as a dict prints.
+fn carried(label: string, s: KeptStore) -> string {
+    mut order: List<string> = []
+    mut hits: Map<string, int> = {}
+    for k in s.keys {
+        if local_names(k.bytes()) > 0 { order = counted(order, hits, "${kind_of(k)} KEY", 1) }
+        let n = local_names(s.values.get(k)!)
+        if n > 0 { order = counted(order, hits, "${kind_of(k)} value", n) }
+    }
+    "names carrying a process-local index in ${label} {${["'${h}': ${hits.get(h)!}" for h in order].join(", ")}}"
+}
+
+fn counted(order: List<string>, mut hits: Map<string, int>, key: string, n: int) -> List<string> {
+    let had = hits.get(key)
+    hits.set(key, (had ?? 0) + n)
+    if had == null { order.concat([key]) } else { order }
+}
+
+/// How many `const$<n>$<word>`, `expr$…` or `seat$…` names a text holds, read left to right, none
+/// overlapping: the word runs over letters, digits, `_` and `.`.
+export fn local_names(b: Bytes) -> int {
+    mut n = 0
+    mut i = 0
+    while i < b.length {
+        let end = local_name_end(b, i)
+        if end > i {
+            n = n + 1
+            i = end
+        } else {
+            i = i + 1
+        }
+    }
+    n
+}
+
+/// Where a process-local name starting at `i` ends, or `i` when none starts there.
+fn local_name_end(b: Bytes, i: int) -> int {
+    let lead? = ["const", "expr", "seat"].find(spells_at(b, i, it)) else { return i }
+    mut j = i + lead.length
+    if j >= b.length || b.at(j) != 36 { return i }
+    j = j + 1
+    let digits = j
+    while j < b.length && b.at(j) >= 48 && b.at(j) <= 57 { j = j + 1 }
+    if j == digits || j >= b.length || b.at(j) != 36 { return i }
+    j = j + 1
+    let word = j
+    while j < b.length && word_octet(b.at(j)) { j = j + 1 }
+    if j == word { i } else { j }
+}
+
+fn spells_at(b: Bytes, i: int, w: string) -> bool {
+    i + w.length <= b.length && (0..w.length).all((k) -> b.at(i + k) == w.char_code(k))
+}
+
+fn word_octet(c: int) -> bool {
+    c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 95 || c == 46
+}
+
+/// The keys that differ, kind by kind and at most 400 of each: a binary pair by its sizes (40 at
+/// most), a text pair by the lines each side alone holds (60 at most, two of each side shown).
+fn diffs(kinds: List<string>, a: KeptStore, b: KeptStore, differ: List<string>) -> List<string> {
+    mut out: List<string> = []
+    mut shown = 0
+    for kd in kinds {
+        for k in sorted_texts(differ.filter(kind_of(it) == kd)).take(400) {
+            let x = a.values.get(k)!
+            let y = b.values.get(k)!
+            let tx? = x.text() else {
+                if shown < 40 {
+                    out.push("DIFF ${cut(k, 70)} binary ${x.length} vs ${y.length} bytes")
+                    shown = shown + 1
+                }
+                continue
+            }
+            let ty? = y.text() else {
+                if shown < 40 {
+                    out.push("DIFF ${cut(k, 70)} binary ${x.length} vs ${y.length} bytes")
+                    shown = shown + 1
+                }
+                continue
+            }
+            if shown < 60 {
+                out = out.concat(text_diff(k, tx, ty))
+                shown = shown + 1
+            }
+        }
+    }
+    out
+}
+
+fn text_diff(k: string, a: string, b: string) -> List<string> {
+    let la = every_line(a)
+    let lb = every_line(b)
+    let sa = presence(la)
+    let sb = presence(lb)
+    let gone = la.filter((l) -> !sb.has(l))
+    let came = lb.filter((l) -> !sa.has(l))
+    let note = if gone.is_empty() && came.is_empty() {
+        "same lines, another order"
+    } else {
+        "${gone.length} lines only in A, ${came.length} only in B"
+    }
+    ["DIFF ${cut(k, 70)}: ${note}"]
+        .concat(gone.take(2).map("   A| ${cut(it, 230)}"))
+        .concat(came.take(2).map("   B| ${cut(it, 230)}"))
+}
+
+fn presence(xs: List<string>) -> Map<string, bool> {
+    mut m: Map<string, bool> = {}
+    for x in xs { m.set(x, true) }
+    m
+}
+
+/// The first three keys of each kind that one side alone holds, with the start of their text.
+fn onlies(
+    kinds: List<string>,
+    a: KeptStore,
+    b: KeptStore,
+    only_a: List<string>,
+    only_b: List<string>,
+) -> List<string> {
+    [only_line(side.label, k, side.store.values.get(k)!) for kd in kinds for side in [Side { label: "A", store: a, keys: only_a }, Side { label: "B", store: b, keys: only_b }] for k in sorted_texts(side.keys.filter(kind_of(it) == kd)).take(3)]
+}
+
+type Side = { label: string, store: KeptStore, keys: List<string> }
+
+fn only_line(side: string, k: string, v: Bytes) -> string {
+    "ONLY ${side} ${cut(k, 80)} (${v.length} bytes) ${cut(v.text() ?? "", 120).replace("\n", " | ")}"
+}
+
+/// The first `n` characters of a text.
+fn cut(s: string, n: int) -> string {
+    let cs = codepoints(s)
+    if cs.length <= n { s } else { from_codepoints(cs.take(n)) }
+}
+
+/// Every line of a text, the empty one after a final newline among them: `""` is one empty line.
+fn every_line(s: string) -> List<string> {
+    let parts = s.split("\n")
+    if s.is_empty() || s.ends_with("\n") { parts.concat([""]) } else { parts }
 }
