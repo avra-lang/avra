@@ -12,7 +12,6 @@ use features.{
     TypeRow,
     TypeArgs,
     MethodCall,
-    LowerCx,
     no_law,
     no_variants,
     unknown_answer,
@@ -22,13 +21,13 @@ use diagnostics.{DiagCode, Voice}
 
 export fn cells() -> LanguageFeature {
     let methods = table<MethodRow> {
-        name     | takes        | lower        | effect                | answers
-        "new"    | on_cell_type | lower_new    | ReceiverEffect.Read   | unknown_answer
-        "get"    | on_cell      | lower_get    | ReceiverEffect.Lends  | unknown_answer
-        "set"    | on_cell      | lower_set    | ReceiverEffect.Shared | void_answer
-        "push"   | on_cell      | lower_push   | ReceiverEffect.Shared | void_answer
-        "set_at" | on_cell      | lower_set_at | ReceiverEffect.Shared | void_answer
-        "put"    | on_cell      | lower_put    | ReceiverEffect.Shared | void_answer
+        name     | takes        | effect                | answers
+        "new"    | on_cell_type | ReceiverEffect.Read   | unknown_answer
+        "get"    | on_cell      | ReceiverEffect.Lends  | unknown_answer
+        "set"    | on_cell      | ReceiverEffect.Shared | void_answer
+        "push"   | on_cell      | ReceiverEffect.Shared | void_answer
+        "set_at" | on_cell      | ReceiverEffect.Shared | void_answer
+        "put"    | on_cell      | ReceiverEffect.Shared | void_answer
     }
     let types = table<TypeRow> {
         name   | arity | slots | judge  | builds     | variants
@@ -53,79 +52,11 @@ fn on_cell_type(t: Type) -> bool {
 
 fn on_cell(t: Type) -> bool { t is .Cell }
 
-/// A new cell OWNS what it holds: a list or map seed some binding still
-/// holds is copied into it here, so the cell's in-place writes (`push`,
-/// `set_at`, `put`) never reach the binding it was made from.
-fn lower_new(mut cx: LowerCx, mc: MethodCall) -> Reg {
-    if mc.args.length != 1 { return cx.lower_defect(mc.e, "a Cell.new without one value survived typing") }
-    let value = cx.reg_of(mc.args[0])
-    let held? = cx.view.types.cell_inner(cx.type_at(mc.e)) else {
-        return cx.lower_defect(mc.e, "a Cell.new whose cell has no held type survived typing")
-    }
-    cell_holding(cx, held, value)
-}
-
-/// A fresh cell holding `value` — the ONE way a `Cell<T>` is minted,
-/// shared by `Cell.new` and a `state` field's default or written slot.
-/// The cell OWNS what it holds: a list or map value is opened unique,
-/// so the cell's in-place writes never reach a binding it was made from.
-export fn cell_holding(mut cx: LowerCx, held: TypeId, value: Reg) -> Reg {
-    let size = cx.box_size(1)
-    let cell = cx.grown_box(Type.Cell(held), size, [value])
-    if written_in_place(cx.view.types.seen_shape(held)) {
-        let _ = cx.owned_slot_unique(cx.view.types.shape_of(held), cell, cx.const_int(0))
-    }
-    cell
-}
-
 /// Whether a cell writes this shape in place — the list `push` and
 /// `set_at` grow and the map `put` fills. No other held value is ever
 /// written through the cell, so no other seed needs opening.
 fn written_in_place(t: Type) -> bool {
     match t { .List(_) or .Map(_, _) -> true, _ -> false }
-}
-
-/// What the cell holds, OPENED for a write in place: its own box when
-/// the cell is its only holder, a copy stored back when a `get` still
-/// holds it — so a value read out never sees a later write.
-fn held_alone(mut cx: LowerCx, cell: ExprId, held: TypeId) -> Reg {
-    cx.slot_unique(cx.view.types.shape_of(held), cx.reg_of(cell), cx.const_int(0))
-}
-
-fn lower_get(mut cx: LowerCx, mc: MethodCall) -> Reg {
-    cx.proven_read(cx.reg_of(mc.subject), 0, cx.view.types.cell_inner(cx.type_at(mc.subject)))
-}
-
-fn lower_set(mut cx: LowerCx, mc: MethodCall) -> Reg {
-    cx.slot_write_proved(cx.reg_of(mc.subject), cx.const_int(0), cx.reg_of(mc.args[0]))
-    cx.hollow_of(cx.type_at(mc.e))
-}
-
-fn lower_push(mut cx: LowerCx, mc: MethodCall) -> Reg {
-    let first? = mc.args.first() else { return cx.lower_defect(mc.e, "a push without its value survived typing") }
-    let held: TypeId? = cx.view.types.cell_inner(cx.type_at(mc.subject))
-    if held == null { return cx.lower_defect(mc.e, "a Cell.push whose cell has no held type survived typing") }
-    let list = held_alone(cx, mc.subject, held!)
-    cx.push_slot(list, cx.reg_of(first))
-    cx.hollow_of(cx.type_at(mc.e))
-}
-
-fn lower_set_at(mut cx: LowerCx, mc: MethodCall) -> Reg {
-    if mc.args.length != 2 { return cx.lower_defect(mc.e, "a set_at without its index and value survived typing") }
-    let held: TypeId? = cx.view.types.cell_inner(cx.type_at(mc.subject))
-    if held == null { return cx.lower_defect(mc.e, "a Cell.set_at whose cell has no held type survived typing") }
-    let list = held_alone(cx, mc.subject, held!)
-    cx.slot_write(list, cx.reg_of(mc.args[0]), cx.reg_of(mc.args[1]))
-    cx.hollow_of(cx.type_at(mc.e))
-}
-
-fn lower_put(mut cx: LowerCx, mc: MethodCall) -> Reg {
-    if mc.args.length != 2 { return cx.lower_defect(mc.e, "a put without its key and value survived typing") }
-    let held: TypeId? = cx.view.types.cell_inner(cx.type_at(mc.subject))
-    if held == null { return cx.lower_defect(mc.e, "a Cell.put whose cell has no held type survived typing") }
-    let map = held_alone(cx, mc.subject, held!)
-    cx.map_set(map, cx.reg_of(mc.args[0]), cx.reg_of(mc.args[1]))
-    cx.hollow_of(cx.type_at(mc.e))
 }
 
 fn cell_shape(args: TypeArgs) -> Type { Type.Cell(args.parts[0]) }
