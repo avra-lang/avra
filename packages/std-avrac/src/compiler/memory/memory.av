@@ -263,6 +263,7 @@ fn memory_ins(
         viewed: viewed_regs(layouts, ins),
         death: death_points(twins, ins, last),
         exits: next_exits(ins),
+        taking: Cell.new([]),
     }
     for at, raw in ins {
         let i = owned_form(twins, layouts, immortal, at, raw)
@@ -296,8 +297,11 @@ fn memory_ins(
             // the enclosing scope owns `dst`, the merge of both.
             .IfStart(_) or .SwitchStart(_, _) -> {
                 handing.push(life.handed_yields(open_scopes, at))
+                let took = life.arm_owned(open_scopes, at, life.taking.get().last() ?? [])
+                for r in took { disowns(open_scopes, r) }
+                life.taking.push(took)
                 // LICENSED compiler.bracket_ritual: a scope STACK walked by the pass, not a bracket body
-                open_scopes.push(nested_scope(open_scopes))
+                open_scopes.push(nested_scope(open_scopes) with { managed: took })
                 out.push(i)
             },
             .Cleanup(_) -> {
@@ -312,12 +316,14 @@ fn memory_ins(
                 // LICENSED loops.push_loop: the pass's OUTPUT accumulates
                 for s in arm_handed(layouts, scope, gives, handing.last() ?? []) { out.push(s) }
                 // LICENSED compiler.bracket_ritual: a scope STACK walked by the pass, not a bracket body
-                open_scopes.push(nested_scope(open_scopes))
+                open_scopes
+                    .push(nested_scope(open_scopes) with { managed: life.taking.get().last() ?? [] })
                 out.push(i)
             },
             .RegionEnd(_, gives) -> {
                 let scope = open_scopes.pop() ?? empty_scope()
                 let handed = handing.pop()
+                life.taking.set(life.taking.get().take(life.taking.get().length - 1))
                 // LICENSED loops.push_loop: the pass's OUTPUT is written by one verb, `push`, at every site
                 for s in noted_all("a region's close", scope.settled(gives)) { out.push(s) }
                 // LICENSED loops.push_loop: the pass's OUTPUT accumulates
@@ -1429,6 +1435,8 @@ type Lives = {
     death: List<int>,
     /// Each instruction's next `FnExit` at or after it, at any depth; the body's length past the last.
     exits: List<int>,
+    // each open region's TAKEN values: what its arms own in turn, the enclosing scope having let go
+    taking: Cell<List<List<Reg>>>,
 }
 
 impl Lives {
@@ -1455,14 +1463,106 @@ impl Lives {
         let close = region_exit(self.ins, at)
         let merged? = region_dst(self.ins[close]) else { return [] }
         if !self.layouts[merged.index].counted() { return [] }
+        let gives = self.region_gives(at, close)
+        [r for j, r in gives if !gives.take(j).any(same_reg(it, r)) && self.hands(open_scopes, r, close)]
+    }
+
+    /// What each arm of the region opening at `at` and closing at `close` yields, in arm order.
+    fn region_gives(at: int, close: int) -> List<Reg> {
         mut out: List<Reg> = []
         mut k = at
         while k < close {
             k = arm_exit(self.ins, k + 1).boundary
-            let r = arm_gives(self.ins[k])
-            if !out.any(same_reg(it, r)) && self.hands(open_scopes, r, close) { out.push(r) }
+            out.push(arm_gives(self.ins[k]))
         }
         out
+    }
+
+    /// THE VALUES THE REGION OPENING AT `at` TAKES from the scope it opens in: each owned there once,
+    /// yielded by no arm, itself or through a view, and read for the last time inside the region on every path through it. Each
+    /// arm owns it in turn — it moves at its last read there, or its arm's close releases it — so every
+    /// path settles one reference and none is retained. `inherited` is what the region whose arm it
+    /// opens in took.
+    fn arm_owned(open_scopes: Stack<Scope>, at: int, inherited: List<Reg>) -> List<Reg> {
+        let top? = open_scopes.top() else { return [] }
+        if !counts(top.tier) { return [] }
+        let close = region_exit(self.ins, at)
+        let gives = self.region_gives(at, close)
+        [r for r in top.managed if self.layouts[r.index].counted() &&
+            self.ends_within(r, at, close, inherited.any(same_reg(it, r))) &&
+            owned_once(open_scopes, r) &&
+            !self.yields_ride(gives, r, close)]
+    }
+
+    /// Whether one of `gives` is `r` or a view riding it, taken before `close`: a yield that carries
+    /// the box past its arm.
+    fn yields_ride(gives: List<Reg>, r: Reg, close: int) -> bool {
+        let family = [r].concat(self.views(r, close))
+        gives.any((g: Reg) -> family.any(same_reg(it, g)))
+    }
+
+    /// Whether `r` is read inside the region from `at` to `close` and never past it: defined at the
+    /// region's level and dead before its close, or — taken by the region it opens in an arm of — read
+    /// inside and unread from the close to that arm's own end.
+    fn ends_within(r: Reg, at: int, close: int, taken: bool) -> bool {
+        if taken {
+            return (at + 1..close).any(reads_any(self.ins[it], [r])) &&
+                self.arm_closes(self.arm_path_end(r, close))
+        }
+        let dies = self.death[r.index]
+        dies > at && dies < close && level_span(self.ins, self.defs[r.index], at)
+    }
+
+    /// Whether `r`, taken by an open region and owned by the arm `at` stands in, is read there for the
+    /// last time on that path: read once at `at`, and unread from there, out through the blocks it
+    /// stands in, to the close of the very arm whose scope holds it.
+    fn dies_in_arm(open_scopes: Stack<Scope>, r: Reg, at: int) -> bool {
+        let stop? = self.path_from(r, at, true) else { return false }
+        self.arm_closes(stop.at) &&
+            holder_of(open_scopes, r) == open_scopes.depth() - 1 - stop.out &&
+            self.taking.get().any((took: List<Reg>) -> took.any(same_reg(it, r))) &&
+            [x for x in reads_of(self.ins[at]) if same_reg(x, r)].length == 1
+    }
+
+    /// Why no region takes `r`, whose last reads stand in sibling arms past `at`: it is a parameter, a
+    /// loop open at `at` runs again past its definition, or a region holding `at` yields it or a view
+    /// riding it.
+    fn sibling_decline(r: Reg, at: int) -> MoveDecline? {
+        let def = self.defs[r.index]
+        if def < 0 { return MoveDecline.Borrowed }
+        if loops_between(self.ins, def, at) > 0 { return MoveDecline.LoopCarried }
+        if self
+            .openers(def, at)
+            .any(
+                (k: int) -> self
+                    .yields_ride(self.region_gives(k, region_exit(self.ins, k)), r, region_exit(self.ins, k)),
+            ) {
+            return MoveDecline.YieldedView
+        }
+        null
+    }
+
+    /// The regions holding `at` that open past `from`, each by its opening.
+    fn openers(from: int, at: int) -> List<int> {
+        mut out: List<int> = []
+        mut depth = 0
+        mut k = at - 1
+        while k > from {
+            let i = self.ins[k]
+            if closes(i) { depth = depth + 1 }
+            if opens(i) {
+                if depth == 0 && opens_region(i) { out.push(k) }
+                if depth > 0 { depth = depth - 1 }
+            }
+            k = k - 1
+        }
+        out
+    }
+
+    /// Whether a path's stop `k` is an arm's close.
+    fn arm_closes(k: int?) -> bool {
+        let at? = k else { return false }
+        self.ins[at] is .ArmEnd || self.ins[at] is .RegionEnd
     }
 
     /// Whether `r`, yielded by an arm of the region closing at `close`, is the enclosing scope's
@@ -1474,7 +1574,9 @@ impl Lives {
     /// Whether the call at `at` hands its first seat over, and how.
     fn handover(open_scopes: Stack<Scope>, at: int) -> Handover {
         let r? = handed_seat(self.ins[at]) else { return Handover.Kept }
-        if !self.layouts[r.index].counted() || !self.dies_at(r, at) { return Handover.Kept }
+        if !self.layouts[r.index].counted() { return Handover.Kept }
+        if self.dies_in_arm(open_scopes, r, at) { return Handover.Owned }
+        if !self.dies_at(r, at) { return Handover.Kept }
         if self.owns_moving(open_scopes, r, at) { return Handover.Owned }
         let slot? = self.refilled_cell(r, at) else { return Handover.Kept }
         Handover.Emptied(slot)
@@ -1489,10 +1591,11 @@ impl Lives {
         rt_moving_twin(callee)
     }
 
-    /// Whether a store's value MOVES into the cell: it dies at the store,
-    /// and the innermost scope owns it.
+    /// Whether a store's value MOVES into the cell: it dies at the store and the innermost scope owns
+    /// it, or the arm owning it reads it there for the last time.
     fn moves(open_scopes: Stack<Scope>, r: Reg, at: int) -> bool {
-        self.owns_moving(open_scopes, r, at) && self.dies_at(r, at)
+        self.owns_moving(open_scopes, r, at) && self.dies_at(r, at) ||
+            self.dies_in_arm(open_scopes, r, at)
     }
 
     /// Whether the scope that would give `r` up at `at` may: the innermost one, or on a path that
@@ -1526,7 +1629,7 @@ impl Lives {
     /// Whether `r`'s last reads at and past `at` stand in sibling arms of one region: the arm `at`
     /// stands in closes with no read of it, and nothing past the region's close reads it.
     fn last_in_siblings(r: Reg, at: int) -> bool {
-        let k? = self.path_end(r, at) else { return false }
+        let k? = self.arm_path_end(r, at) else { return false }
         let close = match self.ins[k] {
             .RegionEnd(_, _) -> k,
             .ArmEnd(_) -> region_exit(self.ins, k),
@@ -1539,19 +1642,31 @@ impl Lives {
     /// the first `FnExit`, close or turn there. Absent when a read comes first, when a view is read at
     /// `at` itself, when a jump nested on the way leaves a loop the path stood in, or when nothing
     /// stops it.
-    fn path_end(r: Reg, at: int) -> int? {
+    fn path_end(r: Reg, at: int) -> int? { self.path_from(r, at, false)?.at }
+
+    /// Where the path from `at` stops, as `path_end` says, past the close of every block it stands in
+    /// that yields nothing riding `r`: the path to the close of the arm holding those blocks.
+    fn arm_path_end(r: Reg, at: int) -> int? { self.path_from(r, at, true)?.at }
+
+    /// `path_end`, walking out through the blocks it stands in where `blocks` says so, and how many.
+    fn path_from(r: Reg, at: int, blocks: bool) -> PathStop? {
         let views = self.views(r, at)
         if reads_any(self.ins[at], views) { return null }
         let family = [r].concat(views)
         mut depth = 0
         mut loops = 0
+        mut out = 0
         mut k = at + 1
         while k < self.ins.length {
             let i = self.ins[k]
             if reads_any(i, family) || leaves_loops(i, loops) { return null }
-            if depth == 0 && (closes(i) || turns(i) || i is .LoopJump || i is .FnExit) { return k }
+            let walks_out = blocks && depth == 0 && i is .ScopeExit
+            if walks_out { out = out + 1 }
+            if !walks_out && depth == 0 && (closes(i) || turns(i) || i is .LoopJump || i is .FnExit) {
+                return PathStop { at: k, out: out }
+            }
             if opens(i) { depth = depth + 1 }
-            if closes(i) { depth = depth - 1 }
+            if closes(i) && !walks_out { depth = depth - 1 }
             if i is .LoopStart { loops = loops + 1 }
             if i is .LoopEnd { loops = loops - 1 }
             k = k + 1
@@ -1815,6 +1930,9 @@ fn leaves_loops(i: Ins, opened: int) -> bool {
     match i { .LoopJump(outward, _) -> outward >= opened, rest -> false }
 }
 
+/// Where a path stops, and how many blocks it walked out of on the way.
+type PathStop = { at: int, out: int }
+
 /// A reference a scope gave up on one path alone: `r`, the depth of the scope that held it, and the
 /// `FnExit` that path leaves by.
 type Parted = { r: Reg, depth: int, exit: int }
@@ -1822,6 +1940,10 @@ type Parted = { r: Reg, depth: int, exit: int }
 /// The scope holding `r` gives up its reference, moved at `at`: kept in `parted` where only the
 /// path through `at` gave it up, until that path's exit.
 fn moves_on(mut open_scopes: Stack<Scope>, parted: Cell<List<Parted>>, life: Lives, r: Reg, at: int) {
+    if life.dies_in_arm(open_scopes, r, at) {
+        disowns_held(open_scopes, r)
+        return
+    }
     if !life.parts_at(r, at) {
         disowns(open_scopes, r)
         return
@@ -1831,6 +1953,14 @@ fn moves_on(mut open_scopes: Stack<Scope>, parted: Cell<List<Parted>>, life: Liv
     let held = open_scopes.at(depth)
     open_scopes.rewrite_at(depth, held with { managed: kept_out(held.managed, r) })
     parted.push(Parted { r: r, depth: depth, exit: exit })
+}
+
+/// The innermost open scope holding `r` gives up one reference to it: an arm's move inside a block
+/// gives up its arm's.
+fn disowns_held(mut open_scopes: Stack<Scope>, r: Reg) {
+    let depth? = holder_of(open_scopes, r) else { return }
+    let held = open_scopes.at(depth)
+    open_scopes.rewrite_at(depth, held with { managed: kept_out(held.managed, r) })
 }
 
 /// The depth of the innermost open scope holding `r`.
@@ -1875,10 +2005,11 @@ fn noted(reason: string, n: int) {
 }
 
 /// A retain at `at` of a value whose last reads stand in sibling arms, filed where declines are asked
-/// for: a move in every arm would remove it.
+/// for under the reason no region could take it.
 fn declined_siblings(declines: Cell<List<InsDeclined>>?, life: Lives, r: Reg, at: int) {
     if declines == null || !life.last_in_siblings(r, at) { return }
-    declines!.push(InsDeclined { at: at, declined: Declined.Move(MoveDecline.SiblingArms) })
+    let why? = life.sibling_decline(r, at) else { return }
+    declines!.push(InsDeclined { at: at, declined: Declined.Move(why) })
 }
 
 /// `placed`, each retain and release tallied as placed at `site`.
@@ -1965,4 +2096,14 @@ export fn rc_reasons_said() -> string? {
         (a: string, b: string) -> tally.get(a) ?? 0 > tally.get(b) ?? 0,
     )
     "rc reasons (placed):\n${["  ${tally.get(r) ?? 0}  ${r}" for r in reasons].join("\n")}"
+}
+
+/// How many loops open at `to` opened past `from`.
+fn loops_between(ins: List<Ins>, from: int, to: int) -> int {
+    mut open = 0
+    for k in from + 1..to {
+        if ins[k] is .LoopStart { open = open + 1 }
+        if ins[k] is .LoopEnd && open > 0 { open = open - 1 }
+    }
+    open
 }
