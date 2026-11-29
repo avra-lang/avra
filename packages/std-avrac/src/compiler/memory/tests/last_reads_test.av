@@ -1,0 +1,43 @@
+// A cell's last read takes the cell's own reference, and a merge that stands for the whole body is
+// counted by nobody — each beside a shape that must still count.
+use @std.avrac.core.{Ins}
+use @std.avrac.testing.{ir_of}
+
+/// The program of compiler/memory/tests/last_reads, one fn each.
+const READS: string = "fn gathered(xs: List<string>) -> List<string> {\n    mut out: List<string> = []\n    for x in xs { out.push(\"\${x}.\") }\n    out\n}\n\nfn held_in_loop(xs: List<string>) -> int {\n    mut out: List<string> = [\"s\"]\n    mut n = 0\n    for x in xs {\n        let now = out\n        out.push(x)\n        n = n + now.length\n    }\n    n + out.length\n}\n\nfn read_twice(xs: List<string>) -> string {\n    mut out = xs\n    let first = out\n    let last = out\n    \"\${first.length}\${last.length}\${first.join(\"\")}\"\n}\n\nfn left_early(xs: List<string>, stop: bool) -> int {\n    mut out = [\"a\"]\n    for x in xs { out.push(x) }\n    let held = out\n    if stop { return held.length }\n    held.length + 1\n}\n\nfn chosen(a: string?, b: string) -> string {\n    let x? = a else { return b }\n    x\n}\n\nfn nested(c: bool, d: bool, a: string, b: string) -> string {\n    let x = if c { if d { a } else { b } } else { \"lit\" }\n    \"\${x}!\"\n}\n\nfn mixed(c: bool, a: string) -> string {\n    let x = if c { a } else { \"\${a}\${a}\" }\n    \"\${x}?\"\n}\n\nfn kept(c: bool, a: string, b: string) -> List<string> {\n    let x = if c { a } else { b }\n    [x, x]\n}\n\nfn stored(c: bool, a: string, b: string) -> string {\n    let x = if c { a } else { b }\n    mut cell = x\n    cell = \"\${cell}+\"\n    \"\${x}\${cell}\"\n}\n\nfn from_cell(c: bool, a: string) -> string {\n    mut cell = \"\${a}1\"\n    let x = if c { cell } else { a }\n    cell = \"z\"\n    \"\${x}\${cell}\"\n}\n\nlet g = gathered([\"p\", \"q\"])\n\"\${g.join(\"\")} \${held_in_loop([\"a\", \"b\"])} \${read_twice([\"u\", \"v\"])} \${left_early([\"b\"], true)}\${left_early([\"b\"], false)} \${chosen(null, \"q\")}\${chosen(\"r\", \"q\")} \${nested(true, false, \"a\", \"b\")}\${nested(false, true, \"a\", \"b\")} \${mixed(false, \"m\")} \${kept(true, \"k\", \"j\").join(\"\")} \${stored(false, \"a\", \"s\")} \${from_cell(true, \"c\")}\${from_cell(false, \"c\")}\"\n"
+
+/// How many of the fn `name`'s instructions `counted` holds for.
+fn counted_in(name: string, counted: fn(Ins) -> bool) -> int {
+    let b = ir_of(READS).fns.find(it.name.ends_with(".${name}"))!
+    b.ins.filter(counted(it)).length
+}
+
+fn forgets(i: Ins) -> bool {
+    match i { .CallRtVoid(callee, _) -> callee == "avra_cell_forget", _ -> false }
+}
+
+fn retains(i: Ins) -> bool { i is .Retain }
+
+fn releases(i: Ins) -> bool { i is .Release }
+
+spec "compiler/memory — a last read and a merge that stands" {
+    given "a cell read for the last time at its own nesting" {
+        then "the load takes the cell's reference" { counted_in("gathered", forgets) == 1 }
+        then "and counts nothing of its own" { counted_in("gathered", retains) == 0 }
+    }
+    given "a cell read inside a loop it outlives" {
+        then "the read takes a count of its own" { counted_in("held_in_loop", retains) == 1 }
+        then "and leaves the cell its reference" { counted_in("held_in_loop", forgets) == 0 }
+    }
+    given "a cell written after a merge read it" {
+        then "the cell keeps its reference" { counted_in("from_cell", forgets) == 0 }
+        then "the merge is the scope's to release" { counted_in("from_cell", releases) == 1 }
+    }
+    given "a merge of params and literals, nested" {
+        then "no arm counts it" { counted_in("nested", retains) == 0 }
+        then "and no scope releases it" { counted_in("nested", releases) == 0 }
+    }
+    given "a merge with an arm the body owns" {
+        then "the borrowed arm counts its yield" { counted_in("mixed", retains) == 1 }
+    }
+}

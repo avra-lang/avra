@@ -1,0 +1,133 @@
+// Attacks on a cell's last read and on a firm merge: each shape that must still count, under
+// AVRA_RC_GUARD=1 in both engines.
+
+type Holder = { items: List<string>, n: int }
+
+state log: List<string> = []
+
+state stash: List<List<string>> = []
+
+fn note(s: string) { log.push(s) }
+
+fn grown(mut xs: List<string>) { xs.push("g") }
+
+// a view into the cell's box read after the cell's last load, that load's box let go
+fn view_past(xs: List<List<string>>) -> string {
+    // LICENSED let_stmt.unmutated_mut: the `mut` makes the cell whose reads are under test
+    mut out = xs
+    let inner = out[0]
+    let all = out
+    stash = all
+    stash = []
+    inner.join("")
+}
+
+// an earlier load of the cell read after the last one, that one's box let go
+fn load_past(xs: List<string>) -> string {
+    // LICENSED let_stmt.unmutated_mut: the `mut` makes the cell whose reads are under test
+    mut out = [xs]
+    let first = out
+    let all = out
+    stash = all
+    stash = []
+    "${first.length}${first[0].join("")}"
+}
+
+// the cell handed to a writing seat after the load that looked last
+fn seat_after(xs: List<string>) -> string {
+    mut out = xs
+    let held = out
+    grown(out)
+    "${held.length}${out.length}"
+}
+
+// a merge of a writing seat's field, the seat written after
+fn seat_merge(mut h: Holder, c: bool) -> string {
+    let x = if c { h.items } else { ["lit"] }
+    h.items = ["new"]
+    "${x.join("")}${h.items.join("")}"
+}
+
+// a merge of a param, the param's box emptied by a callee through the caller's cell
+fn param_merge(xs: List<string>, c: bool) -> string {
+    let x = if c { xs } else { ["o"] }
+    "${x.join("")}"
+}
+
+// a merge whose arm reads a cell written after
+fn cell_arm(c: bool, a: string) -> string {
+    mut cell = "${a}1"
+    let x = if c { cell } else { a }
+    cell = "w"
+    "${x}${cell}"
+}
+
+// a merge whose arm reads a `Cell`, the `Cell` set after
+fn cell_box_arm(c: bool, a: string, box: Cell<string>) -> string {
+    let x = if c { box.get() } else { a }
+    box.set("set")
+    "${x}${box.get()}"
+}
+
+// each shape inside a loop
+fn in_loop(xs: List<string>, c: bool) -> string {
+    mut acc: List<string> = []
+    for x in xs {
+        mut cell = ["${x}"]
+        cell.push("!")
+        let held = cell
+        let y = if c { x } else { "lit" }
+        acc.push("${held.join("")}${y}")
+    }
+    acc.join(",")
+}
+
+// a cell whose last load sits in a loop the cell outlives
+fn outlived_loop(xs: List<string>) -> string {
+    mut cell = ["s"]
+    mut seen: List<string> = []
+    for x in xs {
+        let held = cell
+        cell.push(x)
+        seen.push("${held.length}")
+    }
+    "${seen.join("")}${cell.length}"
+}
+
+// each shape under a deferred block
+fn deferred(xs: List<string>, c: bool) -> int {
+    // LICENSED let_stmt.unmutated_mut: the `mut` makes the cell whose reads are under test
+    mut cell = ["${xs.length}"]
+    defer { note("d${cell.length}") }
+    let held = cell
+    let y = if c { xs } else { ["lit"] }
+    defer { note("e${y.length}${held.length}") }
+    held.length + y.length
+}
+
+// a deferred block reading the cell after its last load in the body
+fn deferred_reads(xs: List<string>) -> int {
+    // LICENSED let_stmt.unmutated_mut: the `mut` makes the cell whose reads are under test
+    mut cell = xs
+    defer { note("r${cell.join("")}") }
+    let held = cell
+    held.length
+}
+
+// an early exit after the last load, and one before it
+fn exits(xs: List<string>, a: bool, b: bool) -> int {
+    mut cell = ["x"]
+    if a { return cell.length }
+    // LICENSED loops.push_loop: the push fills the cell whose last read is under test
+    for x in xs { cell.push(x) }
+    let held = cell
+    if b { return held.length }
+    held.length * 10
+}
+
+mut source = ["p", "q"]
+mut h = Holder { items: ["it"], n: 1 }
+let b = Cell.new("box")
+let p = param_merge(source, true)
+source = ["r"]
+"${view_past([["v${1}"], ["w"]])} ${load_past(["l${1}"])} ${seat_after(["a"])} ${seat_merge(h, true)}${seat_merge(h, false)} ${p}${param_merge(source, false)} ${cell_arm(true, "c")}${cell_arm(false, "c")} ${cell_box_arm(true, "a", b)}${cell_box_arm(false, "a", b)} ${in_loop(["m", "n"], true)} ${in_loop(["m"], false)} ${outlived_loop(["a", "b"])} ${deferred(["a"], true)}${deferred(["a"], false)} ${deferred_reads(["z", "y"])} ${exits(["a"], true, false)}${exits(["a"], false, true)}${exits(["a"], false, false)} ${log.join(",")}"
