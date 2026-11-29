@@ -808,6 +808,7 @@ pkgs_part() {
     for path in $suites; do
         p=${path#packages/}
         cold "$p"
+        suite_wants "$p"
         owner=$(awk -v p="$p" '$1 == p { print $2; exit }' "$root/tools/gate/suites.owed")
         if [ -z "$owner" ]; then
             tested "test-$p" "$path"
@@ -937,8 +938,15 @@ keeper_env() {
 # the seed's generation-2 compiler already is
 keeper_wants() {
     case $1 in
-        dev-server) make -s -o avra wasm-runtime wasm-packages >"$out/keeper-$1.wants.log" 2>&1 ;;
+        dev-server) make -s -o avra wasm-runtime wasm-packages dev >"$out/keeper-$1.wants.log" 2>&1 ;;
         tool-witnesses) [ -x build/avra-try ] || cp build/avra build/avra-try ;;
+    esac
+}
+# what a package's suite wants built before it: the dev server's tests run `avra dev`, which is the
+# dev server's own binary beside the compiler
+suite_wants() {
+    case $1 in
+        dev) row dev-built make -s -o avra dev ;;
     esac
 }
 # each keeper named, a row, under the words `keeper_via` names before its make; an owed one (tools/gate/keepers.owed) is judged by its line, not its run
