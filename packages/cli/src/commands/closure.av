@@ -2,7 +2,10 @@
 //! the answers keyed by the test's file; the closure is every answer their kept read sets reach, through
 //! the package's own store and the machine's. It names the files read (and those read WHOLE, by their
 //! text), the declarations read (an item-keyed answer, named and printed from the file as it stands),
-//! and a digest of every (question, answer seen) pair with the compiler's print.
+//! a digest of every (question, answer seen) pair with the compiler's print, and `runs`: `process`
+//! or `io` where the closure reads that std package. `whole_by` names each family of questions that
+//! read ANOTHER file's text whole (`source_text`), with how many such reads: what keeps the grain
+//! file-wide where it could be a declaration's.
 //!
 //! WHY THE LAST ANSWER'S READS ARE THE CLOSURE. A read set is what the newest answer read, and an answer
 //! reads differently only when something it read answered differently: a changed input. So an edit that
@@ -38,6 +41,8 @@ export type Closure = {
     digest: string,
     files: List<string>,
     whole: List<string>,
+    runs: List<string>,
+    whole_by: List<WholeReader>,
     decls: List<ClosedDecl>,
 }
 
@@ -73,6 +78,8 @@ export fn closure_of(root: string, file: string, kept: Layers, print: string) ->
         digest: "",
         files: [],
         whole: [],
+        runs: [],
+        whole_by: [],
         decls: [],
     }
     let roots = [q.known_as for q in kept.questions.values() if file_key(q) == file]
@@ -82,6 +89,7 @@ export fn closure_of(root: string, file: string, kept: Layers, print: string) ->
     mut pairs: List<string> = []
     mut reached: List<Question> = []
     mut whys: List<string> = []
+    mut whole_by: Map<string, int> = {}
     while !todo.is_empty() {
         let h = todo.last()!
         todo = todo.take(todo.length - 1)
@@ -99,6 +107,8 @@ export fn closure_of(root: string, file: string, kept: Layers, print: string) ->
         pairs.push("${named(h)} ${named(r.answer)}")
         let reads = [r.whole_reads.hash_at(4 * i) for i in 0..r.whole_reads.length() / 4]
             .concat([r.part_reads.hash_at(8 * i) for i in 0..r.part_reads.length() / 8])
+        let wide = reads.filter((x) -> reads_whole(kept, x, file))
+        if !wide.is_empty() { whole_by.set(q.query_name, (whole_by.get(q.query_name) ?? 0) + wide.length) }
         todo = todo.concat(reads)
     }
     let files = in_text_order(distinct([f for q in reached for f in [file_key(q)] if f != ""]))
@@ -115,8 +125,40 @@ export fn closure_of(root: string, file: string, kept: Layers, print: string) ->
         digest: digest_of(print, pairs),
         files: files,
         whole: whole,
+        runs: runs_of(files),
+        whole_by: by_count(whole_by),
         decls: named_decls.decls,
     }
+}
+
+/// What a test reaches outside its own process: `process` where its closure reads @std/process, `io`
+/// where it reads @std/io.
+const REACHES: List<Reach> = [
+    Reach { word: "process", package: "@std/process" },
+    Reach { word: "io", package: "@std/io" },
+]
+
+type Reach = { word: string, package: string }
+
+fn runs_of(files: List<string>) -> List<string> {
+    [r.word for r in REACHES if files.any(it.starts_with("${r.package}/"))]
+}
+
+/// A family of questions that read another file's text whole, and how many such reads the closure holds.
+export type WholeReader = { query: string, count: int }
+
+/// Whether the read `h` is of the text of a file other than `test`.
+fn reads_whole(kept: Layers, h: ContentHash, test: string) -> bool {
+    let q? = kept.questions.get(named(h)) else { return false }
+    q.query_name == "source_text" && file_key(q) != "" && file_key(q) != test
+}
+
+/// The families most reads first, then by name.
+fn by_count(m: Map<string, int>) -> List<WholeReader> {
+    sorted_by(
+        [WholeReader { query: k, count: m.get(k)! } for k in m.keys()],
+        (a, b) -> a.count > b.count || a.count == b.count && text_before(a.query, b.query),
+    )
 }
 
 /// The file a keyed question's first key names, as the program names it; "" for a question keyed by
@@ -216,6 +258,24 @@ export fn closure_json(c: Closure) -> string {
                             field("digest", Json.Str(c.digest)),
                             field("files", Json.Arr(c.files.map((f) -> Json.Str(f)))),
                             field("whole", Json.Arr(c.whole.map((f) -> Json.Str(f)))),
+                            field("runs", Json.Arr(c.runs.map((r) -> Json.Str(r)))),
+                            field(
+                                "whole_by",
+                                Json
+                                    .Arr(
+                                        c
+                                            .whole_by
+                                            .map(
+                                                (w) -> Json
+                                                    .Obj(
+                                                        [
+                                                            field("query", Json.Str(w.query)),
+                                                            field("count", Json.Int(w.count)),
+                                                        ],
+                                                    ),
+                                            ),
+                                    ),
+                            ),
                             field(
                                 "decls",
                                 Json
