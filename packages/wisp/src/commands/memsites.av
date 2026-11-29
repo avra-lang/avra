@@ -1,0 +1,135 @@
+//! `wisp memsites <binary> <report>` — names the allocation sites an `AVRA_MEM_STATS` report prints.
+//! Each `mem:   site 0x…` line gains the fn that holds the address, read from the binary's own symbol
+//! table, so a Linux run needs no `atos`. Exit 0 named, 1 refused, 2 usage.
+use @std.cli.{CliResult, Runnable, arg, command}
+use @std.io.{exists, read_text}
+use @std.text.{codepoints, from_codepoints}
+use commands.symbols.{Symbol, by_address, hex_value, holder, nm, symbols_of}
+
+type MemsitesCmd = {}
+
+impl Runnable for MemsitesCmd {
+    fn run(args: CliResult) -> int {
+        let binary = args.arg("binary")
+        let report = read_text(args.arg("report")) catch {
+            eprintln(unread(args.arg("report")))
+            return 1
+        }
+        if !exists(binary) {
+            eprintln(no_binary(binary))
+            return 1
+        }
+        let code = by_address(symbols_of(nm([binary]), ["t", "T", "w", "W"]))
+        if code.is_empty() {
+            eprintln(no_symbols(binary))
+            return 1
+        }
+        for l in named_sites(report, code) { println(l) }
+        0
+    }
+}
+
+export command memsites {
+    description: "Name the allocation sites an AVRA_MEM_STATS report prints, from the binary's own symbols"
+    arg binary {
+        description: "the binary that printed the report"
+        required: true
+    }
+    arg report {
+        description: "the report's file"
+        required: true
+    }
+    run: MemsitesCmd {}
+}
+
+/// Every site line of a report, its `mem: ` cut and the fn holding its address beside it with the
+/// offset into that fn.
+export fn named_sites(report: string, code: List<Symbol>) -> List<string> {
+    [named(l, hex_value(w), code) for l in report.split("\n") for w in [site_word(l)] if w != ""]
+}
+
+fn named(line: string, at: int, code: List<Symbol>) -> string {
+    let s = holder(code, at)
+    "${from_codepoints(codepoints(trailing_cut(line)).drop(5))}  ${site_name(s.name)}+${at - s.at}"
+}
+
+/// The address after a line's first `site 0x`, or "".
+export fn site_word(line: string) -> string {
+    let at = line.index_of("site 0x")
+    if at < 0 { return "" }
+    let from = at + 5
+    mut end = from + 2
+    while end < line.length && is_hex(line.char_code(end)) { end = end + 1 }
+    if end == from + 2 { "" } else { line.substring(from, end) }
+}
+
+fn is_hex(c: int) -> bool { c >= 48 && c <= 57 || c >= 97 && c <= 102 }
+
+/// A symbol as its source names it: every `$XX` decoded, a `~/…/src/` package root cut, the `av_`
+/// prefix dropped, and 150 characters at most.
+export fn site_name(name: string) -> string {
+    let cut = rootless(decoded(name))
+    let stripped = if cut.length >= 3 && cut[0] == 97 && cut[1] == 118 && cut[2] == 95 { cut.drop(3) } else { cut }
+    from_codepoints(stripped.take(150))
+}
+
+/// A mangled name's code points, each `$` before two upper-case hex digits read as the one they spell.
+fn decoded(name: string) -> List<int> {
+    let cs = codepoints(name)
+    mut out: List<int> = []
+    mut i = 0
+    while i < cs.length {
+        if cs[i] == 36 && i + 2 < cs.length && upper_hex(cs[i + 1]) && upper_hex(cs[i + 2]) {
+            out.push(hex_value(from_codepoints([cs[i + 1], cs[i + 2]])))
+            i = i + 3
+        } else {
+            out.push(cs[i])
+            i = i + 1
+        }
+    }
+    out
+}
+
+fn upper_hex(c: int) -> bool { c >= 48 && c <= 57 || c >= 65 && c <= 70 }
+
+/// Every `~/<path>/src/` cut, the path holding no `~` and running to its last `/src/`.
+fn rootless(cs: List<int>) -> List<int> {
+    mut out: List<int> = []
+    mut i = 0
+    while i < cs.length {
+        let end = root_end(cs, i)
+        if end > 0 {
+            i = end
+        } else {
+            out.push(cs[i])
+            i = i + 1
+        }
+    }
+    out
+}
+
+/// Where a `~/…/src/` that starts at `i` ends, or 0 when none starts there.
+fn root_end(cs: List<int>, i: int) -> int {
+    if cs[i] != 126 || i + 1 >= cs.length || cs[i + 1] != 47 { return 0 }
+    let stop = (i + 2..cs.length).find(cs[it] == 126) ?? cs.length
+    let last = (0..stop - i - 6).map(stop - 5 - it).find(src_at(cs, it))
+    if last == null { 0 } else { last! + 5 }
+}
+
+/// Whether `/src/` stands at `j`.
+fn src_at(cs: List<int>, j: int) -> bool { (0..5).all(cs[j + it] == [47, 115, 114, 99, 47][it]) }
+
+/// A line without its trailing blanks.
+fn trailing_cut(line: string) -> string {
+    mut end = line.length
+    while end > 0 && [32, 9, 10, 13, 11, 12].contains(line.char_code(end - 1)) { end = end - 1 }
+    line.substring(0, end)
+}
+
+// ── voices ──
+
+fn unread(path: string) -> string { "memsites: no report at ${path}" }
+
+fn no_binary(path: string) -> string { "memsites: no binary at ${path}" }
+
+fn no_symbols(path: string) -> string { "memsites: ${path} lists no code symbols (stripped?)" }
