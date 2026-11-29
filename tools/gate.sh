@@ -314,7 +314,20 @@ if [ "$slice" = pack ] && [ -d build/gate/builder-store ]; then
     for d in build/gate/builder-store/build/gate/*/machine; do [ ! -d "$d" ] || cp -R "$d/." "$AVRA_CACHE_DIR/"; done
     echo "fact builder-store laid ($laid part(s))" >>"$out/rows"
 fi
+# THE CONTAINER'S OWN ACCOUNTING: cgroup_cpu, its CPU-seconds used so far; measured <slice> <began>
+# <cpu-began>, a slice's wall and CPU-seconds and the container's peak MB so far, `-` where the machine keeps
+# no such count — what a slice's measured cost is read from.
+cgroup_cpu() {
+    awk '$1 == "usage_usec" { print int($2 / 1000000) }' /sys/fs/cgroup/cpu.stat 2> /dev/null
+}
+measured() {
+    m_now=$(cgroup_cpu)
+    m_cpu=-; [ -z "$3" ] || [ -z "$m_now" ] || m_cpu=$((m_now - $3))
+    m_peak=$(awk '{ print int($1 / 1048576) }' /sys/fs/cgroup/memory.peak 2> /dev/null)
+    echo "gate: measured $1 wall=$(( $(date +%s) - $2 )) cpu=$m_cpu peak=${m_peak:--}"
+}
 began=$(date +%s)
+cpu_began=$(cgroup_cpu)
 rows=0
 failed=0
 failures=""
@@ -1175,5 +1188,6 @@ verdict=PASS
 [ -z "$failures" ] || echo "gate: failed:$failures — their words under build/gate/$slice/"
 # every row and its seconds, in the job's own log: what a split is planned by
 sed 's/^/gate: /' "$out/rows"
+measured "$slice" "$began" "$cpu_began"
 echo "GATE $slice $sha8 $verdict rows=$rows failed=$failed $(( $(date +%s) - began ))s"
 [ "$verdict" = PASS ]
