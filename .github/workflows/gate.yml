@@ -51,6 +51,8 @@ jobs:
       key: ${{ steps.reuse.outputs.key }}
       tree: ${{ steps.reuse.outputs.tree }}
       measured: ${{ steps.slices.outputs.measured }}
+      shares: ${{ steps.slices.outputs.shares }}
+      browser_shares: ${{ steps.slices.outputs.browser_shares }}
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 2 }
@@ -211,6 +213,16 @@ jobs:
           # run on the browser leg's machine
           echo "browser=$(sh tools/gate.sh jobs | { grep -E ' keepers-(b|wasm|tw)' || :; } | awk '{ print $1 }' | json)" >> "$GITHUB_OUTPUT"
           sh tools/gate.sh jobs | sed 's/^/gate: job /'
+          # THE SHARES: every slice this gate runs, dealt into five runner jobs that run their slices side by
+          # side (tools/gate.sh `shares`, `share`). A run whose slices' verdicts are reused deals its cost slices
+          # alone; one whose every verdict is reused deals none. One element a share: its name, then its slices
+          lines() { jq -R -s -c 'split("\n") | map(select(length > 0))'; }
+          if [ -n '${{ steps.reuse.outputs.whole }}' ]; then dealt=
+          elif [ -n '${{ steps.reuse.outputs.run }}' ]; then dealt=$(sh tools/gate.sh shares 5 | awk '{ l = $1; for (i = 2; i <= NF; i++) if ($i ~ /^cost-/) l = l " " $i; if (l != $1) print l }')
+          else dealt=$(sh tools/gate.sh shares 5); fi
+          echo "shares=$(printf '%s\n' "$dealt" | lines)" >> "$GITHUB_OUTPUT"
+          echo "browser_shares=$(printf '%s\n' "$dealt" | { grep -E ' keepers-(b|wasm|tw)( |-|$)' || :; } | lines)" >> "$GITHUB_OUTPUT"
+          printf '%s\n' "$dealt" | sed 's/^/gate: share /'
           echo "sha8=$(git rev-parse --short=8 HEAD)" >> "$GITHUB_OUTPUT"
           # A TREE THAT MOVED NOTHING THE COST RECORD MEASURES runs no cost slice (gate.sh's `cost_moved`), so the
           # census and every cost job skip
@@ -230,54 +242,38 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
-  # THE CENSUS COMPILER IS ITS OWN JOB, BESIDE THE SLICES: it took 257 s on train21 (45520921593), and in
-  # the seed every slice waited for it; jobs dealt by seconds leave the cost jobs a runner when it ends
-  census:
-    needs: [seed]
-    # a tree already passed whole, or one that moved nothing the cost record measures, runs no cost slice,
-    # and every job that needs this one skips with it
-    if: needs.seed.outputs.whole == '' && needs.seed.outputs.measured == '1'
-    runs-on: ubuntu-latest
-    container: *gate-image
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-        with: { fetch-depth: 2 }
-      - name: safe directory
-        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
-      - uses: actions/download-artifact@v4
-        with: { name: gate-pack, path: pack }
-      # A REUSED RUN'S CENSUS COMPILER IS THIS TREE'S: taken, never built again
-      - if: needs.seed.outputs.reuse != ''
+      # THE CENSUS COMPILER, BUILT IN THE SEED once the pack is up: every share that counts unpacks it
+      - if: steps.reuse.outputs.whole == '' && steps.slices.outputs.measured == '1' && steps.reuse.outputs.run != ''
         uses: actions/download-artifact@v4
-        with: { name: gate-census, path: reused-census, run-id: "${{ needs.seed.outputs.reuse }}", github-token: "${{ secrets.GITHUB_TOKEN }}" }
-      - name: unpack
-        run: sh tools/gate.sh unpack pack/compiler-${{ needs.seed.outputs.sha8 }}.tar.gz
+        with: { name: gate-census, path: reused-census, run-id: "${{ steps.reuse.outputs.run }}", github-token: "${{ secrets.GITHUB_TOKEN }}" }
+      - if: steps.reuse.outputs.whole == '' && steps.slices.outputs.measured == '1'
       # A CENSUS COMPILER OF THIS KEY, WHOEVER MADE IT: the compiler source's hash and census_compiler.sh's,
       # what `census_stands` holds a census to. One any run kept is taken, its own stamp read against the tree
       # first; a census of another key is refused, and this job builds it as before
-      - name: keyed census
-        id: keyed
+      - if: steps.reuse.outputs.whole == '' && steps.slices.outputs.measured == '1'
+        name: keyed census
+        id: keyed_census
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           key="$(sh tools/work built-from . | cut -d' ' -f1)-$(sha256sum tools/census_compiler.sh | cut -c1-16)"
           echo "key=$key" >> "$GITHUB_OUTPUT"
-          [ -z '${{ needs.seed.outputs.reuse }}' ] || exit 0
+          [ -z '${{ steps.reuse.outputs.run }}' ] || exit 0
           run=$(curl -fsS --retry 3 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
             "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts?name=gate-census-$key&per_page=10" |
             jq -r '[.artifacts[] | select(.expired == false)] | first | .workflow_run.id // empty') || run=
           [ -n "$run" ] && echo "census: run $run kept one of key $(printf '%.20s' "$key")" || echo "census: no run kept one of key $(printf '%.20s' "$key") — built here"
           echo "run=$run" >> "$GITHUB_OUTPUT"
-      - if: steps.keyed.outputs.run != ''
+      - if: steps.reuse.outputs.whole == '' && steps.slices.outputs.measured == '1' && steps.keyed_census.outputs.run != ''
         uses: actions/download-artifact@v4
-        with: { name: "gate-census-${{ steps.keyed.outputs.key }}", path: keyed-census, run-id: "${{ steps.keyed.outputs.run }}", github-token: "${{ secrets.GITHUB_TOKEN }}" }
-      - name: census
+        with: { name: "gate-census-${{ steps.keyed_census.outputs.key }}", path: keyed-census, run-id: "${{ steps.keyed_census.outputs.run }}", github-token: "${{ secrets.GITHUB_TOKEN }}" }
+      - if: steps.reuse.outputs.whole == '' && steps.slices.outputs.measured == '1'
+        name: census
         timeout-minutes: 16
         run: |
           mkdir -p build/gate
-          if [ -n '${{ needs.seed.outputs.reuse }}' ]; then
-            mv reused-census/census-*.tar.gz "build/gate/census-${{ needs.seed.outputs.sha8 }}.tar.gz" && echo "census: run ${{ needs.seed.outputs.reuse }}'s, this tree's compiler" && exit 0
+          if [ -n '${{ steps.reuse.outputs.run }}' ]; then
+            mv reused-census/census-*.tar.gz "build/gate/census-${{ steps.slices.outputs.sha8 }}.tar.gz" && echo "census: run ${{ steps.reuse.outputs.run }}'s, this tree's compiler" && exit 0
           fi
           # a kept census stands only where its stamp names this tree's key: the source's hash, generation 2
           # or later, this census script
@@ -286,45 +282,50 @@ jobs:
             stamp=$(tar -xzOf "$t" build/.avra.census-built-from 2> /dev/null) || stamp=
             set -- $stamp
             if [ "${1:-}" = "$(sh tools/work built-from . | cut -d' ' -f1)" ] && [ "${3:-1}" -ge 2 ] && [ "${4:-}" = "$(sha256sum tools/census_compiler.sh | cut -d' ' -f1)" ]; then
-              mv "$t" "build/gate/census-${{ needs.seed.outputs.sha8 }}.tar.gz" && echo "census: run ${{ steps.keyed.outputs.run }}'s, its stamp this tree's key" && exit 0
+              mv "$t" "build/gate/census-${{ steps.slices.outputs.sha8 }}.tar.gz" && echo "census: run ${{ steps.keyed_census.outputs.run }}'s, its stamp this tree's key" && exit 0
             fi
-            echo "census: run ${{ steps.keyed.outputs.run }}'s stamp names another key — built here"
+            echo "census: run ${{ steps.keyed_census.outputs.run }}'s stamp names another key — built here"
           done
           sh tools/gate.sh census && exit 0
           find build/gate/census -type f -exec sh -c 'echo "== $1"; tail -80 "$1"' _ {} \;
           exit 1
-      - uses: actions/upload-artifact@v4
+      - if: steps.reuse.outputs.whole == '' && steps.slices.outputs.measured == '1'
+        uses: actions/upload-artifact@v4
         with:
           name: gate-census
           path: build/gate/census-*.tar.gz
           retention-days: 3
           if-no-files-found: error
-      - uses: actions/upload-artifact@v4
+      - if: steps.reuse.outputs.whole == '' && steps.slices.outputs.measured == '1'
+        uses: actions/upload-artifact@v4
         with:
-          name: gate-census-${{ steps.keyed.outputs.key }}
+          name: gate-census-${{ steps.keyed_census.outputs.key }}
           path: build/gate/census-*.tar.gz
           retention-days: 7
           if-no-files-found: ignore
 
-  slice:
+
+  # THE SHARES: five runner jobs, each running its slices side by side within the runner's cores and
+  # memory, each slice in a tree of its own (tools/gate.sh `share`) — the same slices, rows and counts as
+  # one job a slice, on six runners and a verdict. A share that holds a keeper of KEEPERS_B, KEEPERS_WASM or
+  # the tool witnesses runs on avra-ci:llvm22-browser.
+  share:
+    name: share (${{ strategy.job-index }})
     needs: [seed]
-    if: needs.seed.outputs.reuse == ''
+    if: needs.seed.outputs.shares != '[]'
     runs-on: ubuntu-latest
-    # A JOB THAT CARRIES THE BROWSER LEG RUNS ON avra-ci:llvm22-browser, WebKit's host libraries installed when
-    # the image was built (.github/ci/Dockerfile.browser); a mirror mid-update cannot fail it
     container:
-      image: ${{ contains(fromJSON(needs.seed.outputs.browser), matrix.slice) && 'ghcr.io/avra-lang/avra-ci:llvm22-browser' || 'ghcr.io/avra-lang/avra-ci:llvm22' }}
+      image: ${{ contains(fromJSON(needs.seed.outputs.browser_shares), matrix.share) && 'ghcr.io/avra-lang/avra-ci:llvm22-browser' || 'ghcr.io/avra-lang/avra-ci:llvm22' }}
       credentials: { username: "${{ github.actor }}", password: "${{ secrets.GITHUB_TOKEN }}" }
       options: --cap-add=SYS_PTRACE
-    # a slice's wall budget is tools/gate.sh's own (900 s, keepers-heavy-1 1500 s, its verdict OVER, the slice named); the
-    # runner's bound stands just past it, so the gate names the slice before the runner kills the job —
-    # a job of several slices past the budget of all of them
-    timeout-minutes: ${{ startsWith(matrix.slice, 'jobs-') && 75 || matrix.slice == 'keepers-heavy-1' && 32 || 20 }}
+    # every slice's wall budget is tools/gate.sh's own (900 s, keepers-heavy-1 1500 s), and a share runs a
+    # fifth of the gate's slices side by side
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        slice: ${{ fromJSON(needs.seed.outputs.jobs) }}
-    steps: &slice-steps
+        share: ${{ fromJSON(needs.seed.outputs.shares) }}
+    steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 2 }
       - name: safe directory
@@ -333,19 +334,34 @@ jobs:
         with: { name: gate-pack, path: pack }
       - name: unpack
         run: sh tools/gate.sh unpack pack/compiler-${{ needs.seed.outputs.sha8 }}.tar.gz
-      # A COST SLICE COUNTS WITH THE SEED'S CENSUS COMPILER, held to this tree's source as one built here is;
-      # the matrix and generation 2's answers count nothing and run the seed's own
-      - if: startsWith(matrix.slice, 'cost-') && !startsWith(matrix.slice, 'cost-matrix-') && matrix.slice != 'cost-answers-gen2'
+      # WHAT THE SHARE HOLDS decides what it lays before its slices run: the census compiler for a counted
+      # cost part or the answers, the landing's cost runs for any cost slice, the browser's machine for a
+      # browser keeper, and each set of std answers a slice of it makes
+      - name: holds
+        id: holds
+        run: |
+          set -- ${{ matrix.share }}
+          echo "name=$1" >> "$GITHUB_OUTPUT"
+          shift
+          held=$(for s in "$@"; do printf '%s\n' "$s"; done)
+          holds() { printf '%s\n' "$held" | grep -qE "$1"; }
+          ! holds '^cost-' || echo "cost=1" >> "$GITHUB_OUTPUT"
+          [ -z "$(printf '%s\n' "$held" | grep -E '^cost-' | grep -vE '^cost-(matrix-.*|answers-gen2)$')" ] || echo "census=1" >> "$GITHUB_OUTPUT"
+          ! holds '^keepers-(b|wasm|tw)(-|$)' || echo "browser=1" >> "$GITHUB_OUTPUT"
+          ! holds '^cost-answers$' || echo "answers=1" >> "$GITHUB_OUTPUT"
+          ! holds '^cost-answers-gen2$' || echo "gen2=1" >> "$GITHUB_OUTPUT"
+          echo "gate: ${{ matrix.share }}"
+      - if: steps.holds.outputs.census == '1'
         uses: actions/download-artifact@v4
         with: { name: gate-census, path: census }
       - name: census compiler
-        if: startsWith(matrix.slice, 'cost-') && !startsWith(matrix.slice, 'cost-matrix-') && matrix.slice != 'cost-answers-gen2'
+        if: steps.holds.outputs.census == '1'
         run: tar -xzf census/census-${{ needs.seed.outputs.sha8 }}.tar.gz
       # THE LANDING'S COST RUNS, each carrying the key it was measured under (tools/gate.sh `measure_key`):
       # a part whose key this tree holds too is judged over the landed run instead of measured again. They
       # come from the `gate-builder` release alone, which only a landing writes, never another gate's run
       - name: the landing's cost runs
-        if: startsWith(matrix.slice, 'cost-')
+        if: steps.holds.outputs.cost == '1'
         run: |
           if curl -fsSL --retry 3 -o cost-runs.tar.gz https://github.com/avra-lang/avra/releases/download/gate-builder/cost-runs.tar.gz \
               && tar -tzf cost-runs.tar.gz | awk '$0 !~ /^cost-[a-z0-9-]+\.tar\.gz$/ { bad = 1 } END { exit bad }'; then
@@ -355,16 +371,11 @@ jobs:
             echo "cost runs: the release holds none this gate can read — every cost part measures"
           fi
           rm -f cost-runs.tar.gz
-      # THE BROWSER LEG'S MACHINE, for a job holding a keeper of KEEPERS_B or KEEPERS_WASM, as checks.yml's
-      # keepers-b job carries it: the browser's host libraries, the pinned Node, Playwright's WebKit (its
-      # cache is main's, which every branch reads) and gdb, which the defects keeper dumps a stall with
-      - name: browser leg wanted
+      - name: browser leg
         id: browser
-        run: |
-          if sh tools/gate.sh jobs | awk -v j="${{ matrix.slice }}" '$1 == j' | grep -qE ' keepers-(b|wasm|tw)'; then echo "wanted=1" >> "$GITHUB_OUTPUT"; fi
-          v=$(sed -n 's/^playwright_version=//p' tools/ui-board/playwright.sh)
-          echo "playwright=$v" >> "$GITHUB_OUTPUT"
-      - if: steps.browser.outputs.wanted == '1'
+        if: steps.holds.outputs.browser == '1'
+        run: echo "playwright=$(sed -n 's/^playwright_version=//p' tools/ui-board/playwright.sh)" >> "$GITHUB_OUTPUT"
+      - if: steps.holds.outputs.browser == '1'
         name: browser libraries
         timeout-minutes: 15
         env:
@@ -372,27 +383,20 @@ jobs:
         run: |
           sh .github/ci/install_browser_libs.sh gdb
           sh .github/ci/install_node.sh
-      - if: steps.browser.outputs.wanted == '1'
+      - if: steps.holds.outputs.browser == '1'
         uses: actions/cache/restore@v4
         with:
           path: build/playwright
           key: playwright-${{ steps.browser.outputs.playwright }}-webkit-browsers
-      # THE SNAPSHOT'S STD ANSWERS, MADE ONCE A GATE (cost-answers; tools/cost.sh `laid`) from those KEPT
-      # BESIDE THE BUILDER: the release
-      # `gate-builder` carries the landed run's answers, which every gate can read (a cache cannot cross
-      # gate/** branches). Laid down, they are judged by the writer's own key — the census compiler's
-      # bytes, the snapshot's std — and written again where it is not theirs.
-      # AND FIRST FROM ANY RUN OF THIS KEY: the census's (its source's hash and its script's) for the counted
-      # answers, the compiler source's for generation 2's. Laid down, `std_answers.sh` judges them by their own
-      # content key, so a copy of other inputs is written again, never trusted
+      # THE SNAPSHOT'S STD ANSWERS, for the share that makes them: first any run's of this key, else the
+      # landed run's beside the builder; laid down, `std_answers.sh` judges them by their own content key
       - name: keyed answers
         id: answers
-        if: matrix.slice == 'cost-answers' || matrix.slice == 'cost-answers-gen2'
+        if: steps.holds.outputs.answers == '1'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          src=$(sh tools/work built-from . | cut -d' ' -f1)
-          if [ "${{ matrix.slice }}" = cost-answers ]; then name="gate-cost-answers-$src-$(sha256sum tools/census_compiler.sh | cut -c1-16)"; else name="gate-cost-answers-gen2-$src"; fi
+          name="gate-cost-answers-$(sh tools/work built-from . | cut -d' ' -f1)-$(sha256sum tools/census_compiler.sh | cut -c1-16)"
           echo "name=$name" >> "$GITHUB_OUTPUT"
           run=$(curl -fsS --retry 3 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
             "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts?name=$name&per_page=10" |
@@ -402,15 +406,31 @@ jobs:
       - if: steps.answers.outputs.run != ''
         uses: actions/download-artifact@v4
         with: { name: "${{ steps.answers.outputs.name }}", path: keyed-answers, run-id: "${{ steps.answers.outputs.run }}", github-token: "${{ secrets.GITHUB_TOKEN }}" }
-      - if: steps.answers.outputs.run != ''
+      - name: keyed answers of generation 2
+        id: answers2
+        if: steps.holds.outputs.gen2 == '1'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          name="gate-cost-answers-gen2-$(sh tools/work built-from . | cut -d' ' -f1)"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          run=$(curl -fsS --retry 3 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts?name=$name&per_page=10" |
+            jq -r '[.artifacts[] | select(.expired == false)] | first | .workflow_run.id // empty') || run=
+          [ -n "$run" ] && echo "answers: run $run kept $name" || echo "answers: no run kept $name"
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+      - if: steps.answers2.outputs.run != ''
+        uses: actions/download-artifact@v4
+        with: { name: "${{ steps.answers2.outputs.name }}", path: keyed-answers, run-id: "${{ steps.answers2.outputs.run }}", github-token: "${{ secrets.GITHUB_TOKEN }}" }
+      - if: steps.answers.outputs.run != '' || steps.answers2.outputs.run != ''
         name: the keyed answers
         run: |
           for t in keyed-answers/*.tar.gz; do
             tar -tzf "$t" | awk '$0 !~ /^cost-answers(-gen2)?(\/|$)/ { bad = 1 } END { exit bad }' || { echo "answers: $t holds a path outside the answers — not laid"; continue; }
-            mkdir -p build && tar -xzf "$t" -C build && echo "answers: run ${{ steps.answers.outputs.run }}'s, laid down; their own key judges them"
+            mkdir -p build && tar -xzf "$t" -C build && echo "answers: $t laid down; their own key judges them"
           done
       - name: cost answers
-        if: matrix.slice == 'cost-answers' && steps.answers.outputs.run == ''
+        if: steps.holds.outputs.answers == '1' && steps.answers.outputs.run == ''
         run: |
           if curl -fsSL --retry 3 -o cost-answers.tar.gz https://github.com/avra-lang/avra/releases/download/gate-builder/cost-answers.tar.gz \
               && tar -tzf cost-answers.tar.gz | awk '$0 !~ /^cost-answers(\/|$)/ { bad = 1 } END { exit bad }'; then
@@ -418,84 +438,10 @@ jobs:
           else
             echo "cost answers: the release holds none this gate can read — the slice writes them"
           fi
-      # A SLICE THAT LAYS THEM LAYS THIS GATE'S: the writer's key is every one of them theirs, so none is written again
-      - if: contains(matrix.slice, 'laid') && !startsWith(matrix.slice, 'cost-matrix-')
-        uses: actions/download-artifact@v4
-        with: { name: gate-cost-answers, path: answers }
-      - if: contains(matrix.slice, 'laid') && !startsWith(matrix.slice, 'cost-matrix-')
-        name: this gate's answers
-        run: |
-          mkdir -p build && tar -xzf answers/cost-answers.tar.gz -C build && echo "cost answers: this gate's, laid down"
-      - if: contains(matrix.slice, 'laid') && startsWith(matrix.slice, 'cost-matrix-')
-        uses: actions/download-artifact@v4
-        with: { name: gate-cost-answers-gen2, path: answers }
-      - if: contains(matrix.slice, 'laid') && startsWith(matrix.slice, 'cost-matrix-')
-        name: this gate's answers of generation 2
-        run: |
-          mkdir -p build && tar -xzf answers/cost-answers-gen2.tar.gz -C build && echo "cost answers: this gate's, of generation 2, laid down"
-      # EACH SLICE OF A JOB RUNS ALONE, IN A TREE OF ITS OWN: the tree as unpacked is kept aside, and laid
-      # down afresh before every slice after the first. Verdicts and a failing slice's words are kept in
-      # gate-kept/, which no slice's tree holds.
-      - name: ${{ matrix.slice }}
-        timeout-minutes: ${{ startsWith(matrix.slice, 'jobs-') && 72 || matrix.slice == 'keepers-heavy-1' && 28 || 16 }}
-        run: |
-          members=$(sh tools/gate.sh jobs | awk -v j="${{ matrix.slice }}" '$1 == j { $1 = ""; print }')
-          [ -n "$members" ] || { echo "gate: tools/gate.sh jobs names no job ${{ matrix.slice }}"; exit 1; }
-          pristine="$RUNNER_TEMP/gate-pristine"
-          set -- $members
-          [ "$#" = 1 ] || cp -a . "$pristine"
-          mkdir -p gate-kept/verdict gate-kept/failed
-          first=1
-          st=0
-          for s in $members; do
-            if [ "$first" = 0 ]; then
-              find . -mindepth 1 -maxdepth 1 ! -name gate-kept -exec find {} -delete \;
-              cp -a "$pristine/." .
-              echo "gate: the tree laid down afresh for $s"
-            fi
-            first=0
-            # A SLICE THAT JUDGES A DIFF JUDGES THE TRAIN'S: its merge-base with program, never its last commit's parent
-            case "$s" in fmt|keepers-alone-*)
-              git fetch -q --unshallow origin 2> /dev/null || :
-              git fetch -q origin program:refs/remotes/origin/program
-              base=$(git merge-base origin/program HEAD) ;;
-            *) base="" ;; esac
-            one=0
-            sh tools/gate.sh "$s" $base > gate.out 2>&1 || one=$?
-            cat gate.out
-            line=$(grep '^GATE ' gate.out | tail -1)
-            [ -n "$line" ] || line="GATE $s ${{ needs.seed.outputs.sha8 }} FAIL rows=0 failed=0 0s (no GATE line, exit $one)"
-            echo "$line" > "gate-kept/verdict/$s"
-            echo "$line"
-            # THE BUILD SLICE'S STORES, kept before a later slice of the job lays the tree down afresh
-            [ "$s" != build ] || [ ! -f build/gate/builder-store.tar.gz ] || cp build/gate/builder-store.tar.gz gate-kept/builder-store.tar.gz
-            # THE PASS LEDGER TRAVELS WITH THE VERDICT: its rows exactly as the run measured them, and its
-            # tables as markdown a landing posts
-            # A COST SLICE KEEPS WHAT IT MEASURED, passing or not: its `cost:` words and its rows as
-            # the record under cost/ writes them, so an accept cites a run's own numbers
-            case "$s" in cost-*)
-                cat build/gate/"$s"/cost-*.log 2> /dev/null | grep '^cost: ' > "gate-kept/verdict/$s.cost" || :
-                [ ! -f build/cost/snapshot ] || ./wisp cost rows build/cost > "gate-kept/verdict/$s.rows" || :
-                # ITS CANDIDATES WHOLE, so an accept from the verdicts writes the set as `cost accept` does and
-                # a candidate the census no longer stands on goes
-                [ ! -f build/cost/candidates.txt ] || cp build/cost/candidates.txt "gate-kept/verdict/$s.candidates"
-                # ITS RUN WHOLE, which the verdict's accept records from as `cost accept` does
-                [ ! -f build/cost/snapshot ] || { mkdir -p gate-kept/costrun && tar -czf "gate-kept/costrun/$s.tar.gz" -C build cost; } ;;
-            esac
-            case "$s" in cost-ledger-* | cost-matrix-*) [ ! -f build/cost/ledger.md ] || cp build/cost/ledger.md "gate-kept/verdict/$s.md" ;; esac
-            # A KEYED KEEPER KEEPS ITS LEDGER ROWS, passing or not (build/ledger/<name>/rows: footprint, the wasm
-            # sizes), so a key the ledger holds no row of is seeded from a run's own numbers
-            for r in build/ledger/*/rows; do [ ! -f "$r" ] || cp "$r" "gate-kept/verdict/$s.$(basename "$(dirname "$r")").rows"; done
-            # A RUNG TRAIN'S SEED, emitted by its own compiler where seed-check stood down: the next train commits it
-            for f in seed.ll.gz seed.sources; do [ ! -f "build/gate/$s/$f" ] || cp "build/gate/$s/$f" "gate-kept/verdict/$f"; done
-            if [ "$one" != 0 ]; then
-              st=1
-              [ ! -d "build/gate/$s" ] || cp -a "build/gate/$s" "gate-kept/failed/$s"
-            fi
-          done
-          exit "$st"
-      # THE BUILDER'S STORES THIS RUN LEAVES, for a landing to publish beside the builder as builder-store.tar.gz:
-      # from whichever job ran the build slice, alone or beside others
+          rm -f cost-answers.tar.gz
+      - name: ${{ steps.holds.outputs.name }}
+        timeout-minutes: 85
+        run: sh tools/gate.sh share ${{ matrix.share }}
       - if: success() && hashFiles('gate-kept/builder-store.tar.gz') != ''
         uses: actions/upload-artifact@v4
         with:
@@ -503,128 +449,56 @@ jobs:
           path: gate-kept/builder-store.tar.gz
           retention-days: 7
           if-no-files-found: ignore
-      # THE ANSWERS THIS RUN STANDS ON, for a landing to publish beside the builder as cost-answers.tar.gz
-      - if: success() && matrix.slice == 'cost-answers'
+      # THE ANSWERS THIS RUN STANDS ON, for a landing to publish beside the builder as cost-answers.tar.gz,
+      # and each under its key for the next run of that key
+      - if: success() && steps.holds.outputs.answers == '1'
         run: tar -czf cost-answers.tar.gz -C build cost-answers
-      - if: success() && matrix.slice == 'cost-answers'
+      - if: success() && steps.holds.outputs.answers == '1'
         uses: actions/upload-artifact@v4
         with:
           name: gate-cost-answers
           path: cost-answers.tar.gz
           retention-days: 7
           if-no-files-found: ignore
-      - if: success() && matrix.slice == 'cost-answers-gen2'
-        run: tar -czf cost-answers-gen2.tar.gz -C build cost-answers-gen2
-      - if: success() && matrix.slice == 'cost-answers-gen2'
-        uses: actions/upload-artifact@v4
-        with:
-          name: gate-cost-answers-gen2
-          path: cost-answers-gen2.tar.gz
-          retention-days: 3
-          if-no-files-found: error
-      # EACH UNDER ITS KEY TOO, for the next run of that key (`keyed answers`)
       - if: success() && steps.answers.outputs.name != ''
         uses: actions/upload-artifact@v4
         with:
           name: ${{ steps.answers.outputs.name }}
-          path: cost-answers*.tar.gz
+          path: cost-answers.tar.gz
+          retention-days: 7
+          if-no-files-found: ignore
+      - if: success() && steps.holds.outputs.gen2 == '1'
+        run: tar -czf cost-answers-gen2.tar.gz -C build cost-answers-gen2
+      - if: success() && steps.answers2.outputs.name != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.answers2.outputs.name }}
+          path: cost-answers-gen2.tar.gz
           retention-days: 7
           if-no-files-found: ignore
       - if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: gate-costrun-${{ matrix.slice }}
+          name: gate-costrun-${{ steps.holds.outputs.name }}
           path: gate-kept/costrun/
           retention-days: 7
           if-no-files-found: ignore
       - if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: gate-verdict-${{ matrix.slice }}
+          name: gate-verdict-${{ steps.holds.outputs.name }}
           path: gate-kept/verdict/
           retention-days: 7
       - if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: gate-${{ matrix.slice }}
+          name: gate-${{ steps.holds.outputs.name }}
           path: gate-kept/failed/
           retention-days: 7
           if-no-files-found: ignore
 
-  cost:
-    needs: [seed, census]
-    runs-on: ubuntu-latest
-    container: *gate-image
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        slice: ${{ fromJSON(needs.seed.outputs.costs) }}
-    steps: *slice-steps
-
-  # THE SNAPSHOT'S STD ANSWERS, once: every slice that lays them starts from this one's
-  answers:
-    needs: [seed, census]
-    runs-on: ubuntu-latest
-    container: *gate-image
-    timeout-minutes: 20
-    strategy:
-      matrix:
-        slice: [cost-answers]
-    steps: *slice-steps
-
-  # THE MATRIX, UNCOUNTED: after the seed alone, beside the census (cost.sh --uncounted)
-  cost-free:
-    needs: [seed]
-    # a tree already passed whole, or one that moved nothing the cost record measures, runs no cost slice,
-    # and every job that needs this one skips with it
-    if: needs.seed.outputs.whole == '' && needs.seed.outputs.measured == '1'
-    runs-on: ubuntu-latest
-    container: *gate-image
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        slice: ${{ fromJSON(needs.seed.outputs.frees) }}
-    steps: *slice-steps
-
-  answers-gen2:
-    needs: [seed]
-    # a tree already passed whole, or one that moved nothing the cost record measures, runs no cost slice,
-    # and every job that needs this one skips with it
-    if: needs.seed.outputs.whole == '' && needs.seed.outputs.measured == '1'
-    runs-on: ubuntu-latest
-    container: *gate-image
-    timeout-minutes: 20
-    strategy:
-      matrix:
-        slice: [cost-answers-gen2]
-    steps: *slice-steps
-
-  cost-free-laid:
-    needs: [seed, answers-gen2]
-    runs-on: ubuntu-latest
-    container: *gate-image
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        slice: ${{ fromJSON(needs.seed.outputs.frees_laid) }}
-    steps: *slice-steps
-
-  cost-laid:
-    needs: [seed, census, answers]
-    runs-on: ubuntu-latest
-    container: *gate-image
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        slice: ${{ fromJSON(needs.seed.outputs.lays) }}
-    steps: *slice-steps
-
   verdict:
-    needs: [seed, census, slice, cost, answers, cost-laid, cost-free, answers-gen2, cost-free-laid]
+    needs: [seed, share]
     if: always()
     runs-on: ubuntu-latest
     # an accept is a commit the verdict pushes, so this job alone writes
@@ -658,8 +532,7 @@ jobs:
           if [ "${{ needs.seed.outputs.measured }}" != 1 ]; then
             echo "gate: nothing the cost record measures moved — no cost slice runs"
           else
-            [ "${{ needs.census.result }}" = success ] || echo "gate: the census compiler did not build — ${{ needs.census.result }}; every cost slice fails"
-            [ "${{ needs.answers.result }}" = success ] || echo "gate: the snapshot's std answers were not made — ${{ needs.answers.result }}; every slice that lays them fails"
+            [ "${{ needs.share.result }}" = success ] || echo "gate: a share did not pass whole — ${{ needs.share.result }}; its slices' verdicts say which"
           fi
           printf '%-14s %-5s %s\n' slice verdict seconds
           failed=0
@@ -750,7 +623,7 @@ jobs:
           path: cost-runs.tar.gz
       - if: always() && needs.seed.result == 'success' && steps.table.outputs.others == '0'
         uses: actions/download-artifact@v4
-        with: { pattern: gate-verdict-cost-*, path: costwords, merge-multiple: true }
+        with: { pattern: gate-verdict-*, path: costwords, merge-multiple: true }
       - if: always() && needs.seed.result == 'success' && steps.table.outputs.others == '0'
         id: accept
         name: accept

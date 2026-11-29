@@ -253,6 +253,161 @@ jobs() {
         }' "$root/tools/gate/slice.seconds" -
 }
 
+
+# THE SHARES: the slices dealt into `$1` runner jobs that each run their slices side by side (`share`). A
+# slice weighs its measured seconds (tools/gate/slice.seconds; 300 where unnamed) times its cores
+# (tools/gate/slice.demand; 1 where unnamed). What one slice makes and another lays stays in one share:
+# cost-answers with every slice that lays its answers, cost-answers-gen2 with the matrix's laid parts. A
+# counted cost part counts on core 0 (tools/cost.sh, `taskset -c 0`), so a share's counted parts run one
+# after another and are dealt by their seconds on that one core; every other slice by its cpu-s across
+# the share's cores. Each group goes, heaviest first, to the share it finishes soonest in. One a line:
+# `share-<k>`, then its slices.
+counted_part() { case $1 in cost-matrix-* | cost-answers | cost-answers-gen2) return 1 ;; cost-*) return 0 ;; esac; return 1; }
+shares() {
+    n=${1:?gate: shares names how many}
+    slices | awk '{ print $1 }' | awk -v n="$n" '
+        FILENAME == ARGV[1] { if ($0 !~ /^#/ && NF == 2) secs[$1] = $2; next }
+        FILENAME == ARGV[2] { if ($0 !~ /^#/ && NF == 3) cores[$1] = $2; next }
+        {
+            s = $1; w = (s in secs) ? secs[s] : 300; c = (s in cores) ? cores[s] : 1
+            g = s
+            if (s == "cost-answers" || (s ~ /laid/ && s !~ /^cost-matrix-/)) g = "answers"
+            if (s == "cost-answers-gen2" || s ~ /^cost-matrix-.*laid/) g = "answers-gen2"
+            if (!(g in gcpu)) { ng++; gname[ng] = g }
+            members[g] = members[g] " " s
+            counted = (s ~ /^cost-/ && s !~ /^cost-matrix-/ && s != "cost-answers" && s != "cost-answers-gen2")
+            if (counted) gzero[g] += w; else gcpu[g] += w * c
+            if (!(g in gcpu)) gcpu[g] += 0
+        }
+        END {
+            for (i = 1; i <= ng; i++) { g = gname[i]; weight[i] = gzero[g] + gcpu[g] / 4 }
+            for (i = 1; i <= ng; i++) for (j = i + 1; j <= ng; j++)
+                if (weight[j] > weight[i] || (weight[j] == weight[i] && gname[j] < gname[i])) { t = weight[i]; weight[i] = weight[j]; weight[j] = t; t = gname[i]; gname[i] = gname[j]; gname[j] = t }
+            for (i = 1; i <= ng; i++) {
+                g = gname[i]; best = 0
+                for (b = 1; b <= n; b++) {
+                    z = zero[b] + gzero[g]; u = (cpu[b] + gcpu[g]) / 4
+                    t = (z > u) ? z : u
+                    if (best == 0 || t < bt) { best = b; bt = t }
+                }
+                zero[best] += gzero[g]; cpu[best] += gcpu[g]; held[best] = held[best] members[g]
+            }
+            for (b = 1; b <= n; b++) print "share-" b held[b]
+        }' "$root/tools/gate/slice.seconds" "$root/tools/gate/slice.demand" -
+}
+
+
+# A SHARE RUN: the share named `$1` and its slices after it, as the seed dealt them (`shares`), side by
+# side on this runner, each in a copy of the
+# tree as it stands — the pack unpacked and every artifact laid — so each still runs alone in a tree of its
+# own. A slice starts once its cores and its anonymous peak (tools/gate/slice.demand) fit beside the running
+# ones in the runner's (GATE_SHARE_CORES 4, GATE_SHARE_MB 14000 — the kernel's own count, less a margin),
+# once what it lays is made (cost-answers' answers, cost-answers-gen2's), and alone on core 0 where it is a
+# counted cost part; a slice that must stand alone (keepers-alone, -clock, -heavy) starts with nothing
+# beside it and has nothing started beside it. Each slice's words are said when it ends, whole, and what it
+# keeps is kept into gate-kept/ as a job of one slice keeps it (`kept_slice`). Exit 0 where every slice
+# passed.
+share() {
+    name=${1:?gate: share names itself and its slices}; shift
+    members=" $*"
+    [ $# -gt 0 ] || { echo "gate: $name holds no slice"; exit 0; }
+    work=$(pwd)
+    sd=${RUNNER_TEMP:-/tmp}/gate-share
+    find "$sd" -mindepth 1 -delete 2> /dev/null || :
+    mkdir -p "$sd" gate-kept/verdict gate-kept/failed
+    cp -a . "$sd/pristine"
+    cores_max=${GATE_SHARE_CORES:-4} mb_max=${GATE_SHARE_MB:-14000}
+    demand() { awk -v s="$1" -v f="$2" '$1 == s { print (f == 1 ? $2 : $3); found = 1 } END { if (!found) print (f == 1 ? 1 : 4000) }' "$work/tools/gate/slice.demand"; }
+    alone_slice() { case $1 in keepers-alone* | keepers-clock* | keepers-heavy*) return 0 ;; esac; return 1; }
+    lays() { case $1 in cost-matrix-*laid*) echo cost-answers-gen2 ;; cost-answers | cost-answers-gen2) ;; *laid*) echo cost-answers ;; esac; }
+    echo "gate: $name —$members"
+    pending=$members running= failed_any=0
+    while [ -n "$pending$running" ]; do
+        # what ended: said whole, kept, its room given back
+        for s in $running; do
+            [ -f "$sd/$s.status" ] || continue
+            running=$(echo " $running " | sed "s/ $s / /" | tr -s ' ')
+            running=${running# }; running=${running% }
+            echo "::group::gate: $s"
+            cat "$sd/$s/gate.out"
+            echo "::endgroup::"
+            line=$(grep '^GATE ' "$sd/$s/gate.out" | tail -1)
+            [ -n "$line" ] || line="GATE $s $(git rev-parse --short=8 HEAD) FAIL rows=0 failed=0 0s (no GATE line, exit $(cat "$sd/$s.status"))"
+            echo "$line"
+            (cd "$sd/$s" && kept_slice "$s" "$work/gate-kept" "$(cat "$sd/$s.status")")
+            echo "$line" > "$work/gate-kept/verdict/$s"
+            [ "$(cat "$sd/$s.status")" = 0 ] || failed_any=1
+            # what it made, laid where every slice after it and the job's uploads read it
+            for made in cost-answers cost-answers-gen2; do
+                [ "$s" = "$made" ] && [ -d "$sd/$s/build/$made" ] || continue
+                rm -rf "$sd/pristine/build/$made" "$work/build/$made"
+                cp -a "$sd/$s/build/$made" "$sd/pristine/build/$made"
+                cp -a "$sd/$s/build/$made" "$work/build/$made"
+            done
+            find "$sd/$s" -delete
+            done_list="${done_list:-} $s"
+        done
+        # what can start: the first pending slice, in dealt order, whose room and whose makings stand
+        used_c=0 used_m=0 zero=0 alone=0
+        for s in $running; do
+            used_c=$((used_c + $(demand "$s" 1))); used_m=$((used_m + $(demand "$s" 2)))
+            ! counted_part "$s" || zero=1
+            ! alone_slice "$s" || alone=1
+        done
+        for s in $pending; do
+            [ "$alone" = 0 ] || break
+            need=$(lays "$s")
+            if [ -n "$need" ]; then case " ${done_list:-} " in *" $need "*) ;; *) continue ;; esac; fi
+            c=$(demand "$s" 1) m=$(demand "$s" 2)
+            ! counted_part "$s" || [ "$zero" = 0 ] || continue
+            if alone_slice "$s"; then [ -z "$running" ] || continue; fi
+            # nothing running takes any slice, however large, so every slice runs
+            if [ -n "$running" ] && { [ $((used_c + c)) -gt "$cores_max" ] || [ $((used_m + m)) -gt "$mb_max" ]; }; then continue; fi
+            pending=$(echo " $pending " | sed "s/ $s / /" | tr -s ' '); pending=${pending# }; pending=${pending% }
+            running="$running $s"; running=${running# }
+            used_c=$((used_c + c)); used_m=$((used_m + m))
+            ! counted_part "$s" || zero=1
+            ! alone_slice "$s" || alone=1
+            cp -a "$sd/pristine" "$sd/$s"
+            (
+                cd "$sd/$s"
+                base=
+                case $s in fmt | keepers-alone-*)
+                    git fetch -q --unshallow origin 2> /dev/null || :
+                    git fetch -q origin program:refs/remotes/origin/program
+                    base=$(git merge-base origin/program HEAD) ;;
+                esac
+                st=0
+                sh tools/gate.sh "$s" $base > gate.out 2>&1 || st=$?
+                echo "$st" > "$sd/$s.status"
+            ) &
+            echo "gate: $s started ($c core(s), $m MB; beside it:$(echo " $running " | sed "s/ $s / /" | sed "s/^ *\$/ nothing/"))"
+        done
+        [ -n "$running$pending" ] || break
+        sleep 5
+    done
+    wait
+    exit "$failed_any"
+}
+
+# kept_slice <slice> <kept dir> <status>: what a slice keeps beside its verdict, read from the tree it ran
+# in — its builder stores, a cost slice's words, rows, candidates and run, a ledger's tables and rows, and
+# where it failed, the words it left
+kept_slice() {
+    s=$1 kd=$2
+    [ "$s" != build ] || [ ! -f build/gate/builder-store.tar.gz ] || cp build/gate/builder-store.tar.gz "$kd/builder-store.tar.gz"
+    case "$s" in cost-*)
+        cat build/gate/"$s"/cost-*.log 2> /dev/null | grep '^cost: ' > "$kd/verdict/$s.cost" || :
+        [ ! -f build/cost/snapshot ] || ./wisp cost rows build/cost > "$kd/verdict/$s.rows" || :
+        [ ! -f build/cost/candidates.txt ] || cp build/cost/candidates.txt "$kd/verdict/$s.candidates"
+        [ ! -f build/cost/snapshot ] || { mkdir -p "$kd/costrun" && tar -czf "$kd/costrun/$s.tar.gz" -C build cost; } ;;
+    esac
+    case "$s" in cost-ledger-* | cost-matrix-*) [ ! -f build/cost/ledger.md ] || cp build/cost/ledger.md "$kd/verdict/$s.md" ;; esac
+    for r in build/ledger/*/rows; do [ ! -f "$r" ] || cp "$r" "$kd/verdict/$s.$(basename "$(dirname "$r")").rows"; done
+    for f in seed.ll.gz seed.sources; do [ ! -f "build/gate/$s/$f" ] || cp "build/gate/$s/$f" "$kd/verdict/$f"; done
+    if [ "$3" != 0 ]; then [ ! -d "build/gate/$s" ] || cp -a "build/gate/$s" "$kd/failed/$s"; fi
+}
+
 # held <package> <log> <status>: whether a suite run of `package` that exited `status` holds as a gate's
 # row holds it — `wisp test`, the one judgement of a row and the one reader of its pin files
 # (packages/wisp/src/commands/test_row.av). Each pinned failure is said with its debt, and each case that
@@ -287,6 +442,8 @@ slice=$1
 shift
 if [ "$slice" = list ]; then slices; exit 0; fi
 if [ "$slice" = jobs ]; then jobs; exit 0; fi
+if [ "$slice" = shares ]; then shares "$@"; exit 0; fi
+if [ "$slice" = share ]; then share "$@"; fi
 if [ "$slice" = held ]; then held "$@"; exit $?; fi
 if [ "$slice" = pkgs-suites ]; then
     scratch_dir out
