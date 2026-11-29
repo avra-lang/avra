@@ -502,6 +502,7 @@ fn emit_mode(l: Lowered, ix: EmitIndex, path: string, which: Owned, form: Writte
     if which.carries_entry() {
         let failure: string? = emit_entry(lc, m, b, l, rt, target, verified)
         if failure != null { return wreck(m, path, failure!) }
+        if !l.closers.is_empty() && !closer_table(lc, m, l.externs, l.closers, wasm) { return wreck(m, path, closer_unrowed(l.closers)) }
     }
     avra_llvm_dispose_builder(b)
     let written = match form {
@@ -974,6 +975,30 @@ fn answers_nothing(k: RtKind) -> bool {
 
 fn host_symbol_wrecked(name: string) -> string {
     "internal compiler error: LLVM verification failed for the host fn `${name}`"
+}
+
+/// THE PROGRAM'S CLOSER TABLE, laid out where the entry is: each closer declared under its extern
+/// row's shape, and an entry of `avra_program_closers` calling it with a handle's raw word. Answers
+/// whether each closer names a row.
+fn closer_table(lc: ptr, m: ptr, rows: List<RtSig>, closers: List<string>, wasm: bool) -> bool {
+    let fns = avra_llvm_value_array_new(closers.length)
+    for j, c in closers {
+        let row? = rows.find(it.name == c) ?? rt_index().get(c) else {
+            avra_llvm_value_array_free(fns)
+            return false
+        }
+        declare(m, c, ll_rt_kind(lc, row.ret), [ll_rt_kind(lc, k) for k in row.params], false)
+        let f = avra_llvm_get_named_function(m, c)
+        if wasm && host_import(c) { avra_llvm_set_import(f, "avra:rt", c) }
+        avra_llvm_value_array_set(fns, j, f)
+    }
+    avra_llvm_closer_table(m, fns, closers.length)
+    avra_llvm_value_array_free(fns)
+    true
+}
+
+fn closer_unrowed(closers: List<string>) -> string {
+    "internal compiler error: a resource closer names no extern row among `${closers.join("`, `")}`"
 }
 
 fn declare(m: ptr, name: string, ret: ptr, params: List<ptr>, variadic: bool) {
