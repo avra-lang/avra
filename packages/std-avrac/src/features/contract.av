@@ -276,82 +276,6 @@ export enum DeclSig {
     Alias(of: TypeId)
 }
 
-/// Typing capabilities: read children's computed types (post-order —
-/// they exist), read an ident's definition type, read a call's
-/// target signature, and speak. The impl OWNS its diagnostics
-/// wording. `error_type` is the ABSORBING answer, interned once: a
-/// site whose operand already refused answers with it and says
-/// nothing more. `types` is THE registry, carried whole — shapes,
-/// interning, printing, and every carried/pointer query ride the
-/// one field instead of a verb per question, so this vocabulary
-/// stops growing when the registry does.
-///
-/// The context IS the pass's state: the walk's verbs — a subtree
-/// typed under the seats in scope, a block, a narrowed branch, a
-/// lambda body behind its barrier, the enclosing fn's promise, the
-/// hunger protocol's feed — are its methods, written where the
-/// walk lives. THE HUNGER PROTOCOL: a rule that needs a want it
-/// lacks goes hungry (silently); the agreement door FEEDS it — the
-/// want planted, the rule re-run; at the walk's end every rule
-/// still hungry is re-run STARVING, and speaks in its own words.
-export type TypeCx = {
-    view: FileView,
-    names: NameFacts,
-    // the two looks past the written file: a template's written types
-    // resolve in the namespace of the file that WROTE them, and a name
-    // this file lacks may be one of its generated declarations;
-    // `writer` is the writing namespace while one is being read, null
-    // for this file's own
-    elsewhere: Elsewhere,
-    writer: Namespace?,
-    // what a written type being read is written in — what an unknown
-    // name's refusal says it stands in
-    written_in: WrittenIn = WrittenIn.Signature,
-    facts: TypeFacts,
-    error_type: TypeId,
-    // the language's semantics and keywords: the walk dispatches
-    // through the one, the seat law reads the other
-    dispatch: Dispatch,
-    keywords: List<string>,
-    // THE WALK'S STATE: the seats in scope; the narrows in force (a
-    // def's stmt index, a param's position — two stacks keep the
-    // keyspaces apart); the enclosing fns' promises; the lambda
-    // barriers; the type parameters in scope; the paired `for`
-    // heads' subjects — the one place a pairing word may stand; the
-    // task bodies being typed — the one lambda a task may be captured by
-    scope: List<TypeId>,
-    narrow_defs: List<NarrowFrame>,
-    narrow_params: List<NarrowFrame>,
-    fn_ret: List<TypeId>,
-    lam_bar: List<int>,
-    lam_promise: List<List<TypeId>>,
-    tscope: List<TypeId>,
-    pairs: List<ExprId>,
-    task_bodies: List<ExprId>,
-    // the open `collect`s, innermost last — what each has gathered
-    gathers: List<Gathering> = [],
-    // the loops whose turn is being typed, innermost last — what a
-    // `break` may end
-    loops: List<OpenLoop> = [],
-    // the enclosing fn's seats' promises, by seat — what a parameter
-    // passed on still promises
-    scope_marks: List<SeatMark> = [],
-    starving: bool,
-    // the sugar whose minted node is being typed — a refusal spoken
-    // meanwhile carries the sugar's sentence
-    rewriting: ExprId? = null,
-    // F2106's dedup: a bare `mut` local's declaring statement, once its
-    // alias-copy law has spoken for it — the first writing call through
-    // it is the tell, later ones on the same local repeat nothing new.
-    aliased_warned: List<int>,
-    // the repeated-row law's dedup: an instance a repetition already
-    // refused, so a loop inside another says it once
-    rows_told: List<int> = [],
-    // the element each enclosing `produce` hands its `yield`, innermost
-    // last — what a `yield` sends into, and why one outside has none
-    sinks: List<TypeId> = [],
-}
-
 /// What a written type stands in: a declaration's signature, or a type
 /// pattern's test.
 export enum WrittenIn {
@@ -541,7 +465,6 @@ export type Deferred = { work: Deferral, depth: int, on_error: bool, cleanup: in
 @delegates(Expr)
 export trait Meaning {
     fn resolve(mut cx: ResolveCx, e: ExprId)
-    fn type_of(mut cx: TypeCx, e: ExprId) -> TypeId
     fn lower(mut cx: LowerCx, e: ExprId) -> Reg
 
     /// What the node means, written once as the template it expands to —
@@ -574,9 +497,6 @@ export trait StmtSemantics {
     fn resolve_stmt(mut cx: ResolveCx, s: StmtId) {
         nothing()
     }
-    fn type_stmt(mut cx: TypeCx, s: StmtId) {
-        nothing()
-    }
     fn lower_stmt(mut cx: LowerCx, s: StmtId) -> Reg? {
         null
     }
@@ -592,8 +512,6 @@ export trait StmtSemantics {
 /// by asking `pat_semantics_of` again, never by a local call — that
 /// is what lets one feature's pattern sit inside another's.
 export trait PatSemantics {
-    /// The types this pattern's binds take, in pattern order.
-    fn pat_types(mut cx: TypeCx, p: PatId, expected: TypeId) -> List<TypeId>
     /// A bool register: does the value match?
     fn pat_accepts(mut cx: LowerCx, p: PatId, v: Reg, vty: TypeId) -> Reg
     /// The registers this pattern's binds read, in pattern order.
@@ -766,17 +684,6 @@ export fn build_a_record(tname: string) -> string {
 /// A variant that typing accepted and lowering cannot find: the
 /// two lowering paths that construct one share the words.
 export const variant_defect: string = "an undeclared variant survived typing"
-
-impl TypeCx {
-    /// Walk the statement's value expression, when it carries one —
-    /// and refuse a TYPE standing where a value belongs, since
-    /// "the statement's value" says it must be one.
-    mut fn walk_value(s: StmtId) {
-        let v? = self.view.store.stmt_value(s) else { return }
-        self.walk(v)
-        let _ = self.refuses_type_value(v)
-    }
-}
 
 impl LowerCx {
     /// The statement's value, lowered — null when it carries none.
