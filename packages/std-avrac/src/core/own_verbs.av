@@ -24,6 +24,8 @@ export enum OwnVerb {
     Popped
     /// A map's value under a key written.
     Put
+    /// A key added to a set, a map whose values are void: whether it was not in it.
+    Added
     /// A cell made holding a value.
     CellNew
     /// What a cell holds.
@@ -62,6 +64,7 @@ export once fn own_shapes() -> List<OwnShape> {
         OwnType.Map   | "get"       | OwnVerb.Got
         OwnType.Map   | "set"       | OwnVerb.Put
         OwnType.Map   | "remove"    | OwnVerb.Removed
+        OwnType.Map   | "add"       | OwnVerb.Added
         OwnType.Cell  | "new"       | OwnVerb.CellNew
         OwnType.Cell  | "get"       | OwnVerb.CellGet
         OwnType.Cell  | "set"       | OwnVerb.CellSet
@@ -91,7 +94,7 @@ impl OwnVerb {
             .CellSet -> receiver.args.first(),
             .CellPushed or .CellSetAt -> receiver.args.first()?.listed(),
             .CellPut -> receiver.args.first()?.mapped(),
-            .First or .Last or .Popped or .Got or .GotAt or .Removed or .Enumerated or .CellNew or .CellGet or .CellTaken or .Awaited or .TasksNew -> null,
+            .First or .Last or .Popped or .Got or .GotAt or .Removed or .Added or .Enumerated or .CellNew or .CellGet or .CellTaken or .Awaited or .TasksNew -> null,
         }
     }
 
@@ -99,7 +102,7 @@ impl OwnVerb {
     fn arguments() -> int {
         match self {
             .First or .Last or .Enumerated or .Popped or .CellGet or .Awaited or .TasksNew -> 0,
-            .Got or .GotAt or .Removed or .Pushed or .CellNew or .CellSet or .CellPushed or .CellTaken -> 1,
+            .Got or .GotAt or .Removed or .Added or .Pushed or .CellNew or .CellSet or .CellPushed or .CellTaken -> 1,
             .SetAt or .Put or .CellSetAt or .CellPut -> 2,
         }
     }
@@ -108,7 +111,7 @@ impl OwnVerb {
     fn on_the_type() -> bool {
         match self {
             .CellNew or .TasksNew -> true,
-            .First or .Last or .Got or .GotAt or .Removed or .Enumerated or .Pushed or .SetAt or .Popped or .Put or .CellGet or .CellSet or .CellPushed or .CellSetAt or .CellTaken or .CellPut or .Awaited -> false,
+            .First or .Last or .Got or .GotAt or .Removed or .Added or .Enumerated or .Pushed or .SetAt or .Popped or .Put or .CellGet or .CellSet or .CellPushed or .CellSetAt or .CellTaken or .CellPut or .Awaited -> false,
         }
     }
 }
@@ -139,6 +142,10 @@ impl Lowering {
             },
             .Popped -> self.popped(e, self.opened_place(subject)),
             .Put -> self.put(subject, args[0], args[1]),
+            .Added -> {
+                let set = self.opened_place(subject)
+                self.key_added(set, self.lower(args[0]))
+            },
             .CellNew -> self.cell_new(e, args[0]),
             .CellGet -> {
                 let cell = self.lower(subject)
@@ -319,7 +326,9 @@ impl Lowering {
                         [present, self.call_row(value, rt_sig_of("avra_map_value_at")!, [m, probe])],
                     )
             },
-            .Void or .Word or .Truth or .Real or .Boxed(_) or .Bare or .Fields(_) or .Tagged(_) -> self.call_crossed(l, rt_sig_of("avra_map_value_at")!, [m, probe]),
+            // a set holds its keys alone: a void value is read off nothing
+            .Void -> self.word_at(Layout.Void, 0),
+            .Word or .Truth or .Real or .Boxed(_) or .Bare or .Fields(_) or .Tagged(_) -> self.call_crossed(l, rt_sig_of("avra_map_value_at")!, [m, probe]),
         }
     }
 
@@ -479,7 +488,8 @@ impl Lowering {
                         self.extracted(carried, x, 1),
                     ],
                 ),
-            .Void or .Word or .Truth or .Real or .Boxed(_) or .Bare or .Fields(_) or .Tagged(_) -> self.run_crossed(self.map_row("avra_map_set_at", k), [map, k, probe, x]),
+            .Void -> self.set_added(map, k),
+            .Word or .Truth or .Real or .Boxed(_) or .Bare or .Fields(_) or .Tagged(_) -> self.run_crossed(self.map_row("avra_map_set_at", k), [map, k, probe, x]),
         }
     }
 
@@ -556,9 +566,19 @@ impl Lowering {
                     self.map_row("avra_map_set_maybe", k),
                     [map, k, self.extracted(Layout.Truth, x, 0), self.extracted(carried, x, 1)],
                 ),
-            .Void or .Word or .Truth or .Real or .Boxed(_) or .Bare or .Fields(_) or .Tagged(_) -> self.run_crossed(self.map_row("avra_map_set", k), [map, k, x]),
+            .Void -> self.set_added(map, k),
+            .Word or .Truth or .Real or .Boxed(_) or .Bare or .Fields(_) or .Tagged(_) -> self.run_crossed(self.map_row("avra_map_set", k), [map, k, x]),
         }
     }
+
+    /// The key `k` added to the set `map` — a map whose values are void holds its keys alone — what the
+    /// add answers let go.
+    mut fn set_added(map: Reg, k: Reg) {
+        let _ = self.key_added(map, k)
+    }
+
+    /// The key `k` added to the set `map`: whether it was not in it.
+    mut fn key_added(map: Reg, k: Reg) -> Reg { self.call_crossed(Layout.Truth, self.map_row("avra_set_add", k), [map, k]) }
 
     /// The list or map the cell `subject` holds, opened for a write in place.
     mut fn held_opened(subject: ExprId) -> Reg {

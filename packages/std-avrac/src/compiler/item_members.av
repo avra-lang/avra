@@ -73,7 +73,7 @@ use features.{
     variadic_short_of,
 }
 use features.lists.{list_spreads_absent}
-use features.maps.{map_spreads_absent}
+use features.maps.{add_valued, map_spreads_absent}
 use features.structs.{
     carried_into,
     field_overwritten,
@@ -1703,8 +1703,8 @@ fn method_miss(
     }
 }
 
-/// The language's own verb `name` called on a list `s`, of the type `word` names, whose elements it
-/// reads none of; absent where no verb of that name stands.
+/// The language's own verb `name` called on a list or a map `s`, of the type `word` names, whose
+/// elements — a list's, a map's values — it reads none of; absent where no verb of that name stands.
 fn verb_unfit(engine: QueryEngine, s: SignedType, word: string, name: string, at: Span?) -> MissPlaced? {
     unfit_miss(own_verbs(engine, "verbs/${word}.av", name), s, s, name, LISTED, at)
 }
@@ -1749,7 +1749,7 @@ fn unfit_said(
         if wants.args.first()?.listed() == null { return null }
         return Miss.CellUnlisted(name, s.args.first()?.spelled() ?? s.spelled())
     }
-    let elem? = s.listed() else { return null }
+    let elem? = s.listed() ?? s.mapped() else { return null }
     if verbs.all(it.seats.first()?.ty?.listed()?.owns(OwnType.Int) ?? false) {
         return Miss.Unnumbered(name, walked, elem.spelled())
     }
@@ -1837,11 +1837,15 @@ fn declares_member(engine: QueryEngine, t: TraitAt, name: string) -> bool {
 }
 
 /// A method `name` no row and no verb gives `s`, a value of the type `word` the language owns, whose
-/// rows take `shape` where any do: beside the methods its rows and its prelude verbs give, and its
-/// properties.
+/// rows take `shape` where any do: beside the methods its rows give and the prelude verbs that take
+/// `s`, and its properties.
 fn own_method_missed(engine: QueryEngine, s: SignedType, word: string, name: string, shape: Type?) -> Miss {
-    let methods = [r.name for r in avra().rows.methods if shape != null && r.takes(shape!)]
-        .concat(prelude_fns(engine, "verbs/${word}.av"))
+    let verbs = "verbs/${word}.av"
+    let declared = prelude_fns(engine, verbs)
+    // a name the prelude declares a verb of is the type's where that verb takes this receiver
+    let takes = (n: string) -> !declared.contains(n) || own_verb(engine, verbs, n, s) != null
+    let methods = [r.name for r in avra().rows.methods if shape != null && r.takes(shape!) && takes(r.name)]
+        .concat([n for n in declared if takes(n)])
     let properties = [r.name for r in avra().rows.properties if shape != null && r.takes(shape!)]
         .concat(prelude_fns(engine, "verbs/props/${word}.av"))
     Miss.OwnMethod(s.spelled(), name, methods, properties)
@@ -2936,8 +2940,8 @@ fn own_method_words(a: List<string>) -> Voice {
     methodless(a[0], a[1], a.drop(3).take(methods), a.drop(3 + methods))
 }
 
-/// The misses where the list verb `verb` is called on a list whose elements it reads none of: the
-/// list's type, then its element's.
+/// The misses where the verb `verb` is called on a list or a map whose elements it reads none of: the
+/// receiver's type, then its element's — a list's element, a map's value.
 fn verbs_unfit(view: ItemView, verb: string) -> List<Found> {
     misses_seen_in(
         view,
@@ -2956,13 +2960,15 @@ const BYTES: string = "bytes"
 
 const JOIN: string = "join"
 
+const ADD: string = "add"
+
 /// The misses where a list verb no law of its own speaks for is called on a list it takes none of:
 /// the verb, the receiver it wants, and the list's type.
 fn receivers_unfit(view: ItemView) -> List<Found> {
     misses_seen_in(
         view,
         (m: Miss) -> match m {
-            .VerbUnfit(v, found, _elem, wants) -> if v == BYTES || v == JOIN { [] } else { [v, wants, found] },
+            .VerbUnfit(v, found, _elem, wants) -> if v == BYTES || v == JOIN || v == ADD { [] } else { [v, wants, found] },
             rest -> [],
         },
     )
@@ -3012,6 +3018,18 @@ export law cell_verb_works_a_list {
 }
 
 fn cell_unlisted_words(a: List<string>) -> Voice { cell_unlisted(a[0], a[1]) }
+
+fn add_unfit(view: ItemView) -> List<Found> { verbs_unfit(view, ADD) }
+
+/// `add` writes a key into a set, a map whose values are void
+export law add_writes_a_set {
+    kind: "type.set_add"
+    reads_view: add_unfit
+    voice: add_unfit_words
+    witness: "fn g() -> bool {\n    mut m: Map<string, int> = {}\n    m.add(\"a\")\n}\n"
+}
+
+fn add_unfit_words(a: List<string>) -> Voice { add_valued(a[1]) }
 
 /// `bytes` reads a list of octets or of bytes
 export law bytes_reads_octets {
