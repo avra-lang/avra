@@ -13,6 +13,8 @@
 #                                         generation 2 (build/avra), never the census's: a cell prints
 #                                         pass rows alone, which no runtime build moves (the `agree`
 #                                         part holds them alike), and gen2 runs them in half the time
+#     --trace queries                     each matrix cell traced (`--trace queries`), its lines kept as
+#                                         <cell>.trace beside the part's rows
 #
 # A FIXED INPUT MEASURES THE COMPILER: the snapshot is exported whole, std included, and the census
 # compiler stands at its build/avra beside the objects a build links, so every package it reads is
@@ -30,6 +32,7 @@ cause=
 edits_named=
 builder_gen1=
 uncounted=
+trace=
 while [ "$#" -gt 0 ]; do
     case $1 in
         judge | accept) verdict=$1 ;;
@@ -37,7 +40,8 @@ while [ "$#" -gt 0 ]; do
         --edits) edits_named=${2:?cost: --edits names the warm edits}; shift ;;
         --builder-gen1) builder_gen1=1 ;;
         --uncounted) uncounted=1 ;;
-        *) echo "cost: \`sh tools/cost.sh\` takes judge, accept --cause <what moved the rows>, --edits <kinds>, --builder-gen1 and --uncounted, never $1"; exit 2 ;;
+        --trace) trace=${2:?cost: --trace names what is traced}; shift ;;
+        *) echo "cost: \`sh tools/cost.sh\` takes judge, accept --cause <what moved the rows>, --edits <kinds>, --builder-gen1, --uncounted and --trace queries, never $1"; exit 2 ;;
     esac
     shift
 done
@@ -460,7 +464,7 @@ EOF
 # counted run is: its pass rows to <name>.out (and <name> among the workloads where it printed any),
 # its wall in `$cell_ms`
 cell() {
-    ran=$1; shift
+    ran=$1; verb_of=$2; shift 2
     machine=0
     [ "${store:-off}" = off ] || machine=1
     sleep 3
@@ -469,10 +473,11 @@ cell() {
     st=0
     (cd "$src" && unset AVRA_MACHINE_STORE_DIR && \
         HOME="$cache/home" AVRA_MACHINE_STORE=$machine AVRA_WORK_AHEAD_OFF=1 AVRA_PROGRAM_NET=0 AVRA_CACHE_DIR="$cache" AVRA_STORE_KEPT_HERE=1 \
-        taskset -c 0 build/avra "$@" > /dev/null 2> "$root/$out/$ran.ledger") || st=$?
+        taskset -c 0 build/avra "$verb_of" ${trace:+--trace "$trace"} "$@" > /dev/null 2> "$root/$out/$ran.ledger") || st=$?
     cell_ms=$((($(date +%s%N) - t0) / 1000000))
     if grep '^pass-row' "$out/$ran.ledger" > "$out/$ran.out"; then echo "$ran" >> "$out/workloads"; else rm -f "${out:?}/${ran:?}.out"; fi
     [ "$st" = 0 ] || cell_said=" (refused, exit $st)"
+    [ -z "$trace" ] || grep -v '^pass-row' "$out/$ran.ledger" > "$out/$ran.trace" || :
     rm -f "${out:?}/${ran:?}.ledger"
 }
 
