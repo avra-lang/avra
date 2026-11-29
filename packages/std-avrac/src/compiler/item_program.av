@@ -194,13 +194,14 @@ export fn program_reached(engine: QueryEngine, file: SourceFileAddress) -> Progr
             [BodySeen { name: code_hash_symbol(h.target), seats: [], answer: h.answer } for h in hashed],
         )
     let seen = program_seen(declared, rows)
-    let units = [ReachedUnit { called: m.called, kept: m.kept, sees: seen.sees(named[i]) } for i, m in walk.met]
+    let units = [ReachedUnit { called: m.called, kept: m.kept, sees: seen.sees(named[i]), size: m.facts.size() } for i, m in walk.met]
     let filed = unit_filing(units)
     ProgramReach
         .Program(
             ReachedProgram {
                 units: units,
                 homes: [unit_home(u) for u in units],
+                sizes: [u.size for u in units],
                 files: filed.files,
                 unit_files: filed.at,
                 unit_keys: flatten([unit_key_words(engine, u) for u in units]),
@@ -231,6 +232,8 @@ export type WalkedUnit = {
     callees: List<int>,
     reaches: bool,
     links: bool,
+    /// How many instructions its body and its lambdas hold.
+    size: int = 0,
 }
 
 /// WHAT A PROGRAM'S ENTRY REACHES: each body met, in name order, and where each stands in the
@@ -291,6 +294,7 @@ export fn program_walked(engine: QueryEngine, file: SourceFileAddress) -> Progra
                     ),
                     reaches: survey.reaches(m.called),
                     links: survey.links(body_at(m.called)),
+                    size: m.facts.size(),
                 } for i, m in walk.met],
                 by_question: order_by_words([q.high_word for q in questions], [q.low_word for q in questions]),
                 externs: walk.externs,
@@ -451,6 +455,7 @@ fn program_walked_again(
         callees: fold.words_of(m.facts.callees(), gone, questions),
         reaches: survey.reaches(m.called),
         links: survey.links(body_at(m.called)),
+        size: m.facts.size(),
     } for m in grown.met]
     let all = merged_by_symbol(units, met)
     ProgramWalk
@@ -1236,7 +1241,7 @@ fn program_reached_again(
     let filed = unit_filing(units)
     ProgramReach
         .Program(
-            shape with { units: units, homes: [unit_home(u) for u in units], files: filed.files, unit_files: filed.at, unit_keys: keys, entry_sees: sees, declared: declared, declared_counts: [declared_of(u.called.symbol).length for u in walk.units] },
+            shape with { units: units, homes: [unit_home(u) for u in units], sizes: [u.size for u in units], files: filed.files, unit_files: filed.at, unit_keys: keys, entry_sees: sees, declared: declared, declared_counts: [declared_of(u.called.symbol).length for u in walk.units] },
         )
 }
 
@@ -1311,7 +1316,7 @@ impl ShapeFold {
             [b for b in self.shape.declared if wanted.has(b.name)],
             [r for r in self.rows if wanted.has(r.name)],
         )
-        ReachedUnit { called: u.called, kept: u.kept, sees: seen.sees(named) }
+        ReachedUnit { called: u.called, kept: u.kept, sees: seen.sees(named), size: u.size }
     }
 
     /// Whether the unit `u`, declared otherwise than it was, is one no fn holds and every body that
@@ -1413,6 +1418,8 @@ export type UnitFacts = {
     refused: int = 0,
     /// Each name it reads that nothing binds and the program gives no type.
     unread: List<UnreadAt> = [],
+    /// How many instructions it and its lambdas hold.
+    size: int = 0,
 }
 
 /// A test a body holds: where it is, and what it notes wasn't lowered where it's placed.
@@ -1458,6 +1465,7 @@ fn body_facts(engine: QueryEngine, asked: BodyAsked) -> UnitFacts? {
         wrappers: f.wrappers,
         refused: f.refused,
         unread: f.unread,
+        size: f.ins.length + [l.ins.length for l in f.lifts].sum(),
     }
 }
 
@@ -1634,6 +1642,8 @@ export type ReachedProgram = {
     files: List<SourceFileAddress> = [],
     /// Each unit's file, as its place in `files`, in the order of `units`.
     unit_files: List<int> = [],
+    /// How many instructions each unit holds, in the order of `units`.
+    sizes: List<int> = [],
 }
 
 /// The files `units` are read from, each once in the order first met, and each unit's place among
@@ -1666,7 +1676,7 @@ export type HashCall = { target: string, answer: Layout }
 /// A body a program reaches: the call it's met by, which of its tests it keeps, and the digest of
 /// what it sees of the bodies around it (`Seen`).
 @derive(Saved)
-export type ReachedUnit = { called: CalledFn, kept: TestsKept, sees: string }
+export type ReachedUnit = { called: CalledFn, kept: TestsKept, sees: string, size: int = 0 }
 
 /// WHAT A BODY'S MODULE READS OF THE BODIES AROUND IT: each body it names, as a call of it is
 /// declared, and each row it names, in name order. A static it reads is its own answer's.
@@ -1940,6 +1950,9 @@ impl ShapeAt {
                 ReachedProgram.units_in_place(self.source, self.shape).record_in(self.source, at),
             )
     }
+
+    /// How many instructions each unit holds, in the order of the units.
+    fn sizes() -> List<int> { ReachedProgram.sizes_in(self.source, self.shape) }
 
     fn homes() -> List<int> {
         let held? = self.held.homes.get() else {
@@ -2526,6 +2539,8 @@ impl FactsAt {
     fn wrappers() -> List<FnWrapper> { UnitFacts.wrappers_in(self.source, self.lies) }
 
     fn refused() -> int { UnitFacts.refused_in(self.source, self.lies) }
+
+    fn size() -> int { UnitFacts.size_in(self.source, self.lies) }
 
     fn unread() -> List<UnreadAt> { if UnitFacts.unread_in_place(self.source, self.lies).length == 0 { [] } else { UnitFacts.unread_in(self.source, self.lies) } }
 
