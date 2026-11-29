@@ -683,8 +683,10 @@ int64_t avra_proc_close(int64_t h) {
     close_fd(&p->exit_fd);
     if (p->pid >= 0) {
         int st = 0;
+        // the clock: not a wait on time — WNOHANG answers at once
         if (waitpid(p->pid, &st, WNOHANG) == 0) {
             (void)kill(p->pid, SIGKILL);
+            // the clock: not a wait on time — a child killed by SIGKILL answers at once
             while (waitpid(p->pid, &st, 0) < 0 && errno == EINTR) {}
         }
         p->pid = -1;
