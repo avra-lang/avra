@@ -299,37 +299,49 @@ self_test() {
     # fixture 6 (Linux): the tripwire reads the memory a tree TAKES. Eight forked workers over one
     # parent share its pages, so their RSS sums past the cap while the tree holds a fraction of it
     # and is left to finish; one process really holding more than the cap is still killed.
-    if [ -r /proc/self/smaps_rollup ] && command -v python3 >/dev/null 2>&1; then
+    fixtures=6
+    if [ -r /proc/self/smaps_rollup ] && command -v cc >/dev/null 2>&1; then
         lock6="$tmp/lock6"
-        cat > "$tmp/forked.py" <<'PY'
-import os, time
-block = bytearray(b"x" * (150 * 1024 * 1024))
-for _ in range(8):
-    if os.fork() == 0:
-        time.sleep(4)
-        os._exit(0)
-for _ in range(8):
-    os.wait()
-PY
-        cat > "$tmp/hog.py" <<'PY'
-import time
-block = bytearray(b"x" * (900 * 1024 * 1024))
-time.sleep(10)
-PY
-        AVRA_BUILD_LOCK="$lock6" sh "$watch" 600 python3 "$tmp/forked.py" > "$tmp/forked.out" 2>&1
+        # held <mb> <forks> <seconds>: <mb> MB written, then <forks> children sharing it that sleep,
+        # or, with none, this process sleeping
+        cat > "$tmp/held.c" <<'C'
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+int main(int argc, char** argv) {
+    if (argc != 4) return 2;
+    size_t bytes = strtoul(argv[1], NULL, 10) << 20;
+    int forks = atoi(argv[2]);
+    unsigned seconds = (unsigned)atoi(argv[3]);
+    char* block = malloc(bytes);
+    if (!block) return 1;
+    memset(block, 'x', bytes);
+    for (int i = 0; i < forks; i++)
+        if (fork() == 0) { sleep(seconds); _exit(block[bytes / 2] == 'x' ? 0 : 1); }
+    if (forks == 0) sleep(seconds);
+    while (wait(NULL) > 0) {}
+    return block[bytes / 2] == 'x' ? 0 : 1;
+}
+C
+        cc -O1 -o "$tmp/held" "$tmp/held.c" || { echo "watch: self-test: fixture 6 — its memory holder did not build"; return 1; }
+        AVRA_BUILD_LOCK="$lock6" sh "$watch" 600 "$tmp/held" 150 8 4 > "$tmp/forked.out" 2>&1
         forked=$?
         if [ "$forked" -ne 0 ]; then
             echo "watch: self-test: fixture 6 — eight forked workers sharing one 150 MB parent were killed under a 600 MB cap (status $forked): $(cat "$tmp/forked.out")"
             return 1
         fi
-        AVRA_BUILD_LOCK="$lock6" sh "$watch" 600 python3 "$tmp/hog.py" > "$tmp/hog.out" 2>&1
+        AVRA_BUILD_LOCK="$lock6" sh "$watch" 600 "$tmp/held" 900 0 10 > "$tmp/hog.out" 2>&1
         hog=$?
         if [ "$hog" -ne 137 ]; then
             echo "watch: self-test: fixture 6 — a process really holding 900 MB was not killed by a 600 MB cap (status $hog): $(cat "$tmp/hog.out")"
             return 1
         fi
+    else
+        fixtures=5
+        echo "watch: self-test: fixture 6 not run — it reads /proc/self/smaps_rollup and builds its holder with cc"
     fi
-    echo "watch: self-test passed — 6 fixtures"
+    echo "watch: self-test passed — $fixtures fixtures"
 }
 if [ "$1" = "--self-test" ]; then
     self_test
