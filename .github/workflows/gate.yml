@@ -103,6 +103,33 @@ jobs:
           else
             echo "builder stores: none this seed reads — generation 1 builds cold"
           fi
+      # A PACK OF THIS COMPILER SOURCE, WHOEVER MADE IT: every seed keeps its pack under the source's own hash
+      # (`gate-pack-<hash>`), and a seed whose builder is not this source's takes one any earlier run kept —
+      # a re-gate of a train most of all. `unpack` holds it to the tree by the hash its stamp names, so a
+      # pack of another source is refused and the seed builds as before
+      - name: keyed pack
+        id: keyed
+        if: steps.reuse.outputs.run == ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          key=$(sh tools/work built-from . | cut -d' ' -f1)
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+          [ ! -f build/gate/.unpacked ] || { echo "pack: the builder is this source's own"; exit 0; }
+          run=$(curl -fsS --retry 3 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts?name=gate-pack-$key&per_page=10" |
+            jq -r '[.artifacts[] | select(.expired == false)] | first | .workflow_run.id // empty') || run=
+          [ -n "$run" ] && echo "pack: run $run kept a pack of compiler source $(printf '%.12s' "$key")" || echo "pack: no run kept a pack of compiler source $(printf '%.12s' "$key") — the seed builds it"
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+      - if: steps.keyed.outputs.run != ''
+        uses: actions/download-artifact@v4
+        with: { name: "gate-pack-${{ steps.keyed.outputs.key }}", path: keyed-pack, run-id: "${{ steps.keyed.outputs.run }}", github-token: "${{ secrets.GITHUB_TOKEN }}" }
+      - if: steps.keyed.outputs.run != ''
+        name: the keyed pack
+        run: |
+          mkdir -p build/gate
+          for p in keyed-pack/compiler-*.tar.gz; do mv "$p" "build/gate/compiler-$(git rev-parse --short=8 HEAD).tar.gz"; done
+          sh tools/gate.sh unpack "build/gate/compiler-$(git rev-parse --short=8 HEAD).tar.gz" || echo "pack: refused — the seed builds it"
       # THE RUNGS A TRAIN CLIMBS ARE KEPT FOR ITS NEXT GATE: each rung's product under its builder's bytes,
       # its tree and the toolchain (`./wisp ladder --cache`), restored from this branch's last gate, and kept back
       # pruned to the rungs this run read or built. A gate's first climb builds; a re-gate takes them up.
@@ -157,6 +184,14 @@ jobs:
           path: build/gate/compiler-*.tar.gz
           retention-days: 3
           if-no-files-found: error
+      # THE SAME PACK UNDER ITS COMPILER SOURCE'S HASH, for the next seed of this source (`keyed pack`)
+      - if: steps.keyed.outputs.key != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: gate-pack-${{ steps.keyed.outputs.key }}
+          path: build/gate/compiler-*.tar.gz
+          retention-days: 7
+          if-no-files-found: ignore
 
   # THE CENSUS COMPILER IS ITS OWN JOB, BESIDE THE SLICES: it took 257 s on train21 (45520921593), and in
   # the seed every slice waited for it; jobs dealt by seconds leave the cost jobs a runner when it ends
@@ -178,13 +213,43 @@ jobs:
         with: { name: gate-census, path: reused-census, run-id: "${{ needs.seed.outputs.reuse }}", github-token: "${{ secrets.GITHUB_TOKEN }}" }
       - name: unpack
         run: sh tools/gate.sh unpack pack/compiler-${{ needs.seed.outputs.sha8 }}.tar.gz
+      # A CENSUS COMPILER OF THIS KEY, WHOEVER MADE IT: the compiler source's hash and census_compiler.sh's,
+      # what `census_stands` holds a census to. One any run kept is taken, its own stamp read against the tree
+      # first; a census of another key is refused, and this job builds it as before
+      - name: keyed census
+        id: keyed
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          key="$(sh tools/work built-from . | cut -d' ' -f1)-$(sha256sum tools/census_compiler.sh | cut -c1-16)"
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+          [ -z '${{ needs.seed.outputs.reuse }}' ] || exit 0
+          run=$(curl -fsS --retry 3 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts?name=gate-census-$key&per_page=10" |
+            jq -r '[.artifacts[] | select(.expired == false)] | first | .workflow_run.id // empty') || run=
+          [ -n "$run" ] && echo "census: run $run kept one of key $(printf '%.20s' "$key")" || echo "census: no run kept one of key $(printf '%.20s' "$key") — built here"
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+      - if: steps.keyed.outputs.run != ''
+        uses: actions/download-artifact@v4
+        with: { name: "gate-census-${{ steps.keyed.outputs.key }}", path: keyed-census, run-id: "${{ steps.keyed.outputs.run }}", github-token: "${{ secrets.GITHUB_TOKEN }}" }
       - name: census
         timeout-minutes: 16
         run: |
+          mkdir -p build/gate
           if [ -n '${{ needs.seed.outputs.reuse }}' ]; then
-            mkdir -p build/gate
             mv reused-census/census-*.tar.gz "build/gate/census-${{ needs.seed.outputs.sha8 }}.tar.gz" && echo "census: run ${{ needs.seed.outputs.reuse }}'s, this tree's compiler" && exit 0
           fi
+          # a kept census stands only where its stamp names this tree's key: the source's hash, generation 2
+          # or later, this census script
+          for t in keyed-census/census-*.tar.gz; do
+            [ -f "$t" ] || continue
+            stamp=$(tar -xzOf "$t" build/.avra.census-built-from 2> /dev/null) || stamp=
+            set -- $stamp
+            if [ "${1:-}" = "$(sh tools/work built-from . | cut -d' ' -f1)" ] && [ "${3:-1}" -ge 2 ] && [ "${4:-}" = "$(sha256sum tools/census_compiler.sh | cut -d' ' -f1)" ]; then
+              mv "$t" "build/gate/census-${{ needs.seed.outputs.sha8 }}.tar.gz" && echo "census: run ${{ steps.keyed.outputs.run }}'s, its stamp this tree's key" && exit 0
+            fi
+            echo "census: run ${{ steps.keyed.outputs.run }}'s stamp names another key — built here"
+          done
           sh tools/gate.sh census && exit 0
           find build/gate/census -type f -exec sh -c 'echo "== $1"; tail -80 "$1"' _ {} \;
           exit 1
@@ -194,6 +259,12 @@ jobs:
           path: build/gate/census-*.tar.gz
           retention-days: 3
           if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gate-census-${{ steps.keyed.outputs.key }}
+          path: build/gate/census-*.tar.gz
+          retention-days: 7
+          if-no-files-found: ignore
 
   slice:
     needs: [seed]
@@ -257,8 +328,35 @@ jobs:
       # `gate-builder` carries the landed run's answers, which every gate can read (a cache cannot cross
       # gate/** branches). Laid down, they are judged by the writer's own key — the census compiler's
       # bytes, the snapshot's std — and written again where it is not theirs.
+      # AND FIRST FROM ANY RUN OF THIS KEY: the census's (its source's hash and its script's) for the counted
+      # answers, the compiler source's for generation 2's. Laid down, `std_answers.sh` judges them by their own
+      # content key, so a copy of other inputs is written again, never trusted
+      - name: keyed answers
+        id: answers
+        if: matrix.slice == 'cost-answers' || matrix.slice == 'cost-answers-gen2'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          src=$(sh tools/work built-from . | cut -d' ' -f1)
+          if [ "${{ matrix.slice }}" = cost-answers ]; then name="gate-cost-answers-$src-$(sha256sum tools/census_compiler.sh | cut -c1-16)"; else name="gate-cost-answers-gen2-$src"; fi
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          run=$(curl -fsS --retry 3 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts?name=$name&per_page=10" |
+            jq -r '[.artifacts[] | select(.expired == false)] | first | .workflow_run.id // empty') || run=
+          [ -n "$run" ] && echo "answers: run $run kept $name" || echo "answers: no run kept $name"
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+      - if: steps.answers.outputs.run != ''
+        uses: actions/download-artifact@v4
+        with: { name: "${{ steps.answers.outputs.name }}", path: keyed-answers, run-id: "${{ steps.answers.outputs.run }}", github-token: "${{ secrets.GITHUB_TOKEN }}" }
+      - if: steps.answers.outputs.run != ''
+        name: the keyed answers
+        run: |
+          for t in keyed-answers/*.tar.gz; do
+            tar -tzf "$t" | awk '$0 !~ /^cost-answers(-gen2)?(\/|$)/ { bad = 1 } END { exit bad }' || { echo "answers: $t holds a path outside the answers — not laid"; continue; }
+            mkdir -p build && tar -xzf "$t" -C build && echo "answers: run ${{ steps.answers.outputs.run }}'s, laid down; their own key judges them"
+          done
       - name: cost answers
-        if: matrix.slice == 'cost-answers'
+        if: matrix.slice == 'cost-answers' && steps.answers.outputs.run == ''
         run: |
           if curl -fsSL --retry 3 -o cost-answers.tar.gz https://github.com/avra-lang/avra/releases/download/gate-builder/cost-answers.tar.gz \
               && tar -tzf cost-answers.tar.gz | awk '$0 !~ /^cost-answers(\/|$)/ { bad = 1 } END { exit bad }'; then
@@ -365,6 +463,14 @@ jobs:
           path: cost-answers-gen2.tar.gz
           retention-days: 3
           if-no-files-found: error
+      # EACH UNDER ITS KEY TOO, for the next run of that key (`keyed answers`)
+      - if: success() && steps.answers.outputs.name != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.answers.outputs.name }}
+          path: cost-answers*.tar.gz
+          retention-days: 7
+          if-no-files-found: ignore
       - if: always()
         uses: actions/upload-artifact@v4
         with:
