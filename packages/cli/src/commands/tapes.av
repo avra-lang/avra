@@ -276,7 +276,7 @@ use @std.program.query_engine.{QueryEngine, decodes_said, key_reader, query_engi
 use @std.program.saved_query.{ListedQuery, definitions_of, query, query_definition}
 use @std.program.answer_record.{Question}
 use @std.program.saved_derive.{Saved}
-use @std.program.worked_ahead.{Apart, answered_apart, cores_online, saved_by_heir}
+use @std.program.worked_ahead.{Apart, Worked, answered_apart, cores_online, saved_by_heir}
 use @std.meta.{derive, guarded}
 use @std.program.sorted.{sorted_by}
 use @std.program.held_values.{held_spoken}
@@ -2243,32 +2243,17 @@ export fn program_tested(paths: List<string>, timed: bool = false) -> int {
     mut suites: List<SuiteRead> = []
     for r in roots {
         let disk? = disk_at(r, "") else { return std_unfound() }
-        let store = program_store_at(joined_path(r, ".avra-cache/tapes"))
-        let engine = query_engine(store, avra_fact_definitions(), disk.name)
-        let refused = manifests_door(engine, disk)
-        if refused != null { return refused! }
-        let specs = [disk.file_at(f) for f in package_sources(engine, disk.name, "src") if in_scope(scope, joined_path(r, f)) && writes_specs(engine, disk.file_at(f))]
-        suites
-            .push(
-                SuiteRead {
-                    disk: disk,
-                    store: store,
-                    engine: engine,
-                    specs: specs,
-                    tests: tests.filter(it.root == r),
-                },
-            )
+        let read = match suite_read(disk, scope, tests.filter(it.root == r)) {
+            .Ok(read) -> read,
+            .Err(refused) -> { return refused },
+        }
+        suites.push(read)
     }
     if tests.is_empty() && suites.all(it.specs.is_empty()) { return if scope.is_empty() { no_tests_here() } else { names_no_test(paths[0]) } }
     let children = flatten([[t.child! for t in s.tests if t.child != null] for s in suites])
     if !children.is_empty() {
         for s in suites {
-            s.disk.entered()
-            let wrong = children_wrong(
-                s.engine,
-                s.disk,
-                [t.child! for t in s.tests if t.child != null],
-            )
+            let wrong = suite_children_wrong(s)
             if wrong != null {
                 eprintln(wrong!)
                 return 1
@@ -2276,45 +2261,15 @@ export fn program_tested(paths: List<string>, timed: bool = false) -> int {
         }
         println("${counted(children.length, "refusal")} proved")
     }
-    let spell = (path: string) -> relative_path(here(), joined_path(dir_of(path), stem_of(path)))
     mut red = 0
     for s in suites {
         let printing = s.tests.filter(it.expected != null)
         if printing.is_empty() && s.specs.is_empty() { continue }
-        s.disk.entered()
-        let binary = joined_path(s.disk.root, "build/suite")
-        let status = if s.specs.is_empty() {
-            0
-        } else {
-            match suite_ran(s.engine, s.disk, s.specs, binary, timed) {
-                .Ok(status) -> status,
-                .Err(code) -> { return code },
-            }
+        let code = match suite_proved(s, printing, timed) {
+            .Ok(code) -> code,
+            .Err(code) -> { return code },
         }
-        let stands = suite_stands(s, printing)
-        let tally = ran_in(
-            s.engine,
-            s.disk,
-            spell,
-            printing,
-            false,
-            RanTally {},
-            compiler_identity(),
-        )
-        if !stands { eprintln(proofs_said(tally.owed, printing.length, tally.owed_ns / 1000000)) }
-        s.engine.frontier_kept()
-        let _ = s.store.saved()
-        if avrac_settings().debug.query_times {
-            eprintln(
-                "worked: ${s.engine.worked_count()} answers here; ${worked_by_query(s.engine)}",
-            )
-        }
-        for l in tally.lines { println(l) }
-        if timed { eprintln(decodes_said()) }
-        let green = status == 0 && tally.proved.length == printing.length
-        if green && !printing.is_empty() { println("${counted(tally.proved.length, "program")} proved") }
-        if !green {
-            let code = judged(binary, if status == 0 { 1 } else { status })
+        if code != 0 {
             if !every_suite() { return code }
             if red == 0 { red = code }
         }
@@ -2322,12 +2277,85 @@ export fn program_tested(paths: List<string>, timed: bool = false) -> int {
     red
 }
 
+/// THE STORE A SUITE IS PROVED FROM, opened for one phase of its proving and let go with it: the
+/// package `disk` names, its store and an engine over it.
+fn suite_worked(disk: Disk) -> Worked {
+    let store = program_store_at(joined_path(disk.root, ".avra-cache/tapes"))
+    Worked { store: store, engine: query_engine(store, avra_fact_definitions(), disk.name) }
+}
+
+/// The suite of the package `disk` names, read: its spec files `scope` holds and its program tests
+/// `tests`, its store saved; the code its manifests' door refuses with, where one does.
+fn suite_read(disk: Disk, scope: List<string>, tests: List<ProgramTest>) -> Result<SuiteRead, int> {
+    let worked = suite_worked(disk)
+    let refused = manifests_door(worked.engine, disk)
+    if refused != null { return .Err(refused!) }
+    let specs = [disk.file_at(f) for f in package_sources(worked.engine, disk.name, "src") if in_scope(scope, joined_path(disk.root, f)) && writes_specs(worked.engine, disk.file_at(f))]
+    let _ = worked.store.saved()
+    .Ok(SuiteRead { disk: disk, specs: specs, tests: tests })
+}
+
+/// The first of the suite's program tests run as a child that ends otherwise than its marker says,
+/// said; absent when every one holds. The store is saved.
+fn suite_children_wrong(s: SuiteRead) -> string? {
+    s.disk.entered()
+    let worked = suite_worked(s.disk)
+    let wrong = children_wrong(
+        worked.engine,
+        s.disk,
+        [t.child! for t in s.tests if t.child != null],
+    )
+    let _ = worked.store.saved()
+    wrong
+}
+
+/// The suite proved: its spec cases' binary run, then the program tests `printing` that print, each
+/// made through one engine over the suite's store, which is saved and let go once the last is proved;
+/// 0 where every case and program holds, else the code it was judged by. A code that ends the run at
+/// once, where the binary could not be made.
+fn suite_proved(s: SuiteRead, printing: List<ProgramTest>, timed: bool) -> Result<int, int> {
+    s.disk.entered()
+    let worked = suite_worked(s.disk)
+    let binary = joined_path(s.disk.root, "build/suite")
+    let status = if s.specs.is_empty() {
+        0
+    } else {
+        match suite_ran(worked.engine, s.disk, s.specs, binary, timed) {
+            .Ok(status) -> status,
+            .Err(code) -> { return .Err(code) },
+        }
+    }
+    let stands = suite_stands(worked.engine, s, printing)
+    let tally = ran_in(
+        worked.engine,
+        s.disk,
+        (path: string) -> relative_path(here(), joined_path(dir_of(path), stem_of(path))),
+        printing,
+        false,
+        RanTally {},
+        compiler_identity(),
+    )
+    if !stands { eprintln(proofs_said(tally.owed, printing.length, tally.owed_ns / 1000000)) }
+    worked.engine.frontier_kept()
+    let _ = worked.store.saved()
+    if avrac_settings().debug.query_times {
+        eprintln(
+            "worked: ${worked.engine.worked_count()} answers here; ${worked_by_query(worked.engine)}",
+        )
+    }
+    for l in tally.lines { println(l) }
+    if timed { eprintln(decodes_said()) }
+    let green = status == 0 && tally.proved.length == printing.length
+    if green && !printing.is_empty() { println("${counted(tally.proved.length, "program")} proved") }
+    if green { .Ok(0) } else { .Ok(judged(binary, if status == 0 { 1 } else { status })) }
+}
+
 /// WHETHER A SUITE STANDS as the old runner's kept binary does: every file its package reads and
 /// every text its programs must print as they were when it last ran, under this compiler. One that
 /// stands owes no proof and says none; one that doesn't is kept as it stands now.
-fn suite_stands(s: SuiteRead, printing: List<ProgramTest>) -> bool {
+fn suite_stands(engine: QueryEngine, s: SuiteRead, printing: List<ProgramTest>) -> bool {
     let at = joined_path(s.disk.root, ".avra-cache/tapes-ran/suite.agreed")
-    let reads = [s.disk.on_disk(f.package_name, f.path_in_package) for f in program_files(s.engine, s.disk.name)]
+    let reads = [s.disk.on_disk(f.package_name, f.path_in_package) for f in program_files(engine, s.disk.name)]
         .concat(["${p.path.substring(0, p.path.length - 3)}.expected" for p in printing])
     let print = digest_of(
         [compiler_identity()].concat(["${r}\n${text_at(r) ?? ""}" for r in reads]).join("\n\n"),
@@ -2344,9 +2372,9 @@ fn suite_stands(s: SuiteRead, printing: List<ProgramTest>) -> bool {
 /// another's and nothing another kept is its.
 once fn compiler_identity() -> string { "${own_print() ?? unnamed_print()} emits ${emit_modes()}" }
 
-/// One suite a test run proves: its package as the program layer reads it, the store and engine it
-/// is read through, the files whose specs it holds and its program tests.
-type SuiteRead = { disk: Disk, store: LayeredStore, engine: QueryEngine, specs: List<SourceFileAddress>, tests: List<ProgramTest> }
+/// One suite a test run proves: its package as the program layer reads it, the files whose specs it
+/// holds and its program tests. No engine stands with it: each phase opens one over the suite's store.
+type SuiteRead = { disk: Disk, specs: List<SourceFileAddress>, tests: List<ProgramTest> }
 
 /// The first of `children` — program tests run as a child, each proved by how it ends — that ends
 /// otherwise than its marker says, in either engine, said; absent when every one holds. Each is made
