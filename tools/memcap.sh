@@ -27,6 +27,7 @@
 # uncounted, the same blindness as the reported bug but in the other
 # direction. The var suppresses a nested WATCHDOG, never a nested CAP,
 # so memcap never reads it to excuse its own loop.
+. "$(dirname "$0")/lib/charged.sh"
 tree_pids() {
     awk -v root="$1" '$2 == root { print $1 }'
 }
@@ -43,13 +44,14 @@ tree_rss_ps() {
             print int(s / 1024)
         }'
 }
-# WHAT THE TREE REALLY HOLDS IS ITS PSS, never its RSS: RSS counts every shared page once per
-# process that maps it, so a pack mapped by fifty processes reads fifty times over and a cap kills a
-# run over memory nobody spent. PSS gives each shared page to its sharers in proportion. Linux only
-# (smaps_rollup); elsewhere ps's RSS, with its spawn-twin rule above.
+# WHAT THE TREE REALLY HOLDS IS ITS PROPORTIONAL SHARE, never its RSS: RSS counts every shared page once
+# per process that maps it, so a pack mapped by fifty processes reads fifty times over and a cap kills a
+# run over memory nobody spent. PSS gives each shared page to its sharers in proportion, and the charge
+# is its anonymous and dirty part (tools/lib/charged.sh): a clean mapped page the kernel takes back is no
+# one's spending. Linux only (smaps_rollup); elsewhere ps's RSS, with its spawn-twin rule above.
 tree_pss() {
     for p in $(ps -axo pid=,pgid= | tree_pids "$1"); do echo "/proc/$p/smaps_rollup"; done |
-        xargs cat 2>/dev/null | awk '/^Pss:/ { s += $2 } END { print int(s / 1024) }'
+        xargs cat 2>/dev/null | charged_mb
 }
 tree_rss() {
     if [ -r /proc/self/smaps_rollup ]; then tree_pss "$1"; else tree_rss_ps "$1"; fi
@@ -106,7 +108,22 @@ if [ "$1" = "--self-test" ]; then
     kill_tree "$lead"
     # A SHARED PAGE IS COUNTED ONCE: eight sleepers of one shell share its libc and its own text, so
     # where PSS can be read the tree's sum is under the RSS each process reports for itself
-    fixtures=2
+    # A CLEAN MAPPED PAGE IS NO ONE'S SPENDING: two rollups by construction, a driver holding 3 GB of clean
+    # pack pages beside 3.8 GB anonymous and 100 MB of dirty file pages, and a kernel naming no split
+    two="55-77 ---p 0 00:00 0 [rollup]
+Pss:             7168000 kB
+Pss_Dirty:       3993600 kB
+Pss_Anon:        3891200 kB
+Pss_File:        3276800 kB
+Pss_Shmem:             0 kB
+66-88 ---p 0 00:00 0 [rollup]
+Pss:              204800 kB"
+    charged=$(printf '%s\n' "$two" | charged_mb)
+    if [ "$charged" != 4100 ]; then
+        echo "memcap: self-test: wanted 4100 MB charged (3800 anonymous, 100 dirty, 200 unsplit), got '$charged'"
+        exit 1
+    fi
+    fixtures=3
     if [ -r /proc/self/smaps_rollup ]; then
         leader sh -c 'for i in 1 2 3 4 5 6 7 8; do sleep 30 & done; wait' >/dev/null 2>&1
         lead=$!
@@ -123,7 +140,7 @@ if [ "$1" = "--self-test" ]; then
             echo "memcap: self-test: nine processes sharing their pages were held at $held MB against $rss_mb MB of RSS ($n pid(s)) — a shared page counted more than once"
             exit 1
         fi
-        fixtures=3
+        fixtures=4
     fi
     echo "memcap: self-test passed — $fixtures fixtures"
     exit 0
