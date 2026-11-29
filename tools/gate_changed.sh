@@ -15,15 +15,18 @@
 #
 # With the tree's OWN compiler (${AVRA:-build/avra}; `tools/work run` builds
 # it from the branch on the lane's Sprite), it runs:
-#   - the keepers (`make keepers`, the keeper registry — the wasm target's
-#     proof among them)
+#   - every keeper of the registry a changed path reaches (`wisp ci_path_gate`, the one table of what a
+#     check reads; a keeper with no row reads every path), the wasm target's proof among them
 #   - `fmt --check` on the changed `.av` — the pre-commit hook's own check
-#   - `check <pkg> --baseline tools/idioms.baseline` on each affected package
+#   - `check <pkg> --baseline tools/idioms.baseline` on each affected package, `<slots>` at once, each
+#     saying its verdict and its seconds as it ends
+# `<slots>` is the machine's cores, or as many as its free memory holds at 3.5 GB each where fewer.
 # `--no-keepers` is for a caller that already ran them (the gate's own
 # keepers jobs).
 set -eu
 avra=${AVRA:-build/avra}
 files=""
+paths=""
 packages=""
 base=""
 head=""
@@ -83,14 +86,17 @@ $(trunk)
 EOF
     [ -n "${on:-}" ] || { echo "gate_changed: this tree's trunk is not known here (no origin/program or origin/main) — name --refs <base> <head>" >&2; exit 2; }
     files=$(worked "$on")
+    paths=$({ git diff --name-only "$on"; git ls-files --others --exclude-standard; } | sort -u)
     packages=$({ sh tools/affected_packages.sh "$on" HEAD "$PWD" 2>/dev/null; printf '%s\n' $files | sed -n 's|^packages/\([^/]*\)/.*|\1|p'; } | sort -u)
     against="$line $(printf '%.8s' "$on")"
 elif [ -n "$base" ]; then
     files=$(git diff --name-only --diff-filter=d "$base" "$head" -- '*.av')
+    paths=$(git diff --name-only "$base" "$head")
     packages=$(sh tools/affected_packages.sh "$base" "$head" "$PWD" 2>/dev/null)
     against="$(printf '%.8s' "$(git rev-parse -q --verify "$base" || echo "$base")")..$(printf '%.8s' "$(git rev-parse -q --verify "$head" || echo "$head")")"
 else
     against="the files named"
+    paths=$(printf '%s\n' $files; for p in $packages; do echo "packages/$p/avra.toml"; done)
 fi
 echo "gate_changed: $(printf '%s\n' $files | grep -c .) .av changed vs $against, $(printf '%s\n' $packages | grep -c .) package(s):" $packages
 if [ -z "$files" ]; then
@@ -106,13 +112,32 @@ if [ -z "$files" ] && [ -z "$packages" ]; then
     echo "gate_changed: nothing changed — no .av, no affected package"
     exit 0
 fi
+free_mb=$(awk '/^MemAvailable:/ { print int($2 / 1024) }' /proc/meminfo 2> /dev/null || echo 3500)
+cores=$(nproc 2> /dev/null || sysctl -n hw.ncpu 2> /dev/null || echo 1)
+slots=$((free_mb / 3500))
+[ "$slots" -le "$cores" ] || slots=$cores
+[ "$slots" -ge 1 ] || slots=1
 if [ "$keepers" = 1 ]; then
-    make -s -o avra keepers || { echo "gate_changed: a keeper refused" >&2; exit 1; }
+    all=$(./wisp keepers --sets | awk '$1 == "KEEPERS" && $2 == "=" { for (i = 3; i <= NF; i++) print $i }')
+    [ -n "$all" ] || { echo "gate_changed: the keeper registry names no keeper" >&2; exit 1; }
+    owed=$(for k in $all; do [ "$(printf '%s\n' $paths | ./wisp ci_path_gate "$k" --event pull_request)" != 1 ] || echo "$k"; done)
+    echo "gate_changed: $(printf '%s\n' $owed | grep -c .) of $(printf '%s\n' $all | grep -c .) keeper(s) a changed path reaches:" $owed
+    [ -z "$owed" ] || ./wisp keepers $owed || { echo "gate_changed: a keeper refused" >&2; exit 1; }
 fi
 [ -z "$files" ] || "$avra" fmt --check $files
-for p in $packages; do
-    [ -d "packages/$p/src" ] || continue
-    "$avra" check "packages/$p" --baseline tools/idioms.baseline \
-        || { echo "gate_changed: idioms refused packages/$p" >&2; exit 1; }
-done
-echo "gate_changed: clean — changed .av and affected idioms hold"
+checked=$(for p in $packages; do [ ! -d "packages/$p/src" ] || echo "$p"; done)
+if [ -n "$checked" ]; then
+    logs=$(mktemp -d)
+    # each package's idioms, `$slots` at once, its verdict said as it ends and its words where it refuses
+    printf '%s\n' $checked | AVRA="$avra" LOGS="$logs" xargs -P "$slots" -I{} sh -c '
+        t=$(date +%s)
+        if "$AVRA" check "packages/$1" --baseline tools/idioms.baseline > "$LOGS/$1.log" 2>&1; then
+            echo "gate_changed: packages/$1 holds ($(( $(date +%s) - t )) s)"
+        else
+            echo "gate_changed: idioms refused packages/$1 ($(( $(date +%s) - t )) s):"
+            tail -40 "$LOGS/$1.log"
+            exit 1
+        fi' _ {} || { find "$logs" -delete; echo "gate_changed: idioms refused a package" >&2; exit 1; }
+    find "$logs" -delete
+fi
+echo "gate_changed: clean — changed .av, the keepers they reach and affected idioms hold"
