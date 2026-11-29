@@ -1542,9 +1542,9 @@ REACH := hello limits plain unreached tls sign
 # not a keeper — a report: what each reach program carries
 sizes:
 	@AVRA_PROGRAM_MODE=release build/avra build benchmarks/http/request/src/main.av >/dev/null
-	@python3 tools/symsize.py build/avra $(BEFORE)
+	@./wisp symsize build/avra $(BEFORE)
 	@echo
-	@python3 tools/symsize.py benchmarks/http/request/src/main $(REQUEST_BEFORE)
+	@./wisp symsize benchmarks/http/request/src/main $(REQUEST_BEFORE)
 	@echo
 	@echo '| reach probe | bytes |'
 	@echo '|---|---:|'
