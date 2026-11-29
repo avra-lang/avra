@@ -564,6 +564,8 @@ jobs:
     needs: [seed, census, slice, cost, answers, cost-laid, cost-free, answers-gen2, cost-free-laid]
     if: always()
     runs-on: ubuntu-latest
+    # an accept is a commit the verdict pushes, so this job alone writes
+    permissions: { contents: write, packages: read, actions: read }
     container: *gate-image
     timeout-minutes: 10
     steps:
@@ -606,8 +608,8 @@ jobs:
             case $s in cost-*) ;; *) [ "$verdict" = PASS ] || others=$((${others:-0} + 1)) ;; esac
           done
           echo "others=${others:-0}" >> "$GITHUB_OUTPUT"
+          echo "failed=$failed" >> "$GITHUB_OUTPUT"
           echo "gate: ${{ needs.seed.outputs.sha8 }} — $failed slice(s) failed"
-          [ "$failed" = 0 ]
       # EVERY VERDICT THE TABLE READ, as one artifact a later run reuses by name
       - if: always()
         uses: actions/upload-artifact@v4
@@ -640,8 +642,11 @@ jobs:
           fi
       # THE ACCEPT, WRITTEN BY THE RUN THAT MEASURED IT: where every slice but cost passed, each cost
       # slice's run is recorded in turn (`wisp cost accept`, a part at a time, so no two touch one row),
-      # the candidates are every part's together, and the record's diff and a draft cause naming the
-      # moved rows are kept as `gate-accept` — an accept is that diff applied, its cause edited, pushed
+      # and the candidates are every part's together. Its CAUSE is the train's own: every `Cost:` trailer
+      # over program, or, for a train that moves no compiler source, `source growth since <base>`. A
+      # move with neither holds the train. A caused accept is proved by every kept run judging clean
+      # against the record it wrote, committed onto the gated sha and pushed as `accept/<train>`, which
+      # the landing takes; the diff, the moved rows and the cause are kept as `gate-accept` either way
       - if: always() && needs.seed.result == 'success' && steps.table.outputs.others == '0'
         uses: actions/download-artifact@v4
         with: { pattern: gate-costrun-*, path: costruns, merge-multiple: true }
@@ -649,6 +654,7 @@ jobs:
         uses: actions/download-artifact@v4
         with: { pattern: gate-verdict-cost-*, path: costwords, merge-multiple: true }
       - if: always() && needs.seed.result == 'success' && steps.table.outputs.others == '0'
+        id: accept
         name: accept
         timeout-minutes: 6
         run: |
@@ -657,7 +663,19 @@ jobs:
           [ -n "$moved" ] || { echo "accept: no counted row moved — nothing to accept"; exit 0; }
           mkdir -p accept
           printf '%s\n' "$moved" > accept/moved
-          cause="${{ needs.seed.outputs.sha8 }} (run $GITHUB_RUN_ID): CAUSE — $(echo "$moved" | wc -l | tr -d ' ') row(s): $(echo "$moved" | cut -d' ' -f1-2 | tr '\n' ',' | sed 's/,$//; s/,/, /g')"
+          git fetch -q --unshallow origin 2> /dev/null || :
+          git fetch -q origin program:refs/remotes/origin/program
+          base=$(git merge-base origin/program HEAD)
+          named=$(git log --format='%(trailers:key=Cost,valueonly)' "$base..HEAD" | sed '/^$/d' | tr '\n' ';' | sed 's/;$//; s/;/; /g')
+          if [ -n "$named" ]; then
+            why=$named
+          elif git diff --quiet "$base" HEAD -- $(sh tools/compiler_paths.sh); then
+            why="source growth since $(git rev-parse --short=8 "$base")"
+          else
+            why=
+          fi
+          rows="$(echo "$moved" | wc -l | tr -d ' ') row(s): $(echo "$moved" | cut -d' ' -f1-2 | tr '\n' ',' | sed 's/,$//; s/,/, /g')"
+          cause="${{ needs.seed.outputs.sha8 }} (run $GITHUB_RUN_ID): ${why:-CAUSE} — $rows"
           printf '%s\n' "$cause" > accept/cause
           for t in costruns/*.tar.gz; do
             d="accept-runs/$(basename "$t" .tar.gz)"
@@ -670,6 +688,19 @@ jobs:
           fi
           git diff -- cost tools/cost.candidates > accept/cost.patch
           echo "accept: $(echo "$moved" | wc -l | tr -d ' ') moved row(s), $(grep -c '^diff --git' accept/cost.patch) file(s) in accept/cost.patch"
+          [ -n "$why" ] || { echo "accept: the compiler's source moved and no commit over program names a \`Cost:\` cause — the train holds"; exit 0; }
+          for d in accept-runs/*/; do
+            ./wisp cost judge "${d}cost" > "${d%/}.judged" 2>&1 || { echo "accept: $(basename "$d") does not judge clean against the record it wrote — $(tail -1 "${d%/}.judged")"; exit 0; }
+          done
+          train=${GITHUB_REF_NAME#gate/}
+          git config user.name "avra gate"
+          git config user.email "gate@users.noreply.github.com"
+          git add -- cost tools/cost.candidates
+          git commit -q -m "cost: accept — $cause" -m "Written by gate run $GITHUB_RUN_ID over ${{ needs.seed.outputs.sha8 }}; every cost slice's kept run judges clean against it."
+          git push -q origin "HEAD:refs/heads/accept/$train"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "accept: $(git rev-parse --short=8 HEAD) pushed as accept/$train — the landing takes it"
+          { echo "#### cost accept"; echo "\`accept/$train\` $(git rev-parse --short=8 HEAD): $cause"; } >> "$GITHUB_STEP_SUMMARY"
       - if: always() && needs.seed.result == 'success' && steps.table.outputs.others == '0'
         uses: actions/upload-artifact@v4
         with:
@@ -725,3 +756,11 @@ jobs:
         name: gate wall unread
         run: |
           echo "gate wall: this run's makespan was not read — recorded unread"
+      # THE VERDICT: every slice passed, or every slice but cost passed and a proved accept was pushed
+      - if: always()
+        name: verdict
+        run: |
+          [ "${{ needs.seed.result }}" = success ] || exit 1
+          [ "${{ steps.table.outputs.failed }}" = 0 ] && { echo "gate: every slice passed"; exit 0; }
+          [ "${{ steps.table.outputs.others }}" = 0 ] && [ -n "${{ steps.accept.outputs.sha }}" ] || { echo "gate: ${{ steps.table.outputs.failed }} slice(s) failed"; exit 1; }
+          echo "gate: every slice but cost passed, and cost's moves are accepted in ${{ steps.accept.outputs.sha }} (accept/${GITHUB_REF_NAME#gate/}) — land that"
