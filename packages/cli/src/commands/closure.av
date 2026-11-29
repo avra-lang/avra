@@ -24,7 +24,7 @@
 use @std.avrac.compiler.{ItemId, avra_fact_definitions, item_key, items_of_text}
 use @std.avrac.core.{distinct, hex_word}
 use @std.io.{is_dir, list_dir, read_text}
-use @std.path.{dir_of, file_name, is_absolute, joined_path, normalized}
+use @std.path.{dir_of, is_absolute, joined_path, normalized, relative_path}
 use @std.process.{cmd, inherited}
 use @std.program.sorted.{sorted_by}
 use @std.text.{text_before}
@@ -275,58 +275,114 @@ fn package_of_file(file: string) -> string? {
 /// A family of questions that read another file's text whole, and how many such reads the closure holds.
 export type WholeReader = { query: string, count: int }
 
-/// Whether the read `h` is of the text of a file other than `test`.
 // ── `--since`: whether a change reaches a test ──
 
-/// What a change since a ref did to a test: the first thing it changed that the test read, if any.
-export type Since = { by: ChangedRead? }
+/// What a change since a ref did to a test: the first thing it changed that the test read, if any —
+/// or why that can't be told (`unknown`), where some file it read stands in no git repository.
+export type Since = { by: ChangedRead?, unknown: string? = null }
 
 /// One changed thing a test read: its file as the program names it (a C file by its path), and the
 /// declaration, or `(text)` where the file is read whole and no item tells the change apart.
 export type ChangedRead = { file: string, name: string }
 
-/// The closure with what a change since `since` did to it. A closure the store couldn't say is left
-/// as it stands: no reach is answered where the reads are not known.
-fn reached_since(root: string, c: Closure, since: string) -> Closure {
-    if since == "" || !c.complete { return c }
-    let by = c.files.find_map(changed_in(root, c, since, it)) ?? c.c.find_map(changed_c(it, since))
-    c with { since: Since { by: by } }
+/// What a change did to one file a test read.
+enum Moved {
+    Same
+    Changed(read: ChangedRead)
+    Untold(why: string)
 }
 
-/// What changed in `file` since `ref` that the closure reads: anything at all where it is read whole
-/// beyond its items, else a declaration it read whose text moved or is gone.
-fn changed_in(root: string, c: Closure, ref: string, file: string) -> ChangedRead? {
-    let path? = path_of(root, file) else { return text_moved(file) }
-    let now = read_text(path) catch ""
-    let was? = text_at_ref(path, ref) else { return text_moved(file) }
-    if was == now { return null }
-    let before = items_of_text(was)
+impl Moved {
+    fn changed() -> ChangedRead? {
+        match self { .Changed(r) -> r, .Same or .Untold(_) -> null }
+    }
+
+    fn untold() -> string? {
+        match self { .Untold(why) -> why, .Same or .Changed(_) -> null }
+    }
+}
+
+/// The closure with what a change since `since` did to it. A closure the store couldn't say is left
+/// as it stands: no reach is answered where the reads are not known; and a change is answered only
+/// where it was found or every file read could be told.
+fn reached_since(root: string, c: Closure, since: string) -> Closure {
+    if since == "" || !c.complete { return c }
+    let moves = c.files.map(changed_in(root, c, since, it)).concat(c.c.map(changed_c(it, since)))
+    let by = moves.find_map(it.changed())
+    let untold = moves.find_map(it.untold())
+    c with { since: Since { by: by, unknown: if by == null { untold } else { null } } }
+}
+
+/// What changed in `file` since `ref` that the closure reads: a file that came or went, anything at all
+/// where it is read whole beyond its items, else a declaration it read whose text moved or is gone. A
+/// file absent both now and then — a module path a lookup tried — is the same.
+fn changed_in(root: string, c: Closure, ref: string, file: string) -> Moved {
+    let path? = path_of(root, file) else { return Moved.Untold(unplaced(file)) }
+    let now = if exists_at(path) { read_text(path) catch "" } else { null }
+    let was = match text_at_ref(path, ref) {
+        .Text(t) -> t,
+        .Absent -> null,
+        .Outside -> { return Moved.Untold(outside_git(file)) },
+    }
+    if now == null && was == null { return Moved.Same }
+    if now == null || was == null { return Moved.Changed(text_moved(file)) }
+    if was! == now! { return Moved.Same }
+    let before = items_of_text(was!)
     if c.wide.contains(file) {
-        let after = items_of_text(now)
-        let moved = after.find((i) -> !before.any(it.id == i.id && it.print == i.print))
-        return ChangedRead {
-            file: file,
-            name: if moved != null { decl_name(item_key(moved!.text)) } else { "(text)" },
-        }
+        let moved = items_of_text(now!)
+            .find((i) -> !before.any(it.id == i.id && it.print == i.print))
+        return Moved
+            .Changed(
+                ChangedRead {
+                    file: file,
+                    name: if moved != null { decl_name(item_key(moved!.text)) } else { "(text)" },
+                },
+            )
     }
     let d? = c
         .decls
-        .find((d) -> d.file == file && !before.any(it.id == ItemId(d.id) && "${it.print}" == d.fp)) else { return null }
-    ChangedRead { file: file, name: d.name }
+        .find((d) -> d.file == file && !before.any(it.id == ItemId(d.id) && "${it.print}" == d.fp)) else {
+        return Moved.Same
+    }
+    Moved.Changed(ChangedRead { file: file, name: d.name })
 }
 
 fn text_moved(file: string) -> ChangedRead { ChangedRead { file: file, name: "(text)" } }
 
-fn changed_c(path: string, ref: string) -> ChangedRead? {
-    if text_at_ref(path, ref) == (read_text(path) catch "") { null } else { ChangedRead { file: path, name: "(C)" } }
+fn c_moved(path: string) -> ChangedRead { ChangedRead { file: path, name: "(C)" } }
+
+fn changed_c(path: string, ref: string) -> Moved {
+    match text_at_ref(path, ref) {
+        .Text(t) -> if t == (read_text(path) catch "") { Moved.Same } else { Moved.Changed(c_moved(path)) },
+        .Absent -> Moved.Changed(c_moved(path)),
+        .Outside -> Moved.Untold(outside_git(path)),
+    }
 }
 
-/// A file's text at `ref`, read from git with no checkout; absent where the file stood nowhere then.
-fn text_at_ref(path: string, ref: string) -> string? {
-    let git? = match tool("git") { .Ok(t) -> t, .Err(_) -> null } else { return null }
-    match (cmd(git, ["-C", dir_of(path), "show", "${ref}:./${file_name(path)}"]) with { env: inherited() })
-        .outcome() { .Ok(o) -> if o.exit is .Clean { o.out.stdout } else { null }, .Err(_) -> null }
+/// A file at a ref: its text, absent then, or outside every git repository, so nothing can be said.
+enum AtRef {
+    Text(text: string)
+    Absent
+    Outside
 }
+
+/// A file's text at `ref`, read from git with no checkout, through the nearest directory of it that
+/// stands: absent where the repository holds no such file then.
+fn text_at_ref(path: string, ref: string) -> AtRef {
+    let git? = match tool("git") { .Ok(t) -> t, .Err(_) -> null } else { return AtRef.Outside }
+    let dir = standing_dir(dir_of(path))
+    let inside = (cmd(git, ["-C", dir, "rev-parse", "--is-inside-work-tree"]) with { env: inherited() })
+        .outcome()
+    if !match inside { .Ok(o) -> o.exit is .Clean, .Err(_) -> false } { return AtRef.Outside }
+    match (cmd(git, ["-C", dir, "show", "${ref}:./${relative_path(dir, path)}"]) with { env: inherited() })
+        .outcome() {
+        .Ok(o) -> if o.exit is .Clean { AtRef.Text(o.out.stdout) } else { AtRef.Absent },
+        .Err(_) -> AtRef.Outside,
+    }
+}
+
+/// The nearest directory at or above `dir` that stands.
+fn standing_dir(dir: string) -> string { if is_dir(dir) || dir.length <= 1 { dir } else { standing_dir(dir_of(dir)) } }
 
 fn by_json(s: Since?) -> Json {
     let by? = s?.by else { return Json.Null }
@@ -343,6 +399,7 @@ fn text_file(kept: Layers, h: ContentHash) -> string {
     if q.query_name == "source_text" { file_key(q) } else { "" }
 }
 
+/// Whether the read `h` is of the text of a file other than `test`.
 fn reads_whole(kept: Layers, h: ContentHash, test: string) -> bool {
     let q? = kept.questions.get(named(h)) else { return false }
     q.query_name == "source_text" && file_key(q) != "" && file_key(q) != test
@@ -456,9 +513,13 @@ export fn closure_json(c: Closure) -> string {
                             field("whole", Json.Arr(c.whole.map((f) -> Json.Str(f)))),
                             field(
                                 "reached",
-                                if c.since == null { Json.Null } else { Json.Bool(c.since!.by != null) },
+                                if c.since == null || c.since!.unknown != null { Json.Null } else { Json.Bool(c.since!.by != null) },
                             ),
                             field("by", by_json(c.since)),
+                            field(
+                                "since_unknown",
+                                if c.since?.unknown != null { Json.Str(c.since!.unknown!) } else { Json.Null },
+                            ),
                             field("wide", Json.Arr(c.wide.map((f) -> Json.Str(f)))),
                             field("runs", Json.Arr(c.runs.map((r) -> Json.Str(r)))),
                             field("c", Json.Arr(c.c.map((f) -> Json.Str(f)))),
@@ -504,6 +565,8 @@ export fn closure_json(c: Closure) -> string {
 }
 
 // ── voices ──
+
+fn outside_git(file: string) -> string { "${file} stands in no git repository, so no change since the ref can be told" }
 
 fn no_tests(path: string) -> string { "${path} holds no test" }
 
