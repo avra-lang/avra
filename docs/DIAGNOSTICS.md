@@ -226,6 +226,35 @@ error[lower.entry_only]: a module file holds declarations — only the entry `/w
 help: move it into the entry, or wrap it in a fn the entry calls
 ```
 
+## lower.library_statement
+
+a library has no entry, so no module file of it runs a statement
+
+```
+// /w/avra.toml
+[package]
+name = "app"
+version = "0.1.0"
+
+// /w/src/lib.av
+export fn f() -> int {
+    1
+}
+let stray = 1
+
+```
+
+```
+error[lower.library_statement]: only a program's entry runs statements, and a library has no entry — this one never runs
+  ╭─[/w/src/lib.av:4:1]
+4 │ let stray = 1
+  · ┬
+  · ╰── runs here
+──╯
+help: wrap it in a fn, or name a `[bin]` in the manifest to run it as a program
+
+```
+
 ## lower.code_hash_const
 
 a const's value holds no code hash — at compile time the program is only what the const reaches
