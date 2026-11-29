@@ -1770,8 +1770,8 @@ Runtime facts, ours to ratify:
      train<N> …`), and the landing makes its compiler the next gate's
      builder.
 
-  `sh tools/work new|run|test|status|sprites|bind|unbind|done` keep the
-  lanes and their Sprites; none of them lands anything.
+  `sh tools/work new|run|status|done` keep the lanes; none of them
+  lands anything.
 - A LANE ITERATES WITH `make try`, NEVER `make avra`: it builds the
   compiler with the STANDING `build/avra` into `build/avra-try` and never
   replaces the builder, so its store stays warm (a leaf edit, ~4 s held
@@ -1783,53 +1783,33 @@ Runtime facts, ours to ratify:
   that builds it.
 - A PRE-COMMIT HOOK refuses staged `.av` that is not canonical; the fix
   it prints is `build/avra fmt --write <files>`. Never `--no-verify`.
-- HEAVY RUNS GO ON SPRITES, ONE SPRITE A LANE: `sh tools/work run <cmd>`
-  from inside the worktree. `work new` binds a free Sprite (`work bind`
-  for a worktree that has none, `work unbind` frees it), and the lane's
-  tree and compiler stay warm there between runs. Bootstraps, whole
-  suites and censuses run there; the Mac keeps quick targeted checks and
-  anything macOS-only. ONE RUN PER SPRITE, EVERY STEP BOUNDED: `run`
-  answers the command's status, or 76 (busy), 70 (the compiler does not
-  build), 124/125 (a bound; `--for <minutes>` raises the command's), 137
-  (out of memory), 75 (the Sprite did not answer), 74 (the provider did
-  not answer) — and a failure's last line begins with the one of three
-  that failed: SPRITE, CONNECTION or COMMAND. A RUN BELONGS TO THE
-  SPRITE, NOT TO THE CONNECTION: a supervisor there keeps its output and
-  status and holds the Sprite awake while it lives, `run` only follows
-  it, and a dropped connection is followed again from the byte it stood
-  at — so Ctrl-C or `work stop` ends a run; a drop, a hangup or the
-  client being killed never does (it says so, and the next `run` answers
-  76 until `work attach` has followed it out); a run is as long as its
-  `--for` says, and the Sprite ends it at its bound whoever is
-  watching (`work attach` follows again, `work stop` ends it, `work
-  done` ends it with the lane). `sh tools/work sprites` shows all of
-  them in seconds.
-  A RUN ANSWERS ABOUT THIS WORKTREE OR NOT AT ALL: rsync carries files
-  to the Sprite, a file the worktree no longer has is removed there by
-  name, and the Sprite's manifest (every path and its hash) must equal
-  the worktree's before anything starts — else `SPRITE — sync:` and 75.
-  What a run wrote is left: `build/`, `.avra-cache`, anything git ignores.
-  WHAT ENDS A RUN EARLY IS MEMORY, NOT TIME: a twenty-minute exec holds,
-  chatty or silent, and thirty-two spinning processes leave a Sprite
-  answering in a second — but a Sprite says 16 GB and a balloon holds
-  half, more while it idles (3.3 to 7.3 GB were free to a run), there is
-  no swap, and under about 250 MB the whole machine answers nobody for
-  minutes. The Sprite's keeper ends a run at 600 MB (137), and every run
-  says what it had to start with. A SPRITE WITH NO SESSION AND NO HOLD
-  IS SUSPENDED WITHIN SECONDS, MID-WRITE IF NEED BE, which is why
-  nothing runs there detached without the hold; one silent for minutes
-  has lost its filesystem and is destroyed and created again
-  (provisioning is `run`'s first step, from `.github/ci/packages.txt`).
-  WHAT HOLDS A SPRITE AWAKE WITH NOBODY ATTACHED IS ITS TASKS API AND
-  NOTHING ELSE WE TRIED, measured over 400 s without contact: a task
-  refreshed each minute, no gap; a detached TTY session that prints, no
-  gap; a running service, a 372 s gap; outbound traffic, frozen at once;
-  an exec from outside every 20 s, one tick each. And a task's name is
-  lowercase letters, digits and dashes or the Sprite answers 400 — a
-  run is named after the machine that began it, capitals and all, so the
-  hold is asked under a name made to fit and ITS ANSWER IS READ. A run
-  that stood still says for how long in its own output, and `work
-  sprites` shows it beside how long the run has been quiet.
+- HEAVY RUNS GO IN THE LANE'S OWN CONTAINER, AND GITHUB'S RUNNERS ARE
+  THE GATES'. Bootstraps, whole suites and censuses run where the lane
+  stands; what that container cannot run goes to a runner through `sh
+  tools/work run <cmd>` from inside the worktree
+  (.github/workflows/lane-run.yml), ONE RUN A LANE AT A TIME — a second
+  while one is live answers 76 and names the run to cancel. `run
+  --builder` (and `make try`, which asks for it) keeps the merge-base's
+  published compiler as the standing one, so an edit loop's store stays
+  warm. EVERY STEP IS BOUNDED: `run` answers the command's status, or 76
+  (busy), 70 (the compiler or libraries do not build), 124 (the bound;
+  `--for <minutes>` raises it), 74 (the run could not be pushed or did
+  not start) — and a failure's last line begins with the one of two that
+  failed: CONNECTION or COMMAND. A RUN BELONGS TO THE RUNNER, NOT TO THE
+  CONNECTION: `run` only follows it, so Ctrl-C cancels it and says so,
+  while a drop, a hangup or the client being killed never ends it; it
+  is as long as its `--for` says, and the runner ends it at its bound
+  whoever is watching.
+  A RUN ANSWERS ABOUT THIS WORKTREE OR NOT AT ALL: the worktree as it
+  stands, uncommitted files included, is ONE commit through a scratch
+  index (the lane's own index untouched), pushed to a ref of its own
+  (`run/<lane>-<time>-<nonce>`, never one another run could share), and
+  the run is the one whose head is THAT commit; the ref is deleted
+  after and its caches, keyed by the lane, stay.
+  WHAT ENDS A RUN EARLY IS MEMORY, NOT TIME: a runner holds 16 GB, so
+  a run is sized by its peak, and work is parallel only as far as its
+  memory slots allow; every gate slice says its anonymous peak beside
+  its container peak, which is how a slot is priced.
 - A BRANCH IS REBASED ONTO `origin/program` ONLY, never onto another
   unlanded branch: that lands the other branch's work unverified. A
   branch built on a stale base moves with `git rebase --onto
@@ -1850,7 +1830,8 @@ Runtime facts, ours to ratify:
 
 - NOTHING WE RUN TAKES MORE THAN A COUPLE OF MINUTES. Every command,
   build, wait and poll is bounded to ~2 minutes; the ONE exception is a
-  full test run, which is ~5 minutes and runs on a Sprite. No `sleep`
+  full test run, which is ~5 minutes and runs in the lane's container
+  or on a runner (`work run`). No `sleep`
   chains, no 10–60 minute timeouts, no loop that polls `main` or a build
   to infer progress. Break work into bounded steps: kick a long job off
   as ONE bounded background command, do useful work, then check ONCE. A
