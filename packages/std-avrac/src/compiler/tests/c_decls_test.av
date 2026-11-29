@@ -1,20 +1,21 @@
-// A header's declarations as clang's JSON dump gives them, read into
-// canonical types. Each dump beside this file is
-// `clang -fsyntax-only -Xclang -ast-dump=json -x c <name>.h`, run in
+// A header's declarations as clang's narrowed dump gives them, read into
+// canonical types. Each dump beside this file is `<name>.h` followed by a
+// probe for every function it declares, dumped as the header read dumps it
+// (`-ast-dump -ast-dump-decl-types -ast-dump-filter=__avra_c_`), run in
 // `c_headers/`.
 use @std.meta.{embed}
 use @std.text.{repeat}
 
-use compiler.host.{CDecl, CType, DataModel, c_decls, lp64}
+use compiler.host.{CDecl, CType, DataModel, c_decls, lp64, probes}
 
 // LICENSED input.compile_embed: the test's own fixture, read when the test is built
-const SHAPES: string = embed("c_headers/shapes.json")
+const SHAPES: string = embed("c_headers/shapes.dump")
 
 // LICENSED input.compile_embed: the test's own fixture, read when the test is built
-const LIBC: string = embed("c_headers/libc.json")
+const LIBC: string = embed("c_headers/libc.dump")
 
 // LICENSED input.compile_embed: the test's own fixture, read when the test is built
-const EMPTY: string = embed("c_headers/empty.json")
+const EMPTY: string = embed("c_headers/empty.dump")
 
 /// A canonical type, spelled for comparison.
 fn shown(t: CType) -> string {
@@ -34,15 +35,10 @@ fn signature(d: CDecl) -> string {
     "${shown(d.answer)} (${seats}${if d.variadic { ", ..." } else { "" }})"
 }
 
-/// The signature `name` has in `dump` under `model`, or why there is none.
+/// The signature `name` has in `dump` under `model`, or that it has none.
 fn declared_as(dump: string, name: string, model: DataModel) -> string {
-    match c_decls(dump, model) {
-        .Ok(ds) -> {
-            let d? = ds.find(it.name == name) else { return "no ${name}" }
-            signature(d)
-        },
-        .Err(why) -> "refused: ${why}",
-    }
+    let d? = c_decls(dump, model).find(it.name == name) else { return "no ${name}" }
+    signature(d)
 }
 
 fn shape(name: string) -> string { declared_as(SHAPES, name, lp64()) }
@@ -86,17 +82,25 @@ spec "compiler/c_decls" {
         then "a variadic keeps its fixed seats and says so" { shape("f_variadic") == "i32 (const char*, ...)" }
         then "an enum and a function pointer seat are unread" { shape("f_enum") == "?enum mode (?int (*)(int))" }
         then "a function answering a function pointer is unread whole" {
-            shape("f_fn_ptr") == "?int (*(void))(int) ()"
+            shape("f_fn_ptr") == "?int (*)(int) ()"
         }
     }
     given "the dump itself" {
-        then "a header declaring nothing reads as no declarations, not as a refusal" {
-            match c_decls(EMPTY, lp64()) { .Ok(ds) -> ds.is_empty(), .Err(_) -> false }
+        then "a header declaring nothing reads as no declarations" { c_decls(EMPTY, lp64()).is_empty() }
+        then "a name no probe asked about is not read" { declared_as(SHAPES, "__builtin_va_list", lp64()) == "no __builtin_va_list" }
+        then "text that is no dump declares nothing" { c_decls("not a dump", lp64()).is_empty() }
+        then "a probe of a name the header does not declare declares nothing" {
+            declared_as(
+                "Dumping __avra_c_f:\nVarDecl 0x1 <<stdin>:3:1, col:10> col:10 invalid __avra_c_f 'int'\nBuiltinType 0x2 'int'\n",
+                "f",
+                lp64(),
+            ) == "no f"
         }
-        then "a declaration clang made implicitly is not the header's" { declared_as(SHAPES, "__builtin_va_list", lp64()) == "no __builtin_va_list" }
-        then "text that is not JSON is refused" { declared_as("not json", "f", lp64()) == "refused: clang's dump is not JSON" }
-        then "JSON that is no translation unit is refused" {
-            declared_as("{\"kind\": \"FunctionDecl\"}", "f", lp64()) == "refused: clang's dump holds no translation unit"
+    }
+    given "the probes" {
+        then "each name is asked under the mark, with the type it has" {
+            probes(["f", "g_2"]) == "__typeof__(f) __avra_c_f;\n__typeof__(g_2) __avra_c_g_2;\n"
         }
+        then "a name C cannot spell is not asked" { probes(["a b", "", "x-y"]) == "" }
     }
 }
