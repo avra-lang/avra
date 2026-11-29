@@ -3236,6 +3236,13 @@ kqueue/epoll) → `@std.http` (an index-driven HTTP/1.1 framer over
 
 ## The eras (the long path, each with its gate)
 
+### The edit fixture is a wisp verb, never a script (owner's rule; r2-first-paint's, filed 2026-11-29)
+
+`tools/lib/edit_fixture.sh` writes the program over a library that the edit witnesses build warm and
+cold: `witness_program_edit`, `witness_place_kill` and `witness_machine_store` source it. It landed as a
+new script only because it replaced three copies with one. It becomes a wisp verb (`wisp fixture
+edit <dir>`), the three witnesses call it, and the script goes.
+
 ### A query's code hash reaches more than its code (measured 2026-11-12)
 
 A program-layer code hash keys a call through a fn value by the type the lowering notes for its box

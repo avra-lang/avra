@@ -10,13 +10,14 @@
 //! files to its processes last first (`check --deal reversed`), and `hash-seed` runs each leg under
 //! a hash seed of its own (`check --hash-seed`). Exit 0 every leg agrees, 1 one differs, 2 usage.
 use @std.cli.{CliResult, Runnable, command, option}
-use @std.io.{append_bytes, exists, make_dirs, read_text, write_text}
+use @std.io.{append_bytes, exists, list_dir, make_dirs, read_text, write_text}
 use @std.path.{joined_path}
-use @std.process.{Env, cmd, minimal, tool, tool_at}
+use @std.process.{Env, Outcome, cmd, inherited, minimal, parallel, this_program, tool, tool_at}
+use @std.text.{parse_int}
 use @std.time.{mins, secs, sleep}
 
-/// Where every leg stands: the place a path inside the tree is read from is part of what a check
-/// keeps, so every leg stands at the same one.
+/// Where the legs stand, each at a place of its own under this one named by it, so the legs run at
+/// once; a path inside a leg's tree is said without its place, so the legs' lines meet.
 const PLACE: string = "/tmp/avra-determinism"
 
 /// The package every leg checks.
@@ -49,12 +50,10 @@ enum Plant {
 /// One leg: its name, how its check spreads, and whether its compiler is one byte longer.
 type WitnessLeg = { name: string, spread: Spread, longer: bool }
 
-/// The legs, the first the one every other is held to.
+/// The legs, the first the one every other is held to: the axes no other slice of the gate varies. A
+/// check over the machine's spread and one held to one process are made by the slices that check and
+/// build the cli; their findings meet these in `--findings`.
 const LEGS: List<WitnessLeg> = [
-    WitnessLeg { name: "first", spread: Spread.Machine, longer: false },
-    WitnessLeg { name: "again", spread: Spread.Machine, longer: false },
-    WitnessLeg { name: "serial", spread: Spread.Serial, longer: false },
-    WitnessLeg { name: "serial-again", spread: Spread.Serial, longer: false },
     WitnessLeg { name: "forked-2", spread: Spread.Cores(2), longer: false },
     WitnessLeg { name: "forked-4", spread: Spread.Cores(4), longer: false },
     WitnessLeg { name: "longer", spread: Spread.Machine, longer: true },
@@ -68,15 +67,26 @@ type DeterminismCmd = {}
 
 impl Runnable for DeterminismCmd {
     fn run(args: CliResult) -> int {
+        let findings = args.option("findings")
+        if !findings.is_empty() { return findings_compared(findings) }
         let plants? = plants_named(args.option("plant")) else { return plant_unnamed(args.option("plant")) }
         let avra = args.option("avra")
         if !exists(avra) { return no_compiler(avra) }
-        let said = [leg_said(avra, l, at, plants) for at, l in LEGS]
+        let one = args.option("leg")
+        if !one.is_empty() { return leg_told(avra, one, parse_int(args.option("at")) ?? 0, plants) }
+        let said = legs_said(avra, args.option("plant"))
         let kept = args.option("kept")
         if !kept.is_empty() { legs_kept(kept, said) }
         let failed = said.filter(!it.failed.is_empty())
         for f in failed { eprintln(leg_failed(f)) }
         if !failed.is_empty() { return 1 }
+        let out = args.option("findings_out")
+        if !out.is_empty() {
+            let _ = write_text(
+                out,
+                "${CHECKED_COMMAND}\n${cold_findings(said[0].lines).map("${it}\n").join("")}",
+            )
+        }
         let differing = [s for s in said if !leg_agrees(s, said)]
         for s in said { println(leg_line(s, leg_agrees(s, said))) }
         for s in differing { eprintln(leg_differs(s, said)) }
@@ -85,7 +95,7 @@ impl Runnable for DeterminismCmd {
 }
 
 export command determinism {
-    description: "Check the cli cold and warm as several legs — twice alike, serial, forked, a longer binary — and refuse any line they disagree on"
+    description: "Check the cli cold and warm as several legs at once — forked two ways and a longer binary — and refuse any line they disagree on; or hold the gate's findings files of one command to each other"
     option avra {
         description: "the compiler under test"
         default: "build/avra"
@@ -95,6 +105,18 @@ export command determinism {
     }
     option plant {
         description: "`reverse-deal`, `hash-seed`, or both comma-separated: an axis every leg varies on purpose"
+    }
+    option leg {
+        description: "one leg by name, run alone and its lines said, one a line: what the legs run at once are"
+    }
+    option at {
+        description: "the place among the legs the one `--leg` names stands at"
+    }
+    option findings_out {
+        description: "a file the first leg's cold findings are written to, as a findings file says them"
+    }
+    option findings {
+        description: "a directory of findings files, every one a slice's: those of one command must be one"
     }
     run: DeterminismCmd {}
 }
@@ -115,11 +137,12 @@ fn plant_named(word: string) -> Plant? {
 /// What leg `l`, the `at`th, said: the compiler `avra` checks the cli cold in a fresh export, then
 /// warm after the literal is edited, each check's kept lines in turn.
 fn leg_said(avra: string, l: WitnessLeg, at: int, plants: List<Plant>) -> LegSaid {
-    let src = joined_path(PLACE, "src")
-    let readied = tree_readied(avra, src, l.longer)
+    let place = place_of(l)
+    let src = joined_path(place, "src")
+    let readied = tree_readied(avra, place, src, l.longer)
     if !readied.is_empty() { return LegSaid { leg: l.name, spread: l.spread, lines: [], failed: readied } }
     let words = check_words(l, at, plants, src)
-    let cold = leg_checked(src, l, words)
+    let cold = leg_checked(place, src, l, words)
     if !cold.failed.is_empty() { return LegSaid { leg: l.name, spread: l.spread, lines: [], failed: "cold: ${cold.failed}" } }
     let edited_at = joined_path(src, WARM_EDITED)
     let literal? = warm_edit("literal") else {
@@ -134,7 +157,7 @@ fn leg_said(avra: string, l: WitnessLeg, at: int, plants: List<Plant>) -> LegSai
         .Ok(text) -> { let _ = write_text(edited_at, text) },
         .Err(why) -> { return LegSaid { leg: l.name, spread: l.spread, lines: [], failed: "the edit: ${why}" } },
     }
-    let warm = leg_checked(src, l, words)
+    let warm = leg_checked(place, src, l, words)
     if !warm.failed.is_empty() { return LegSaid { leg: l.name, spread: l.spread, lines: [], failed: "warm: ${warm.failed}" } }
     LegSaid {
         leg: l.name,
@@ -144,16 +167,91 @@ fn leg_said(avra: string, l: WitnessLeg, at: int, plants: List<Plant>) -> LegSai
     }
 }
 
-/// A fresh export of HEAD at `src`, `avra` standing at its `build/avra`, one byte longer where
-/// `longer`; empty where it stands, else why it doesn't.
-fn tree_readied(avra: string, src: string, longer: bool) -> string {
-    if exists(PLACE) {
-        let gone = ran("find", [PLACE, "-delete"])
+/// Where leg `l` stands: a place of its own.
+fn place_of(l: WitnessLeg) -> string { "${PLACE}-${l.name}" }
+
+/// `lines` with every path inside the tree at `src` said without the place it stands at.
+fn placeless(lines: List<string>, src: string) -> List<string> { lines.map(it.replace("${src}/", "")) }
+
+/// Every leg run at once, each a process of its own (`--leg`), and what each said, in the legs' order.
+fn legs_said(avra: string, plant: string) -> List<LegSaid> {
+    let me = this_program()
+    let cs = [cmd(me, ["determinism", "--avra", avra, "--plant", plant, "--leg", l.name, "--at", "${at}"]) with { env: inherited(), timeout: mins(CHECK_MINUTES * 2), ok_exits: [0, 1, 2] } for at, l in LEGS]
+    match parallel(cs, LEGS.length) {
+        .Ok(outs) -> [told(l, outs[at]) for at, l in LEGS],
+        .Err(e) -> [LegSaid { leg: l.name, spread: l.spread, lines: [], failed: e.describe().message } for l in LEGS],
+    }
+}
+
+/// What leg `l` said as a process of its own: its lines, where it ran clean; else why it said nothing.
+fn told(l: WitnessLeg, o: Outcome) -> LegSaid {
+    match o.exit {
+        .Clean -> LegSaid {
+            leg: l.name,
+            spread: l.spread,
+            lines: o.out.stdout.split("\n").filter(!it.is_empty()),
+            failed: "",
+        },
+        .Code(_) or .Signal(_, _) -> LegSaid { leg: l.name, spread: l.spread, lines: [], failed: tail_of(o.out.stderr) },
+    }
+}
+
+/// The leg named `name`, the `at`th, run alone: its lines said, one a line, exit 0; why it said
+/// nothing, exit 1; 2 where no leg is named so.
+fn leg_told(avra: string, name: string, at: int, plants: List<Plant>) -> int {
+    let l? = LEGS.find(it.name == name) else { return leg_unnamed(name) }
+    let s = leg_said(avra, l, at, plants)
+    if !s.failed.is_empty() {
+        eprintln(s.failed)
+        return 1
+    }
+    for line in s.lines { println(line) }
+    0
+}
+
+/// What a findings file's first line says the command was, for a check of the cli.
+const CHECKED_COMMAND: string = "command: check"
+
+/// The findings of a leg's cold check, from its lines.
+fn cold_findings(lines: List<string>) -> List<string> { shared_lines(lines.drop(1).take_while(it != "warm")) }
+
+/// THE GATE'S FINDINGS, HELD TO EACH OTHER: each file in `dir` ending `.findings` is one slice's, its
+/// first line the command it ran (`command: check`, `command: build`), the rest what it found. The
+/// files of one command must say one thing — a build runs no rule, so a build's findings are its own
+/// command's. Exit 0 where they do, 1 where two differ or none was read.
+fn findings_compared(dir: string) -> int {
+    let files = sorted_texts([n for n in list_dir(dir) catch [] if n.ends_with(".findings")])
+    if files.is_empty() { return findings_unread(dir) }
+    let read = [read_text(joined_path(dir, f)) catch "" for f in files]
+    let commands = sorted_distinct([text_lines(t).first() ?? "" for t in read])
+    mut apart = 0
+    for c in commands {
+        let of = [at for at, t in read if text_lines(t).first() ?? "" == c]
+        let first = text_lines(read[of[0]]).drop(1)
+        let differing = [d for at in of.drop(1) for d in [differing_lines(first, text_lines(read[at]).drop(1))] if !d.is_empty()]
+        for at in of.drop(1) {
+            let d = differing_lines(first, text_lines(read[at]).drop(1))
+            if !d.is_empty() { eprintln(findings_differ(files[of[0]], files[at], d)) }
+        }
+        apart = apart + differing.length
+        println(findings_line(c, of.length, differing.length))
+    }
+    if apart == 0 { 0 } else { 1 }
+}
+
+/// A text's lines, none empty.
+fn text_lines(t: string) -> List<string> { t.split("\n").filter(!it.is_empty()) }
+
+/// A fresh export of HEAD at `src` under `place`, `avra` standing at its `build/avra`, one byte longer
+/// where `longer`; empty where it stands, else why it doesn't.
+fn tree_readied(avra: string, place: string, src: string, longer: bool) -> string {
+    if exists(place) {
+        let gone = ran("find", [place, "-delete"])
         if !gone.is_empty() { return "the last leg's place: ${gone}" }
     }
     let _ = make_dirs(joined_path(src, "build"))
-    let _ = make_dirs(joined_path(PLACE, "home"))
-    let tar = joined_path(PLACE, "tree.tar")
+    let _ = make_dirs(joined_path(place, "home"))
+    let tar = joined_path(place, "tree.tar")
     let archived = ran("git", ["archive", "--output", tar, "HEAD"])
     if !archived.is_empty() { return "the export: ${archived}" }
     let unpacked = ran("tar", ["-xf", tar, "-C", src])
@@ -173,14 +271,14 @@ type LegChecked = { lines: List<string>, failed: string }
 
 /// `check` of the cli in the tree at `src` as leg `l` runs it, `words` its words: what it found,
 /// then its counts, its pass rows and its read lists.
-fn leg_checked(src: string, l: WitnessLeg, words: List<string>) -> LegChecked {
+fn leg_checked(place: string, src: string, l: WitnessLeg, words: List<string>) -> LegChecked {
     // a file is read only once it's older than the stamp window, so what a check stamps never
     // depends on how fast it began
     sleep(secs(3))
-    let c = cmd(tool_at("avra", joined_path(src, "build/avra")), words) with { cwd: src, env: leg_env(l, src), timeout: mins(CHECK_MINUTES), ok_exits: [0, 1] }
+    let c = cmd(tool_at("avra", joined_path(src, "build/avra")), words) with { cwd: src, env: leg_env(l, place, src), timeout: mins(CHECK_MINUTES), ok_exits: [0, 1] }
     match c.outcome() {
         .Ok(o) -> match o.exit {
-            .Clean or .Code(1) -> examined(kept_lines(o.out.stdout, o.out.stderr), o.out.stdout),
+            .Clean or .Code(1) -> examined(placeless(kept_lines(o.out.stdout, o.out.stderr), src), o.out.stdout),
             .Code(n) -> LegChecked { lines: [], failed: "exit ${n}: ${tail_of(o.out.stderr)}" },
             .Signal(_, _) -> LegChecked { lines: [], failed: "a signal: ${tail_of(o.out.stderr)}" },
         },
@@ -205,15 +303,15 @@ fn check_words(l: WitnessLeg, at: int, plants: List<Plant>, src: string) -> List
         .concat([joined_path(src, CHECKED)])
 }
 
-/// The environment leg `l` checks the tree at `src` in: none of the invoker's settings, so no knob a
+/// The environment leg `l` checks the tree at `src` under `place` in: none of the invoker's settings, so no knob a
 /// shell or a runner set reaches a leg; no store of the machine's, no network, its home and its kept
 /// answers under the place, the tree its own directory, and its processes as its spread says.
-fn leg_env(l: WitnessLeg, src: string) -> Env {
+fn leg_env(l: WitnessLeg, place: string, src: string) -> Env {
     let set = minimal()
         .passing(PASSED)
-        .with_var("HOME", joined_path(PLACE, "home"))
+        .with_var("HOME", joined_path(place, "home"))
         .with_var("AVRA_CWD", src)
-        .with_var("AVRA_CACHE_DIR", joined_path(PLACE, "cache"))
+        .with_var("AVRA_CACHE_DIR", joined_path(place, "cache"))
         .with_var("AVRA_MACHINE_STORE", "0")
         .with_var("AVRA_PROGRAM_NET", "0")
         .with_var("AVRA_STORE_KEPT_HERE", "1")
@@ -294,6 +392,24 @@ fn plant_unnamed(word: string) -> int {
         "determinism: `--plant` is `reverse-deal`, `hash-seed` or both comma-separated, not `${word}`",
     )
     2
+}
+
+fn leg_unnamed(name: string) -> int {
+    eprintln("determinism: no leg is named `${name}`")
+    2
+}
+
+fn findings_unread(dir: string) -> int {
+    eprintln("determinism: no findings file stands in ${dir} — nothing was held to anything")
+    1
+}
+
+fn findings_differ(a: string, b: string, differing: List<string>) -> string {
+    "determinism: ${b} does not say what ${a} says:\n${differing.take(SHOWN).join("\n")}"
+}
+
+fn findings_line(said: string, files: int, apart: int) -> string {
+    "determinism: ${said} — ${files} findings file(s), ${if apart == 0 { "one thing said" } else { "${apart} saying otherwise" }}"
 }
 
 fn no_compiler(avra: string) -> int {
