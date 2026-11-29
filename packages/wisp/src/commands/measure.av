@@ -1,0 +1,79 @@
+//! `wisp measure <verb> …` — the database benchmarks' instruments.
+//!
+//!     wisp measure spent <log> -- <command…>   one command's wall, user CPU and peak, with the compiler's
+//!                                              last `time:` line; its words go to the log
+//!
+//! Exit 0 measured, 1 refused, 2 usage.
+use @std.cli.{CliResult, Runnable, arg, command}
+use @std.io.{read_text}
+use @std.process.{cmd, children_spent, inherited, status_of, tool}
+
+type MeasureCmd = {}
+
+impl Runnable for MeasureCmd {
+    fn run(args: CliResult) -> int {
+        let rest = args.args_of("rest")
+        match args.arg("verb") {
+            "spent" -> if rest.length >= 2 { spent(rest[0], rest.drop(1)) } else { usage() },
+            _ -> usage(),
+        }
+    }
+}
+
+export command measure {
+    description: "The database benchmarks' instruments: `spent <log> -- <command…>`"
+    arg verb {
+        description: "`spent`"
+        required: true
+    }
+    arg rest {
+        description: "for `spent`, the log and the command"
+        variadic: true
+    }
+    run: MeasureCmd {}
+}
+
+fn usage() -> int {
+    eprintln("usage: wisp measure spent <log> -- <command…>")
+    2
+}
+
+// ── spent ──
+
+/// One command run with both its streams in `log`, and what it cost said on one line.
+fn spent(log: string, words: List<string>) -> int {
+    let sh? = match tool("sh") { .Ok(t) -> t, .Err(_) -> null } else {
+        eprintln("measure: no sh on this machine")
+        return 1
+    }
+    let ran = (cmd(
+        sh,
+        ["-c", "log=\$1; shift; exec \"\$@\" >\"\$log\" 2>&1", "sh", log].concat(words),
+    ) with { env: inherited(), max_capture: 0 })
+        .outcome()
+    let o? = match ran { .Ok(x) -> x, .Err(_) -> null } else {
+        eprintln("measure: `${words[0]}` did not start")
+        return 1
+    }
+    let used = children_spent()
+    println(
+        spent_line(
+            o.took_ms,
+            used.user_ms,
+            used.peak_kb,
+            status_of(o.exit),
+            last_timed(read_text(log) catch ""),
+        ),
+    )
+    0
+}
+
+/// What `spent` says of a run.
+export fn spent_line(wall_ms: int, user_ms: int, peak_kb: int, status: int, timed: string) -> string {
+    "wall_ms=${wall_ms}\tuser_ms=${user_ms}\tpeak_mb=${peak_kb / 1024}\tstatus=${status}\t${timed}"
+}
+
+/// A log's last line that begins `time:`, trimmed, or "".
+export fn last_timed(text: string) -> string {
+    [l.trim() for l in text.split("\n") if l.starts_with("time:")].last() ?? ""
+}
