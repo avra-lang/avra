@@ -1069,13 +1069,20 @@ static int g_slab_refused = 0;
 // The range the pages are cut from, the largest the machine grants from SLAB_RESERVE down to a
 // gigabyte. A process whose address space is bounded — under valgrind, or a ulimit — gets a smaller
 // range, or none: the small blocks are then malloc's, which the range compare already tells apart.
+// The range starts on a huge page and asks for huge pages where the system grants them on request,
+// so a process faults its slabs in, and the system frees them at its end, a huge page at a time; a
+// page handed back (`slab_relieve`) is still 64 KB, the huge page around it split.
+#define SLAB_ALIGN ((size_t)1 << 21)
 static void slab_reserve(void) {
     for (size_t want = SLAB_RESERVE; want >= ((size_t)1 << 30); want >>= 1) {
-        void* r = mmap(NULL, want + SLAB_PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        void* r = mmap(NULL, want + SLAB_ALIGN, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
         if (r == MAP_FAILED) continue;
-        g_slab_base = (char*)(((uintptr_t)r + SLAB_PAGE - 1) & ~(uintptr_t)(SLAB_PAGE - 1));
+        g_slab_base = (char*)(((uintptr_t)r + SLAB_ALIGN - 1) & ~(uintptr_t)(SLAB_ALIGN - 1));
         g_slab_top = g_slab_base;
         g_slab_end = g_slab_base + want;
+#ifdef MADV_HUGEPAGE
+        (void)madvise(g_slab_base, want, MADV_HUGEPAGE);
+#endif
         return;
     }
     g_slab_refused = 1;
