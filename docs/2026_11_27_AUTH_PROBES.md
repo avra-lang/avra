@@ -1899,3 +1899,331 @@ let raw = avra_random_bytes(32)!
 let token = "avt_${base64url(raw)}"
 println("${token.length} ${blake3_hex(token.bytes()).length}")
 ```
+
+## v2 (the owner's ruled policy shape): what parses today
+
+### `p1_owner.av`
+
+```avra
+enum BoardRole { Owner, Editor, Commenter, Viewer }
+type Card = { id: int = 0, board: int, author: int, locked: bool = false }
+
+policy Card { read: member, create: [.Owner, .Editor], update: [.Owner, .Editor, .Author].when { c -> !c.locked }, delete: [.Owner, .Author], archive: [.Owner] }
+println("x")
+```
+
+### `p2_typed.av`
+
+```avra
+use @std.meta.{Code}
+enum BoardRole { Owner, Editor, Commenter, Viewer, Author }
+type Card = { id: int = 0, board: int, author: int, locked: bool = false }
+
+component policy(over: Code) {
+    read: List<BoardRole> = []
+    create: List<BoardRole> = []
+    update: List<BoardRole> = []
+    delete: List<BoardRole> = []
+    body: Code
+    fn expand() -> Code { quote { 1 } }
+}
+
+policy Card { read: [.Owner], create: [.Owner, .Editor] }
+println("x")
+```
+
+### `p3a.av`
+
+```avra
+enum BoardRole { Owner, Editor, Commenter, Viewer, Author }
+
+component policy {
+    read: List<BoardRole> = []
+    create: List<BoardRole> = []
+    update: List<BoardRole> = []
+    delete: List<BoardRole> = []
+}
+
+policy card_policy { read: [.Owner, .Editor, .Viewer], create: [.Owner, .Editor], delete: [.Owner, .Author] }
+println("${card_policy.create.length} ${card_policy.delete.contains(.Author)}")
+```
+
+### `p3_unknown.av`
+
+```avra
+enum BoardRole { Owner, Editor }
+component policy {
+    read: List<BoardRole> = []
+}
+policy card_policy {
+    read: [.Owner]
+    archive: [.Owner]
+}
+println("${card_policy.read.length}")
+```
+
+### `a_code_setting.av`
+
+```avra
+use @std.meta.{Code}
+component policy {
+    read: Code
+}
+policy card_policy { read: [.Owner, .Editor] }
+println("x")
+```
+
+### `b_when.av`
+
+```avra
+enum BoardRole { Owner, Editor }
+type Card = { locked: bool = false }
+type Roles = { roles: List<BoardRole>, guard: fn(Card) -> bool }
+fn roles(rs: List<BoardRole>) -> Roles { Roles { roles: rs, guard: (c: Card) -> true } }
+impl Roles {
+    fn when(f: fn(Card) -> bool) -> Roles { self with { guard: f } }
+}
+let r = roles([.Owner, .Editor]).when { c -> !c.locked }
+println("${r.roles.length} ${(r.guard)(Card { locked: true })}")
+```
+
+### `b_when_list.av`
+
+```avra
+enum BoardRole { Owner, Editor }
+type Card = { locked: bool = false }
+let r = [BoardRole.Owner].when { c -> !c.locked }
+println("x")
+```
+
+### `b_impl_list.av`
+
+```avra
+enum BoardRole { Owner, Editor }
+type Card = { locked: bool = false }
+type Rule = { roles: List<BoardRole>, guard: fn(Card) -> bool }
+impl List<BoardRole> {
+    fn when(f: fn(Card) -> bool) -> Rule { Rule { roles: self, guard: f } }
+}
+let r: Rule = [BoardRole.Owner, BoardRole.Editor].when { c -> !c.locked }
+println("${r.roles.length} ${(r.guard)(Card { locked: false })}")
+```
+
+### `b_trait_list2.av`
+
+```avra
+enum BoardRole { Owner, Editor }
+type Card = { locked: bool = false }
+type Rule = { roles: List<BoardRole>, guard: fn(Card) -> bool }
+trait Guards {
+    fn when(f: fn(Card) -> bool) -> Rule
+}
+impl Guards for List<BoardRole> {
+    fn when(f: fn(Card) -> bool) -> Rule { Rule { roles: self, guard: f } }
+}
+let r: Rule = [BoardRole.Owner, BoardRole.Editor].when { c -> !c.locked }
+let s: Rule = [.Owner].when { c -> c.locked }
+println("${r.roles.length} ${(r.guard)(Card { locked: false })} ${s.roles.length}")
+```
+
+### `b_trait_list3.av`
+
+```avra
+enum BoardRole { Owner, Editor }
+type Card = { locked: bool = false }
+type Rule<R> = { roles: List<R>, guard: fn(Card) -> bool }
+trait Guards<R> {
+    fn when(f: fn(Card) -> bool) -> Rule<R>
+}
+impl Guards<T1> for List<T1> {
+    fn when(f: fn(Card) -> bool) -> Rule<T1> { Rule { roles: self, guard: f } }
+}
+let r: Rule<BoardRole> = [BoardRole.Owner, BoardRole.Editor].when { c -> !c.locked }
+println("${r.roles.length} ${(r.guard)(Card { locked: false })}")
+```
+
+### `b_trait_list4.av`
+
+```avra
+enum BoardRole { Owner, Editor }
+type Card = { locked: bool = false }
+type Rule<R, T> = { roles: List<R>, guard: fn(T) -> bool }
+trait Guards<R, T> {
+    fn when(f: fn(T) -> bool) -> Rule<R, T>
+}
+impl Guards<T1, T2> for List<T1> {
+    fn when(f: fn(T2) -> bool) -> Rule<T1, T2> { Rule { roles: self, guard: f } }
+}
+let r: Rule<BoardRole, Card> = [BoardRole.Owner].when { c -> !c.locked }
+println("${r.roles.length} ${(r.guard)(Card { locked: false })}")
+```
+
+### `c_typeargs.av`
+
+```avra
+enum BoardRole { Owner, Editor }
+component policy<R> {
+    read: List<R> = []
+}
+policy<BoardRole> card_policy { read: [.Owner] }
+println("x")
+```
+
+### `d_enum_map.av`
+
+```avra
+enum BoardRole { Owner, Editor, Viewer }
+let assigns = { .Owner: [BoardRole.Owner, BoardRole.Editor], .Editor: [BoardRole.Editor] }
+println("x")
+```
+
+### `e_role_mark.av`
+
+```avra
+type id<T> = int
+type Actor = { id: int }
+type Card = { @role(Author) author: id<Actor>, @role(Assignee) assignees: List<id<Actor>> = [] }
+println("x")
+```
+
+### `f_infer.av`
+
+```avra
+enum BoardRole { Owner, Editor, Author }
+type Card = { locked: bool = false }
+type Rule<R> = { roles: List<R>, guard: fn(Card) -> bool }
+trait Guards<R> {
+    fn when(f: fn(Card) -> bool) -> Rule<R>
+}
+impl Guards<T1> for List<T1> {
+    fn when(f: fn(Card) -> bool) -> Rule<T1> { Rule { roles: self, guard: f } }
+}
+component policy<R> {
+    read: List<R> = []
+    update: Rule<R>
+}
+policy<BoardRole> card_policy {
+    read: [.Owner, .Editor]
+    update: [.Owner, .Author].when { c -> !c.locked }
+}
+println("${card_policy.read.length} ${card_policy.update.roles.length} ${(card_policy.update.guard)(Card { locked: true })}")
+```
+
+### `i_named_head.av`
+
+```avra
+use @std.meta.{Named}
+enum BoardRole { Owner, Editor }
+type Card = { id: int = 0 }
+component policy(over: Named) {
+    read: List<BoardRole> = []
+}
+policy Card { read: [.Owner] }
+println("x")
+```
+
+### `ii_when_fn.av`
+
+```avra
+enum BoardRole { Owner, Editor, Author }
+type Card = { locked: bool = false }
+type Rule<R> = { roles: List<R>, guard: fn(Card) -> bool }
+fn when<R>(roles: List<R>, f: fn(Card) -> bool) -> Rule<R> { Rule { roles: roles, guard: f } }
+component policy<R> {
+    update: Rule<R>
+}
+policy<BoardRole> card_policy {
+    update: when([.Owner, .Author]) { c -> !c.locked }
+}
+println("${card_policy.update.roles.length} ${(card_policy.update.guard)(Card { locked: true })}")
+```
+
+### `iii_enum_setting.av`
+
+```avra
+enum BoardRole { Owner, Editor }
+type Card = { locked: bool = false }
+enum Allow<R> { Members, Roles(rs: List<R>), By(f: fn(Card, Card) -> bool) }
+component policy<R> {
+    create: Allow<R>
+    update: Allow<R>
+}
+policy<BoardRole> card_policy {
+    create: [.Owner, .Editor]
+    update: (c: Card, next: Card) -> !c.locked
+}
+println("x")
+```
+
+### `iv_ref.av`
+
+```avra
+type Ref<T> = { id: int }
+type Actor = { id: int, name: string }
+type Card = { author: Ref<Actor>, assignees: List<Ref<Actor>> = [] }
+let c = Card { author: Ref { id: 7 }, assignees: [Ref { id: 8 }] }
+let a: Ref<Actor> = c.author
+println("${a.id} ${c.assignees.length}")
+```
+
+### `v_id.av`
+
+```avra
+type id<T> = { raw: int }
+type Actor = { id: int }
+type Card = { author: id<Actor>, assignees: List<id<Actor>> = [] }
+let c = Card { author: id { raw: 7 } }
+println("${c.author.raw} ${c.assignees.length}")
+```
+
+### `v5_chain` (a two-module package: `src/gen/gen.av`, then `src/main.av`)
+
+```avra
+use @std.meta.{Type, Directive, Annotation, Named, beside, literal, type_named}
+
+/// `@share(R)` on a model: its role enum is R.
+export trait Shared {
+    static fn derive(t: Type) -> List<Directive> { [] }
+    static fn marks(t: Type) -> List<string> { ["share"] }
+}
+
+/// The role type a model's policy is over, found through its `@in` chain, and its derived roles.
+export trait Policed {
+    static fn derive(t: Type) -> List<Directive> {
+        let roles = role_type(t) ?? "none"
+        let derived = [m.args.first() ?? "?" for f in t.fields for m in f.marks if m.name == "role"]
+        [beside(t, quote { fn policy_roles() -> string { ${literal("${roles} + ${derived.length} derived")} } })]
+    }
+    static fn marks(t: Type) -> List<string> { ["in", "role"] }
+}
+
+fn role_type(t: Type) -> string? {
+    let target? = [m.args.first() ?? "" for f in t.fields for m in f.marks if m.name == "in"].first() else { return null }
+    let share? = type_named(target) else { return null }
+    let mark? = share_mark(share) else { return null }
+    mark.args.first()
+}
+
+fn share_mark(t: Type) -> Annotation? {
+    t.annotations.find(it.name == "share")
+}
+
+/// `@share(R)`: read by `Policed` through `Type.annotations`.
+export fn share(_t: Type, _roles: Named) {}
+```
+
+```avra
+use @std.meta.{derive}
+use gen.{Shared, Policed, share}
+
+enum BoardRole { Owner, Editor, Commenter, Viewer }
+
+@derive(Shared)
+@share(BoardRole)
+type Board = { id: int = 0, name: string }
+
+@derive(Policed)
+type Card = { id: int = 0, @in(Board) board: int, @role(Author) author: int, @role(Assignee) assignees: List<int> = [], locked: bool = false }
+
+println(policy_roles())
+```
