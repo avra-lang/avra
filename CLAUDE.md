@@ -965,12 +965,10 @@ registry is the idiom engine's spec, written by dogfooding.
   compiler refuses a prelude manifest that says otherwise (F4018).
   A package's tests print through it, never through `@std/io`, so
   a dev edge never points up — `@std/text`'s did, and is gone.
-  RECORDED TRIGGER: `@std/io` still exports `println`/`eprintln`
-  and the compiler's own source imports them, because the committed
-  seed predates the prelude and `seed-check` compiles HEAD with it;
-  after `make seed` on main carries the prelude, drop io's two verbs
-  and the 19 `use @std.io.{println…}` lines — an explicit import of
-  the prelude's name is legal, so the sweep is deletion only.
+  `println`/`eprintln` are the prelude's alone: `@std/io` exports no
+  printing, and no source imports them from it. An explicit import
+  of a prelude name (`use @std.prelude.{println}`) is legal and says
+  nothing a bare call does not.
 - A COMPILER UNDER TEST MUST STAND WHERE A COMPILER STANDS. `@std/*`
   resolves from the BINARY'S OWN DIRECTORY, so a harness that links
   the binary somewhere else changes what it can resolve: `seed-check`
