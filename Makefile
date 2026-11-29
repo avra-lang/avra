@@ -450,7 +450,7 @@ wasm-archive:
 SUITES = $(shell ./wisp suites 2>/dev/null)
 
 .PHONY: determinism ui-board-native compiler-key pool-check ready dev-server cost cost-accept cost-snapshot trap-marks llvm-libs libs-self-test db-corpus try edit-loop footprint footprint-accept tick-object no-threads flow-gate flow-gate-accept ui-host ui-host-test ui-fuzz exact-patches ui-board ui-browser ui-browser-skip host-events layout-oracle wasm-host-check wasm-tasks-mutations h2spec objects census census-types sizes traps compile-slots runtime-tests hash-door cache-attacks cache-attacks-b cache-attacks-b1 cache-attacks-b2 store-attacks code-hash-attacks test tested clean seed-check gate externs idioms fuzz-http soak-http dogfooding-rules rule-examples idioms-accept bench bench-collections bench-build fuzz scaffold-check vocab stems runtime-mutations sweep seed recover bootstrap rt-header rt-ns parser witnesses libs libscope layers pre-commit-hook inputs inputs-accept store-fuzz-regressions read-cost \
-        check run ir emit build-native native-check avra suites install sprite sprite-check codecs-static keepers voices voices-accept defects tool-witnesses ci-invariants wasm-runtime wasm-packages wasm-check wasm-seam wasm-archive wasm-refuses wasm-cache wasm-size wasm-body wasm-size-guard wasm-size-accept wasm-routes-size speed-ratchet speed-accept wall-ratchet wall-accept warm-edit warm-accept work-accept
+        check run ir emit build-native native-check avra suites install codecs-static keepers voices voices-accept defects tool-witnesses ci-invariants wasm-runtime wasm-packages wasm-check wasm-seam wasm-archive wasm-refuses wasm-cache wasm-size wasm-body wasm-size-guard wasm-size-accept wasm-routes-size speed-ratchet speed-accept wall-ratchet wall-accept warm-edit warm-accept work-accept
 # THE COMPILER, BUILT BY ITSELF: the binary in build/ compiles the
 # tree into the next one. `./avra` prefers it and bootstraps a cold
 # tree only.
@@ -582,7 +582,7 @@ avra: $(COMPILER_OBJS)
 
 # WHAT A COMPILER BUILD LEAVES, one path a line: the binary, its hot leaves
 # and every object it links with each object's stamp and dependency list.
-# A cache of built compilers (tools/sprite-remote.sh) keeps exactly these.
+# A cache of built compilers keeps exactly these.
 compiler-files:
 	@printf '%s\n' build/avra build/avra_hot.bc build/avra_hot.inc $(sort $(COMPILER_OBJS) \
 	  $(patsubst %.o,%.sha,$(filter %.o,$(COMPILER_OBJS))) $(patsubst %.o,%.d,$(filter %.o,$(COMPILER_OBJS))))
@@ -667,21 +667,6 @@ install: avra
 	@rm -rf $(PREFIX)/lib/avra/dom && cp -R runtime/dom $(PREFIX)/lib/avra/dom
 	@sh tools/std_answers.sh $(PREFIX)/bin/avra $(PREFIX)/lib/avra/std $(PREFIX)/lib/avra/answers
 	@echo "install: $(PREFIX)/bin/avra, $$(ls -d packages/std-* | wc -l | tr -d ' ') std packages under $(PREFIX)/lib/avra/std"
-
-# A Sprite is a stock Ubuntu image; `make sprite` provisions the machine
-# it runs on — LLVM 22, the tree's paths, and a compiler. On macOS it is
-# a no-op.
-# not a keeper — provisions the machine it runs on
-sprite:
-	@sh tools/sprite-provision.sh
-
-# What a fresh Sprite from THIS tree would do: no build when the tree is
-# the source the seed came from, one build once it has moved.
-sprite-check:
-	@h=$$(sh tools/sources_hash.sh); s=$$(cat bootstrap/seed.sources 2>/dev/null || echo none); \
-	 printf 'sprite-check: sources %s\nsprite-check: seed    %s\n' "$$h" "$$s"; \
-	 if [ "$$h" = "$$s" ]; then echo "sprite-check: the seed IS this tree — a fresh Sprite needs no build"; \
-	 else echo "sprite-check: this tree has moved — a fresh Sprite takes one build; `make seed` restores the seed path"; fi
 
 # Scratch a run leaves behind: the test binaries each package's
 # cases were linked into.

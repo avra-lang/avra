@@ -1,9 +1,8 @@
 #!/bin/sh
 # WHETHER THE COMMITTED SEED NAMES THE COMMITTED TREE. `make seed` records
-# the source set's hash beside the seed, and the Sprite fast path — the
-# seed taken whole, no build — is honest only while that hash IS the
-# tree's. `make sprite-check` compares the same hashes before taking it,
-# so a seed that LAGS the tree costs a fresh Sprite one build, never a
+# the source set's hash beside the seed, and the fast path — the seed
+# taken whole, no build — is honest only while that hash IS the tree's,
+# so a seed that LAGS the tree costs a fresh machine one build, never a
 # wrong compiler. What keeps the tree buildable is `seed-check`'s other
 # half, "the seed compiles HEAD", which stays a hard gate. So a lagging
 # seed is REPORTED here and refreshed on a cadence, not on every landing,

@@ -241,32 +241,6 @@ export fn check_run_mode(workflow: string) -> Holding {
     )
 }
 
-// ── compiler-route ───────────────────────────────────────────────────
-
-fn min_int(a: int, b: int) -> int { if a < b { a } else { b } }
-
-fn max_int(a: int, b: int) -> int { if a > b { a } else { b } }
-
-/// The run's compiler route rides the wire, the Sprite's prep takes a published compiler before it
-/// builds one, and a merge-base compiler too old to read the tree falls back to the seed.
-export fn check_compiler_route(work: string, remote: string) -> Holding {
-    let wire = if work.contains("wire=\"\$wire@\$route") && work.contains("compiler_route") { [] } else { [route_off_wire()] }
-    let published = remote.index_of("\"\${route%%:*}\" = published")
-    let merged = remote.index_of("\"\${route%%:*}\" = mergebase")
-    let build = remote.index_of("building this tree's compiler")
-    let seed = index_from(remote, "make -s compiler GENS=1", max_int(merged, 0))
-    let prep = when {
-        min_int(published, merged) < 0 -> [no_published_route()]
-        build < 0 || build < max_int(published, merged) -> [builds_before_published()]
-        _ -> []
-    }
-    let seeded = if merged >= 0 && (seed < merged || build >= 0 && seed > build) { [merge_base_unseeded()] } else { [] }
-    held(
-        flatten_texts([wire, prep, seeded]),
-        "compiler-route: a published compiler is installed before a build; a merge-base miss falls back to the seed",
-    )
-}
-
 // ── ladder ───────────────────────────────────────────────────────────
 
 /// The compiler step's text: from its `name: compiler`/`id: compiler` head to the next step.
@@ -691,10 +665,6 @@ export fn tree_verdicts(root: string) -> List<Holding> {
         check_ladder(workflow, make, workflows, action),
         check_run_mode(workflow),
         check_race_split(workflow),
-        check_compiler_route(
-            tree_file(root, "tools/work"),
-            tree_file(root, "tools/sprite-remote.sh"),
-        ),
         check_path_gate(workflow),
         check_path_rows(
             PATH_ROWS,
@@ -766,16 +736,6 @@ fn mode_unread() -> string { "the run mode is not read at run time" }
 fn ready_light() -> string { "a readied PR is not read as full, so a run queued before the ready event would stay light" }
 
 fn draft_full() -> string { "a draft without the label is not read as light" }
-
-fn route_off_wire() -> string { "`tools/work run` does not put the compiler route on the wire" }
-
-fn no_published_route() -> string { "the Sprite's prep does not install a published compiler for a route" }
-
-fn builds_before_published() -> string { "the Sprite's prep builds before it tries the published compiler" }
-
-fn merge_base_unseeded() -> string {
-    "a merge-base compiler is not built through `make compiler`, whose seed fallback is the one that reads a tree it cannot"
-}
 
 fn unnamed_ladder() -> string { "`make compiler` does not build RUNGS through `./wisp --compiler build/avra ladder` — a bootstrap tool names its compiler" }
 
