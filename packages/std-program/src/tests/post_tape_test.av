@@ -92,6 +92,36 @@ fn notes_read_back() -> string {
     [back.note(i) ?? "-" for i in 0..back.all().length].join(" ")
 }
 
+/// The tape of `tree` with `roots` as its roots, each written with every node it reaches.
+fn rooted_tape(tree: PostTree, roots: List<int>) -> SyntaxTape {
+    mut tape = tape_writer()
+    for root in roots { PostNode.taped_id(tree, tape, post_id(root)) }
+    tape.roots([tape.number_of("PostNode", root)! for root in roots])
+    tape.finished()
+}
+
+/// A tree read back from a tape, and the indexes of its roots.
+fn read_rooted(tape: SyntaxTape) -> PostRead {
+    let reader = tape_reader(tape)
+    let tree = post_tree([])
+    while reader.record_kind() != null { let _ = PostNode.untaped_id(tree, reader) }
+    let roots = reader.roots()
+    PostRead { tree: tree, roots: roots, done: reader.is_done() }
+}
+
+/// A tree whose first node and fourth node no root reaches: a leaf the parse made and let go, and a
+/// pair holding the root's own leaf. The root is the pair at 2.
+fn with_orphans() -> PostTree {
+    post_tree(
+        [
+            post_leaf(9),
+            post_leaf(1),
+            .PostPair(post_id(1), post_id(1)),
+            .PostPair(post_id(1), post_id(0)),
+        ],
+    )
+}
+
 /// The indexes a pair read back holds, left then right.
 fn pair_held(tree: PostTree, at: int) -> string {
     match tree.node(at) {
@@ -174,5 +204,41 @@ spec "a node written after its children" {
     }
     given "a result holding a node" {
         then "each side means something else" { !post_means_the_same(post_shapes(.Ok(post_id(0))), post_shapes(.Err("no"))) }
+    }
+    given "a tree with nodes no root reaches" {
+        then "only what the root reaches reads back" {
+            let back = read_rooted(rooted_tape(with_orphans(), [2]))
+            back.tree.all().length == 2 &&
+                pair_held(back.tree, 1) == "0 0" &&
+                back.roots == [1] &&
+                back.done
+        }
+        then "it means what the tree without them means" {
+            rooted_tape(with_orphans(), [2])
+                .meaning_hash
+                .same_as(
+                    rooted_tape(post_tree([post_leaf(1), .PostPair(post_id(0), post_id(0))]), [1])
+                        .meaning_hash,
+                )
+        }
+        then "a note about one stays off the tape" {
+            let tree = with_orphans()
+            tree.noted(0, "dropped")
+            rooted_tape(tree, [2])
+                .meaning_hash
+                .same_as(rooted_tape(with_orphans(), [2]).meaning_hash)
+        }
+    }
+    given "two roots sharing a node" {
+        then "the shared node is written once, under the first root, and both roots read back holding it" {
+            let tree = post_tree(
+                [post_leaf(1), .PostPair(post_id(0), post_id(0)), .PostPair(post_id(0), post_id(1))],
+            )
+            let back = read_rooted(rooted_tape(tree, [1, 2]))
+            back.tree.all().length == 3 &&
+                back.roots == [1, 2] &&
+                pair_held(back.tree, 2) == "0 1" &&
+                back.done
+        }
     }
 }
