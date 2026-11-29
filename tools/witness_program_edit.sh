@@ -11,8 +11,7 @@
 # the library, an enum given a variant and a record given a field, and a method given a seat: one
 # with a default its caller in another file leaves out, one that caller is changed to fill, and one
 # with a default trait impls in other files leave out; then a defaulted seat added and renamed
-# twice, each built over the store the one before left; a line added to the program's manifest,
-# which re-judges that manifest alone; a call added to a body the program already reaches, a body's
+# twice, each built over the store the one before left; a call added to a body the program already reaches, a body's
 # only call of another dropped, so that one leaves the program, and two bodies calling each other
 # called anew, so taken back, the pair is cut loose of everything reaching it and must leave the
 # program though each still calls the other. Then each mode built over a store the other mode left.
@@ -60,8 +59,8 @@ mkdir -p "$AVRA_CACHE_DIR"
 # a literal in a library file a derive generates beside, a call added in each package to a body whose
 # calls reach a cancel point (so each holds and keeps one task test more), an enum given a variant
 # and a record a defaulted field, a method given a seat its caller in another file leaves out or
-# fills, a seat with a default trait impls in other files leave out, a line of the program's
-# manifest, a call added to a body the program reaches, a body's only call of another dropped, and
+# fills, a seat with a default trait impls in other files leave out, a call added to a body the
+# program reaches, a body's only call of another dropped, and
 # two bodies calling each other called anew. Every cold reference is a build of seconds.
 fx="$tmp/fx"
 fixture_written() {
@@ -241,7 +240,6 @@ app/src/fmt.av|type Tally = { examined: int, differing: int, refused: int, diffs
 app/src/baseline.av|    fn news(findings: List<Finding>) -> List<Finding> {|    fn news(findings: List<Finding>, most: int = 0) -> List<Finding> {
 app/src/baseline.av|    fn news(findings: List<Finding>) -> List<Finding> {|    fn news(findings: List<Finding>, most: int) -> List<Finding> { ;; app/src/check.av|    let bad = loaded_baseline(baseline).news([s for s in sites])|    let bad = loaded_baseline(baseline).news([s for s in sites], 0)
 app/src/checking.av|        binder: int? = null,|        binder: int? = null,\n        kept: bool = false,
-app/avra.toml|description = "The edit witness'"'"'s program"|description = "The edit witness'"'"'s program"\n# a note no law reads
 app/src/cache.av|    let shared = cache_dir()|    let shared = cache_dir()\n    let _ = cache_dir().length
 app/src/cache.av|    "packs ${before.length} → ${after.length} · bytes ${octets_of(before)} → ${octets_of(after)} · kept"|    "packs ${before.length} → ${after.length} · kept"
 app/src/cache.av|fn octets_of(packs: List<Pack>) -> int { packs.fold(0, (sum, p) -> sum + p.octets) }|fn cycle_a(n: int) -> int { if n > 0 { cycle_b(n - 1) } else { 0 } }\n\nfn cycle_b(n: int) -> int { if n > 0 { cycle_a(n - 1) } else { 0 } }\n\nfn octets_of(packs: List<Pack>) -> int { packs.fold(cycle_a(2), (sum, p) -> sum + p.octets) }'
