@@ -8,6 +8,8 @@ use @std.grammar.{
     UntoldTarget,
     untold_made_from,
     untold_source,
+    group,
+    Rep,
     ready,
     rule_def,
     render_grammar,
@@ -168,4 +170,41 @@ fn entered(entries: List<string>) -> string {
             entries: entries,
         },
     ) { .Ok(text) -> text, .Err(why) -> "refused: ${why}" }
+}
+
+/// `l = "[" e:"x" ( "," e:"x" )* "]" -> made(e)`: a label bound once, then again on each turn of a
+/// group that repeats.
+fn listed() -> List<Rule> {
+    [
+        rule_def(
+            "l",
+            [
+                seq_to(
+                    [
+                        item(lit("[")),
+                        cap("e", lit("x")),
+                        item(group([seq([item(lit(",")), cap("e", lit("x"))])])) with { rep: Rep.Star },
+                        item(lit("]")),
+                    ],
+                    Build.Call("made", ["e"]),
+                ),
+            ],
+        ),
+    ]
+}
+
+spec "untold source — a label that collects" {
+    given "a label bound on each turn of a repeated group" {
+        then "each binding is pushed onto the label's own run, and no binding copies the capture" {
+            let source = source_of(listed())
+            source.contains("lc_e.push(u.out)") && !source.contains("accumulate<")
+        }
+        then "a choice keeps the run's length, never the run, and a miss pops back to it" {
+            let source = source_of(listed())
+            source.contains("n_e = lc_e.length") &&
+                source.contains("while lc_e.length > ") &&
+                !source.contains("= lc_e\n")
+        }
+        then "the build reads the label's value and its run together" { source_of(listed()).contains("captured_run<Tok, Node>(l_e, lc_e, lb_e)") }
+    }
 }
