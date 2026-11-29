@@ -1974,3 +1974,64 @@ int64_t avra_file_placed(const char* from, const char* to) {
     unlink(tmp);
     return 0;
 }
+
+// THE PROGRAM'S CLOSER TABLE, the runtime's `avra_program_closers` and its
+// count: one entry per closer in `closers`, each a declared fn of one seat.
+// An entry names its closer and calls it through a thunk of the table's one
+// shape, `void (void* ctx, int64_t raw)`, which hands the raw word to the
+// closer as its seat's own type — a pointer, or a word narrowed to its
+// width — and drops what the closer answers.
+void avra_llvm_closer_table(LLVMModuleRef m, LLVMValueRef* closers, int32_t n) {
+    LLVMContextRef ctx = LLVMGetModuleContext(m);
+    LLVMTypeRef ptr_ty = LLVMPointerTypeInContext(ctx, 0);
+    LLVMTypeRef word = LLVMInt64TypeInContext(ctx);
+    LLVMTypeRef seats[2] = { ptr_ty, word };
+    LLVMTypeRef thunk_ty = LLVMFunctionType(LLVMVoidTypeInContext(ctx), seats, 2, 0);
+    LLVMTypeRef parts[3] = { ptr_ty, ptr_ty, ptr_ty };
+    LLVMTypeRef entry_ty = LLVMStructTypeInContext(ctx, parts, 3, 0);
+    LLVMValueRef* entries = (LLVMValueRef*)calloc((size_t)(n > 0 ? n : 1), sizeof(LLVMValueRef));
+    LLVMBuilderRef b = LLVMCreateBuilderInContext(ctx);
+    for (int32_t i = 0; i < n; i++) {
+        LLVMValueRef closer = closers[i];
+        size_t len = 0;
+        const char* name = LLVMGetValueName2(closer, &len);
+        LLVMTypeRef closer_ty = LLVMGlobalGetValueType(closer);
+        if (LLVMCountParamTypes(closer_ty) != 1) avra_trap("compiler defect: a resource closer takes one seat");
+        LLVMTypeRef seat;
+        LLVMGetParamTypes(closer_ty, &seat);
+        char* thunk_name = (char*)malloc(len + 13);
+        snprintf(thunk_name, len + 13, "avra_closer_%s", name);
+        LLVMValueRef thunk = avra_llvm_add_function(m, thunk_name, thunk_ty);
+        free(thunk_name);
+        LLVMSetLinkage(thunk, LLVMInternalLinkage);
+        LLVMPositionBuilderAtEnd(b, LLVMAppendBasicBlockInContext(ctx, thunk, "entry"));
+        LLVMValueRef raw = LLVMGetParam(thunk, 1);
+        LLVMValueRef arg = raw;
+        if (LLVMGetTypeKind(seat) == LLVMPointerTypeKind) {
+            arg = LLVMBuildIntToPtr(b, raw, seat, "");
+        } else if (LLVMGetTypeKind(seat) == LLVMIntegerTypeKind && LLVMGetIntTypeWidth(seat) < 64) {
+            arg = LLVMBuildTrunc(b, raw, seat, "");
+        } else if (seat != word) {
+            avra_trap("compiler defect: a resource closer's seat is neither a pointer nor a word");
+        }
+        LLVMBuildCall2(b, closer_ty, closer, &arg, 1, "");
+        LLVMBuildRetVoid(b);
+        LLVMValueRef text = LLVMConstStringInContext(ctx, name, (unsigned)len, 0);
+        LLVMValueRef named = LLVMAddGlobal(m, LLVMTypeOf(text), "");
+        LLVMSetInitializer(named, text);
+        LLVMSetGlobalConstant(named, 1);
+        LLVMSetLinkage(named, LLVMPrivateLinkage);
+        LLVMSetUnnamedAddress(named, LLVMGlobalUnnamedAddr);
+        LLVMValueRef fields[3] = { named, thunk, LLVMConstPointerNull(ptr_ty) };
+        entries[i] = LLVMConstStructInContext(ctx, fields, 3, 0);
+    }
+    LLVMDisposeBuilder(b);
+    LLVMValueRef table = LLVMConstArray2(entry_ty, entries, (uint64_t)n);
+    LLVMValueRef g = LLVMAddGlobal(m, LLVMTypeOf(table), "avra_program_closers");
+    LLVMSetInitializer(g, table);
+    LLVMSetGlobalConstant(g, 1);
+    free(entries);
+    LLVMValueRef count = LLVMAddGlobal(m, word, "avra_program_closer_count");
+    LLVMSetInitializer(count, LLVMConstInt(word, (unsigned long long)n, 0));
+    LLVMSetGlobalConstant(count, 1);
+}

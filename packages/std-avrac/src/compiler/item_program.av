@@ -194,7 +194,12 @@ export fn program_reached(engine: QueryEngine, file: SourceFileAddress) -> Progr
             [BodySeen { name: code_hash_symbol(h.target), seats: [], answer: h.answer } for h in hashed],
         )
     let seen = program_seen(declared, rows)
-    let units = [ReachedUnit { called: m.called, kept: m.kept, sees: seen.sees(named[i]) } for i, m in walk.met]
+    let units = [ReachedUnit {
+        called: m.called,
+        kept: m.kept,
+        sees: seen.sees(named[i]),
+        closers: m.facts.closers(),
+    } for i, m in walk.met]
     let filed = unit_filing(units)
     ProgramReach
         .Program(
@@ -214,6 +219,7 @@ export fn program_reached(engine: QueryEngine, file: SourceFileAddress) -> Progr
                 hashed: hashed,
                 declared: declared,
                 declared_counts: [m.facts.declared().length for m in walk.met],
+                closers: closers_of(units),
             },
         )
 }
@@ -1215,7 +1221,7 @@ fn program_reached_again(
         by_symbol.set(u.called.symbol, unit)
     }
     for u in met {
-        let unit? = shaped.unit_met(u) else { return null }
+        let unit? = shaped.unit_met(u, facts_now.get(u.called.symbol)!.closers) else { return null }
         by_symbol.set(u.called.symbol, unit)
     }
     let redeclared = again
@@ -1236,7 +1242,7 @@ fn program_reached_again(
     let filed = unit_filing(units)
     ProgramReach
         .Program(
-            shape with { units: units, homes: [unit_home(u) for u in units], files: filed.files, unit_files: filed.at, unit_keys: keys, entry_sees: sees, declared: declared, declared_counts: [declared_of(u.called.symbol).length for u in walk.units] },
+            shape with { units: units, homes: [unit_home(u) for u in units], files: filed.files, unit_files: filed.at, unit_keys: keys, entry_sees: sees, declared: declared, declared_counts: [declared_of(u.called.symbol).length for u in walk.units], closers: closers_of(units) },
         )
 }
 
@@ -1292,26 +1298,26 @@ impl ShapeFold {
         if named_before.any((n) -> opens.has(n)) || named.any((n) -> opens.has(n)) { return null }
         let added = named.filter((n) -> !named_before.contains(n))
         if !added.all((n) -> self.answered(n)) { return null }
-        self.seeing(u, named)
+        self.seeing(u, named, facts.closers)
     }
 
     /// The unit the walk met anew as `u`, as the shape holds it: absent where it names a name nothing
     /// answers or one the program stands a body in for.
-    fn unit_met(u: WalkedUnit) -> ReachedUnit? {
+    fn unit_met(u: WalkedUnit, closers: List<string>) -> ReachedUnit? {
         let named = placed_names(self.engine, u.called, u.kept)
         let opens = self.open_names()
         if named.any((n) -> opens.has(n)) || !named.all((n) -> self.answered(n)) { return null }
-        self.seeing(u, named)
+        self.seeing(u, named, closers)
     }
 
-    /// `u` as the shape holds it, seeing what `named` names of what the shape declares.
-    fn seeing(u: WalkedUnit, named: List<string>) -> ReachedUnit {
+    /// `u` as the shape holds it, seeing what `named` names of what the shape declares, its handles closed by `closers`.
+    fn seeing(u: WalkedUnit, named: List<string>, closers: List<string>) -> ReachedUnit {
         let wanted = names_wanted(named)
         let seen = program_seen(
             [b for b in self.shape.declared if wanted.has(b.name)],
             [r for r in self.rows if wanted.has(r.name)],
         )
-        ReachedUnit { called: u.called, kept: u.kept, sees: seen.sees(named) }
+        ReachedUnit { called: u.called, kept: u.kept, sees: seen.sees(named), closers: closers }
     }
 
     /// Whether the unit `u`, declared otherwise than it was, is one no fn holds and every body that
@@ -1413,6 +1419,8 @@ export type UnitFacts = {
     refused: int = 0,
     /// Each name it reads that nothing binds and the program gives no type.
     unread: List<UnreadAt> = [],
+    /// The closer, by symbol, of each resource a handle it or a lambda of it opens holds.
+    closers: List<string> = [],
 }
 
 /// A test a body holds: where it is, and what it notes wasn't lowered where it's placed.
@@ -1458,6 +1466,7 @@ fn body_facts(engine: QueryEngine, asked: BodyAsked) -> UnitFacts? {
         wrappers: f.wrappers,
         refused: f.refused,
         unread: f.unread,
+        closers: f.closers,
     }
 }
 
@@ -1543,6 +1552,12 @@ fn lowered_names(f: LoweredFn) -> List<string> {
 
 /// `names` in name order.
 fn sorted_names(names: List<string>) -> List<string> { sorted_by(names, (a: string, b: string) -> text_before(a, b)) }
+
+/// The closer of each resource a handle `units` open holds, each once, in name order.
+fn closers_of(units: List<ReachedUnit>) -> List<string> { closers_once(flatten([u.closers for u in units])) }
+
+/// `closers`, each once, in name order.
+fn closers_once(closers: List<string>) -> List<string> { sorted_names(names_wanted(closers).keys()) }
 
 /// A lambda as a module naming it declares it.
 fn lifted_seen(l: LiftedBody) -> BodySeen { BodySeen { name: l.symbol, seats: l.params, answer: l.answer } }
@@ -1634,6 +1649,9 @@ export type ReachedProgram = {
     files: List<SourceFileAddress> = [],
     /// Each unit's file, as its place in `files`, in the order of `units`.
     unit_files: List<int> = [],
+    /// The closer of each resource a handle a unit opens holds, each once, in name order: what the
+    /// program's closer table holds an entry for, beside the entry's own.
+    closers: List<string> = [],
 }
 
 /// The files `units` are read from, each once in the order first met, and each unit's place among
@@ -1663,10 +1681,10 @@ export type StandIn = { symbol: string, why: string, seats: List<Layout>, answer
 @derive(Saved)
 export type HashCall = { target: string, answer: Layout }
 
-/// A body a program reaches: the call it's met by, which of its tests it keeps, and the digest of
-/// what it sees of the bodies around it (`Seen`).
+/// A body a program reaches: the call it's met by, which of its tests it keeps, and the digest of what
+/// it sees of the bodies around it (`Seen`); and the closer of each resource a handle it opens holds.
 @derive(Saved)
-export type ReachedUnit = { called: CalledFn, kept: TestsKept, sees: string }
+export type ReachedUnit = { called: CalledFn, kept: TestsKept, sees: string, closers: List<string> = [] }
 
 /// WHAT A BODY'S MODULE READS OF THE BODIES AROUND IT: each body it names, as a call of it is
 /// declared, and each row it names, in name order. A static it reads is its own answer's.
@@ -1733,7 +1751,7 @@ export fn entry_lowered(engine: QueryEngine, file: SourceFileAddress) -> Lowered
 /// hash, its symbol, the tests it keeps and what it sees, and each wrapper falling in it with the body it
 /// calls as the bodies see it: whether it consumes each seat moves the retains the wrapper owes; the last
 /// bucket, which holds the program-wide bodies, by the code hashes `hashes`, how each is called, and the
-/// stand-ins.
+/// stand-ins; the first bucket, which lays out the closer table, by the closers the units name too.
 /// Nothing is read but answer hashes. A key stands for its module's bytes because a module is made from these alone, in
 /// symbol order, and a static it lays out is in the answer of a body reading it; the LLVM the
 /// compiler links is no part of a key.
@@ -1755,6 +1773,7 @@ export fn keyed_objects(
     let called = wrapped_seen(shape.declared(), wrappers)
     let wrapped = [content_text(w.saved_bytes()) + " " + (called.get(w.target) ?? "") for w in wrappers]
     let wrapped_in = [symbol_chunk(w.symbol) for w in wrappers]
+    let closers = shape.closers()
     let program_wide = [content_text(h.saved_bytes()) for h in hashes]
         .concat([content_text(h.saved_bytes()) for h in shape.hashed()])
         .concat([content_text(s.saved_bytes()) for s in shape.stand_ins()])
@@ -1765,6 +1784,7 @@ export fn keyed_objects(
         digest_of(
             salt
                 .concat(["${b}"])
+                .concat(if b == 0 && !closers.is_empty() { ["closers " + closers.join(" ")] } else { [] })
                 .concat(if b == 0 || b == entry_home { [entry] } else { [] })
                 .concat([h for i, h in held if by_home[i] == b])
                 .concat([w for i, w in wrapped if wrapped_in[i] == b])
@@ -1998,6 +2018,9 @@ impl ShapeAt {
     fn hashed() -> List<HashCall> { ReachedProgram.hashed_in(self.source, self.shape) }
 
     fn declared() -> List<BodySeen> { ReachedProgram.declared_in(self.source, self.shape) }
+
+    /// The closer of each resource a handle a unit opens holds, each once, in name order.
+    fn closers() -> List<string> { ReachedProgram.closers_in(self.source, self.shape) }
 
     /// The `at`th body as its bucket's key holds it, `keys` its words: its lowering's answer hash,
     /// then the hash of its symbol, the tests it keeps and what it sees.
@@ -2281,8 +2304,9 @@ fn unit_bodies(c: CalledFn, placed: LoweredFn) -> List<Body> {
 }
 
 /// WHAT BUCKET `b` OF THE PROGRAM IS MADE FROM, every ask of the engine answered: its own bodies,
-/// the entry, the rows its externs answer by, its data, and the bodies the shape declares, by name.
-export type BucketAsked = { b: int, own: List<Body>, entry: Body, externs: List<RtSig>, statics: List<Static>, declared: Map<string, BodySeen> }
+/// the entry, the rows its externs answer by, its data, the bodies the shape declares, by name, and — in the
+/// entry's module — the closer of each resource a handle the program opens holds.
+export type BucketAsked = { b: int, own: List<Body>, entry: Body, externs: List<RtSig>, statics: List<Static>, declared: Map<string, BodySeen>, closers: List<string> = [] }
 
 /// WHAT EVERY MODULE OF A PROGRAM READS OF THE BODIES THE OTHERS DEFINE: each body the shape
 /// declares, by its name, and the rows its externs answer by. Read once a build, before its modules
@@ -2331,6 +2355,7 @@ export fn bucket_asked(
         externs: seen.rows,
         statics: [read_elsewhere(s) for s in distinct_statics(flatten([t.body.statics for t in held]).concat(entry_data))],
         declared: seen.bodies,
+        closers: if b == 0 { closers_once(root.closers.concat(shape.closers())) } else { [] },
     }
 }
 
@@ -2348,6 +2373,7 @@ export fn bucket_lowered(a: BucketAsked) -> Lowered {
             diagnostics: [],
             externs: a.externs,
             statics: a.statics,
+            closers: a.closers,
         },
     )
     shown_bodies(made.fns)
@@ -2526,6 +2552,9 @@ impl FactsAt {
     fn wrappers() -> List<FnWrapper> { UnitFacts.wrappers_in(self.source, self.lies) }
 
     fn refused() -> int { UnitFacts.refused_in(self.source, self.lies) }
+
+    /// The closer of each resource a handle it or a lambda of it opens holds.
+    fn closers() -> List<string> { UnitFacts.closers_in(self.source, self.lies) }
 
     fn unread() -> List<UnreadAt> { if UnitFacts.unread_in_place(self.source, self.lies).length == 0 { [] } else { UnitFacts.unread_in(self.source, self.lies) } }
 
@@ -2868,6 +2897,7 @@ fn walk_closed(
         externs: flatten([some_list(declared_row(engine, c)) for c in walk.externs]),
         statics: distinct_statics(statics),
         deferred: waiting,
+        closers: closers_once(root.closers.concat(flatten([t.body.closers for t in walk.taken]))),
     }
     if trapped == null { return lowered }
     mut unlowered: Map<string, string> = {}
