@@ -20,7 +20,12 @@
 #   layer-only — the old path's words were no law of the language's, for the reason written there:
 #     the expectation is the program layer's.
 # Every case is copied to a directory of its own with no store and a machine store of its own, so
-# each judgement is cold; a path into that copy is said as `<case>`. Prints each failing case with
+# each judgement is cold; a path into that copy is said as `<case>`. THE CASES ARE JUDGED IN PARALLEL,
+# one worker per memory slot (`wisp slots`, the runtime pool's count for WITNESS_SLOT_MB a case, 2500,
+# its measured peak with room; WITNESS_JOBS=<n> fixes the count), and what each said is read back in
+# case order, so the output is the one a single worker prints. The workers are the admission: a
+# case's build takes no machine-wide compile slot of its own (AVRA_MAX_COMPILES=0), whose wait would
+# speak into the words compared. Prints each failing case with
 # what differs, then the counts; exits 1 on any failure. With PIN=1, a case holding neither
 # expectation is first given the program layer's: its build's words where it refuses, else what its
 # product prints.
@@ -81,7 +86,7 @@ said() {
 judged_alone() {
     name=$1
     from="$cases_dir/$name"
-    (cd "$tmp/$name" && AVRA_PROGRAM=1 AVRA_PROGRAM_NET=0 "$avra" build ${target:+--target "$target"} . >"$tmp/$name.new" 2>&1)
+    (cd "$tmp/$name" && AVRA_PROGRAM=1 AVRA_PROGRAM_NET=0 AVRA_MAX_COMPILES=0 "$avra" build ${target:+--target "$target"} . >"$tmp/$name.new" 2>&1)
     new=$?
     said "$name" new >"$tmp/$name.new.said"
     if [ -n "$target" ] && [ "$new" = 2 ]; then return 2; fi
@@ -155,10 +160,26 @@ else
 fi
 known=0
 untooled=0
+# One worker judges the next case no worker has claimed, until none is left: a claim is a directory
+# made once, so each case is judged once whichever worker reaches it first.
+worker() {
+    for name in $names; do
+        mkdir "$tmp/$name.claimed" 2>/dev/null || continue
+        judged "$name" 2>"$tmp/$name.why"
+        echo $? >"$tmp/$name.judgement"
+    done
+}
+jobs=${WITNESS_JOBS:-$("$root/wisp" slots "${WITNESS_SLOT_MB:-2500}" | tail -1)}
+echo "witness_program_refusal: $jobs worker(s)" >&2
+w=0
+while [ "$w" -lt "$jobs" ]; do
+    worker &
+    w=$((w + 1))
+done
+wait
 for name in $names; do
     why="$cases_dir/$name/differs.why"
-    judged "$name" 2>"$tmp/$name.why"
-    judgement=$?
+    judgement=$(cat "$tmp/$name.judgement" 2>/dev/null || echo 1)
     if [ "$judgement" = 3 ]; then
         if [ -e "$why" ]; then
             echo "$name: holds now, yet differs.why says it differs — take the file away"
