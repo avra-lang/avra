@@ -208,6 +208,8 @@ void avra_trap(const char* msg) __attribute__((noreturn));
 #define AVRA_SET_SCHED_SEED "AVRA_SCHED_SEED"
 // debug.runtime.sched_path: text, else unset
 #define AVRA_SET_SCHED_PATH "AVRA_SCHED_PATH"
+// debug.runtime.case_shard: text, else unset
+#define AVRA_SET_CASE_SHARD "AVRA_CASE_SHARD"
 // debug.runtime.compile_slot: text, else unset
 #define AVRA_SET_COMPILE_SLOT "AVRA_COMPILE_SLOT"
 

@@ -254,6 +254,7 @@ use @std.process.{
     Command,
     Env,
     Exit,
+    ProcessError,
     Tool,
     cmd,
     exit,
@@ -2363,7 +2364,7 @@ export fn program_tested(paths: List<string>, timed: bool = false) -> int {
         let status = if s.specs.is_empty() {
             0
         } else {
-            match suite_ran(s.engine, s.disk, s.specs, binary, timed) {
+            match suite_ran(s.store, s.engine, s.disk, s.specs, binary, timed) {
                 .Ok(status) -> status,
                 .Err(code) -> { return code },
             }
@@ -2514,6 +2515,7 @@ fn disk_evaluated(disk: Disk, entry: SourceFileAddress, path: string, live: bool
 /// The suite of every case `files` write, made on the program layer, built at `binary` and run at
 /// the terminal: the status it left by, or the exit its refusal spoke.
 fn suite_ran(
+    store: LayeredStore,
     engine: QueryEngine,
     disk: Disk,
     files: List<SourceFileAddress>,
@@ -2536,10 +2538,111 @@ fn suite_ran(
         eprintln("avra: the suite couldn't be placed: ${binary}")
         return .Err(1)
     }
-    match run_binary(binary) {
+    binary_ran(store, disk, binary)
+}
+
+/// The suite `binary` run: as shards across the processes a build works ahead across, its items'
+/// words then said in their order as one run of it says them, else whole; its verdict.
+fn binary_ran(store: LayeredStore, disk: Disk, binary: string) -> Result<int, int> {
+    let shards = ahead_count()
+    let dir = joined_path(disk.root, SHARDS_KEPT)
+    for name in names_at(dir) ?? [] { let _ = remove(joined_path(dir, name)) }
+    let _ = make_dirs(dir)
+    let ran = shards > 1 &&
+        each_apart(
+            store,
+            shards,
+            shards,
+            (k: int) -> ShardRan { status: shard_status(binary, k, shards, dir) }
+                .encoded_in(indexed_scope()),
+            (k: int) -> joined_path(dir, "status.${k}"),
+        )
+    if !ran { return whole_status(run_binary(binary)) }
+    .Ok(shards_said(dir, [shard_kept(joined_path(dir, "status.${k}")) for k in 0..shards]))
+}
+
+/// Where a suite's shards keep their items' words and verdicts, under its package's root.
+const SHARDS_KEPT: string = ".avra-cache/tapes-build/shards"
+
+/// How one shard of a suite came out: its process's status.
+@codec
+type ShardRan = { status: int }
+
+/// The status of shard `k` of `n` of `binary`, its items kept under `dir`.
+fn shard_status(binary: string, k: int, n: int, dir: string) -> int {
+    match whole_status(run_binary_with(binary, "AVRA_CASE_SHARD", "${k}/${n}:${dir}")) {
+        .Ok(s) -> s,
+        .Err(code) -> code,
+    }
+}
+
+/// A run's exit as a suite's status: a death is 2.
+fn whole_status(ran: Result<Exit, ProcessError>) -> Result<int, int> {
+    match ran {
         .Ok(exit) -> .Ok(match exit { .Clean -> 0, .Code(n) -> n, .Signal(_, _) -> 2 }),
         .Err(e) -> .Err(refused_by_host(e)),
     }
+}
+
+/// The status a shard kept at `path`; a death where it kept none.
+fn shard_kept(path: string) -> int {
+    let octets = match read_bytes(path) { .Ok(b) -> b, .Err(_) -> { return 2 } }
+    match ShardRan.decoded_in(indexed_scope(), octets) { .Ok(r) -> r.status, .Err(_) -> 2 }
+}
+
+/// One item of a suite as its shard kept it: whether it is a program, whether it passed, its words.
+type ShardItem = { program: bool, passed: bool, words: string }
+
+/// The suite's items its shards kept under `dir` said in their order, as one run says them: each
+/// case's words, the tally, the notes said once, each program's words, then the closing word on the
+/// green side; the verdict of all of `statuses` — a death first, then any failure. Where a shard
+/// died, its run's words end with the items', as a run that died says no tally.
+fn shards_said(dir: string, statuses: List<int>) -> int {
+    let items = shard_items(dir)
+    let cases = items.filter(!it.program)
+    let programs = items.filter(it.program)
+    let died = statuses.find(it != 0 && it != 1)
+    for c in cases { said_words(c.words) }
+    if died != null {
+        for p in programs { said_words(p.words) }
+        return died!
+    }
+    if !cases.is_empty() { println("${cases.filter(it.passed).length}/${cases.length} tests passed") }
+    for kind in ["clock", "orders"] { said_note(dir, kind, statuses.length) }
+    for p in programs { said_words(p.words) }
+    let green = statuses.all(it == 0) && items.all(it.passed)
+    if green && !programs.is_empty() { println("${counted(programs.length, "program")} proved") }
+    if green { 0 } else { 1 }
+}
+
+/// Every item a shard kept under `dir`, in the suite's order: each verdict `<i>.v` with its words.
+fn shard_items(dir: string) -> List<ShardItem> {
+    let numbered = [parse_int(stem_of(n)) for n in names_at(dir) ?? [] if n.ends_with(".v")]
+    let last = numbered.fold(-1, (most, n) -> if n != null && n! > most { n! } else { most })
+    [item! for i in 0..last + 1 for item in [shard_item(dir, i)] if item != null]
+}
+
+/// The item `i` its shard kept under `dir`; absent where its shard never worked it.
+fn shard_item(dir: string, i: int) -> ShardItem? {
+    let verdict? = text_at(joined_path(dir, "${i}.v")) else { return null }
+    ShardItem {
+        program: verdict.starts_with("p"),
+        passed: verdict.trim().ends_with("1"),
+        words: text_at(joined_path(dir, "${i}.out")) ?? "",
+    }
+}
+
+/// What an item printed, said as it printed it.
+fn said_words(words: string) {
+    if words.is_empty() { return }
+    println(if words.ends_with("\n") { words.substring(0, words.length - 1) } else { words })
+}
+
+/// The note of `kind` the first of `shards` shards to say it kept under `dir`, said on stderr once.
+fn said_note(dir: string, kind: string, shards: int) {
+    let notes = [n! for k in 0..shards for n in [text_at(joined_path(dir, "${kind}.${k}"))] if n != null]
+    let text? = notes.first() else { return }
+    eprintln(if text.ends_with("\n") { text.substring(0, text.length - 1) } else { text })
 }
 
 /// The suite of every case `files` write, made on the program layer and linked at `kept`, the one
