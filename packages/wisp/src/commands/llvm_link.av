@@ -1,0 +1,171 @@
+//! THE COMPILER'S LLVM LINK, named once: `packages/std-avrac/avra.toml`'s `[link]` rows. The compiler
+//! links LLVM statically (docs/2026_10_18_STATIC_LLVM.md), so that row lists the static component
+//! libraries, and the hand-written clang lines (`make recover`, `make seed-check`) take the SAME words
+//! from there through tools/llvm_link.sh, plain shell, which the Makefile reads while it parses.
+//!
+//!     wisp libs llvm-check   the row names every component the wrapper needs, as
+//!                            `llvm-config --link-static` lists them, and each is on disk
+//!     wisp libs llvm-twin    the compiler's platform defaults (whole.av) and llvm_link.sh's agree
+//!
+//! The row is read as the compiler reads it (`avra explain --libs`), never a second time here. A
+//! component list that lags `llvm-config` is an undefined symbol at the link, which is loud but far
+//! from its cause; `llvm-check` names the missing library. `llvm-twin` needs no compiler: it reads the
+//! compiler's literals out of its source and holds them to the shell's.
+use @std.io.{env_or, exists, read_text}
+use @std.process.{cmd, inherited, tool, tool_at}
+
+/// What llvm_wrapper.c uses: the IR, analysis, bitcode, the linker, the pass builder, the host
+/// target, WebAssembly, and the target machine.
+const COMPONENTS: List<string> = [
+    "core",
+    "analysis",
+    "bitwriter",
+    "bitreader",
+    "linker",
+    "passes",
+    "native",
+    "webassembly",
+    "target",
+    "irreader",
+]
+
+const WHOLE: string = "packages/std-avrac/src/compiler/whole.av"
+
+const SHELL: string = "tools/llvm_link.sh"
+
+fn link_said(words: string) { eprintln("llvm-link: ${words}") }
+
+// ── llvm-check ──
+
+/// The row held to `llvm-config --link-static`: every library it lists is named by the manifest and
+/// stands under its libdir.
+export fn llvm_checked() -> int {
+    let prefix = env_or("LLVM_PREFIX", "/opt/homebrew/opt/llvm")
+    let at = "${prefix}/bin/llvm-config"
+    let config = if exists(at) { at } else { "llvm-config" }
+    let t? = (if exists(at) { tool_at("llvm-config", at) } else { match tool("llvm-config") { .Ok(x) -> x, .Err(_) -> null } }) else {
+        link_said("`${config} --link-static --libs` failed: no llvm-config")
+        return 1
+    }
+    let got = match (cmd(t, ["--link-static", "--libs"].concat(COMPONENTS)) with { env: inherited() })
+        .outcome() { .Ok(o) -> if o.exit is .Clean { o.out.stdout } else { null }, .Err(_) -> null }
+    let listed? = got else {
+        link_said("`${config} --link-static --libs` failed")
+        return 1
+    }
+    let row = match explained("packages/std-avrac") {
+        .Ok(e) -> e,
+        .Err(why) -> {
+            link_said(why)
+            return 1
+        },
+    }
+    let libdir = match (cmd(t, ["--libdir"]) with { env: inherited() }).outcome() {
+        .Ok(o) -> o.out.stdout.trim(),
+        .Err(_) -> "",
+    }
+    let needed = libs_named(listed.split(" ").map(it.trim()))
+    let named = libs_named(row.words)
+    let missing = needed.filter((n) -> !named.contains(n))
+    let absent = needed.filter((n) -> !exists("${libdir}/lib${n}.a"))
+    if !missing.is_empty() { link_said("packages/std-avrac/avra.toml [link] libs lacks ${missing.join(" ")}") }
+    if !absent.is_empty() { link_said("no static archive under ${libdir} for ${absent.join(" ")}") }
+    if !missing.is_empty() || !absent.is_empty() { return 1 }
+    println(
+        "llvm-link: ${needed.length} component librar(y|ies) of ${COMPONENTS.length} components named by the manifest, all on disk",
+    )
+    0
+}
+
+/// The libraries `-l` words name, their flag dropped.
+export fn libs_named(words: List<string>) -> List<string> {
+    [w.substring(2, w.length) for w in words if w.starts_with("-l")]
+}
+
+// ── llvm-twin ──
+
+/// The compiler's `platform_hole` (whole.av) and llvm_link.sh's `hole` answer the same thing.
+export fn llvm_twinned() -> int {
+    let bad = twin_faults(read_text(WHOLE) catch "", read_text(SHELL) catch "")
+    for b in bad { link_said(b) }
+    if !bad.is_empty() { return 1 }
+    println("llvm-link: the compiler's platform defaults and llvm_link.sh's agree")
+    0
+}
+
+/// Where the compiler's source and the shell's disagree: the C++ runtime names, and the system
+/// library directories, Darwin's then Linux's.
+export fn twin_faults(whole: string, shell: string) -> List<string> {
+    let hole_at = whole.index_of("fn platform_hole")
+    let body = if hole_at < 0 { "" } else { whole.substring(hole_at, whole.length) }
+    let runtime = runtime_names(body)
+    let dir_at = body.index_of("fn system_library_dir")
+    let got = path_lists(if dir_at < 0 { "" } else { body.substring(dir_at, body.length) })
+    let want = shell_dirs(shell)
+    let runtime_fault = if runtime == ["c++", "stdc++"] { [] } else { ["the C++ runtime names differ: compiler ${spelled_list(runtime)} vs c++/stdc++"] }
+    let dirs_fault = if got == want {
+        []
+    } else {
+        [
+            "the system library directories differ: compiler ${spelled_lists(got)} vs ${spelled_lists(want)}",
+        ]
+    }
+    runtime_fault.concat(dirs_fault)
+}
+
+/// The two names `"AVRA_CXX_RUNTIME" -> if links_with_ld64() { "<a>" } else { "<b>" }` spells.
+fn runtime_names(body: string) -> List<string> {
+    let lead = "\"AVRA_CXX_RUNTIME\" -> if links_with_ld64() { \""
+    let at = body.index_of(lead)
+    if at < 0 { return [] }
+    let rest = body.substring(at + lead.length, body.length)
+    let a = rest.index_of("\"")
+    if a < 0 { return [] }
+    let mid = " } else { \""
+    let after = rest.substring(a + 1, rest.length)
+    if !after.starts_with(mid) { return [] }
+    let tail = after.substring(mid.length, after.length)
+    let b = tail.index_of("\"")
+    if b < 0 || !tail.substring(b, tail.length).starts_with("\" }") { return [] }
+    [rest.substring(0, a), tail.substring(0, b)]
+}
+
+/// Every bracketed list in `text` that holds absolute paths alone, as its paths.
+export fn path_lists(text: string) -> List<List<string>> {
+    mut out: List<List<string>> = []
+    mut from = 0
+    while from < text.length {
+        let open = text.substring(from, text.length).index_of("[")
+        if open < 0 { break }
+        let start = from + open + 1
+        let close = text.substring(start, text.length).index_of("]")
+        if close < 0 { break }
+        let inner = text.substring(start, start + close)
+        let paths = quoted_paths(inner)
+        if paths != null { out.push(paths!) }
+        from = start
+    }
+    out
+}
+
+/// A list body's quoted absolute paths, or null when it holds anything else.
+fn quoted_paths(inner: string) -> List<string>? {
+    let items = inner.split(",").map(it.trim()).filter(it != "")
+    if items.is_empty() { return null }
+    let quoted = (s: string) -> s.length >= 3 &&
+        s.starts_with("\"/") &&
+        s.ends_with("\"") &&
+        !s.substring(1, s.length - 1).contains("\"")
+    if !items.all((s) -> quoted(s)) { return null }
+    items.map((s) -> s.substring(1, s.length - 1))
+}
+
+/// The directories llvm_link.sh's `hole` looks in: each `dirs="…"` list, Darwin's then Linux's.
+export fn shell_dirs(shell: string) -> List<List<string>> {
+    let lead = "dirs=\""
+    [l.substring(l.index_of(lead) + lead.length, l.length).split("\"")[0].split(" ").filter(it != "") for l in shell.split("\n") if l.contains(lead)]
+}
+
+fn spelled_list(xs: List<string>) -> string { "[${xs.map("'${it}'").join(", ")}]" }
+
+fn spelled_lists(xss: List<List<string>>) -> string { "[${xss.map(spelled_list(it)).join(", ")}]" }
