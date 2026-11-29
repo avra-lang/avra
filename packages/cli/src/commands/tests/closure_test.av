@@ -1,0 +1,104 @@
+//! `avra explain --closure` — a test's closure over its package's store: what it reads, read the same
+//! from a store another process laid down, and never answered confidently where the store can't say.
+//! `avra_ran`, `avra_ran_in`, `scratch_dir` and `exit_is_zero` are the neighbouring tests' own.
+use @std.io.{make_dirs, write_text}
+use @std.json.{Json, parse}
+use @std.process.{cmd, tool_at}
+use @std.time.{stamp}
+
+/// A package of an entry and a module it imports, nothing checked yet.
+fn unchecked_probe(name: string) -> string {
+    let root = "${scratch_dir()}/closure_${name}_${stamp()}"
+    let _ = make_dirs("${root}/src/lib")
+    let _ = write_text("${root}/avra.toml", "[package]\nname = \"probe\"\nversion = \"0.1.0\"\n")
+    let _ = write_text("${root}/src/lib/a.av", "export fn twice(n: int) -> int { n + n }\n")
+    let _ = write_text("${root}/src/main.av", "use lib.{twice}\n\nprintln(\"\${twice(4)}\")\n")
+    root
+}
+
+fn checked_probe(name: string) -> string {
+    let root = unchecked_probe(name)
+    let _ = avra_ran(["check", root])
+    root
+}
+
+/// What `explain` prints in `root` where it answers, absent where it refuses; and its refusal.
+fn explained_in(root: string, args: List<string>) -> string? {
+    match avra_ran_in(root, ["explain"].concat(args)) {
+        .Ok(o) -> if exit_is_zero(o.exit) { o.out.stdout } else { null },
+        .Err(_) -> null,
+    }
+}
+
+fn refused_in_explain(root: string, args: List<string>) -> string? {
+    match avra_ran_in(root, ["explain"].concat(args)) {
+        .Ok(o) -> if exit_is_zero(o.exit) { null } else { o.out.stderr },
+        .Err(_) -> null,
+    }
+}
+
+/// The closure `explain --closure` prints for `file` in the package at `root`, parsed.
+fn closure_at(root: string, file: string) -> Json { parse(explained_in(root, ["--closure", file]) ?? "") catch Json.Null }
+
+fn truth(j: Json, key: string) -> bool { j.member(key).truth() ?? false }
+
+fn texts(j: Json, key: string) -> List<string> { j.member(key).items().map(it.text() ?? "") }
+
+fn decl_names(j: Json) -> List<string> { j.member("decls").items().map(it.member("name").text() ?? "") }
+
+/// The package at `root` copied whole, its store with it, to a directory this process never wrote.
+fn laid(root: string) -> string {
+    let copy = "${root}_laid_${stamp()}"
+    let _ = cmd(tool_at("cp", "/bin/cp"), ["-R", root, copy]).outcome()
+    copy
+}
+
+spec "avra explain --closure — what a check read" {
+    given "the probe, checked" {
+        then "the entry's closure is complete, its files and declarations named" {
+            let c = closure_at(checked_probe("named"), "src/main.av")
+            truth(c, "complete") &&
+                texts(c, "files").contains("probe/src/lib/a.av") &&
+                texts(c, "files").contains("probe/src/main.av") &&
+                decl_names(c).contains("twice") &&
+                (c.member("digest").text() ?? "").length == 32
+        }
+        then "a store laid down by another process answers the same closure" {
+            let root = checked_probe("laid")
+            let here = closure_at(root, "src/main.av")
+            let there = closure_at(laid(root), "src/main.av")
+            truth(there, "complete") &&
+                there.member("digest").text() == here.member("digest").text() &&
+                texts(there, "files").join(" ") == texts(here, "files").join(" ")
+        }
+        then "asked twice it answers the same" {
+            let root = checked_probe("twice")
+            explained_in(root, ["--closure", "src/main.av"]) == explained_in(root, ["--closure", "src/main.av"])
+        }
+    }
+    given "a store that can't say" {
+        then "an unchecked package is incomplete, saying why" {
+            let c = closure_at(unchecked_probe("bare"), "src/main.av")
+            !truth(c, "complete") && (c.member("why").text() ?? "").contains("check it first")
+        }
+        then "an item the store names and its file no longer has is incomplete, never a guess" {
+            let root = checked_probe("stale")
+            let _ = write_text(
+                "${root}/src/lib/a.av",
+                "export fn thrice(n: int) -> int { n + n + n }\n",
+            )
+            let c = closure_at(root, "src/main.av")
+            !truth(c, "complete") && (c.member("why").text() ?? "").contains("no longer has")
+        }
+    }
+    given "the form's own refusals" {
+        then "a package directory is no test file" {
+            (refused_in_explain(unchecked_probe("dir"), ["--closure", "src"]) ?? "")
+                .contains("is not a file")
+        }
+        then "with another form it is refused" {
+            (refused_in_explain(unchecked_probe("both"), ["--closure", "--stats", "src/main.av"]) ?? "")
+                .contains("is a form of its own")
+        }
+    }
+}

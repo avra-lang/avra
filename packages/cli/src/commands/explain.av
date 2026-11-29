@@ -5,7 +5,8 @@
 //! says who reads it too. `--stats` counts the answers per query, `--why`
 //! says why the last build was worked out again, `--sites @name` says
 //! what each call of a fn's body was resolved to, and `--cost @name` where
-//! a representation technique declined in it, and why; `--libs` says what a
+//! a representation technique declined in it, and why; `--closure` says what a
+//! test's check read (closure.av); `--libs` says what a
 //! package's own library is made of. Every form but `--sites`
 //! reads the store and keeps nothing, so a second asking answers what the
 //! first did. This file is wiring and text alone.
@@ -34,7 +35,7 @@ type ExplainCmd = {}
 
 /// What `avra explain` was asked: about what, in which form, and the
 /// directory a relative target is read from.
-type Asked = { target: string, from: string, stats: bool = false, why: bool = false, sites: bool = false, cost: bool = false, libs: bool = false }
+type Asked = { target: string, from: string, stats: bool = false, why: bool = false, sites: bool = false, cost: bool = false, libs: bool = false, closure: bool = false }
 
 /// What an answer or a refusal prints, line by line.
 alias Lines = Result<List<string>, List<string>>
@@ -63,6 +64,7 @@ impl Runnable for ExplainCmd {
                     sites: args.has_flag("sites"),
                     cost: args.has_flag("cost"),
                     libs: args.has_flag("libs"),
+                    closure: args.has_flag("closure"),
                 },
             ),
         )
@@ -91,11 +93,18 @@ fn explain_answer(a: Asked) -> Lines {
     if a.sites && (a.stats || a.why) { return .Err([sites_alone()]) }
     if a.cost && (a.stats || a.why || a.sites) { return .Err([cost_alone()]) }
     if a.libs && (a.stats || a.why || a.sites || a.cost) { return .Err([libs_alone()]) }
+    if a.closure && (a.stats || a.why || a.sites || a.cost || a.libs) { return .Err([closure_alone()]) }
     let subject = match placed(a.target, aim.subject) {
         .Ok(subject) -> subject,
         .Err(why) -> { return .Err([why]) },
     }
     if a.libs { return if subject is .Package { libs_answer(aim.root) } else { .Err([libs_wants_package(a.target)]) } }
+    if a.closure {
+        return match subject {
+            .File(at) -> closure_answer(aim.root, at),
+            .Package or .Decl(_) or .Query(_) -> .Err([closure_wants_file(a.target)]),
+        }
+    }
     if a.why { return why_answer(aim.root) }
     if a.sites { return sites_answer(a, aim.root, subject) }
     if a.cost { return cost_answer(a, aim.root, subject) }
@@ -450,6 +459,7 @@ export command explain {
     flag stats { description: "count the package's kept answers and their reads, a row a query" }
     flag why { description: "why the last build of the package was worked out again: the way from the input that moved to the build" }
     flag sites { description: "for a fn `@name`, what each call of its body was resolved to: a declared fn, a method, a generic instance, an extern row; hosted, gathering" }
+    flag closure { description: "for a test file, everything its check read, as one JSON line: the files, those read whole, the declarations, a digest, and whether the store could say" }
     flag libs { description: "what the package's own shared library is made of: its name, its path, the objects in it and the words it links — none for a package that links no objects" }
     flag cost { description: "for a fn `@name`, each site of its body where a representation technique declined, and why, grouped by reason and counted" }
     run: ExplainCmd {}
@@ -475,6 +485,10 @@ fn libs_answer(root: string) -> Lines {
 }
 
 // ── voices ──
+
+fn closure_alone() -> string { "avra: `explain --closure` is a form of its own — it goes with none of `--stats`, `--why`, `--sites`, `--cost` or `--libs`" }
+
+fn closure_wants_file(target: string) -> string { "avra: `explain --closure` reads a test file's answers — `${target}` is not a file" }
 
 fn libs_alone() -> string { "avra: `explain --libs` is a form of its own — it goes with none of `--stats`, `--why`, `--sites` or `--cost`" }
 

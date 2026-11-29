@@ -1,0 +1,255 @@
+//! `avra explain --closure <test>` — EVERYTHING A TEST'S CHECK READ, from the store alone. The roots are
+//! the answers keyed by the test's file; the closure is every answer their kept read sets reach, through
+//! the package's own store and the machine's. It names the files read (and those read WHOLE, by their
+//! text), the declarations read (an item-keyed answer, named and printed from the file as it stands),
+//! and a digest of every (question, answer seen) pair with the compiler's print.
+//!
+//! WHY THE LAST ANSWER'S READS ARE THE CLOSURE. A read set is what the newest answer read, and an answer
+//! reads differently only when something it read answered differently: a changed input. So an edit that
+//! reaches nothing in this closure leaves every answer in it standing — the test's check would read the
+//! same set again — and an edit that reaches one changes that answer's hash, so the digest moves.
+//!
+//! IT IS NEVER CONFIDENTLY WRONG: `complete` is false, with why, where the store keeps no answer of this
+//! compiler for the test, where a read names an answer no pack holds, or where an answer names an item
+//! its file no longer has. A store another process laid down is read like one this process wrote.
+use @std.avrac.compiler.{ItemId, item_key, items_of_text}
+use @std.avrac.core.{distinct, hex_word}
+use @std.io.{read_text}
+use @std.path.{joined_path, normalized}
+use @std.program.sorted.{sorted_by}
+use @std.text.{text_before}
+use @std.json.{Json, field, to_text}
+use @std.program.answer_record.{ContentHash, Question, content_hash}
+use @std.program.disk_store.{DiskStore, disk_store_at, pack_questions, packs_listed}
+use @std.program.query_engine.{key_reader}
+
+/// The answers a store keeps for one compiler, over every layer it reads: each question by its hash,
+/// and the stores that answer for that compiler.
+type Layers = { questions: Map<string, Question>, stores: List<DiskStore> }
+
+/// One declaration a closure read: its file as the program names it, its name, its text's print.
+export type ClosedDecl = { file: string, name: string, fp: string }
+
+/// What a test's check read.
+export type Closure = {
+    test: string,
+    complete: bool,
+    why: string?,
+    digest: string,
+    files: List<string>,
+    whole: List<string>,
+    decls: List<ClosedDecl>,
+}
+
+/// The closure of the test at `at`, in the package at `root`, as one JSON line.
+fn closure_answer(root: string, at: string) -> Lines {
+    let print? = own_print() else { return .Err([no_own_print()]) }
+    .Ok([closure_json(closure_of(root, file_named(root, at), layers_for(root, print), print))])
+}
+
+/// The package's own store and the machine's, the packs this compiler wrote alone.
+fn layers_for(root: string, print: string) -> Layers {
+    let dirs = [joined_path(root, ".avra-cache/tapes")]
+        .concat([d for d in [machine_store_dir()] if d != null].map(it!))
+    mut questions: Map<string, Question> = {}
+    mut stores: List<DiskStore> = []
+    for dir in dirs {
+        let mine = packs_listed(dir).filter(it.print == print)
+        if mine.is_empty() { continue }
+        for p in mine {
+            for q in pack_questions(dir, p.name) ?? [] { questions.set(named(q.known_as), q) }
+        }
+        stores.push(answering(dir, print))
+    }
+    Layers { questions: questions, stores: stores }
+}
+
+/// The closure from the answers keyed by `file`.
+export fn closure_of(root: string, file: string, kept: Layers, print: string) -> Closure {
+    let empty = Closure {
+        test: file,
+        complete: false,
+        why: null,
+        digest: "",
+        files: [],
+        whole: [],
+        decls: [],
+    }
+    let roots = [q.known_as for q in kept.questions.values() if file_key(q) == file]
+    if roots.is_empty() { return empty with { why: unchecked(file) } }
+    mut seen: Map<string, bool> = {}
+    mut todo = roots
+    mut pairs: List<string> = []
+    mut reached: List<Question> = []
+    mut whys: List<string> = []
+    while !todo.is_empty() {
+        let h = todo.last()!
+        todo = todo.take(todo.length - 1)
+        if seen.has(named(h)) { continue }
+        seen.set(named(h), true)
+        let q? = kept.questions.get(named(h)) else {
+            whys.push(unnamed_read(named(h)))
+            continue
+        }
+        let r? = kept.stores.find_map(it.records_of(h).last()) else {
+            whys.push(unrecorded(q.query_name))
+            continue
+        }
+        reached.push(q)
+        pairs.push("${named(h)} ${named(r.answer)}")
+        let reads = [r.whole_reads.hash_at(4 * i) for i in 0..r.whole_reads.length() / 4]
+            .concat([r.part_reads.hash_at(8 * i) for i in 0..r.part_reads.length() / 8])
+        todo = todo.concat(reads)
+    }
+    let files = in_text_order(distinct([f for q in reached for f in [file_key(q)] if f != ""]))
+    let whole = in_text_order(
+        distinct(
+            [file_key(q) for q in reached if q.query_name == "source_text" && file_key(q) != ""],
+        ),
+    )
+    let named_decls = decls_of(root, reached)
+    Closure {
+        test: file,
+        complete: whys.is_empty() && named_decls.why == null,
+        why: whys.first() ?? named_decls.why,
+        digest: digest_of(print, pairs),
+        files: files,
+        whole: whole,
+        decls: named_decls.decls,
+    }
+}
+
+/// The file a keyed question's first key names, as the program names it; "" for a question keyed by
+/// anything else.
+fn file_key(q: Question) -> string {
+    if !q.keyed || !(q.arguments.text() ?? "").starts_with("f") { return "" }
+    let f = key_reader(q.arguments).file()
+    "${f.package_name}/${f.path_in_package}"
+}
+
+/// An item-keyed question's item: its file and its id; null for a question keyed by anything else.
+type ItemKey = { file: string, id: int }
+
+fn item_key_of(q: Question) -> ItemKey? {
+    let file = file_key(q)
+    if file == "" { return null }
+    let r = key_reader(q.arguments)
+    let _ = r.file()
+    if r.keys.substring(r.at.get(), r.at.get() + 1) != "i" { return null }
+    ItemKey { file: file, id: r.int() }
+}
+
+type NamedDecls = { decls: List<ClosedDecl>, why: string? }
+
+/// Every item an answer of the closure is keyed by, named from its file as it stands now.
+fn decls_of(root: string, reached: List<Question>) -> NamedDecls {
+    let keys = [k! for q in reached for k in [item_key_of(q)] if k != null]
+    let files = in_text_order(distinct(keys.map(it.file)))
+    mut decls: List<ClosedDecl> = []
+    for file in files {
+        let path? = path_of(root, file) else { return NamedDecls { decls: decls, why: unplaced(file) } }
+        let items = items_of_text(read_text(path) catch "")
+        for id in distinct_ints([k.id for k in keys if k.file == file]) {
+            let item? = items.find(it.id == ItemId(id)) else { return NamedDecls { decls: decls, why: stale(file) } }
+            decls
+                .push(
+                    ClosedDecl {
+                        file: file,
+                        name: decl_name(item_key(item.text)),
+                        fp: "${item.print}",
+                    },
+                )
+        }
+    }
+    NamedDecls { decls: decls, why: null }
+}
+
+/// Texts in byte order.
+fn in_text_order(xs: List<string>) -> List<string> { sorted_by(xs, (a, b) -> text_before(a, b)) }
+
+fn distinct_ints(xs: List<int>) -> List<int> { [xs[i] for i in 0..xs.length if xs.index_of(xs[i]) == i] }
+
+/// A declaration's name: its key's last word, a quoted one unquoted.
+fn decl_name(key: string) -> string {
+    let last = key.split(" ").last() ?? key
+    if last.length >= 2 && last.starts_with("\"") && last.ends_with("\"") { last.substring(1, last.length - 1) } else { last }
+}
+
+/// Where a file the program names stands on disk: in the package at `root`, in a std package beside
+/// this compiler, or in a dependency the manifest names by path; null where none.
+fn path_of(root: string, file: string) -> string? {
+    let at = if file.starts_with("@") { file.index_of("/") } else { 0 - 1 }
+    let pkg_end = if at < 0 { file.index_of("/") } else { at + 1 + file.substring(at + 1, file.length).index_of("/") }
+    if pkg_end <= 0 { return null }
+    let pkg = file.substring(0, pkg_end)
+    let rest = file.substring(pkg_end + 1, file.length)
+    let dir? = package_dir(root, pkg) else { return null }
+    joined_path(dir, rest)
+}
+
+fn package_dir(root: string, pkg: string) -> string? {
+    if pkg == package_named(root) { return root }
+    if pkg.starts_with("@std/") {
+        let std? = std_root() else { return null }
+        return joined_path(std, "std-${pkg.substring(5, pkg.length)}")
+    }
+    let dep? = manifest_at(root).deps.find(it.key == pkg) else { return null }
+    let p? = dep.path else { return null }
+    normalized(joined_path(root, p))
+}
+
+/// Every (question, answer seen) pair and the compiler's print, folded to one hash.
+fn digest_of(print: string, pairs: List<string>) -> string {
+    let h = content_hash([print].concat(in_text_order(pairs)).join("\n").bytes())
+    "${hex_word(h.high_word)}${hex_word(h.low_word)}"
+}
+
+/// A closure as its one JSON line.
+export fn closure_json(c: Closure) -> string {
+    to_text(
+        Json
+            .Obj(
+                [field("test", Json.Str(c.test)), field("complete", Json.Bool(c.complete))]
+                    .concat(if c.why != null { [field("why", Json.Str(c.why!))] } else { [] })
+                    .concat(
+                        [
+                            field("digest", Json.Str(c.digest)),
+                            field("files", Json.Arr(c.files.map((f) -> Json.Str(f)))),
+                            field("whole", Json.Arr(c.whole.map((f) -> Json.Str(f)))),
+                            field(
+                                "decls",
+                                Json
+                                    .Arr(
+                                        c
+                                            .decls
+                                            .map(
+                                                (d) -> Json
+                                                    .Obj(
+                                                        [
+                                                            field("file", Json.Str(d.file)),
+                                                            field("name", Json.Str(d.name)),
+                                                            field("fp", Json.Str(d.fp)),
+                                                        ],
+                                                    ),
+                                            ),
+                                    ),
+                            ),
+                        ],
+                    ),
+            ),
+    )
+}
+
+// ── voices ──
+
+fn no_own_print() -> string { "avra: `explain --closure` needs this compiler's own print, and it could not read its binary" }
+
+fn unchecked(file: string) -> string { "the store keeps no answer of this compiler keyed by ${file} — check it first" }
+
+fn unnamed_read(h: string) -> string { "a read names an answer no pack holds (${h})" }
+
+fn unrecorded(query: string) -> string { "an answer of `${query}` is named and its record is not kept" }
+
+fn unplaced(file: string) -> string { "${file} stands in no package this one can place" }
+
+fn stale(file: string) -> string { "the store's answers name an item ${file} no longer has — check it again" }
