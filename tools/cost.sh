@@ -92,6 +92,10 @@ command -v taskset > /dev/null || { echo "cost: no taskset to hold the run to on
 # a user's cold check, ratcheted beside the worst case the others measure. The death
 # census stamps a word per 16 bytes of slab, half again the memory a run holds, so the build — the
 # largest run, its fns the check's own — takes the site tables alone, under the cap.
+# A WORKLOAD MAY STAND IN TWO PARTS, comma apart: `parse-list` is the cold-b slice's, and the `parse`
+# part's alone, so its rows are accepted without the cli's. It reads one list literal of 10,000
+# elements (cost/fixtures/list-10k, laid beside the snapshot as cost-fixtures/), item by item and whole:
+# a parse that copies a repetition's captures on every element rises past its rows.
 workloads() {
     cat << 'EOF'
 check-cli warm off deaths check --counts packages/cli
@@ -99,6 +103,7 @@ build-cli cold-a off sites build packages/cli
 check-program cold-b off deaths check --counts packages/std-program
 cold-with-store-fill cold-b filled none check --counts packages/cli
 check-cli-laid laid laid none check --counts packages/cli
+parse-list cold-b,parse off none tapes cost-fixtures/list-10k --parsed
 EOF
 }
 
@@ -175,6 +180,8 @@ scratch_also 'find "$place.held" -delete 2> /dev/null || :'
 src=$place/src
 mkdir -p "$src/build"
 git archive "$snapshot" | tar -x -C "$src"
+# THE FIXTURES ARE THE TREE'S, beside the snapshot: an input no snapshot holds yet, fixed by its own text
+cp -R "$root/cost/fixtures" "$src/cost-fixtures"
 cp "$compiler" "$src/build/avra"
 # THE AGREEMENT'S OTHER COMPILER: this tree's own of generation 2, beside the census one
 [ ! -x build/avra ] || [ -n "$uncounted" ] || cp build/avra "$src/build/avra.gen2"
@@ -546,8 +553,8 @@ matrix() {
 # measurement as the whole run's do, so a run that depends on another before it shows.
 part=${COST_PART:-all}
 for p in $part; do
-    case $p in all | answers | cheap | cold-a | cold-b | laid | warm | reads | proofs | agree | ledger-cold | ledger-cold-a | ledger-cold-b | ledger-warm | matrix-check-bare | matrix-check-laid | matrix-build-bare | matrix-build-laid) ;;
-        *) echo "cost: COST_PART names all, answers, cheap, cold-a, cold-b, laid, warm, reads, proofs, agree, ledger-cold, ledger-cold-a, ledger-cold-b, ledger-warm or a matrix-<check|build>-<laid|bare>, never $p"; exit 2 ;; esac
+    case $p in all | answers | cheap | cold-a | cold-b | parse | laid | warm | reads | proofs | agree | ledger-cold | ledger-cold-a | ledger-cold-b | ledger-warm | matrix-check-bare | matrix-check-laid | matrix-build-bare | matrix-build-laid) ;;
+        *) echo "cost: COST_PART names all, answers, cheap, cold-a, cold-b, parse, laid, warm, reads, proofs, agree, ledger-cold, ledger-cold-a, ledger-cold-b, ledger-warm or a matrix-<check|build>-<laid|bare>, never $p"; exit 2 ;; esac
     # AN UNCOUNTED RUN MEASURES WHAT PRINTS PASS ROWS ALONE: the matrix and the answers it lays
     [ -z "$uncounted" ] || case $p in answers | matrix-*) ;;
         *) echo "cost: --uncounted runs the matrix and its answers alone — $p is counted by the census compiler"; exit 2 ;; esac
@@ -570,14 +577,16 @@ measure() {
     how=$1
     workloads | while read -r name in_part store census command; do
         if [ "$how" = ledgered ]; then
+            # a workload standing in two parts keeps no ledger: the ledger's runs are the cli's and the program's
             case $2:$in_part in
+                *:*,*) continue ;;
                 all:laid) continue ;;
                 all:* | ledger-cold:cold-a | ledger-cold:cold-b | ledger-cold-a:cold-a | ledger-cold-b:cold-b | ledger-warm:warm) ;;
                 *) continue ;;
             esac
             lname=ledger-$name
         else
-            [ "$2" = all ] || [ "$2" = "$in_part" ] || cheap_holds "$2" "$name" "$in_part" || continue
+            case ",$in_part," in *",$2,"*) ;; *) [ "$2" = all ] || cheap_holds "$2" "$name" "$in_part" || continue ;; esac
             lname=$name
         fi
         echo "$lname" >> "$out/workloads"

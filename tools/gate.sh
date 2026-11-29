@@ -62,7 +62,7 @@ cost-answers the snapshot's std answers, made once by the census compiler (COST_
 cost-answers-gen2 the same, made once by this tree's compiler of generation 2 (cost.sh --uncounted) for the matrix parts that lay them
 cost-rows-agree COST_PART=agree: the matrix's cold cell by the census compiler and by generation 2, every pass row alike — what lets the matrix run uncounted
 cost-cold-a make cost, COST_PART=cold-a: the census compiler (built here by this tree's of generation 2) over the record under cost/'s snapshot — build-cli; every count within 0.05% of its row
-cost-cold-b make cost, COST_PART=cold-b: check-program, and the cli's check over an empty store, the store's fill
+cost-cold-b make cost, COST_PART=cold-b: check-program, the cli's check over an empty store (the store's fill), and parse-list, one 10,000-element list literal parsed
 cost-laid  make cost, COST_PART=laid: the cli's cold check over the std answers the census compiler makes of the snapshot's std, laid into an empty store
 cost-ledger-cold-a make cost, COST_PART=ledger-cold-a: the pass ledger of cold-a's run, made again uncounted beside it; each pass's asks and asks per unit within 0.05% of its row
 cost-ledger-cold-b make cost, COST_PART=ledger-cold-b: the same of cold-b's runs
