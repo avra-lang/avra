@@ -110,8 +110,8 @@ fn walked(args: CliResult, walk: Walk) -> int {
     let absent = if staged { [] } else { named.filter(!exists(it)) }
     for p in absent { no_such_file(p) }
     if !absent.is_empty() { return 2 }
-    for p in named.filter(fixture_unprintable) { println(fixture_skipped_said(p)) }
-    let judged = named.filter(!fixture_unprintable(it))
+    for p in named.filter(fixture_as_written) { println(fixture_skipped_said(p)) }
+    let judged = named.filter(!fixture_as_written(it))
     let seats = [if staged { staged_seat(p) } else { p } for p in judged]
     let outcome = walked_over(args, walk, seats)
     for s in seats.filter((s) -> !judged.contains(s)) { let _ = remove(s) }
@@ -192,26 +192,34 @@ fn staged_seat(path: string) -> string {
 /// The hidden sibling that holds a staged file's text: `.staged-` before its name, beside it.
 export fn staged_sibling(path: string) -> string { joined_path(dir_of(path), ".staged-${file_name(path)}") }
 
-/// Whether a named file's case expects a parse or lex refusal, which fmt cannot print: the nearest
-/// `refuses.expected` above it names a `parse.` or `lex.` kind.
-export fn fixture_unprintable(path: string) -> bool {
+/// Whether a named file is its case's EVIDENCE, kept as written: the nearest case above it expects
+/// words that read the source as written — a `parse.` or `lex.` refusal, which fmt cannot print, or
+/// a refusal or warning quoting positions in the case's own source (`<case>/…:line:col`), which a
+/// reflow would move.
+export fn fixture_as_written(path: string) -> bool {
     if is_a_dir(path) { return false }
-    let expected? = case_expected(dir_of(path)) else { return false }
-    parse_kinded(expected)
+    case_expected(dir_of(path)).any(parse_kinded(it) || quotes_own_source(it))
 }
 
-/// The text of the nearest `refuses.expected` at or above `dir`, or null.
-fn case_expected(dir: string) -> string? {
+/// The expected words of the nearest case at or above `dir` — its `refuses.expected` and its
+/// `warns.expected`, each one it holds — or none where no case stands above it.
+fn case_expected(dir: string) -> List<string> {
     mut at = dir
     while at != "" && at != "/" {
-        let here_text = text_at(joined_path(at, "refuses.expected"))
-        if here_text != null { return here_text }
+        let here = [t! for name in CASE_WORDS for t in [text_at(joined_path(at, name))] if t != null]
+        if !here.is_empty() { return here }
         let up = dir_of(at)
-        if up == at { return null }
+        if up == at { return [] }
         at = up
     }
-    null
+    []
 }
+
+/// The files a case's expected words stand in.
+const CASE_WORDS: List<string> = ["refuses.expected", "warns.expected"]
+
+/// Whether expected words point into the case's own source, which a case's words say as `<case>/`.
+export fn quotes_own_source(expected: string) -> bool { expected.contains("<case>/") }
 
 /// Whether a case's expected refusals name a parse or lex kind.
 export fn parse_kinded(expected: string) -> bool {
@@ -303,7 +311,7 @@ fn refused_said(why: string) -> Canonical {
 /// A bare run only SAYS the canonical text, so its stdout reads the same
 /// whether the file changed or not; stderr names the flags that act.
 fn fixture_skipped_said(path: string) -> string {
-    "avra fmt: skipped ${path} — its case expects a parse/lex refusal, which fmt cannot print"
+    "avra fmt: skipped ${path} — its case's expected words read the source as written, so it is that case's evidence"
 }
 
 fn staged_fix_said(paths: List<string>) -> string {

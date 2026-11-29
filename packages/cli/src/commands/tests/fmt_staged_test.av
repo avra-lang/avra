@@ -4,7 +4,7 @@
 //! namespace.
 use @std.io.{make_dirs, write_text, exists}
 use @std.process.{tool, cmd, Outcome, ProcessError, status_of}
-use commands.{staged_sibling, parse_kinded, fixture_unprintable}
+use commands.{staged_sibling, parse_kinded, fixture_as_written, quotes_own_source}
 
 fn staged_messy() -> string { "fn   main( )   ->   int {   0   }\n" }
 
@@ -45,10 +45,13 @@ fn staged_said(dir: string) -> string {
 
 /// A case directory under the scratch holding `expected` as its `refuses.expected`, and the path
 /// of a file beneath it.
-fn case_with(name: string, expected: string) -> string {
+fn case_with(name: string, expected: string) -> string { case_holding(name, "refuses.expected", expected) }
+
+/// A case named `name` whose `words` file holds `expected`, and its source's path.
+fn case_holding(name: string, words: string, expected: string) -> string {
     let dir = "${scratch_dir()}/fmt-case-${name}"
     let _ = make_dirs("${dir}/src")
-    let _ = write_text("${dir}/refuses.expected", expected)
+    let _ = write_text("${dir}/${words}", expected)
     let path = "${dir}/src/main.av"
     let _ = write_text(path, "fn main( -> int {\n")
     path
@@ -73,14 +76,38 @@ spec "fmt --check --staged — the staged text, never the working copy" {
     then "a staged sibling stands beside the file" { staged_sibling("/r/src/a.av") == "/r/src/.staged-a.av" }
 }
 
-spec "fmt --check — a fixture malformed on purpose" {
+spec "fmt --check — a fixture kept as written" {
     then "a parse refusal is formatting's to skip" { parse_kinded("error[parse.expected]: expected `}`\n") }
     then "a lex refusal is formatting's to skip" { parse_kinded("x\nerror[lex.char]: unexpected character\n") }
     then "a type refusal is not" { !parse_kinded("error[type.method]: no method\n") }
     then "a file under a case that expects a parse refusal is skipped" {
-        fixture_unprintable(case_with("parse", "error[parse.expected]: expected `}`\n"))
+        fixture_as_written(case_with("parse", "error[parse.expected]: expected `}`\n"))
     }
     then "a file under a case that expects any other refusal is judged" {
-        !fixture_unprintable(case_with("typed", "error[type.method]: no method\n"))
+        !fixture_as_written(case_with("typed", "error[type.method]: no method\n"))
+    }
+    then "words that quote the case's own source are what quotes it" {
+        quotes_own_source("  ╭─[<case>/src/main.av:2:1]\n") &&
+            !quotes_own_source("error[type.method]: no method\n")
+    }
+    then "a file under a case whose refusal quotes its own positions is skipped" {
+        fixture_as_written(
+            case_with(
+                "quoted",
+                "error[type.applied]: `G` is generic\n  ╭─[<case>/src/main.av:2:1]\n",
+            ),
+        )
+    }
+    then "a file under a case whose warning quotes its own positions is skipped" {
+        fixture_as_written(
+            case_holding(
+                "warned",
+                "warns.expected",
+                "warning[type.unreachable_arm]: never\n  ╭─[<case>/src/main.av:4:9]\n",
+            ),
+        )
+    }
+    then "a file under a case that only prints is judged" {
+        !fixture_as_written(case_holding("prints", "prints.expected", "1\n"))
     }
 }
