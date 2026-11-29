@@ -40,7 +40,10 @@ mkdir -p "$dir"
 [ -f "$dir/case" ] || printf '%s\n' "$case" >"$dir/case"
 at=$dir/$$
 printf '%s\n' "$@" >"$at.args"
-"$real" "$@" > >(tee "$at.out") 2> >(tee "$at.err" >&2) &
+# THE TEES OUTLIVE THE GROUP'S SIGNALS: a stop signals the group, and a tee it ended would cut the
+# compiler's words off at the signal — what it says while it stops is the part a red row needs.
+# An ignored signal stays ignored across `exec`, so each tee lives until the compiler's end closes it.
+"$real" "$@" > >(trap '' TERM INT HUP; exec tee "$at.out") 2> >(trap '' TERM INT HUP; exec tee "$at.err" >&2) &
 child=$!
 # a signal to the child's group reaches the compiler once, as it would unwrapped; this script's own
 # copy is absorbed, and its wait, interrupted, is waited again, so the status is the compiler's own
@@ -48,6 +51,11 @@ child=$!
 trap ':' TERM INT HUP
 waited "$child"
 status=$?
+# an interrupted wait answers the signal, and the child may end before `kill -0` asks: the wait that
+# reaps it, if one is left to, answers its own status
+wait "$child" 2>/dev/null
+last=$?
+[ "$last" -eq 127 ] || status=$last
 wait
 printf '%s\n' "$status" >"$at.exit"
 exit "$status"
