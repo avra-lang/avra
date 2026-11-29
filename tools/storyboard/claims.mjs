@@ -206,7 +206,8 @@ const families = [
   {
     name: "marked",
     under: "forced",
-    examined: `(f) => [...f.querySelectorAll("[aria-selected], [aria-pressed], [aria-current], [aria-checked]")].filter((e) => (e.getAttribute("aria-selected") ?? e.getAttribute("aria-pressed") ?? e.getAttribute("aria-current") ?? e.getAttribute("aria-checked")) !== "false").length`,
+    examined: `(f) => { const on = (e) => ["aria-selected", "aria-pressed", "aria-current", "aria-checked"].some((a) => (e.getAttribute(a) ?? "false") !== "false");
+      return [...f.querySelectorAll("*")].filter((e) => on(e) && [...(e.parentElement?.children ?? [])].some((k) => k !== e && k.tagName === e.tagName && !on(k))).length; }`,
     holds: "a state a frame draws — selected, pressed, current, ticked — shows in something the system's colours leave standing, never in the background alone",
     check: `(f) => { const on = (e) => ["aria-selected", "aria-pressed", "aria-current", "aria-checked"].some((a) => (e.getAttribute(a) ?? "false") !== "false");
       const seen = (e) => { const s = getComputedStyle(e), b = getComputedStyle(e, "::before"), a = getComputedStyle(e, "::after");
@@ -363,6 +364,13 @@ if (malformed.length || pinned.length > ceiling) {
 }
 const isPinned = (line) => pinned.some((p) => line.startsWith(p));
 
+// THE OWED LIST: a family that examined nothing fails, unless a line here names it, why and its
+// owner — `<family> — <why> — owner: <owner>`; a line whose family examines something is stale.
+const owedLines = fs.existsSync(path.join(here, "empty.owed")) ? fs.readFileSync(path.join(here, "empty.owed"), "utf8").split("\n").map((l) => l.trim()).filter((l) => l && !l.startsWith("#")) : [];
+const unowned = owedLines.filter((l) => !/^\S+ — .+ — owner: \S.*$/.test(l));
+if (unowned.length) { for (const l of unowned) console.log(`storyboard: an owed line with no reason or no owner: ${l}`); process.exit(1); }
+const owed = new Map(owedLines.map((l) => [l.split(" — ")[0], l]));
+
 const began = Date.now();
 const page = await opened();
 const marks = await ready(page);
@@ -385,8 +393,12 @@ const found = main.concat(underPasses);
 const unpinned = found.filter((l) => !isPinned(l));
 const stale = pinned.filter((p) => !found.some((l) => l.startsWith(p)));
 // A family's verdict: it holds, it fails only where a ruling is pinned, or it FAILS.
+let emptied = 0;
 const verdict = (name, holds) => {
-  if (examined[name] === 0) { console.log(`empty  ${name}: examined nothing — ${holds}`); return; }
+  if (examined[name] === 0) {
+    if (owed.has(name)) { console.log(`owed   ${name}: examined nothing, owed — ${owed.get(name).split(" — ").slice(1).join(" — ")}`); return; }
+    console.log(`EMPTY  ${name}: examined nothing, and no owed line names it — ${holds}`); emptied += 1; return;
+  }
   const mine = found.filter((l) => l.startsWith(name + " "));
   const open = mine.filter((l) => !isPinned(l)).length;
   const said = mine.length === 0 ? "ok    " : open === 0 ? "pinned" : "FAIL  ";
@@ -399,6 +411,8 @@ if (touch) verdict("touched", "a tap is heard once (never, when disabled)");
 for (const pass of readers) for (const fam of families.filter((f) => pass.families.includes(f.name))) verdict(said(fam, pass), `under ${pass.holds}: ${fam.holds}${examined[said(fam, pass)] ? ` (${examined[said(fam, pass)]} examined)` : ""}`);
 for (const l of unpinned) console.log(`FAIL ${l}`);
 for (const p of stale) console.log(`STALE pin, it fails no more: ${p}`);
+const staleOwed = [...owed.keys()].filter((name) => readers.length && (examined[name] ?? 0) > 0);
+for (const name of staleOwed) console.log(`STALE owed line, ${name} examines ${examined[name]} now: ${owed.get(name)}`);
 console.log(`storyboard: ${marked} frames, ${found.length} failures (${found.length - unpinned.length} pinned), in ${engine}${device ? ` (${device})` : ""}`);
 
 // Each family over the page broken in what it asserts: it must fail there.
@@ -426,4 +440,4 @@ if (mutants) {
   }
 }
 console.log(`storyboard: ${((Date.now() - began) / 1000).toFixed(1)} s`);
-process.exit(unpinned.length || stale.length || survived ? 1 : 0);
+process.exit(unpinned.length || stale.length || survived || emptied || staleOwed.length ? 1 : 0);

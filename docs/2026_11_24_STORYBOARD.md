@@ -589,15 +589,17 @@ field's words, once per target; an id per refused field with words.
 | `forced` | Firefox's forced colours (`browser.display.document_color_use`) | `bounded`: every control keeps a border, an outline, a link's underline or the engine's own widget; `marked`: a selected, pressed, current or ticked state differs from its stateless twin in something the system's colours leave standing |
 | `still` | Firefox's reduced motion (`ui.prefersReducedMotion`) | `still`: no animation runs in a frame |
 
-Each family says what it examined, and one that examined nothing reads `empty`, never `ok`: on the
-static page, `clipped` 125 worded elements, `bounded` 67 controls, `marked` 1 state, `still` 312
-elements. Every pass family has its mutant (a box hiding a word's overflow, controls stripped of
+Each family says what it examined, and one that examined nothing FAILS the run, unless a line of
+`tools/storyboard/empty.owed` names it, why it has nothing to judge and its owner; a line whose
+family examines something is stale and fails too, so the list only shrinks. On the static page:
+`clipped` 125 worded elements, `bounded` 67 controls, `still` 312 elements, and `marked` none — it
+counts a state only where a stateless twin stands to compare it with, and its owed line says why. Every pass family has its mutant (a box hiding a word's overflow, controls stripped of
 border, outline and appearance, a selected twin differing in background only, an animation on every
 button), each caught. The passes run in Firefox, whose prefs set them; another engine says so.
 
 **What it found.** Nothing: std-ui's controls carry borders, a link its underline, and nothing it
-draws animates. `marked` has one state to judge, since std-ui draws no selection in HTML beyond the
-engine's own widgets; its next subject is the first view that does.
+draws animates. `marked` has no state to judge, since std-ui draws no selection in HTML beyond the
+engine's own widgets; the first view that draws one makes its owed line stale.
 
 **The cost.** Three more page loads of the light frames, plus four mutant loads: no runtime bytes.
 
