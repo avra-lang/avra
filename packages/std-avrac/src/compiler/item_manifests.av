@@ -3,6 +3,9 @@
 //! (`manifest_read`). Each manifest is judged on its own, so an edit to one re-judges it alone; the
 //! walk over them reads only what each one's rows name.
 use compiler.host.{manifest_read}
+use compiler.laws.{FoundEdit, FoundFix}
+use core.{Span}
+use @std.path.{joined_path, normalized}
 use features.{Budgets, budgets_of}
 use diagnostics.{Diag, new_source_file}
 use @std.meta.{derive}
@@ -15,9 +18,10 @@ use @std.program.source_facts.{source_text}
 /// Where every package keeps its manifest.
 const MANIFEST: string = "avra.toml"
 
-/// A dependency row as the walk follows it: the key it names, and whether it serves tests only.
+/// A dependency row as the walk follows it: the key it names, whether it serves tests only, and the
+/// directory it points at, relative to its manifest's.
 @derive(Saved)
-export type ManifestRow = { key: string, dev: bool }
+export type ManifestRow = { key: string, dev: bool, path: string? = null }
 
 /// One manifest judged: whether a voice of it refuses, whether one warns, and the rows the walk
 /// follows from it.
@@ -49,7 +53,7 @@ export fn manifest_judged(engine: QueryEngine, package: string) -> ManifestJudge
     ManifestJudged {
         refuses: read.voices.any(refuses),
         warns: read.voices.any((d) -> !refuses(d)),
-        rows: [ManifestRow { key: d.key, dev: d.dev } for d in read.manifest.deps],
+        rows: [ManifestRow { key: d.key, dev: d.dev, path: d.path } for d in read.manifest.deps],
         steps: read.manifest.budgets.steps,
         bytes: read.manifest.budgets.bytes,
     }
@@ -108,3 +112,64 @@ collect listed_manifest_facts: List<ListedQuery> = @query_definition in self as 
 
 /// The queries the manifests are judged through, for a process to hand its engine.
 export fn manifest_fact_definitions() -> List<QueryDefinition> { definitions_of(listed_manifest_facts) }
+
+/// WHERE EACH PACKAGE A ROW OF THE PROGRAM ROOTED AT `root` NAMES STANDS, relative to the root: a
+/// root row's directory, and a row of a package standing at `d` joined under `d` — every directory
+/// a key is claimed by, in the order the walk meets them.
+export fn rows_placed(engine: QueryEngine, root: string) -> Map<string, List<string>> {
+    mut placed: Map<string, List<string>> = {}
+    mut walked: List<string> = []
+    place_rows(engine, root, "", placed, walked)
+    placed
+}
+
+/// The rows of `package`, standing at `dir`, placed, and the rows of each package they name.
+fn place_rows(
+    engine: QueryEngine,
+    package: string,
+    dir: string,
+    mut placed: Map<string, List<string>>,
+    mut walked: List<string>,
+) {
+    if walked.contains(package) { return }
+    walked.push(package)
+    for row in manifest_judged(engine, package).rows {
+        let p? = row.path else { continue }
+        let at = normalized(if dir == "" { p } else { joined_path(dir, p) })
+        let had = placed.get(row.key) ?? []
+        if !had.contains(at) { placed.set(row.key, had.concat([at])) }
+        place_rows(engine, row.key, at, placed, walked)
+    }
+}
+
+/// THE ROW A PACKAGE THE PROGRAM ROOTED AT `root` DOES NOT DECLARE WANTS: `key` at the directory a
+/// row of the program already places it in, written into the root's manifest where its next row
+/// goes — sure where one directory claims the key; none where none does.
+export fn dependency_fixes(engine: QueryEngine, root: string, key: string) -> List<FoundFix> {
+    let dirs = rows_placed(engine, root).get(key) ?? []
+    let dir? = dirs.first() else { return [] }
+    let file = manifest_file(root)
+    let text? = source_text(engine, file) else { return [] }
+    let line = "\"${key}\" = { path = \"${dir}\" }"
+    let at = manifest_read(new_source_file(MANIFEST, text)).manifest.deps_at
+    let edit = if at == null {
+        FoundEdit {
+            at: Span { lo: text.length, hi: text.length },
+            replacement: "\n[dependencies]\n${line}\n",
+            file: file,
+        }
+    } else {
+        FoundEdit { at: at!, replacement: "\n${line}", file: file }
+    }
+    [
+        FoundFix {
+            description: declare_dependency_said(key, dir),
+            edits: [edit],
+            sure: dirs.length == 1,
+        },
+    ]
+}
+
+// ── voices ──
+
+fn declare_dependency_said(key: string, dir: string) -> string { "declare `${key}` at `${dir}` under `[dependencies]`" }

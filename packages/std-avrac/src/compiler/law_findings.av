@@ -2,7 +2,7 @@
 //! item and cut off early; a finding is worded by its law's voice only as it's said.
 use core.{At, NodeKind, Span, digest_of, flatten, some_list}
 use compiler.laws.{ItemAnalysis, Aside, Found, Reach, Unread, law}
-use @std.errors.{Confidence, Edit, Frame, Suggestion}
+use @std.errors.{Confidence, Edit, Frame, Loc, Suggestion}
 use diagnostics.{Diag, Guess, Severity, Voice, error_at, guess_fix, loc_at, said_as, unread_behind}
 use @std.meta.{derive}
 use @std.program.address.{SourceFileAddress, source_file}
@@ -66,10 +66,15 @@ export type LawFinding = {
     unread: UnreadKept? = null,
 }
 
-/// An edit a finding offers, where it writes: in the finding's item, or the item `item`; sure, likely,
-/// or a `guess`.
+/// A fix a finding offers, as an item's findings keep it: what it does, each edit it makes; sure,
+/// likely, or a `guess`.
 @derive(Saved)
-export type FixAt = { description: string, at: FindingAt?, replacement: string, sure: bool = false, item: ItemId? = null, guess: bool = false }
+export type FixAt = { description: string, edits: List<EditAt>, sure: bool = false, guess: bool = false }
+
+/// One edit of a kept fix, where it writes: in the finding's file — its item, or the item `item` — or
+/// in the file `file` names, counted from that file's start.
+@derive(Saved)
+export type EditAt = { at: FindingAt?, replacement: string, item: ItemId? = null, file: SourceFileAddress? = null }
 
 /// A sentence said beside a finding, where it names: in the finding's item, or the item `item`.
 @derive(Saved)
@@ -144,10 +149,8 @@ fn finding_of(by: string, s: Found) -> LawFinding {
         named: kept_at(s.named),
         fixes: [FixAt {
             description: x.description,
-            at: kept_at(x.at),
-            replacement: x.replacement,
+            edits: [EditAt { at: kept_at(e.at), replacement: e.replacement, item: e.item, file: e.file } for e in x.edits],
             sure: x.sure,
-            item: x.item,
             guess: x.guess,
         } for x in s.fixes],
         local: s.local,
@@ -498,11 +501,16 @@ fn made_aside(engine: QueryEngine, file: SourceFileAddress, at: ItemId) -> Aside
     AsideAt { label: "in the code `@${g.by}` generates over `${g.owner}`", at: null }
 }
 
-/// An edit a finding the item `home` of `file` offers, counted from the file's start: one in another
-/// item from that item's.
+/// A fix a finding the item `home` of `file` offers, each edit in that file counted from its start:
+/// one in another item from that item's; an edit in another file is counted from that file's already.
 fn fix_in_file(engine: QueryEngine, file: SourceFileAddress, home: ItemId, x: FixAt) -> FixAt {
-    let place? = x.at else { return x }
-    x with { at: file_placed(engine, file, x.item ?? home, place), item: null }
+    x with { edits: [edit_in_file(engine, file, home, e) for e in x.edits] }
+}
+
+fn edit_in_file(engine: QueryEngine, file: SourceFileAddress, home: ItemId, e: EditAt) -> EditAt {
+    if e.file != null { return e }
+    let place? = e.at else { return e }
+    e with { at: file_placed(engine, file, e.item ?? home, place), item: null }
 }
 
 /// An aside of a finding the item `at` of `file` holds, counted from the file's start: one in another
@@ -536,13 +544,15 @@ fn placed_args(f: LawFinding, path: string) -> List<string> {
     [if f.local.contains(j) { normalized(joined_path(dir_of(path), a)) } else { a } for j, a in f.args]
 }
 
-/// A finding as a diagnostic in the file `path` names: its law's kind, worded by its law's voice, the
-/// fix its guess offers at the name it stands on; absent for a law this compiler doesn't hold.
-export fn finding_diag(f: LawFinding, path: string) -> Diag? {
+/// A finding as a diagnostic in the file `h`: its law's kind, worded by its law's voice, the fix its
+/// guess offers at the name it stands on, and each it offers, every edit in the file it names;
+/// absent for a law this compiler doesn't hold.
+export fn finding_diag(f: LawFinding, h: ProgramFile) -> Diag? {
+    let path = h.full
     let l? = held_laws().find(it.name == f.by) else { return null }
     let v = (l.voice)(placed_args(f, path))
     let loc = loc_at(path, span_of(f.at))
-    let d = said_as(f.kind ?? l.kind, loc, v) with { suggestions: guessed_fixes(v.guess, f.named ?? f.at, path).concat(offered(f.fixes, path)), secondary: [Frame { label: a.label, loc: loc_at(path, span_of(a.at)) } for a in some_list(f.aside)] }
+    let d = said_as(f.kind ?? l.kind, loc, v) with { suggestions: guessed_fixes(v.guess, f.named ?? f.at, path).concat(offered(f.fixes, h)), secondary: [Frame { label: a.label, loc: loc_at(path, span_of(a.at)) } for a in some_list(f.aside)] }
     let said = behind(d, f.unread, path)
     if l.warns { said with { severity: Severity.Warning } } else { said }
 }
@@ -559,9 +569,9 @@ fn behind(d: Diag, unread: UnreadKept?, path: string) -> Diag {
     unread_behind(d, u.subject, root, u.name)
 }
 
-/// The edits a finding offers, each where it writes, sure or likely as it says; none where a place
-/// isn't in the file.
-fn offered(fixes: List<FixAt>, path: string) -> List<Suggestion> {
+/// The fixes a finding in the file `h` offers, sure or likely as each says, every edit placed in the
+/// file it writes; none where an edit's place is in no file the finding's package holds.
+fn offered(fixes: List<FixAt>, h: ProgramFile) -> List<Suggestion> {
     [Suggestion {
         confidence: when {
             x.sure -> Confidence.High
@@ -569,8 +579,31 @@ fn offered(fixes: List<FixAt>, path: string) -> List<Suggestion> {
             _ -> Confidence.Medium
         },
         description: x.description,
-        edits: [Edit { loc: l!, replacement: x.replacement }],
-    } for x in fixes for l in [loc_at(path, span_of(x.at))] if l != null]
+        edits: [Edit { loc: p.loc, replacement: p.edit.replacement } for p in placed],
+    } for x in fixes for placed in [placed_edits(x.edits, h)] if !x.edits.is_empty() && placed.length == x.edits.length]
+}
+
+/// Each of `edits` that has a place, with it.
+fn placed_edits(edits: List<EditAt>, h: ProgramFile) -> List<PlacedEdit> {
+    [p! for e in edits for p in [edit_placed(e, h)] if p != null]
+}
+
+/// An edit and where it writes, said in the file `h` or the file of `h`'s package it names; absent
+/// where it has no place, or names a file of another package.
+fn edit_placed(e: EditAt, h: ProgramFile) -> PlacedEdit? {
+    let path? = written_path(e.file, h) else { return null }
+    let l? = loc_at(path, span_of(e.at)) else { return null }
+    PlacedEdit { edit: e, loc: l }
+}
+
+type PlacedEdit = { edit: EditAt, loc: Loc }
+
+/// The path the file `file` is said at beside the file `h`: `h`'s own where it names none, a file of
+/// `h`'s package under the same root; absent for another package's.
+fn written_path(file: SourceFileAddress?, h: ProgramFile) -> string? {
+    let f? = file else { return h.full }
+    if f.package_name != h.file.package_name || !h.full.ends_with(h.file.path_in_package) { return null }
+    "${h.full.substring(0, h.full.length - h.file.path_in_package.length)}${f.path_in_package}"
 }
 
 /// The fix a guess offers where its written name opens the finding's place; none without both.
