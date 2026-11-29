@@ -93,6 +93,8 @@ type ReadSurvey = {
     rehoming: Cell<bool>,
     boxes: Cell<List<BoxMark>>,
     unsettled: Cell<bool>,
+    /// Whether a round met a body it was still walking, which answered what the round before found.
+    recursed: Cell<bool>,
 }
 
 /// A set of symbols holding none.
@@ -118,6 +120,7 @@ fn read_survey(engine: QueryEngine, package: string) -> ReadSurvey {
         rehoming: Cell.new(false),
         boxes: Cell.new(made),
         unsettled: Cell.new(false),
+        recursed: Cell.new(false),
     }
 }
 
@@ -128,14 +131,26 @@ impl ReadSurvey {
         self.met(made_in(f))
         mut walked = self.walk(f.ins, f, f.marks)
         mut round = 1
-        while self.unsettled.get() && round < ROUNDS {
+        while self.moved() && round < ROUNDS {
             self.before.set(self.memo.get())
             self.memo.set({})
             self.unsettled.set(false)
+            self.recursed.set(false)
             walked = self.walk(f.ins, f, f.marks)
             round = round + 1
         }
         walked
+    }
+
+    /// Whether the round just walked is no answer yet: it met a box, a fn value, a lambda or a rehoming
+    /// it hadn't, or a body still being walked answered what the round before found and some body
+    /// reads other than it did then. A round that reads what the one before it read is the fixed point.
+    fn moved() -> bool {
+        if self.unsettled.get() { return true }
+        if !self.recursed.get() { return false }
+        let before = self.before.get()
+        let now = self.memo.get()
+        now.length != before.length || now.any((e) -> before.get(e.key) != e.value)
     }
 
     /// What a call of `c` reads; a body still being walked answers what is known of it.
@@ -143,7 +158,7 @@ impl ReadSurvey {
         let kept = self.memo.get().get(c.symbol)
         if kept != null { return kept! }
         if self.open_seen.get().get(c.symbol) ?? false {
-            self.unsettled.set(true)
+            self.recursed.set(true)
             return self.before.get().get(c.symbol) ?? []
         }
         let body? = reached_body(self.engine, c) else { return [] }
