@@ -19,7 +19,8 @@ owed_defect() {
 }
 
 if [ "${1:-}" = --self-test ]; then
-    t=$(mktemp -d)
+    . "$(dirname "$0")/../lib/scratch.sh"
+    scratch_dir t
     line='warm says `the step reached`: why'
     ok=0
     case_of() {
@@ -39,7 +40,6 @@ bounded: past 2400 s" "$line" "owed, but its red is not the debt: status none"
     case_of "other words are a defect" "something else
 make: *** [Makefile:860: work-moved] Error 1" "$line" "owed, but its red is not the debt: \`the step reached\` is unsaid"
     case_of "a line naming no words is a defect" "make: *** [Makefile:860: work-moved] Error 1" "warm why" "owed, and its line names no words"
-    find "$t" -delete
     [ "$ok" = 0 ] && echo "owed self-test: 5 verdicts hold"
     exit "$ok"
 fi
