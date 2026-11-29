@@ -30,6 +30,7 @@ cause=
 edits_named=
 builder_gen1=
 uncounted=
+shares=
 while [ "$#" -gt 0 ]; do
     case $1 in
         judge | accept) verdict=$1 ;;
@@ -37,7 +38,8 @@ while [ "$#" -gt 0 ]; do
         --edits) edits_named=${2:?cost: --edits names the warm edits}; shift ;;
         --builder-gen1) builder_gen1=1 ;;
         --uncounted) uncounted=1 ;;
-        *) echo "cost: \`sh tools/cost.sh\` takes judge, accept --cause <what moved the rows>, --edits <kinds>, --builder-gen1 and --uncounted, never $1"; exit 2 ;;
+        --shares) shares=${2:?cost: --shares names how many shares the edits are dealt in}; shift ;;
+        *) echo "cost: \`sh tools/cost.sh\` takes judge, accept --cause <what moved the rows>, --edits <kinds>, --builder-gen1, --uncounted and --shares <n>, never $1"; exit 2 ;;
     esac
     shift
 done
@@ -127,6 +129,40 @@ shared() {
     esac
 }
 shared_edits() { edits | shared; }
+
+# THE BASE ONCE, ITS SHARES EACH FROM IT: under `--shares <n>` a part's edits are dealt in n shares, as
+# COST_EDITS=<k>/<n> deals them, and each share starts from the stores its cold base left, kept aside
+# once (`stores_held`) and put back before every share after the first (`stores_put_back`) — what a run
+# of that one share alone starts from, so each count is that share's alone. The stores are every
+# `.avra-cache` under the snapshot and the run's cache; the sources are never copied, a file's stamp
+# carrying its inode, and each edit is taken back in place.
+stores_held() {
+    [ ! -e "$place/held" ] || find "$place/held" -delete
+    mkdir -p "$place/held/src"
+    (cd "$src" && find . -name .avra-cache -prune -print) > "$place/held.list"
+    while read -r d; do
+        mkdir -p "$place/held/src/$(dirname "$d")"
+        cp -a "$src/$d" "$place/held/src/$d"
+    done < "$place/held.list"
+    cp -a "$cache" "$place/held/cache"
+}
+stores_put_back() {
+    (cd "$src" && find . -name .avra-cache -prune -exec find {} -delete \;)
+    while read -r d; do cp -a "$place/held/src/$d" "$src/$d"; done < "$place/held.list"
+    find "$cache" -delete
+    cp -a "$place/held/cache" "$cache"
+}
+# `$1` run over each share: the whole list where no --shares is named
+by_shares() {
+    if [ -z "$shares" ]; then "$1"; return; fi
+    stores_held
+    k=1
+    while [ "$k" -le "$shares" ]; do
+        [ "$k" = 1 ] || stores_put_back
+        COST_EDITS="$k/$shares" "$1"
+        k=$((k + 1))
+    done
+}
 
 mkdir -p "$out"
 find "$out" -mindepth 1 -delete
@@ -349,7 +385,8 @@ edit_in_place() {
     rm -f "${out:?}/edit.next"
 }
 
-warm_edits() {
+warm_edits() { by_shares warm_share; }
+warm_share() {
     warm settle
     cp "$src/$edited" "$out/edited.orig"
     last=$(shared_edits | tail -1 | cut -d'|' -f1)
@@ -518,6 +555,9 @@ matrix() {
     sed -i "/^matrix-$verb-$lay-cold\$/d" "$out/workloads"
     printf '\n#### %s %s — %s cold, `%s packages/cli`\n\n| edit | warm | taken back |\n|---|---|---|\n' \
         "$verb" "$lay" "$(walled "$cell_ms")" "$verb" >> "$out/ledger.md"
+    by_shares matrix_share
+}
+matrix_share() {
     matrix_edits | shared | while IFS='|' read -r kind file text becomes; do
         name="matrix-$verb-$lay-$kind"
         cell_said=""

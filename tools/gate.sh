@@ -68,10 +68,10 @@ cost-ledger-cold-a make cost, COST_PART=ledger-cold-a: the pass ledger of cold-a
 cost-ledger-cold-b make cost, COST_PART=ledger-cold-b: the same of cold-b's runs
 cost-ledger-warm make cost, COST_PART=ledger-warm: the pass ledger of the cli's cold check and every warm edit, made again uncounted beside cost-warm; asks per moved item
 cost-matrix-check-bare cost.sh --uncounted, COST_PART=matrix-check-bare: the warm-edit matrix — every kind of edit and its taking back, met by a warm check of the cli, no std answers laid; each pass's asks per cell a row, each wall said; run by generation 2, which prints them as the census does (cost-rows-agree)
-cost-warm  make cost, COST_PART=warm: the cli's cold check, then every warm edit in turn, each over the store the one before left, the noop first
-cost-matrix-build-bare cost.sh --uncounted, COST_PART=matrix-build-bare: the warm-edit matrix met by a warm build, the cold build once, then every edit and its taking back in turn
-cost-matrix-check-laid cost.sh --uncounted, COST_PART=matrix-check-laid: the warm-edit matrix met by a warm check, generation 2's std answers (cost-answers-gen2) laid beside it, the cold check once, then every edit in turn
-cost-matrix-build-laid cost.sh --uncounted, COST_PART=matrix-build-laid: the same met by a warm build, generation 2's std answers laid, the cold build once, then every edit in turn
+cost-warm  make cost, COST_PART=warm: the cli's cold check once, then the warm edits in 7 shares, each share from the stores the check left, the noop in every share
+cost-matrix-build-bare cost.sh --uncounted, COST_PART=matrix-build-bare: the warm-edit matrix met by a warm build, the cold build once, then the edits in 4 shares, each from the stores the build left
+cost-matrix-check-laid cost.sh --uncounted, COST_PART=matrix-check-laid: the warm-edit matrix met by a warm check, generation 2's std answers (cost-answers-gen2) laid beside it, the cold check once, then the edits in 2 shares, each from the stores the check left
+cost-matrix-build-laid cost.sh --uncounted, COST_PART=matrix-build-laid: the same met by a warm build, generation 2's std answers laid, the cold build once, then the edits in 4 shares, each from the stores the build left
 doors-a    test std-json std-task std-validate std-text std-sql std-queue std-time
 doors-b    test std-ui std-http; make ui-host-test and ui-host, std-ui's program tests built and run
 ui-browser the UI board: its wasm claims over the page glue (tools/ui_board.sh), its native binary's symbols and bytes (tools/ui_board_native.sh), then its claims in headless Firefox (tools/ui_board_browser.sh)
@@ -704,22 +704,24 @@ slice_sound() {
     judged sound-check-defects "$(grep -c 'language.defect' "$out/sound-check-run.log")"
 }
 
-# a cost part `$1` (with its edits' share `$2`), counted by the census compiler this slice builds from
+# a cost part `$1` (with its edits' share `$2`, or its edits in `$3` shares from one base), counted by
+# the census compiler this slice builds from
 # the seed's compiler of generation 2 (tools/cost.sh refuses one less), or the one it already holds
 slice_cost() {
     census_stands || census_made || return 1
-    row "cost-$1" env COST_PART="$1" COST_EDITS="${2:-}" COST_COMPILER=build/avra.census make -s -o avra cost
+    row "cost-$1" env COST_PART="$1" COST_EDITS="${2:-}" COST_COMPILER=build/avra.census sh tools/cost.sh judge ${3:+--shares "$3"}
     st=$?
     # each workload's seconds and the std answers', as cost.sh says them: what a cost split is dealt by
     grep -E '^cost: [^ ]+ [0-9]+ s$|^cost: the snapshot.s std answers [0-9]+ s$' "$out/cost-$1.log" | sed 's/^cost: /fact cost /' >>"$out/rows"
     return $st
 }
 
-# a matrix part `$1` (with its edits' share `$2`), run uncounted by this tree's compiler of generation 2:
+# a matrix part `$1` (with its edits' share `$2`, or its edits in `$3` shares from one base), run uncounted
+# by this tree's compiler of generation 2:
 # its rows are pass rows, which every compiler prints alike (cost-rows-agree)
 slice_uncounted() {
     gen2_made
-    row "cost-$1" env COST_PART="$1" COST_EDITS="${2:-}" sh tools/cost.sh judge --uncounted
+    row "cost-$1" env COST_PART="$1" COST_EDITS="${2:-}" sh tools/cost.sh judge --uncounted ${3:+--shares "$3"}
 }
 
 # build/avra of generation 2, this tree's compiler built by this tree's compiler — as it stands where it
@@ -1169,8 +1171,10 @@ if compiler; then
         cost-ledger-cold-a) slice_cost ledger-cold-a ;;
         cost-ledger-cold-b) slice_cost ledger-cold-b ;;
         cost-ledger-warm) slice_cost ledger-warm ;;
-        cost-matrix-check-bare | cost-matrix-build-bare | cost-matrix-build-laid | cost-matrix-check-laid) slice_uncounted "${slice#cost-}" ;;
-        cost-warm) slice_cost warm ;;
+        cost-matrix-check-bare) slice_uncounted "${slice#cost-}" ;;
+        cost-matrix-build-bare | cost-matrix-build-laid) slice_uncounted "${slice#cost-}" "" 4 ;;
+        cost-matrix-check-laid) slice_uncounted "${slice#cost-}" "" 2 ;;
+        cost-warm) slice_cost warm "" 7 ;;
         *) part_of "${slice%-*}" "${slice##*-}" "$(splits | awk -F'|' -v f="${slice%-*}" '$1 == f { print $2 }')" "${1:-}" ;;
     esac
 fi
