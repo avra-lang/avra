@@ -9,7 +9,7 @@ Ticket `avra-8sb5.85` (future). The gate that exists today is `make footprint` (
 |---|---|---|
 | `println("hi")` | 26,856 B file, 22,848 stripped, text 11,488, **bss 3,147,232** | `malloc`, stdio (`fputs fputc fwrite fflush`), `exit`, `getenv`, `getpid`, `getrandom`, `clock_gettime`, `signal`, `mallinfo2`, `dl_iterate_phdr`, `memcpy`, `strlen` |
 | + text, a list, a map (`tools/footprint/data`) | 35,200 stripped, text 27,335 | adds `free realloc calloc memmove memset memmem bcmp abort` |
-| + one `spawn` (`tools/footprint/spawns`) | 52,712 file, text 31,647 | adds `mmap munmap mprotect madvise sigaltstack sigaction epoll_create1 epoll_wait sysconf open fopen fscanf write _exit` |
+| + one `spawn` (`tools/footprint/refused/spawns`) | 52,712 file, text 31,647 | adds `mmap munmap mprotect madvise sigaltstack sigaction epoll_create1 epoll_wait sysconf open fopen fscanf write _exit` |
 | + `sleep(ms(1))` and no spawn | 38,904 file | links `avra_fiber_sleep`, `_yield`, `_switch`: **a wait is enough to link the scheduler** |
 | `@std/*` C, per object | text 77 (`std_time`) to 6,645 (`std_net`) | `std_io`: files; `std_io_watch`: inotify; `std_net`: sockets, `epoll_*`, `pthread_create`, `getaddrinfo`; `std_process`: `posix_spawn`, `poll`, `waitpid` |
 
