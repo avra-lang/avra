@@ -13,13 +13,28 @@
 #   5 a place that comes back not made a root: a record checked read by read works a lost answer out
 #     again, written standing where no root reaches it
 #   6 a rebased chain's roots: a root a delta made, rewritten as no root, lost over the base alone
-# Each compiler build is the long part (minutes); the regressions run one after another.
+# Each compiler build is the long part (minutes); the regressions run one after another. `--laid`
+# builds nothing: it says whether every patch still lays on this tree, and names each that doesn't.
 #
 #   sh tools/store_fuzz_regressions.sh [<n>…]      (default: every patch)
+#   sh tools/store_fuzz_regressions.sh --laid
 . "$(dirname "$0")/lib/scratch.sh"
 set -u
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
+if [ "${1:-}" = --laid ]; then
+    looked=0
+    stale=""
+    for patch in tools/store-fuzz/regress-*.patch; do
+        [ -f "$patch" ] || continue
+        looked=$((looked + 1))
+        git apply --check "$patch" 2>/dev/null || stale="$stale $patch"
+    done
+    [ "$looked" -gt 0 ] || { echo "store_fuzz_regressions: no patch under tools/store-fuzz/ to lay on" >&2; exit 1; }
+    [ -z "$stale" ] || { echo "store_fuzz_regressions: of $looked patches, these no longer lay on this tree — renew each against it:$stale" >&2; exit 1; }
+    echo "store_fuzz_regressions: $looked patches lay on this tree"
+    exit 0
+fi
 # the seeds, the steps and the fixture each regression is held to: a draw that reaches its shape (the
 # unrecorded read's is the board's, a dev loop's half-typed declaration, as its own witness has it)
 seeds_of() {
