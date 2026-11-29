@@ -3,7 +3,15 @@
 use answer_record.{content_hash}
 use names.{name_of}
 use saved_layout.{saved_bytes_in_memory}
-use syntax_tape.{SectionsView, SyntaxTape, TapeWriter, sections_view, tape_reader, tape_writer}
+use syntax_tape.{
+    SectionsView,
+    SyntaxTape,
+    TapePlace,
+    TapeWriter,
+    sections_view,
+    tape_reader,
+    tape_writer,
+}
 
 const ONE_COLUMN: int = 3
 const OTHER_COLUMN: int = 5
@@ -250,5 +258,56 @@ spec "syntax_tape — a tree as its types say it" {
                 plain().above_hash.same_as(place_fact().above_hash) &&
                 sections(place_fact()).places.words_of(ONE_COLUMN, 0)![0] == 9
         }
+    }
+}
+
+/// Post-order: a leaf of kind 0 at 4, a leaf of kind 1 at 9, and a node of kind 0 holding the
+/// first leaf twice and the second once, each record's word its own; the node is the one root.
+fn post_ordered() -> SyntaxTape {
+    mut writer = tape_writer()
+    let first = writer.record(0, TapePlace { offset: 4, width: 1 })
+    writer.count(7)
+    writer.left()
+    let second = writer.record(1, TapePlace { offset: 9, width: 2 })
+    writer.count(8)
+    writer.left()
+    let node = writer.record(0, null)
+    writer.child(first)
+    writer.child(second)
+    writer.child(first)
+    writer.count(6)
+    writer.left()
+    writer.roots([node])
+    writer.finished()
+}
+
+/// What the post-ordered tape reads back as: each record's kind, word and children's indexes, by
+/// the index each was made at (its number times ten), then the roots' indexes.
+fn post_read() -> string {
+    let tape = tape_reader(post_ordered())
+    mut said: List<string> = []
+    mut kind = tape.record_kind()
+    while kind != null {
+        let place = tape.place()
+        let number = tape.numbered()
+        let children = if number == 2 { [tape.child(), tape.child(), tape.child()] } else { [] }
+        let word = tape.count()
+        tape.made_at(number, number * 10)
+        said.push("${kind!}:${word}:${children.map("${it}").join(",")}:${place?.offset ?? -1}")
+        kind = tape.record_kind()
+    }
+    let roots = tape.roots()
+    "${said.join(" ")} | ${roots.map("${it}").join(",")} | ${tape.is_done()}"
+}
+
+spec "syntax_tape — a tree written after its children" {
+    given "two leaves, then a node holding one of them twice" {
+        then "each record reads back in the order written, its kind, its word and where it stands" {
+            post_read().starts_with("0:7::4 1:8::9 0:6:")
+        }
+        then "a child reads back as the index the node it names was made at, a shared one each time" {
+            post_read().contains(" 0:6:0,10,0:-1 ")
+        }
+        then "the roots follow the records, and every octet is read" { post_read().ends_with("| 20 | true") }
     }
 }
