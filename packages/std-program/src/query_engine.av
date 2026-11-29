@@ -151,6 +151,10 @@ export trait AnswerStore {
     /// unless the store is layered over one that's shared.
     fn shares_package(_name: string) -> bool { false }
 
+    /// Whether a verdict vouches for the pair (`question`, `answer`), so a record that holds it stands
+    /// without a read of it being asked (vouch.av's law); never where no verdict holds.
+    fn vouches(_question: ContentHash, _answer: ContentHash) -> bool { false }
+
     /// `question` claimed by this process to work out, among processes working beside it: zero
     /// where it holds the claim, else the living process that does.
     fn claimed(_question: ContentHash) -> int { 0 }
@@ -325,6 +329,8 @@ export type QueryEngine = {
     folded: Cell<List<string>>,
     /// The kept records this process checked to reuse an answer: what an edit's cost is counted in.
     records_checked: Cell<int>,
+    /// How many records stood by the vouch, none of their reads asked.
+    vouched_stood: Cell<int>,
     /// The answers this engine checked against a kept record and kept, by the pass of their family,
     /// as `pass_index` numbers the passes: what a warm run verified rather than worked out.
     rechecked: Cell<List<int>>,
@@ -429,6 +435,7 @@ export fn query_engine(
         computed: computed,
         folded: folded,
         records_checked: Cell.new(0),
+        vouched_stood: Cell.new(0),
         rechecked: Cell.new([0 for _p in 0..every_pass().length]),
         frontier: Cell.new(FrontierState.Unread),
         asked_alone: asked_alone,
@@ -535,11 +542,18 @@ impl QueryEngine {
         let standing? = self
             .store
             .records_of(asked.known_as)
-            .find((record) -> self.stands_now(record)) else { return null }
+            .find((record) -> self.vouched_stands(asked.known_as, record) || self.stands_now(record)) else { return null }
         self.store.adopted(asked, standing)
         let reads = standing.read_question_words()
         self.read_sets.put(asked.known_as, self.set_of_reads(reads))
         self.learned(asked, standing.answer, reads)
+    }
+
+    /// Whether the record of `question` stands by the vouch, none of its reads asked.
+    fn vouched_stands(question: ContentHash, record: KeptRecord) -> bool {
+        if !self.store.vouches(question, record.answer) { return false }
+        self.vouched_stood.set(self.vouched_stood.get() + 1)
+        true
     }
 
     /// Whether every read of a record still sees what it saw.
@@ -1016,6 +1030,9 @@ impl QueryEngine {
 
     /// How many kept records this process checked.
     fn records_checked_count() -> int { self.records_checked.get() }
+
+    /// How many records stood by the vouch, none of their reads asked.
+    fn vouched_count() -> int { self.vouched_stood.get() }
 
     /// How many answers' read sets this process walked the frontier for.
     fn read_sets_walked_count() -> int { self.sets.walks() }
