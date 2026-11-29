@@ -3236,6 +3236,25 @@ kqueue/epoll) → `@std.http` (an index-driven HTTP/1.1 framer over
 
 ## The eras (the long path, each with its gate)
 
+### A slice's peak is not its suites' engines nor its waves' (measured 2026-11-29)
+
+A CI suite slice of `std-avrac` peaks at 2.2-7.4 GB of tree PSS, so a 16 GB runner packs about one
+at a time. Two let-go fixes, each correct under the one-derivation law, were measured against it and
+moved nothing. `suites-let-go` (2e45aecd) gave `program_tested`'s suites no engine or store of their
+own: each phase opened one over the suite's store and let it go, where every root's stood until the
+last suite ran. `worked-phases` (4e8b4f4a) bound each wave of `program_worked` and `files_parsed` in
+a helper, so a wave's engine died before the next was made, where the first look, the parse and
+the generators' waves stood side by side for the whole build. Measured cold and laid, on 4 cores,
+over the gate's seven slices (`.github/ci/suite-splits.txt`), each binary built by one builder from
+program 2486ea6d: tree PSS peak, program / suites-let-go / worked-phases, in MB — compiler 7,440 /
+7,374 / 7,442, core 3,999 / 4,111 / 4,371, grammar 2,616 / 2,662 / 2,641, diagnostics 2,565 / 2,214
+/ 2,691, features-a 7,139 / 7,179 / 7,213, features-b 7,247 / 7,174 / —, features-c 6,999 / 6,967
+/ — (the last two runs of worked-phases stopped at a time bound). Every slice passed and failed the
+same cases under all three. Both branches stand unlanded. What they freed was measured on one
+unsplit `std-avrac` run, whose driver held 5.9 GB of live memory under the spec-harness tip; a
+slice's peak lies in a process neither touches, and the next measurement splits a slice's tree
+PSS by process at its peak.
+
 ### A query's code hash reaches more than its code (measured 2026-11-12)
 
 A program-layer code hash keys a call through a fn value by the type the lowering notes for its box
