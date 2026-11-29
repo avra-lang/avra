@@ -3,8 +3,8 @@
 # THE COMPILER'S LLVM LINK WORDS, in plain POSIX shell: `packages/std-avrac/avra.toml`'s `[link]`
 # `search` and `libs` rows as `-L`/`-l` words, the environment's holes filled. The Makefile reads
 # them while it parses itself, before any compiler or interpreter beyond the platform's exists, so
-# a cold machine links the seed with no Python. The checks that hold the row to llvm-config and to
-# the compiler's own platform defaults stay in tools/llvm_link.py (they run with a toolchain).
+# a cold machine links the seed with nothing beyond the platform. The checks that hold the row to
+# llvm-config and to the compiler's own platform defaults are `wisp libs llvm-check` and `llvm-twin`.
 #
 #   sh tools/llvm_link.sh --words
 #   sh tools/llvm_link.sh --self-test
