@@ -1,7 +1,7 @@
-# The pipeline — how work lands, on Sprites, through the gates
+# The pipeline — how work lands, on GitHub's runners, through the gates
 
 One document for the path from a branch to `main`: how a change lands,
-Sprites, the deterministic watcher, the keepers and gates, the speed
+the runners, the deterministic watcher, the keepers and gates, the speed
 budgets, the known traps, and what to run when a step fails. It is
 written for a reader who has never seen this repo.
 
@@ -23,9 +23,9 @@ direct pushes. It requires the `test` check **and** that a branch be
 auto-merge armed, so merges happen **one at a time, hands-off**. There
 are three layers of proof:
 
-1. **Dev — a Sprite.** Every heavy build and test runs on a remote
-   Ubuntu microVM bound to the lane, warm between runs. This is the
-   fast loop.
+1. **Dev — a GitHub runner.** Every heavy build and test runs through
+   `sh tools/work run`, on a runner over the worktree as it stands, its
+   store warm between a lane's runs. This is the fast loop.
 2. **The PR — the gate.** A PR's own `test` check runs on the
    combination of `main` and the PR, because "up to date" makes its
    branch hold current `main`: `fmt` on its changed files, `check` on
@@ -57,7 +57,7 @@ the queue only made them more expensive to discover.
 
 From a fresh checkout:
 
-    sh tools/work new <name>     # a worktree ../avra-<name> off main, and its Sprite
+    sh tools/work new <name>     # a worktree ../avra-<name> off main
 
 Work there, commit, then:
 
@@ -101,8 +101,7 @@ while one PR merges, every other armed PR that is now behind waits, and
 the watcher refreshes it (§3). Nothing polls `main` to decide a landing.
 
 `sh tools/work status` prints every open PR with its checks, its merge
-state, and whether auto-merge is armed, then one line per lane and its
-Sprite.
+state, and whether auto-merge is armed, then one line per lane.
 
 `sh tools/work wait <branch>` waits for one branch's PR to merge. **The
 oracle is the PR's state, asked of `gh`, never `main`.** `MERGED` is the
@@ -184,10 +183,10 @@ and `labeled` events are in the trigger list for that reason.
 A batch is built straight from light-green members, and its own run is the
 test. A ready member needs `test` SUCCESS. A draft member needs its light gate
 green by name (`gate`, `keepers-static`, and `codecs` SUCCESS or SKIPPED), and
-its heavy legs did not run, so it also needs evidence from the Sprite:
+its heavy legs did not run, so it also needs evidence from a lane run:
 `--attacks-ran` or `--attacks-na` for cache-attacks, and `--suites-ran` for the
 suites. The batch PR is a ready PR, so CI runs the full gate on the composed tree.
-No composed Sprite pre-run is owed, except cache-attacks evidence when CI skipped
+No composed pre-run is owed, except cache-attacks evidence when CI skipped
 that job for the members.
 
 A run that touches no `.av`, no package and no compiler source **builds
@@ -199,29 +198,48 @@ Makefile). Affected packages are `sh tools/affected_packages.sh`
 
 ---
 
-## 2. Sprites: the build machines
+## 2. GitHub's runners: the build machines
 
-A **Sprite** is a persistent, stock-Ubuntu Linux microVM. It is not a
-container and not a custom base image: the platform creates one from
-nothing, the tree provisions it once (`tools/sprite-provision.sh` treats
-it as stock Ubuntu), and it wakes warm rather than being recreated — the
-wake is bounded at `AVRA_WAKE_S` (150 s). The Mac has one build slot and
-a loaded desktop; the Sprites are where heavy work runs.
+Heavy work runs on GitHub's standard runners, never on the Mac, which has
+one build slot and a loaded desktop. The gates hold the runners first: a
+lane holds at most one run of its own at a time.
 
-### Provisioning
+### Running
 
-    make sprite                   # sh tools/sprite-provision.sh; no-op on macOS
+    sh tools/work run <cmd>
+    sh tools/work run --for <minutes> <cmd>
+    sh tools/work run --builder <cmd>
 
-Installs the checks' toolchain (`.github/ci/packages.txt`, the same list
-the CI image reads), points the tree's `${LLVM_PREFIX}` at the distro
-LLVM, and leaves a working `build/avra`. Idempotent, so it is safe on
-every start. A run started by `tools/sp` is provisioned by
-`tools/sprite-remote.sh` instead.
+`run` snapshots the worktree as it stands, uncommitted files included, as
+one commit on `run/<lane>-<nonce>`, pushes it, and follows that
+`lane-run` workflow run (`.github/workflows/lane-run.yml`) to its exit
+status. The compiler comes from the action the gate's own jobs use
+(`.github/actions/compiler`); `--builder` keeps the merge-base's
+published compiler standing instead of building this tree's, so an edit
+loop's store stays warm (`make try` asks for it itself). The default
+bound is 15 minutes; `--for` raises it. `Ctrl-C` cancels the run on
+GitHub.
 
-    make sprite-check             # does a fresh Sprite need a build?
+Exit codes from `run` (the run answers the command's status, or one of):
+
+| code | meaning |
+|---|---|
+| 0 | the command succeeded |
+| 74 | `CONNECTION` — the push or GitHub did not answer, or no run started |
+| 76 | `BUSY` — this lane already has a run live |
+| 70 | the tree's compiler or libraries do not build |
+| 124 | the command passed its bound |
+| 130 | `Ctrl-C`, and the run was cancelled |
+| 143 | the run ended without a status |
+
+A failure's last line begins with `CONNECTION` or `COMMAND`.
+
+### The seed
+
+    make sprite-check             # does a cold machine from this tree need a build past the seed?
 
 The seed path: `bootstrap/seed.sources` records a hash of every input
-the build reads. When the tree **is** the seed's source, a fresh Sprite
+the build reads. When the tree **is** the seed's source, a cold machine
 needs no build; when the tree has moved, it takes one. `make seed`
 refreshes the seed (and `seed.sources`), restoring the fast path.
 `make recover` links the seed into a compiler (~20 s, no build);
@@ -229,73 +247,6 @@ refreshes the seed (and `seed.sources`), restoring the fast path.
 from the seed, gen-2 from gen-1). The seed is refreshed on a cadence and
 whenever it can no longer compile HEAD — never on every landing, since a
 per-landing refresh conflicts every other branch.
-
-### One Sprite per lane
-
-`sh tools/work new <name>` claims a free Sprite and binds it to the
-worktree (recorded in the worktree's own git dir, `avra-sprite`). A
-Sprite belongs to one worktree until `sh tools/work unbind` (or `done --remove-worktree`). The pool is
-`sprite list` minus `AVRA_SP_EXCLUDE` (default `web-terminal
-avra-bench`), or `AVRA_SPRITES` when set.
-
-    sh tools/work bind [<sprite>]   # give this worktree a Sprite, or move it
-    sh tools/work sprites [--fix]   # every Sprite at a glance; --fix repairs one
-    sh tools/work unbind            # end this lane's run, free its Sprite, keep the worktree
-    sh tools/work done --remove-worktree   # remove the worktree too — only with the owner's say-so
-
-`--fix` repairs a Sprite that is silent or unprovisioned (re-provisions
-it and wakes it).
-
-### Running
-
-    sh tools/work run <cmd>
-    sh tools/work run --for <minutes> <cmd>
-    AVRA_PROBE_BUILD=one sh tools/work run <cmd>
-
-Each run prints the source hash it ran (`sprite-run: compiler … source <hash>,
-binary <sha>`), so a lane can compare it with `sh tools/work compiler-hash`.
-`AVRA_PROBE_BUILD=one` builds ONE generation from the standing compiler, never
-cached, and says `one generation, not a fixed point`. It needs a standing
-compiler (`sh tools/work run make bootstrap` first).
-
-`run` rsyncs the worktree to the lane's Sprite and proves the Sprite
-holds **exactly** this tree (every path's hash must match, or it refuses
-with `SPRITE — sync:` and exit 75), keeps that tree's compiler built
-there (warm after the first run), then starts the command under a
-supervisor and follows it to its exit status. **One run per Sprite.** A
-second `run` answers 76 until the first ends. The default bound is 15
-minutes; `--for` raises it. A dropped connection does **not** end the
-run — the supervisor holds the Sprite awake and `run` reattaches from
-the byte it stood at. `Ctrl-C` and `sh tools/work stop` end it.
-
-Exit codes from `run` (the run answers the command's status, or one of):
-
-| code | meaning |
-|---|---|
-| 0 | the command succeeded |
-| 75 | `SPRITE` — the Sprite did not answer |
-| 74 | `CONNECTION` — the provider did not answer, or the tree did not sync |
-| 76 | `BUSY` — the lane's Sprite is already running something |
-| 70 | the tree's compiler does not build |
-| 124 | the command passed its bound |
-| 125 | the build passed its bound |
-| 130 | `Ctrl-C`, and the run stopped |
-| 137 | the Sprite ran out of memory |
-| 143 / 129 | this client was terminated or hung up; the run goes on |
-
-A failure's last line begins with the one of three that failed:
-`SPRITE`, `CONNECTION` or `COMMAND`. `sh tools/work attach` follows a
-run again from its first line and answers its status.
-
-    sh tools/work test             # what this branch touches, on its Sprite
-
-`test` is the lane's convenience: it runs what the affected closure owes
-on the Sprite.
-
-### The old spelling
-
-`tools/sp` is the old spelling of `tools/work run`: it execs `tools/work
-run` against this worktree's Sprite. New work uses `tools/work`.
 
 ---
 
@@ -492,9 +443,8 @@ Before pushing, a lane runs, in this order:
     make keepers-static
     make keepers-pr
 
-and the affected package's suites (on the Sprite). A green PR is cheaper
-than a red one. Note `--refs origin/main` does not work on a Sprite (no
-`origin/main` there); run it on the Mac.
+and the affected package's suites (through `sh tools/work run`). A green
+PR is cheaper than a red one.
 
 ---
 
@@ -511,10 +461,10 @@ measured value only when it is lower than the ceiling already there, and
 a raise is a human edit of `tools/speed.budget`, whose diff is the
 review. A host with no row is measured and printed, never gated.
 
-Like for like: a row is keyed `<platform>-<machine>-<cpu>`, so a Mac, a
-Sprite and a runner are never compared. The measurement is the least of
+Like for like: a row is keyed `<platform>-<machine>-<cpu>`, so a Mac and
+a runner are never compared. The measurement is the least of
 `SPEED_ROUNDS` warm one-edit rounds (`tools/speed_measure.sh`). It runs
-on the host it measures; on macOS it runs on the lane's Sprite through
+on the host it measures; on macOS it runs on a runner through
 `sh tools/work run`, because a loaded Mac supplies no number. A cold
 store skips with a word — run `make try` once, then re-run.
 
@@ -525,7 +475,7 @@ regressions slips under the soft note.
 
 ### Where the CI time goes
 
-Measured on a Sprite (2026-10-10) — the cold path was ~1050 s and 95%
+Measured on a 4-core Linux machine (2026-10-10) — the cold path was ~1050 s and 95%
 of it was the two self-compiles:
 
 | step | time |
@@ -538,7 +488,7 @@ of it was the two self-compiles:
 Inside one self-compile (~508 s): `parse 24, analyze 39, lower 368, keep
 54, emit 43, link 2.5` — **`lower` is the whole cost**. The cache hit is
 0 s. These are dated measurements, not guarantees: re-measure with the
-same Sprite before relying on them.
+same class of machine before relying on them.
 
 ### Memory and the build lock
 
@@ -593,7 +543,7 @@ conflicting PR is named on the PR with the rebase its owner owes.
 waits on the wrong clock.
 
 **Do not add a job "to close the gap."** The gap is closed by dev-time
-Sprite runs and by the watcher, not by making a PR run something extra.
+lane runs and by the watcher, not by making a PR run something extra.
 
 **The cron is best-effort.** GitHub's `schedule` is a floor, not a
 promise; that is what the local driver is for.
@@ -630,7 +580,7 @@ still inside the lock; a heavy process *outside* the lock, or launched
 into the background to run *beside* another, is the thing forbidden.
 
 **Do not run a whole package suite on the Mac.** It is a whole-package
-compile plus a linked binary spawning children. Use the Sprite.
+compile plus a linked binary spawning children. Use `sh tools/work run`.
 
 **A probe lives outside the tree.** `./avra check build/scratch/x.av`
 under a directory with an `avra.toml` above it can answer exit 0 and
@@ -660,7 +610,7 @@ lift answers `Spoken` on reuse, and an expansion's voices are wiped when it
 runs again, so the second expansion used to say nothing
 (`compiler/tests/silent_cut_test.av`).
 To reproduce a PR-route failure, download the run's `avra-compiler` and
-`avra-build` artifacts, unpack them over a copy of the PR's tree on a Sprite,
+`avra-build` artifacts, unpack them over a copy of the PR's tree on a Linux machine,
 and run the failing job's groups IN ITS ORDER: the compiler group alone
 passed on the same artifacts, and the ordered run of the job's groups
 reproduced it.
@@ -681,18 +631,12 @@ auto-merge (§0). None of these is a command to run.
 
 | command | what it does |
 |---|---|
-| `sh tools/work new <name>` | a worktree `../avra-<name>` off `main`, and its Sprite |
-| `sh tools/work run <cmd>` | run `<cmd>` on a GitHub runner over the worktree as it stands (`--sprite`: this lane's Sprite), followed to its status |
+| `sh tools/work new <name>` | a worktree `../avra-<name>` off `main` |
+| `sh tools/work run <cmd>` | run `<cmd>` on a GitHub runner over the worktree as it stands, followed to its status |
 | `sh tools/work run --for <minutes> <cmd>` | the same, with a raised bound |
-| `sh tools/work test` | what this branch touches, on this lane's Sprite |
 | `sh tools/work land` | rebase, fmt-check, push, open PR, mark ready, strip a `DO NOT MERGE` title, arm auto-merge |
-| `sh tools/work status` | PRs and their merge state; each lane and its Sprite |
-| `sh tools/work sprites [--fix]` | every Sprite at a glance; `--fix` repairs |
-| `sh tools/work bind [<sprite>]` | give this worktree a Sprite, or move it |
+| `sh tools/work status` | PRs and their merge state; each lane |
 | `sh tools/work wait <branch>` | wait until the branch's PR merges |
-| `sh tools/work attach` | follow this lane's run again, from its first line |
-| `sh tools/work stop` | end this lane's run on its Sprite |
-| `sh tools/work unbind` | end this lane's run, free its Sprite, keep the worktree |
 | `sh tools/work done --remove-worktree` | remove this lane too, only with the owner's say-so |
 | `sh tools/work command <stage> …` | the hand-off's words: stage word then link plans |
 | `sh tools/gate_changed.sh --refs origin/main HEAD --no-keepers` | the changed-file gate |
@@ -702,8 +646,7 @@ auto-merge (§0). None of these is a command to run.
 | `make bootstrap` | the cold path: recover the seed, then build twice |
 | `make recover` | link the seed into a compiler, no build |
 | `make seed` | refresh `bootstrap/seed.ll.gz` and `seed.sources` |
-| `make sprite` | provision this machine (no-op on macOS) |
-| `make sprite-check` | does a fresh Sprite from this tree need a build? |
+| `make sprite-check` | does a cold machine from this tree need a build past the seed? |
 | `make census CMD="check <pkg>"` | exact retain/release/list-write counts and their callers |
 
 ### The gates
@@ -765,13 +708,12 @@ comments the exact command) and land again.
 reproduce the keeper refusal on a fresh build, fix `main`, one PR. Until
 it is green, nothing lands.
 
-**A lane's Sprite is busy or silent.** `sh tools/work sprites` shows
-every Sprite; `sh tools/work sprites --fix <sprite>` repairs one. A
-`run` that answers 76 means the lane's Sprite is already running
-something — do not retry in a loop.
+**A lane's run answers 76.** The lane already has a run live on GitHub
+— do not retry in a loop; `gh run cancel <id>` (the id the refusal names)
+ends it.
 
-**A run's client died.** The run goes on. `sh tools/work attach` follows
-it again from where it stood; `sh tools/work stop` ends it.
+**A run's client died.** The run goes on on GitHub until its bound; `gh
+run view <id>` reads it and `gh run cancel <id>` ends it.
 
 **A build refuses and the tree looks clean.** A stale compiler: run
 `make bootstrap`, or check `make sprite-check` for the seed path. After
@@ -788,7 +730,7 @@ shrink the claim to a chosen corpus. Profile under the lock.
 
 ## Provenance: what this consolidates, and what was kept
 
-This document replaces, as the single source, the landing/Sprite/watcher
+This document replaces, as the single source, the landing and watcher
 material that was spread across four places:
 
 - `CLAUDE.md`'s "How work lands" section — kept as doctrine; this doc is
@@ -797,8 +739,8 @@ material that was spread across four places:
   queue over `tools/land.sh`. The scripts it named (`tools/land.sh`,
   `tools/land_train.sh`) are not in the tree. Kept: nothing operational;
   the design is history.
-- `docs/2026_09_16_SPRITE_SESSIONS.md` — kept in substance (what a
-  Sprite is, provisioning, the seed fast/slow path), folded into §2.
+- `docs/2026_09_16_SPRITE_SESSIONS.md` — the seed fast/slow path is
+  kept in §2; the machines it described are retired.
 - `.lead/LANDING_GUIDE.md` and `.lead/WATCHDOG.md` — uncommitted local
   notes, now superseded by this doc.
 
