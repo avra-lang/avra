@@ -600,7 +600,8 @@ compiler-files:
 # standing compiler or the seed as linked, and HEAD by the last; a laddered
 # tree never falls back to the seed, which cannot read a rung. The last rung's
 # product stays at build/avra-ladder. LADDER_BASE is the base each rung is
-# replayed on. GEN_BOUND bounds each build in seconds (tools/bounded.sh names
+# replayed on, and THE BASE'S OWN WISP DRIVES THE CLIMB: HEAD's wisp is HEAD's source, which only a
+# rung's product may read, so it is built after the climb, by that product. GEN_BOUND bounds each build in seconds (tools/bounded.sh names
 # the cause), LADDER_BOUND the whole ladder, LADDER_DIR its scratch; STORE_ASIDE
 # is where an older compiler's store goes before the bootstrap, since a store is
 # one compiler's.
@@ -622,7 +623,14 @@ compiler:
 	  [ -z "$(strip $(RUNGS))" ] || cp build/avra build/avra-ladder; \
 	elif [ -n "$(strip $(RUNGS))" ]; then \
 	  [ -x build/avra ] || $(MAKE) -s recover || { echo "compiler: the ladder has no start — none stands and the seed did not link"; exit 1; }; \
-	  product=$$(./wisp --compiler build/avra ladder build/avra $(RUNGS) --base="$(LADDER_BASE)" --seconds=$(LADDER_BOUND) --dir="$(LADDER_DIR)" $(if $(LADDER_CACHE),--cache="$(LADDER_CACHE)")) \
+	  driver="./wisp --compiler build/avra"; \
+	  if [ -n "$(LADDER_BASE)" ]; then \
+	    base_tree="$(LADDER_DIR)/driver-$$(git rev-parse --short=12 "$(LADDER_BASE)")"; \
+	    { [ -d "$$base_tree" ] || { mkdir -p "$(LADDER_DIR)" && git worktree add -q --detach "$$base_tree" "$(LADDER_BASE)"; }; } && \
+	    driver=$$("$$base_tree/wisp" --compiler "$$PWD/build/avra" --path) || \
+	    { echo "compiler: the base's wisp did not stand at $(LADDER_BASE) — the ladder has no driver"; exit 1; }; \
+	  fi; \
+	  product=$$($$driver ladder build/avra $(RUNGS) --base="$(LADDER_BASE)" --seconds=$(LADDER_BOUND) --dir="$(LADDER_DIR)" $(if $(LADDER_CACHE),--cache="$(LADDER_CACHE)")) \
 	    || { echo "compiler: the ladder failed — a rung did not build with the compiler of the rung before it"; exit 1; }; \
 	  cp "$$product" build/avra-ladder && cp "$$product" build/avra.next && mv -f build/avra.next build/avra; \
 	  ./wisp --compiler build/avra ladder_clean --dir="$(LADDER_DIR)"; \
