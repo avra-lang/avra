@@ -23,6 +23,7 @@ use @std.io.{
     drafted,
     env,
     exists,
+    identity,
     link,
     list_dir,
     make_dirs,
@@ -30,7 +31,6 @@ use @std.io.{
     opened_for_append,
     read_text,
     remove,
-    stamp,
     this_process,
     truncate_to,
     word_name,
@@ -159,14 +159,14 @@ type MappedPack = {
 }
 
 /// The pack at `path`, absent when it can't be read or isn't a whole pack. A process maps each pack
-/// once, however many stores open it: a pack is never written in place, so a path that wears the
-/// stamp it wore when it was mapped holds what the mapping holds; one that wears another, or none, is
-/// mapped again.
+/// once, however many stores open it and however young it is: a pack is published whole and never
+/// written in place, so a path that wears the identity it wore when it was mapped holds what the
+/// mapping holds; one that wears another, or none, is mapped again.
 fn mapped_pack(path: string) -> MappedPack? {
     // LICENSED input.store_io: the store's own files, never an input of what is answered
-    let now = stamp(path)
+    let now = identity(path)
     let held = packs_mapped().get().get(path)
-    if held != null && now != null && held!.stamp == now! { return held!.pack }
+    if held != null && now != null && held!.identity == now! { return held!.pack }
     // LICENSED input.store_io: the store's own files, never an input of what is answered
     let mapping? = avra_mmap_open(path) else { return null }
     // LICENSED input.store_io: the store's own files, never an input of what is answered
@@ -175,18 +175,25 @@ fn mapped_pack(path: string) -> MappedPack? {
         avra_mmap_close(mapping)
         return null
     }
-    if now != null { packs_mapped().put(path, StampedPack { stamp: now!, pack: pack }) }
+    files_opened().set(files_opened().get() + 1)
+    if now != null { packs_mapped().put(path, IdentifiedPack { identity: now!, pack: pack }) }
     pack
 }
 
-/// A pack this process mapped, and the stamp its path wore then.
-type StampedPack = { stamp: int, pack: MappedPack }
+/// A pack this process mapped, and the identity its file wore then.
+type IdentifiedPack = { identity: int, pack: MappedPack }
 
 /// Every pack this process mapped, by its path.
-once fn packs_mapped() -> Cell<Map<string, StampedPack>> {
-    let mapped: Cell<Map<string, StampedPack>> = Cell.new({})
+once fn packs_mapped() -> Cell<Map<string, IdentifiedPack>> {
+    let mapped: Cell<Map<string, IdentifiedPack>> = Cell.new({})
     mapped
 }
+
+/// How many of the store's files this process has mapped: packs and frontier files.
+once fn files_opened() -> Cell<int> { Cell.new(0) }
+
+/// How many of the store's files, packs and frontier files, this process has mapped so far.
+export fn files_mapped_here() -> int { files_opened().get() }
 
 /// The pack `source` holds, `length` octets long, absent unless it ends in the seal and its index's
 /// tables lie within it, each beside its keys' high words one for one.
@@ -1148,8 +1155,7 @@ fn found_frontier(directory: string, name: string) -> FoundFrontier? {
     if parts.length != 2 { return null }
     let id? = hash_named(parts[1]) else { return null }
     let path = "${directory}/${name}"
-    // LICENSED input.store_io: the store's own files, never an input of what is answered
-    let mapping? = avra_mmap_open(path) else { return null }
+    let mapping? = frontier_mapping(path) else { return null }
     // LICENSED input.store_io: the store's own files, never an input of what is answered
     let length = avra_mmap_len(mapping)
     FoundFrontier {
@@ -1157,6 +1163,30 @@ fn found_frontier(directory: string, name: string) -> FoundFrontier? {
         print: parts[0],
         file: FrontierFile { kind: kind, id: id, source: SavedSource.Mapped(mapping), length: length },
     }
+}
+
+/// The frontier file at `path` mapped, once per process for each file standing there however
+/// young it is: a frontier file is published whole and never written in place, so a path that wears
+/// the identity it wore when it was mapped holds what the mapping holds.
+fn frontier_mapping(path: string) -> ptr? {
+    // LICENSED input.store_io: the store's own files, never an input of what is answered
+    let now = identity(path)
+    let held = frontiers_mapped().get().get(path)
+    if held != null && now != null && held!.identity == now! { return held!.mapping }
+    // LICENSED input.store_io: the store's own files, never an input of what is answered
+    let mapping? = avra_mmap_open(path) else { return null }
+    files_opened().set(files_opened().get() + 1)
+    if now != null { frontiers_mapped().put(path, IdentifiedMapping { identity: now!, mapping: mapping }) }
+    mapping
+}
+
+/// A file this process mapped, and the identity it wore then.
+type IdentifiedMapping = { identity: int, mapping: ptr }
+
+/// Every frontier file this process mapped, by its path.
+once fn frontiers_mapped() -> Cell<Map<string, IdentifiedMapping>> {
+    let mapped: Cell<Map<string, IdentifiedMapping>> = Cell.new({})
+    mapped
 }
 
 /// The hash a file name spells as its two words, as `hash_name` writes them or as an older store
