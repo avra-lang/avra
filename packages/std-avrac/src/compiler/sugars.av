@@ -564,15 +564,18 @@ impl Splice {
         }
     }
 
-    /// A value where a binder stands: a number, a truth or a string literal is a literal pattern; a run
-    /// is the names it spells, and holds no literal; anything else the names it spells.
+    /// A value where a binder stands: a number, a truth or a string literal is a literal pattern, a name
+    /// is bound, a run binds the names it spells; any other fill is spoken, never spliced.
     fn binder(node: Node) -> Filled {
         match node {
             .Int(value) -> self.literal_pat(Expr.IntLit(value)),
             .Bool(value) -> self.literal_pat(Expr.BoolLit(value)),
             .Text(value) -> self.literal_pat(Expr.StrLit(value)),
-            .Many(items) -> if items.any(is_literal(it)) { Filled.Unplaceable(literal_in_binder_run()) } else { Filled.Names(names_of(node)) },
-            .Template(_, _, _, _) or .Name(_) or .Float(_) or .Interp(_, _) -> Filled.Names(names_of(node)),
+            .Name(text) -> Filled.Names([text]),
+            .Many(items) -> binder_run(items),
+            .Float(_) -> Filled.Unplaceable(float_in_binder()),
+            .Interp(_, _) -> Filled.Unplaceable(interp_in_binder()),
+            .Template(_, _, _, _) -> Filled.Unplaceable(template_in_binder()),
         }
     }
 
@@ -588,11 +591,28 @@ impl Splice {
     }
 }
 
+/// A run where binders stand: the names it spells, one binder each; a literal, or anything that spells
+/// no name, is spoken, never spliced.
+fn binder_run(items: List<Node>) -> Filled {
+    if items.any(is_literal(it)) { return Filled.Unplaceable(literal_in_binder_run()) }
+    if !items.all(spells_names(it)) { return Filled.Unplaceable(unnamed_in_binder_run()) }
+    Filled.Names(flatten([names_of(i) for i in items]))
+}
+
 /// Whether a value is a literal a pattern tests for: a number, a truth or a string.
 fn is_literal(node: Node) -> bool {
     match node {
         .Int(_) or .Bool(_) or .Text(_) -> true,
         .Template(_, _, _, _) or .Name(_) or .Float(_) or .Interp(_, _) or .Many(_) -> false,
+    }
+}
+
+/// Whether a value spells binders' names: a name, or a run of them.
+fn spells_names(node: Node) -> bool {
+    match node {
+        .Name(_) -> true,
+        .Many(items) -> items.all(spells_names(it)),
+        .Template(_, _, _, _) or .Text(_) or .Int(_) or .Float(_) or .Bool(_) or .Interp(_, _) -> false,
     }
 }
 
