@@ -49,7 +49,7 @@ use ast.{
 }
 use item_shape.{ItemShape, item_shape}
 use first.{with_branch_starts}
-use diagnostics.{Cause, Diagnostic, Failure, Voice, defect, told, spoken, Want, want_merged}
+use diagnostics.{Cause, Diagnostic, Failure, Voice, defect, told, spoken, Want}
 use lexeme.{Lexeme}
 use @std.errors.{Loc}
 
@@ -74,7 +74,35 @@ type Binding<T, N> = { label: int, value: Captured<T, N> }
 
 /// The farthest point speculation reached: what would have matched
 /// there, inside which rule.
-type FarthestFailure = { cursor: int, expected: Want, in_rule: string }
+type FarthestFailure = { cursor: int, expected: Wants, in_rule: string }
+
+/// A farthest point's wants as its ties joined them: a tie joins two without copying either, and
+/// the list a reader sees is laid out once, when the failure is spoken.
+enum Wants {
+    One(want: Want)
+    Both(first: Wants, second: Wants)
+}
+
+impl Wants {
+    fn is_empty() -> bool {
+        match self { .One(w) -> w.is_empty(), .Both(_, _) -> false }
+    }
+
+    /// These wants and `other`'s, in that order; either alone when the other wants nothing.
+    fn joined(other: Wants) -> Wants {
+        if self.is_empty() { return other }
+        if other.is_empty() { return self }
+        Wants.Both(self, other)
+    }
+
+    /// Every prim wanted, in the order the ties joined them.
+    fn laid_out() -> Want {
+        match self {
+            .One(w) -> w,
+            .Both(first, second) -> first.laid_out().concat(second.laid_out()),
+        }
+    }
+}
 
 /// How one match attempt ended: matched, missed cleanly (speculation
 /// may continue), broke inside a committed branch (final for this
@@ -194,7 +222,7 @@ impl MatchContext<T, N> {
     /// What a miss at `cursor` would have taken — told only to a run that tracks.
     fn miss_story(cursor: int, in_rule: string, expected: Want) -> FarthestFailure? {
         if !self.tracking { return null }
-        FarthestFailure { cursor: cursor, expected: expected, in_rule: in_rule }
+        FarthestFailure { cursor: cursor, expected: Wants.One(expected), in_rule: in_rule }
     }
 }
 
@@ -290,7 +318,7 @@ fn far_merge(a: FarthestFailure?, b: FarthestFailure?) -> FarthestFailure? {
     when {
         fa.cursor > fb.cursor -> a
         fb.cursor > fa.cursor -> b
-        _ -> fa with { expected: want_merged(fa.expected, fb.expected) }
+        _ -> fa with { expected: fa.expected.joined(fb.expected) }
     }
 }
 
@@ -480,7 +508,7 @@ fn takes_term<T>(lex: Lexeme<T>, kinds: List<int>, st: StartTerm, t: T) -> bool 
 fn skip_point(st: BranchStart, cursor: int) -> FarthestFailure {
     FarthestFailure {
         cursor: cursor,
-        expected: [t.prim for t in st.terminals],
+        expected: Wants.One([t.prim for t in st.terminals]),
         in_rule: st.in_rule,
     }
 }
@@ -583,7 +611,7 @@ fn match_alt<T, N>(
 fn farthest_failure<T, N>(cx: MatchContext<T, N>, f: FarthestFailure) -> Failure {
     Failure {
         cause: Cause.Expected,
-        voice: Voice.Sentence(f.expected),
+        voice: Voice.Sentence(f.expected.laid_out()),
         loc: cx.lex.loc(cx.tokens[f.cursor]),
         in_rule: f.in_rule,
     }
@@ -600,7 +628,7 @@ fn committed_failure<T, N>(
 ) -> Failure {
     let f = r.farthest ?? FarthestFailure {
         cursor: cursor,
-        expected: [member.prim],
+        expected: Wants.One([member.prim]),
         in_rule: rule_name,
     }
     farthest_failure<T, N>(cx, f)
