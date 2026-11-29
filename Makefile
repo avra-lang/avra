@@ -444,7 +444,7 @@ wasm-archive:
 # `$(shell)` runs on every make, `try` included.
 SUITES = $(shell ./wisp suites 2>/dev/null)
 
-.PHONY: determinism ui-board-native compiler-key pool-check ready fetch fetch-witness dev-server dev cost cost-accept cost-snapshot trap-marks llvm-libs libs-self-test db-corpus try footprint footprint-accept tick-object no-threads flow-gate flow-gate-accept ui-host ui-host-test ui-fuzz exact-patches ui-board ui-browser ui-browser-skip host-events layout-oracle wasm-host-check wasm-tasks-mutations h2spec objects census census-types sizes traps compile-slots runtime-tests hash-door cache-attacks cache-attacks-b cache-attacks-b1 cache-attacks-b2 store-attacks code-hash-attacks test tested clean seed-check gate externs idioms fuzz-http soak-http dogfooding-rules rule-examples idioms-accept bench bench-collections bench-build fuzz scaffold-check vocab stems runtime-mutations sweep seed recover bootstrap rt-header rt-ns parser witnesses libs libscope layers pre-commit-hook inputs inputs-accept store-fuzz-regressions read-cost \
+.PHONY: determinism warm-cold work-moved ui-board-native compiler-key pool-check ready fetch fetch-witness dev-server dev cost cost-accept cost-snapshot trap-marks llvm-libs libs-self-test db-corpus try footprint footprint-accept tick-object no-threads flow-gate flow-gate-accept ui-host ui-host-test ui-fuzz exact-patches ui-board ui-browser ui-browser-skip host-events layout-oracle wasm-host-check wasm-tasks-mutations h2spec objects census census-types sizes traps compile-slots runtime-tests hash-door cache-attacks cache-attacks-b cache-attacks-b1 cache-attacks-b2 store-attacks code-hash-attacks test tested clean seed-check gate externs idioms fuzz-http soak-http dogfooding-rules rule-examples idioms-accept bench bench-collections bench-build fuzz scaffold-check vocab stems runtime-mutations sweep seed recover bootstrap rt-header rt-ns parser witnesses libs libscope layers pre-commit-hook inputs inputs-accept store-fuzz-regressions read-cost \
         check run ir emit build-native native-check avra suites install sprite sprite-check codecs-static keepers voices voices-accept defects tool-witnesses ci-invariants wasm-runtime wasm-packages wasm-check wasm-seam wasm-archive wasm-refuses wasm-cache wasm-size wasm-body wasm-size-guard wasm-size-accept wasm-routes-size speed-ratchet speed-accept wall-ratchet wall-accept warm-edit warm-accept work-accept
 # THE COMPILER, BUILT BY ITSELF: the binary in build/ compiles the
 # tree into the next one. `./avra` prefers it and bootstraps a cold
@@ -886,6 +886,18 @@ cache-attacks-b2: $(COMPILER_OBJS) $(PACKAGE_OBJS)
 # legs' deal reversed and each leg under a hash seed of its own.
 determinism: $(COMPILER_OBJS) $(PACKAGE_OBJS)
 	@./wisp determinism --plant reverse-deal,hash-seed $(if $(PART),--part $(PART))
+
+# A WARM CHECK WORKS OUT WHAT ITS EDIT REACHED (docs/2026_11_28_WARM_COLD.md): the cli checked cold,
+# then warm after each edit and cold again — what the warm check worked out is, as a set, what the
+# edit reached, and its findings and frontier are the cold check's. The edits are the cost harness's
+# that reach least (noop) and most (signature, added).
+warm-cold: $(COMPILER_OBJS) $(PACKAGE_OBJS)
+	@./wisp warm_cold --edits noop,signature,added
+
+# WORK IS WHAT MOVED: store_fuzz's model edits, each warm over the one before, held to the same
+# oracle alone, over the seeds every gate draws.
+work-moved: $(COMPILER_OBJS) $(PACKAGE_OBJS)
+	@./wisp store_fuzz --held work --seeds 1-4 --steps 4 --no-shrink
 
 # A CODE HASH IS STALE WHEN ITS CODE MOVES, AND ONLY THEN: each case edits what a query
 # reaches and must recompute it, edits what it never reaches and must read it back. It
