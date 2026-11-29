@@ -165,6 +165,8 @@ type Gen = {
     unremembered: List<bool>,
     // whether the fn being written reads the cap it was asked with
     reads_cap: bool = false,
+    // the labels the fn being written collects, each into a run of its own
+    runs: List<string> = [],
 }
 
 impl Gen {
@@ -231,7 +233,7 @@ impl Gen {
             .concat(self.t.uses)
             .concat(
                 [
-                    "use @std.grammar.{Captured, RunOutcome, Lexeme, Untold, TokenTables, untold, untold_outcome, no_end, broke_end, unasked, accumulate, accumulated_all, spliced}",
+                    "use @std.grammar.{Captured, RunOutcome, Lexeme, Untold, TokenTables, untold, untold_outcome, no_end, broke_end, unasked, accumulate, accumulated_all, captured_run, spliced}",
                     "use @std.errors.{Loc}",
                     "",
                     "/// The print of the grammar this parser was made from.",
@@ -312,7 +314,12 @@ impl Gen {
         let header = self.lines.length
         self.reads_cap = false
         self.line(self.run_header(name, true))
+        self.runs = [x for x in scope if s.deep_items().any(it.listed && it.label == x)]
         for x in scope { self.line("mut l_${x} = u.absent") }
+        for x in self.runs {
+            self.line("mut lc_${x}: List<${self.cap_type()}> = []")
+            self.line("mut lb_${x} = 0")
+        }
         self.line("mut br = no_end")
         self.seq(s, "at", "at", "capped", false, "br", scope)
         self.line("br")
@@ -340,7 +347,7 @@ impl Gen {
             return
         }
         self.line("let as${n} = u.said")
-        for x in kept { self.line("let sv${n}_${x} = l_${x}") }
+        for x in kept { self.lines_of(self.kept_at("sv${n}", x)) }
         self.line("mut bs${n} = no_end")
         self.line("for alt${n} in 0..1 {")
         for k, br in a.branches {
@@ -348,7 +355,7 @@ impl Gen {
             if guard != null { self.line("if ${guard!} {") }
             if k > 0 {
                 self.line("u.said = as${n}")
-                for x in kept { self.line("l_${x} = sv${n}_${x}") }
+                for x in kept { self.lines_of(self.restored_to("sv${n}", x)) }
             }
             let b = self.fresh()
             if branch_fns == null {
@@ -366,7 +373,7 @@ impl Gen {
             self.line("}")
             if guard != null { self.line("}") }
         }
-        for x in kept { self.line("l_${x} = sv${n}_${x}") }
+        for x in kept { self.lines_of(self.restored_to("sv${n}", x)) }
         self.line("if bs${n} >= 0 {")
         self.line("u.said = bs${n}")
         self.line("${res} = broke_end")
@@ -390,13 +397,13 @@ impl Gen {
         scope: List<string>,
     ) {
         self.line("let as${n} = u.said")
-        for x in kept { self.line("let sv${n}_${x} = l_${x}") }
+        for x in kept { self.lines_of(self.kept_at("sv${n}", x)) }
         let guard = self.guard(s.start, entry)
         if guard != null { self.line("if ${guard!} {") }
         self.seq(s, entry, origin, cap, acc, res, scope)
         if guard != null { self.line("}") }
         self.line("if ${res} < 0 {")
-        for x in kept { self.line("l_${x} = sv${n}_${x}") }
+        for x in kept { self.lines_of(self.restored_to("sv${n}", x)) }
         self.line("if ${res} == no_end {")
         self.line("u.said = as${n}")
         self.line("}")
@@ -544,7 +551,7 @@ impl Gen {
                     self.prim(m, "c${n}", b.capx, b.acc, want, r, b.scope)
                     if m.label != null {
                         self.line("if ${r} >= 0 {")
-                        self.line(self.bound(m.label!, "u.out", b.acc || m.listed))
+                        self.lines_of(self.bound(m.label!, "u.out", b.acc || m.listed))
                         self.line("}")
                     }
                 },
@@ -558,7 +565,7 @@ impl Gen {
                     if want { self.line("u.out = u.absent") }
                     if m.label != null {
                         self.line("} else {")
-                        self.line(self.bound(m.label!, "u.out", b.acc || m.listed))
+                        self.lines_of(self.bound(m.label!, "u.out", b.acc || m.listed))
                     }
                     self.line("}")
                 },
@@ -612,7 +619,7 @@ impl Gen {
         self.line("} else {")
         self.line("u.said = u.said + 1")
         if m.expect != null {
-            if m.label != null { self.line(self.bound(m.label!, "u.absent", b.acc)) }
+            if m.label != null { self.lines_of(self.bound(m.label!, "u.absent", b.acc)) }
             if m.prim.answers_to("END") { self.line("c${n} = u.sync_to_end(${b.entry}, c${n})") }
         } else if s.recover == null {
             self.line("${b.br} = broke_end")
@@ -633,9 +640,51 @@ impl Gen {
         "u.sync_text(${quoted(target)}, c${b.n})"
     }
 
-    /// The capture written to `label`: collected or replaced.
-    fn bound(label: string, v: string, collects: bool) -> string {
-        if collects { "l_${label} = accumulate<${self.t.token}, ${self.t.node}>(l_${label}, ${v})" } else { "l_${label} = ${v}" }
+    /// The capture written to `label`: collected or replaced. A label with a run of its own
+    /// collects onto it in place, and a replacement starts its run anew where the run stands.
+    fn bound(label: string, v: string, collects: bool) -> List<string> {
+        if !self.runs.contains(label) {
+            return [
+                if collects { "l_${label} = accumulate<${self.t.token}, ${self.t.node}>(l_${label}, ${v})" } else { "l_${label} = ${v}" },
+            ]
+        }
+        if collects { ["lc_${label}.push(${v})"] } else { ["l_${label} = ${v}", "lb_${label} = lc_${label}.length"] }
+    }
+
+    /// What `label` holds now: its value, and its run where it has one.
+    fn value_of(label: string) -> string {
+        if self.runs.contains(label) { "captured_run<${self.t.token}, ${self.t.node}>(l_${label}, lc_${label}, lb_${label})" } else { "l_${label}" }
+    }
+
+    /// What a choice keeps of `label` under `tag` to put it back: its value, and of its run only
+    /// where it stands, so the run itself is never shared and grows in place.
+    fn kept_at(tag: string, x: string) -> List<string> {
+        if !self.runs.contains(x) { return ["let ${tag}_${x} = l_${x}"] }
+        [
+            "let ${tag}_${x} = l_${x}",
+            "let ${tag}b_${x} = lb_${x}",
+            "let ${tag}n_${x} = lc_${x}.length",
+        ]
+    }
+
+    /// `label` put back as `kept_at` kept it under `tag`: its run cut back to where it stood.
+    fn restored_to(tag: string, x: string) -> List<string> {
+        if !self.runs.contains(x) { return ["l_${x} = ${tag}_${x}"] }
+        [
+            "l_${x} = ${tag}_${x}",
+            "lb_${x} = ${tag}b_${x}",
+            "while lc_${x}.length > ${tag}n_${x} {",
+            "let _ = lc_${x}.pop()",
+            "}",
+        ]
+    }
+
+    mut fn lines_of(lines: List<string>) { for l in lines { self.line(l) } }
+
+    /// What a capture named `name` reads: a climb's own, a local the rule writes, or nothing.
+    fn capture(name: string, scope: List<string>, pair: List<string>) -> string {
+        if pair.contains(name) { return name }
+        if scope.contains(name) { self.value_of(name) } else { "u.absent" }
     }
 
     /// One atom at `at` into `into`, its value in `u.out` when `want`.
@@ -729,7 +778,11 @@ impl Gen {
             self.line("} else {")
         }
         self.line("${r} = rc${k}")
-        if m.label != null {
+        if m.label != null && self.runs.contains(m.label!) {
+            self.line("for v${k} in col${k} {")
+            self.line("lc_${m.label!}.push(v${k})")
+            self.line("}")
+        } else if m.label != null {
             self.line("if !col${k}.is_empty() {")
             self
                 .line(
@@ -751,15 +804,15 @@ impl Gen {
         }
         let k = self.fresh()
         let dying = [x for x in written(turns) if x != field]
-        self.line("mut fa${k} = l_${field}")
+        self.line("mut fa${k} = ${self.value_of(field)}")
         self.line("mut fc${k} = c${b.n}")
-        for x in dying { self.line("let fs${k}_${x} = l_${x}") }
+        for x in dying { self.lines_of(self.kept_at("fs${k}", x)) }
         self.line("while true {")
-        self.line("l_${field} = fa${k}")
+        self.lines_of(self.bound(field, "fa${k}", false))
         self.line("let fb${k} = u.said")
         self.line("mut tr${k} = no_end")
         self.alt(turns, "fc${k}", b.entry, b.capx, false, "tr${k}", b.scope, null)
-        for x in dying { self.line("l_${x} = fs${k}_${x}") }
+        for x in dying { self.lines_of(self.restored_to("fs${k}", x)) }
         self.line("if tr${k} < 0 {")
         self.line("u.said = fb${k}")
         self.line("break")
@@ -773,7 +826,7 @@ impl Gen {
         self.line("fc${k} = tr${k}")
         if m.rep == Rep.Opt { self.line("break") }
         self.line("}")
-        self.line("l_${field} = fa${k}")
+        self.lines_of(self.bound(field, "fa${k}", false))
         self.line("u.out = fa${k}")
         self.line("${r} = fc${k}")
     }
@@ -798,8 +851,8 @@ impl Gen {
             return
         }
         match d {
-            .Var(name) -> self.line("u.out = ${capture(name, scope, pair)}"),
-            .Call(name, args) -> self.called(name, [capture(a, scope, pair) for a in args], loc, refused),
+            .Var(name) -> self.line("u.out = ${self.capture(name, scope, pair)}"),
+            .Call(name, args) -> self.called(name, [self.capture(a, scope, pair) for a in args], loc, refused),
             .Node(owner, variant, _, slots) -> {
                 let all? = slots else {
                     for x in refused { self.line(x) }
@@ -846,7 +899,7 @@ impl Gen {
         refused: List<string>,
     ) -> string {
         match sl {
-            .Label(name) -> capture(name, scope, pair),
+            .Label(name) -> self.capture(name, scope, pair),
             .Fixed(text) -> "u.stated(${quoted(text)}, ${loc})",
             .Nested(inner) -> {
                 let k = self.fresh()
@@ -1091,12 +1144,6 @@ fn indent(depth: int) -> string { ["    " for _d in 0..depth].join("") }
 
 /// The mask bit a token closing a body wears.
 const closes_bit: int = 4611686018427387904
-
-/// What a capture named `name` reads: a climb's own, a local the rule writes, or nothing.
-fn capture(name: string, scope: List<string>, pair: List<string>) -> string {
-    if pair.contains(name) { return name }
-    if scope.contains(name) { "l_${name}" } else { "u.absent" }
-}
 
 /// Whether a build needs the branch's range.
 fn needs_loc(b: Build?) -> bool {
