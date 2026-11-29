@@ -295,6 +295,10 @@ extern const char avra_rt_held_avra_mmap_len __asm__(AVRA_RT_LABEL(avra_mmap_len
 extern const char avra_rt_held_avra_mmap_slice __asm__(AVRA_RT_LABEL(avra_mmap_slice));
 extern const char avra_rt_held_avra_mmap_word_at __asm__(AVRA_RT_LABEL(avra_mmap_word_at));
 extern const char avra_rt_held_avra_mmap_close __asm__(AVRA_RT_LABEL(avra_mmap_close));
+extern const char avra_rt_held_avra_handle_made __asm__(AVRA_RT_LABEL(avra_handle_made));
+extern const char avra_rt_held_avra_handle_raw __asm__(AVRA_RT_LABEL(avra_handle_raw));
+extern const char avra_rt_held_avra_handle_close __asm__(AVRA_RT_LABEL(avra_handle_close));
+extern const char avra_rt_held_avra_handles_open __asm__(AVRA_RT_LABEL(avra_handles_open));
 extern const char avra_rt_held_avra_pid_alive __asm__(AVRA_RT_LABEL(avra_pid_alive));
 extern const char avra_rt_held_avra_random_bytes __asm__(AVRA_RT_LABEL(avra_random_bytes));
 extern const char avra_rt_held_avra_own_pid __asm__(AVRA_RT_LABEL(avra_own_pid));
@@ -638,6 +642,10 @@ __attribute__((used)) static const void* const avra_rt_held[] = {
     &avra_rt_held_avra_mmap_slice,
     &avra_rt_held_avra_mmap_word_at,
     &avra_rt_held_avra_mmap_close,
+    &avra_rt_held_avra_handle_made,
+    &avra_rt_held_avra_handle_raw,
+    &avra_rt_held_avra_handle_close,
+    &avra_rt_held_avra_handles_open,
     &avra_rt_held_avra_pid_alive,
     &avra_rt_held_avra_random_bytes,
     &avra_rt_held_avra_own_pid,
@@ -1215,6 +1223,14 @@ _Static_assert(__builtin_types_compatible_p(__typeof__(avra_mmap_word_at(AVRA_RT
     "avra_mmap_word_at: its row answers i64, so its C body answers int64_t");
 _Static_assert(__builtin_types_compatible_p(__typeof__(avra_mmap_close(AVRA_RT_PTR)), void),
     "avra_mmap_close: its row answers void, so its C body answers void");
+_Static_assert(__builtin_classify_type(avra_handle_made(AVRA_RT_I64, AVRA_RT_PTR, AVRA_RT_PTR, AVRA_RT_PTR)) == AVRA_RT_POINTER,
+    "avra_handle_made: its row answers ptr, so its C body answers a pointer");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_handle_raw(AVRA_RT_PTR)), int64_t),
+    "avra_handle_raw: its row answers i64, so its C body answers int64_t");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_handle_close(AVRA_RT_PTR)), void),
+    "avra_handle_close: its row answers void, so its C body answers void");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_handles_open(AVRA_RT_PTR)), int64_t),
+    "avra_handles_open: its row answers i64, so its C body answers int64_t");
 _Static_assert(__builtin_types_compatible_p(__typeof__(avra_pid_alive(AVRA_RT_I64)), int64_t),
     "avra_pid_alive: its row answers i64, so its C body answers int64_t");
 _Static_assert(__builtin_classify_type(avra_random_bytes(AVRA_RT_I64)) == AVRA_RT_POINTER,
