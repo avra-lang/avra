@@ -135,3 +135,11 @@ instead of the build's, so up to about 3.4 GB of the compiler slice's peak.
 `bytes` at peak) is the store's, not the engine's. `mapped_again` already moves it out every
 `UNMAPPED_OCTETS`. If it dominates once the reads are spilled, lowering that threshold is the second
 lever, and it needs no new invariant.
+
+## For first-paint (asked at handoff)
+The per-unit host_ms probe is `docs/handoff/std-config-probe-host-ms.diff` (also `/work/out/probe-host-ms.diff`). It is the uncommitted diff of `/home/user/avra-probe` over program `2486ea6d`:
+- one line per worked-ahead unit in `within_and_gone` (core, unit, host_ms from and to);
+- one line per claim wait in `computed_answer` (query, holder, host ms);
+- per bodies-wave unit, the file and its size, in `item_ahead`.
+
+It also holds the experimental reads wave that became `reads-wave`. Use the probe lines alone.

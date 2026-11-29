@@ -1,0 +1,105 @@
+diff --git a/packages/std-avrac/src/compiler/item_ahead.av b/packages/std-avrac/src/compiler/item_ahead.av
+index 239157f82..37126f904 100644
+--- a/packages/std-avrac/src/compiler/item_ahead.av
++++ b/packages/std-avrac/src/compiler/item_ahead.av
+@@ -26,6 +26,7 @@ use @std.program.worked_ahead.{
+     worked_within,
+ }
+ use @std.io.{env}
++use @std.time.{now_ms}
+ 
+ /// Where work ahead is kept and how it's done: the store's directory, the queries every process
+ /// answers, how many processes, whether each says where its time went, whether its engines count
+@@ -97,15 +98,38 @@ export fn program_worked(
+     let filed = impls_filed_for(generated.engine, package)
+     let _ = generated.store.saved()
+     clock.closed()
++    clock.opened("reads read", TimedSide.Outside, Pass.Lower)
++    let read = worked_within<SourceFileAddress, int>(
++        at.directory,
++        at.definitions,
++        generated,
++        WorkAhead {
++            items: (_engine: QueryEngine) -> parsed.program,
++            is_known: file_reads_is_known,
++            ask: (e, f) -> file_reads(e, f).keys.length,
++            process_count: at.process_count,
++            timed: at.timed,
++            counted: at.counted,
++            deal: at.deal,
++        },
++        at.program,
++    )
++    let _ = read.store.saved()
++    clock.closed()
+     clock.opened("bodies lowered", TimedSide.Outside, Pass.Lower)
+     let lowered = worked_within<SourceFileAddress, int>(
+         at.directory,
+         at.definitions,
+-        generated,
++        read,
+         WorkAhead {
+             items: (_engine: QueryEngine) -> parsed.program,
+             is_known: (e, f) -> file_work_is_known(e, f, work, stands.contains(spelled_file(f))),
+-            ask: (e, f) -> file_work_done(e, f, work, stands.contains(spelled_file(f))),
++            ask: (e, f) -> {
++                let probe_from = now_ms()
++                let n = file_work_done(e, f, work, stands.contains(spelled_file(f)))
++                eprintln("PROBE file ${spelled_file(f)} ${now_ms() - probe_from} ms, ${source_text(e, f)?.length ?? 0} chars")
++                n
++            },
+             process_count: at.process_count,
+             timed: at.timed,
+             counted: at.counted,
+diff --git a/packages/std-program/src/query_engine.av b/packages/std-program/src/query_engine.av
+index 1a86d6213..30dc5a2c2 100644
+--- a/packages/std-program/src/query_engine.av
++++ b/packages/std-program/src/query_engine.av
+@@ -7,7 +7,7 @@ use settings.{program_settings}
+ use answer_parts.{AnswerParts, part_hash_seen, part_in_parts, part_in_saved_parts}
+ use @std.io.{env, exists, stamp, word_name}
+ use @std.path.{dir_of}
+-use @std.time.{now_ms}
++use @std.time.{host_ms, now_ms}
+ use pass.{Pass, every_pass, pass_index}
+ use sorted.{sorted_by}
+ use @std.text.{from_codepoints, parse_int, text_before}
+@@ -1034,7 +1034,9 @@ impl QueryEngine {
+             while holder != 0 {
+                 // LICENSED input.clock: a timing reads the clock, never an input of what is built
+                 let from = now_ms()
++                let probe_from = host_ms()
+                 self.store.claim_awaited(asked.known_as, holder)
++                eprintln("PROBE wait ${asked.query_name} on ${holder} for ${host_ms() - probe_from} ms at ${probe_from}")
+                 // LICENSED input.clock: a timing reads the clock, never an input of what is built
+                 let waited = now_ms() - from
+                 if self.times.get() != null {
+diff --git a/packages/std-program/src/worked_ahead.av b/packages/std-program/src/worked_ahead.av
+index 6e718c417..8290154af 100644
+--- a/packages/std-program/src/worked_ahead.av
++++ b/packages/std-program/src/worked_ahead.av
+@@ -26,7 +26,7 @@ use @std.io.{
+     write_text,
+ }
+ use @std.text.{parse_int}
+-use @std.time.{now_ms}
++use @std.time.{host_ms, now_ms}
+ use query_engine.{QueryDefinition, QueryEngine, query_engine, waits_said}
+ use query_times.{QueryTimes, TimedSide}
+ use hash_keyed_table.{HashKeyedTable, hash_keyed_table}
+@@ -389,12 +389,15 @@ fn within_and_gone<T, R>(
+     mut answered = 0
+     mut turn = avra_cores_claimed(group)
+     while turn < items.length {
++        let probe_from = host_ms()
+         if !known_by(engine, items[turn]) {
+             let _ = ask(engine, items[turn])
+             answered = answered + 1
+         }
++        eprintln("PROBE core ${core} unit ${turn} from ${probe_from} to ${host_ms()}")
+         turn = avra_cores_claimed(group)
+     }
++    eprintln("PROBE core ${core} done ${host_ms()}")
+     engine.sets_published()
+     let _ = store.saved_alone()
+     if work.timed { eprintln("core ${core}: ${answered} answered within the build") }
