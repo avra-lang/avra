@@ -1518,7 +1518,126 @@ error[annotation.unread_mark]: every mark is read by something that claims it
   ·     ┬
   ·     ╰── `@nobody` — nothing on this declaration reads it
 ──╯
-help: the marks read here are `@default`
+help: a mark is read by a reader that names its fn in `@reads` — a trait the declaration derives, or a fn it wears
+```
+
+## annotation.mark_twice
+
+a member's mark binds one marker among those its declaration's traits read
+
+```
+// /w/avra.toml
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+"@std/meta" = { path = "vendor/meta" }
+
+// /w/src/main.av
+use kit.{A}
+use other.{B}
+
+@A
+@B
+type R = { @flag n: int }
+0
+
+// /w/src/kit/kit.av
+use @std.meta.{Named, Marker, Type, Directive, reads}
+
+export fn flag(_d: Named) -> Marker { Marker {} }
+
+@reads(flag)
+export trait A {
+    static fn derive(t: Type) -> List<Directive> { [] }
+}
+
+// /w/src/other/other.av
+use @std.meta.{Named, Marker, Type, Directive, reads}
+
+export fn flag(_d: Named) -> Marker { Marker {} }
+
+@reads(flag)
+export trait B {
+    static fn derive(t: Type) -> List<Directive> { [] }
+}
+
+```
+
+```
+error[annotation.mark_twice]: a member's mark binds one marker among those its declaration's traits read
+  ╭─[/w/src/main.av:6:12]
+6 │ type R = { @flag n: int }
+  ·            ┬
+  ·            ╰── `@flag` binds `app.kit.flag` and `app.other.flag`
+──╯
+help: derive or implement only one of the traits that read `flag`, or have one of them read another marker
+```
+
+## annotation.reads_marker
+
+a trait reads fns a member may wear
+
+```
+// /w/avra.toml
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+"@std/meta" = { path = "vendor/meta" }
+
+// /w/src/main.av
+use @std.meta.{Type, Directive, reads}
+fn plain() -> int { 1 }
+@reads(plain)
+trait T {
+    static fn derive(t: Type) -> List<Directive> { [] }
+}
+0
+```
+
+```
+error[annotation.reads_marker]: a trait reads fns a member may wear
+  ╭─[/w/src/main.av:3:8]
+3 │ @reads(plain)
+  ·        ┬
+  ·        ╰── no member wears `plain`
+──╯
+help: name a fn answering `Marker`, or say where `plain` may be worn — `@worn_on([.Field])`
+```
+
+## annotation.worn_on
+
+an annotation is worn where its fn says it may be
+
+```
+// /w/avra.toml
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+"@std/meta" = { path = "vendor/meta" }
+
+// /w/src/main.av
+use @std.meta.{Type, Diagnostic, worn_on}
+@worn_on([.Type])
+fn checked(_t: Type) -> List<Diagnostic> { [] }
+@checked
+fn f() -> int { 1 }
+0
+```
+
+```
+error[annotation.worn_on]: an annotation is worn where its fn says it may be
+  ╭─[/w/src/main.av:4:1]
+4 │ @checked
+  · ┬
+  · ╰── `checked` is worn on `.Type` alone
+──╯
+help: wear it where its `@worn_on` says, or have its fn say this place too
 ```
 
 ## annotation.wrap_missing
@@ -1578,6 +1697,22 @@ export trait Reads {
 ```
 
 ```
+error[type.derive_contract]: a trait names the marks its `derive` reads in `@reads`, as declarations
+  ╭─[/w/src/kit/kit.av:7:5]
+7 │     static fn marks(t: Type) -> List<string> { ["flag"] }
+  ·     ┬
+  ·     ╰── a list of words
+──╯
+help: declare each mark as a fn answering `Marker`, and name it above the trait — `@reads(local)`
+
+error[annotation.unread_mark]: every mark is read by something that claims it
+  ╭─[/w/src/main.av:4:12]
+4 │ type R = { @flag n: int }
+  ·            ┬
+  ·            ╰── `@flag` — nothing on this declaration reads it
+──╯
+help: a mark is read by a reader that names its fn in `@reads` — a trait the declaration derives, or a fn it wears
+
 error[annotation.unimported]: a mark names a fn its file imports — the `use` shows where it comes from
   ╭─[/w/src/main.av:4:12]
 4 │ type R = { @flag n: int }
@@ -6424,6 +6559,66 @@ error[type.marks_named]: `marks` asks after a declared fn, named where it is cal
   ·                                           ╰── this names no declared fn
 ──╯
 help: name the fn the annotation is — `marks(a, secret)` — never its name as text, a value or a call
+```
+
+## type.implements_named
+
+`implements` asks after a declared trait, named where it is called
+
+```
+// /w/avra.toml
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+"@std/meta" = { path = "vendor/meta" }
+
+// /w/src/main.av
+use @std.meta.{implements}
+trait Shown {}
+fn shown(n: string) -> bool { implements(n, "Shown") }
+0
+```
+
+```
+error[type.implements_named]: `implements` asks after a declared trait, named where it is called
+  ╭─[/w/src/main.av:3:45]
+3 │ fn shown(n: string) -> bool { implements(n, "Shown") }
+  ·                                             ┬
+  ·                                             ╰── this names no declared trait
+──╯
+help: name the trait — `implements(n, Decode)` — never its name as text, a value or a call
+```
+
+## type.is_type_named
+
+`is_type` asks after a declared type, named where it is called
+
+```
+// /w/avra.toml
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+"@std/meta" = { path = "vendor/meta" }
+
+// /w/src/main.av
+use @std.meta.{is_type}
+type Many = {}
+fn many(n: string) -> bool { is_type(n, "Many") }
+0
+```
+
+```
+error[type.is_type_named]: `is_type` asks after a declared type, named where it is called
+  ╭─[/w/src/main.av:3:41]
+3 │ fn many(n: string) -> bool { is_type(n, "Many") }
+  ·                                         ┬
+  ·                                         ╰── this names no declared type
+──╯
+help: name the type — `is_type(n, Many)` — never its name as text, a value or a call
 ```
 
 ## type.guard_value
