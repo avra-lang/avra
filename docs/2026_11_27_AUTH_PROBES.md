@@ -1,6 +1,6 @@
 # Identity and permissions — probe sources
 
-The sources behind docs/2026_11_27_AUTH.md §3 and §5, each run as a `[bin]` package by the `gate-builder` compiler built from `program` at b2d72c7. The trait was first probed as `Guarded`; every source here was re-run as `Policy`, with the same answers.
+The sources behind docs/2026_11_27_AUTH.md §4 and §6, each run as a `[bin]` package by the `gate-builder` compiler built from `program` at b2d72c7. The trait was first probed as `Guarded`; every source here was re-run as `Policy`, with the same answers.
 
 ## `doc_example.av`
 
@@ -1123,4 +1123,543 @@ fn seat(who: int, r: BoardRole) -> Seat<BoardRole> { Seat { who: who, role: r, p
 let c = Card { author: 7 }
 println("commenter writes own: ${c.writes(seat(7, .Commenter), c with { done: true })}, steals it: ${c.writes(seat(7, .Commenter), c with { author: 8 })}, viewer writes: ${c.writes(seat(7, .Viewer), c)}")
 println("editor removes own open: ${c.removes(seat(7, .Editor))}, own done: ${(c with { done: true }).removes(seat(7, .Editor))}, viewer reads: ${c.reads(seat(9, .Viewer))}")
+```
+
+## v2 (owner's requirements, 2026-11-28): the app, pluggable identity, the differential gate
+
+### `app.av`
+
+```avra
+// ── @std/share's half ──
+enum Allow { Yes, No, Own }
+const yes: Allow = Allow.Yes
+const no: Allow = Allow.No
+const own: Allow = Allow.Own
+
+impl Allow {
+    /// `own` never matches principal 0: an unnamed visitor owns nothing.
+    fn allows(owner: int, who: int) -> bool {
+        match self {
+            .Yes -> true
+            .No -> false
+            .Own -> who != 0 && owner == who
+        }
+    }
+}
+
+type Permit<R> = { role: R, read: Allow, create: Allow, update: Allow, delete: Allow }
+type Membership<R> = { who: int, role: R, permit: Permit<R> }
+type Assign<R> = { by: R, may_assign: List<R> }
+
+trait Policy<R> {
+    fn owner() -> int
+    fn read(m: Membership<R>) -> bool { m.permit.read.allows(self.owner(), m.who) }
+    fn create(m: Membership<R>) -> bool { m.permit.create.allows(self.owner(), m.who) }
+    fn update(m: Membership<R>, next: Self) -> bool { m.permit.update.allows(self.owner(), m.who) }
+    fn delete(m: Membership<R>) -> bool { m.permit.delete.allows(self.owner(), m.who) }
+}
+
+/// A member changes another's role only if it may assign both the role held and the role given.
+fn may_change<R>(assigns: List<Assign<R>>, by: R, current: R, next: R) -> bool {
+    let row? = assigns.find(it.by == by) else { return false }
+    row.may_assign.contains(current) && row.may_assign.contains(next)
+}
+
+// ── the app ──
+enum BoardRole { Owner, Editor, Commenter, Viewer }
+alias BoardPermit = Permit<BoardRole>
+alias BoardAssign = Assign<BoardRole>
+
+const card_policy: List<BoardPermit> = table<BoardPermit> {
+    role       | read | create | update | delete
+    .Owner     | yes  | yes    | yes    | yes
+    .Editor    | yes  | yes    | yes    | own
+    .Commenter | yes  | own    | own    | own
+    .Viewer    | yes  | no     | no     | no
+}
+
+const board_assigns: List<BoardAssign> = table<BoardAssign> {
+    by         | may_assign
+    .Owner     | [.Owner, .Editor, .Commenter, .Viewer]
+    .Editor    | [.Editor, .Commenter, .Viewer]
+    .Commenter | []
+    .Viewer    | []
+}
+
+type Card = { id: int = 0, board: int, author: int, title: string, done: bool = false }
+
+impl Policy<BoardRole> for Card {
+    fn owner() -> int { self.author }
+    fn delete(m: Membership<BoardRole>) -> bool {
+        match m.role {
+            .Owner -> true
+            .Editor or .Commenter or .Viewer -> !self.done && m.permit.delete.allows(self.author, m.who)
+        }
+    }
+}
+
+fn member(who: int, r: BoardRole) -> Membership<BoardRole> { Membership { who: who, role: r, permit: card_policy.find(it.role == r)! } }
+
+let c = Card { board: 1, author: 7, title: "a" }
+let anon_card = Card { board: 1, author: 0, title: "made before any owner" }
+println("editor deletes own: ${c.delete(member(7, .Editor))}, another's: ${c.delete(member(8, .Editor))}, viewer updates: ${c.update(member(7, .Viewer), c)}")
+println("anonymous (who 0) as commenter updates an owner-0 row: ${anon_card.update(member(0, .Commenter), anon_card)}")
+println("editor demotes owner to viewer: ${may_change(board_assigns, .Editor, .Owner, .Viewer)}, editor makes commenter an editor: ${may_change(board_assigns, .Editor, .Commenter, .Editor)}, editor promotes to owner: ${may_change(board_assigns, .Editor, .Viewer, .Owner)}")
+```
+
+### `app2.av`
+
+```avra
+// ── @std/share's half ──
+enum Allow { Yes, No, Own }
+const yes: Allow = Allow.Yes
+const no: Allow = Allow.No
+const own: Allow = Allow.Own
+
+impl Allow {
+    /// `own` never matches principal 0: an unnamed visitor owns nothing.
+    fn allows(owner: int, who: int) -> bool {
+        match self {
+            .Yes -> true
+            .No -> false
+            .Own -> who != 0 && owner == who
+        }
+    }
+}
+
+type Permit<R> = { role: R, read: Allow, create: Allow, update: Allow, delete: Allow }
+type Membership<R> = { who: int, role: R, permit: Permit<R> }
+type Assign<R> = { by: R, may_assign: List<R> }
+
+trait Policy<R> {
+    fn owner() -> int
+    fn read(m: Membership<R>) -> bool { m.permit.read.allows(self.owner(), m.who) }
+    fn create(m: Membership<R>) -> bool { m.permit.create.allows(self.owner(), m.who) }
+    fn update(m: Membership<R>, next: Self) -> bool { m.permit.update.allows(self.owner(), m.who) }
+    fn delete(m: Membership<R>) -> bool { m.permit.delete.allows(self.owner(), m.who) }
+}
+
+
+// ── the app ──
+enum BoardRole { Owner, Editor, Commenter, Viewer }
+alias BoardPermit = Permit<BoardRole>
+alias BoardAssign = Assign<BoardRole>
+
+const card_policy: List<BoardPermit> = table<BoardPermit> {
+    role       | read | create | update | delete
+    .Owner     | yes  | yes    | yes    | yes
+    .Editor    | yes  | yes    | yes    | own
+    .Commenter | yes  | own    | own    | own
+    .Viewer    | yes  | no     | no     | no
+}
+
+const board_assigns: List<BoardAssign> = table<BoardAssign> {
+    by         | may_assign
+    .Owner     | [.Owner, .Editor, .Commenter, .Viewer]
+    .Editor    | [.Editor, .Commenter, .Viewer]
+    .Commenter | []
+    .Viewer    | []
+}
+
+/// What `@share(BoardRole)` generates: a concrete check, since `==` over a type parameter is refused.
+fn may_change(by: BoardRole, current: BoardRole, next: BoardRole) -> bool {
+    let row? = board_assigns.find(it.by == by) else { return false }
+    row.may_assign.contains(current) && row.may_assign.contains(next)
+}
+
+type Card = { id: int = 0, board: int, author: int, title: string, done: bool = false }
+
+impl Policy<BoardRole> for Card {
+    fn owner() -> int { self.author }
+    fn delete(m: Membership<BoardRole>) -> bool {
+        match m.role {
+            .Owner -> true
+            .Editor or .Commenter or .Viewer -> !self.done && m.permit.delete.allows(self.author, m.who)
+        }
+    }
+}
+
+fn member(who: int, r: BoardRole) -> Membership<BoardRole> { Membership { who: who, role: r, permit: card_policy.find(it.role == r)! } }
+
+let c = Card { board: 1, author: 7, title: "a" }
+let anon_card = Card { board: 1, author: 0, title: "made before any owner" }
+println("editor deletes own: ${c.delete(member(7, .Editor))}, another's: ${c.delete(member(8, .Editor))}, viewer updates: ${c.update(member(7, .Viewer), c)}")
+println("anonymous (who 0) as commenter updates an owner-0 row: ${anon_card.update(member(0, .Commenter), anon_card)}")
+println("editor demotes owner to viewer: ${may_change(.Editor, .Owner, .Viewer)}, editor makes commenter an editor: ${may_change(.Editor, .Commenter, .Editor)}, editor promotes to owner: ${may_change(.Editor, .Viewer, .Owner)}")
+```
+
+### `plug.av`
+
+```avra
+enum Kind { User, Service, Agent, Anonymous }
+type Principal = { id: int, kind: Kind }
+
+/// What a provider proves, or why not.
+enum AuthError { Unauthenticated, SessionExpired, NotFound, Forbidden(verb: string), Gone, Conflict }
+
+/// What a request carries that a provider may read.
+type Presented = { header: string?, cookie: string?, form: Map<string, string> }
+
+trait IdentityProvider {
+    fn name() -> string
+    fn proven(p: Presented) -> Result<Principal, AuthError>
+}
+
+trait SessionStore {
+    fn opened(id: string, now: int) -> Principal?
+    fn ended(id: string) -> bool
+}
+
+trait MembershipSource {
+    fn role_of(share: int, who: int) -> int?
+}
+
+type Password = { users: Map<string, int> }
+impl IdentityProvider for Password {
+    fn name() -> string { "password" }
+    fn proven(p: Presented) -> Result<Principal, AuthError> {
+        let user? = p.form.get("user") else { return .Err(.Unauthenticated) }
+        let id? = self.users.get(user) else { return .Err(.Unauthenticated) }
+        .Ok(Principal { id: id, kind: .User })
+    }
+}
+
+/// A trusted gateway (Cloudflare Access, an ALB) has already proven the caller: read its header.
+type Gateway = { header: string }
+impl IdentityProvider for Gateway {
+    fn name() -> string { "gateway" }
+    fn proven(p: Presented) -> Result<Principal, AuthError> {
+        let h? = p.header else { return .Err(.Unauthenticated) }
+        .Ok(Principal { id: h.length, kind: .User })
+    }
+}
+
+type MemorySessions = { rows: Map<string, int> }
+impl SessionStore for MemorySessions {
+    fn opened(id: string, now: int) -> Principal? {
+        let who? = self.rows.get(id) else { return null }
+        Principal { id: who, kind: .User }
+    }
+    fn ended(id: string) -> bool { self.rows.has(id) }
+}
+
+fn first_proven(providers: List<dyn IdentityProvider>, p: Presented) -> string {
+    let hit? = providers.find(it.proven(p) is .Ok) else { return "none" }
+    hit.name()
+}
+
+let providers: List<dyn IdentityProvider> = [Password { users: { "ada": 7 } }, Gateway { header: "cf-access-jwt-assertion" }]
+let sessions: dyn SessionStore = MemorySessions { rows: { "s1": 7 } }
+println("form ada: ${first_proven(providers, Presented { header: null, cookie: null, form: { "user": "ada" } })}, gateway header: ${first_proven(providers, Presented { header: "eyJ…", cookie: null, form: {} })}, nothing: ${first_proven(providers, Presented { header: null, cookie: null, form: {} })}")
+println("session s1: ${sessions.opened("s1", 0)?.id ?? -1}, s2: ${sessions.opened("s2", 0)?.id ?? -1}")
+```
+
+### `marks.av`
+
+```avra
+type Card = { id: int = 0, @in board: int, @owner author: int, @server import_key: string = "", title: string }
+println("x")
+```
+
+### `config.av`
+
+```avra
+use @std.meta.{derive}
+use @std.validate.{Decode}
+use @std.config.{Configured, Secret, env}
+
+@derive(Decode)
+type Oidc = { issuer: string, client_id: string, secret: Secret<string> }
+
+@derive(Decode)
+component Auth {
+    session_store: string = "database"
+    membership_source: string = "database"
+    google: Oidc? = null
+    gateway_header: string? = null
+
+    env "AUTH" { only: {"AUTH__GOOGLE__ISSUER": "https://accounts.google.com", "AUTH__GOOGLE__CLIENT_ID": "abc", "AUTH__GOOGLE__SECRET": "s3cret"} }
+}
+
+match Auth.load() {
+    .Ok(c) -> println("${c.value.session_store} ${c.value.google?.issuer ?? "-"} ${c.value.gateway_header ?? "no gateway"}"),
+    .Err(e) -> println(e.report()),
+}
+```
+
+### `config_enum.av`
+
+```avra
+use @std.meta.{derive}
+use @std.validate.{Decode}
+use @std.config.{Configured, Secret, env}
+
+@derive(Decode)
+enum Store { Database, Redis }
+
+@derive(Decode)
+type Oidc = { issuer: string, client_id: string, secret: Secret<string> }
+
+@derive(Decode)
+component Auth {
+    session_store: Store = Store.Database
+    membership_source: string = "database"
+    google: Oidc? = null
+    gateway_header: string? = null
+
+    env "AUTH" { only: {"AUTH__GOOGLE__ISSUER": "https://accounts.google.com", "AUTH__GOOGLE__CLIENT_ID": "abc", "AUTH__GOOGLE__SECRET": "s3cret", "AUTH__SESSION_STORE": "redis"} }
+}
+
+match Auth.load() {
+    .Ok(c) -> println("${c.value.session_store is .Redis} ${c.value.google?.issuer ?? "-"} ${c.value.gateway_header ?? "no gateway"}"),
+    .Err(e) -> println(e.report()),
+}
+```
+
+### `fuzz.av`
+
+```avra
+use @std.sqlite.open.{Db}
+
+enum Allow { Yes, No, Own }
+
+impl Allow {
+    fn allows(owner: int, who: int) -> bool {
+        match self {
+            .Yes -> true
+            .No -> false
+            .Own -> who != 0 && owner == who
+        }
+    }
+    /// The same cell as a SQL condition: the fold under test.
+    fn clause() -> string {
+        match self {
+            .Yes -> "1"
+            .No -> "0"
+            .Own -> "? != 0 AND author = ?"
+        }
+    }
+}
+
+type Row = { author: int }
+
+fn lcg(s: int) -> int { (s * 1103515245 + 12345) % 2147483648 }
+
+fn count_sql(db: Db, a: Allow, who: int) -> int {
+    let s? = match db.prepare("SELECT count(*) FROM card WHERE ${a.clause()}") { .Ok(s) -> s, .Err(_) -> null } else { return -1 }
+    if a is .Own {
+        let _ = s.bind_int(1, who)
+        let _ = s.bind_int(2, who)
+    }
+    let _ = s.step()
+    let n = s.int_at(0) catch -1
+    let _ = s.finalize()
+    n
+}
+
+fn run(db: Db) -> string {
+    let _ = db.exec("CREATE TABLE card (author INTEGER)")
+    mut seed = 42
+    mut rows: List<Row> = []
+    for i in 0..2000 {
+        seed = lcg(seed)
+        let author = seed % 12
+        rows.push(Row { author: author })
+        let _ = db.exec("INSERT INTO card VALUES (${author})")
+    }
+    mut cases = 0
+    mut disagree = 0
+    for a in [Allow.Yes, Allow.No, Allow.Own] {
+        for who in 0..12 {
+            cases = cases + 1
+            let avra = rows.filter((r) -> a.allows(r.author, who)).length
+            if avra != count_sql(db, a, who) { disagree = disagree + 1 }
+        }
+    }
+    "${cases} cases over ${rows.length} rows, ${disagree} disagree"
+}
+
+match Db.memory() {
+    .Ok(db) -> println(run(db)),
+    .Err(_) -> println("no db"),
+}
+```
+
+### `fuzz_broken.av`
+
+```avra
+use @std.sqlite.open.{Db}
+
+enum Allow { Yes, No, Own }
+
+impl Allow {
+    fn allows(owner: int, who: int) -> bool {
+        match self {
+            .Yes -> true
+            .No -> false
+            .Own -> who != 0 && owner == who
+        }
+    }
+    /// The same cell as a SQL condition: the fold under test.
+    fn clause() -> string {
+        match self {
+            .Yes -> "1"
+            .No -> "0"
+            .Own -> "author = ? AND ? = ?"
+        }
+    }
+}
+
+type Row = { author: int }
+
+fn lcg(s: int) -> int { (s * 1103515245 + 12345) % 2147483648 }
+
+fn count_sql(db: Db, a: Allow, who: int) -> int {
+    let s? = match db.prepare("SELECT count(*) FROM card WHERE ${a.clause()}") { .Ok(s) -> s, .Err(_) -> null } else { return -1 }
+    if a is .Own {
+        let _ = s.bind_int(1, who)
+        let _ = s.bind_int(2, who)
+    }
+    let _ = s.step()
+    let n = s.int_at(0) catch -1
+    let _ = s.finalize()
+    n
+}
+
+fn run(db: Db) -> string {
+    let _ = db.exec("CREATE TABLE card (author INTEGER)")
+    mut seed = 42
+    mut rows: List<Row> = []
+    for i in 0..2000 {
+        seed = lcg(seed)
+        let author = seed % 12
+        rows.push(Row { author: author })
+        let _ = db.exec("INSERT INTO card VALUES (${author})")
+    }
+    mut cases = 0
+    mut disagree = 0
+    for a in [Allow.Yes, Allow.No, Allow.Own] {
+        for who in 0..12 {
+            cases = cases + 1
+            let avra = rows.filter((r) -> a.allows(r.author, who)).length
+            if avra != count_sql(db, a, who) { disagree = disagree + 1 }
+        }
+    }
+    "${cases} cases over ${rows.length} rows, ${disagree} disagree"
+}
+
+match Db.memory() {
+    .Ok(db) -> println(run(db)),
+    .Err(_) -> println("no db"),
+}
+```
+
+### `fuzz_hole4.av`
+
+```avra
+use @std.sqlite.open.{Db}
+
+enum Allow { Yes, No, Own }
+
+impl Allow {
+    fn allows(owner: int, who: int) -> bool {
+        match self {
+            .Yes -> true
+            .No -> false
+            .Own -> who != 0 && owner == who
+        }
+    }
+    /// The same cell as a SQL condition: the fold under test.
+    fn clause() -> string {
+        match self {
+            .Yes -> "1"
+            .No -> "0"
+            .Own -> "author = ? AND ? = ?2"
+        }
+    }
+}
+
+type Row = { author: int }
+
+fn lcg(s: int) -> int { (s * 1103515245 + 12345) % 2147483648 }
+
+fn count_sql(db: Db, a: Allow, who: int) -> int {
+    let s? = match db.prepare("SELECT count(*) FROM card WHERE ${a.clause()}") { .Ok(s) -> s, .Err(_) -> null } else { return -1 }
+    if a is .Own {
+        let _ = s.bind_int(1, who)
+        let _ = s.bind_int(2, who)
+    }
+    let _ = s.step()
+    let n = s.int_at(0) catch -1
+    let _ = s.finalize()
+    n
+}
+
+fn run(db: Db) -> string {
+    let _ = db.exec("CREATE TABLE card (author INTEGER)")
+    mut seed = 42
+    mut rows: List<Row> = []
+    for i in 0..2000 {
+        seed = lcg(seed)
+        let author = seed % 12
+        rows.push(Row { author: author })
+        let _ = db.exec("INSERT INTO card VALUES (${author})")
+    }
+    mut cases = 0
+    mut disagree = 0
+    for a in [Allow.Yes, Allow.No, Allow.Own] {
+        for who in 0..12 {
+            cases = cases + 1
+            let avra = rows.filter((r) -> a.allows(r.author, who)).length
+            if avra != count_sql(db, a, who) { disagree = disagree + 1 }
+        }
+    }
+    "${cases} cases over ${rows.length} rows, ${disagree} disagree"
+}
+
+match Db.memory() {
+    .Ok(db) -> println(run(db)),
+    .Err(_) -> println("no db"),
+}
+```
+
+### `libcheck.av`
+
+```avra
+enum Kind { User, Service, Agent, Anonymous }
+type Principal = { id: int, kind: Kind }
+type Presented = { header: string? }
+export enum Allow { Yes, No, Own }
+export const yes: Allow = Allow.Yes
+export const no: Allow = Allow.No
+export const own: Allow = Allow.Own
+
+impl Allow {
+    /// `own` never matches principal 0.
+    fn allows(owner: int, who: int) -> bool {
+        match self { .Yes -> true, .No -> false, .Own -> who != 0 && owner == who }
+    }
+}
+
+export type Permit<R> = { role: R, read: Allow, create: Allow, update: Allow, delete: Allow }
+export type Assign<R> = { by: R, may_assign: List<R> }
+export type Membership<R> = { who: int, role: R, share: int, version: int, permit: Permit<R> }
+export enum Verb { Read, Create, Update, Delete, AssignRole }
+export enum AuthError { Unauthenticated, SessionExpired, NotFound, Forbidden(v: Verb), Gone, Conflict(v: Verb) }
+
+export trait Policy<R> {
+    fn owner() -> int
+    fn read(m: Membership<R>) -> bool { m.permit.read.allows(self.owner(), m.who) }
+    fn create(m: Membership<R>) -> bool { m.permit.create.allows(self.owner(), m.who) }
+    fn update(m: Membership<R>, next: Self) -> bool { m.permit.update.allows(self.owner(), m.who) }
+    fn delete(m: Membership<R>) -> bool { m.permit.delete.allows(self.owner(), m.who) }
+}
+
+export trait IdentityProvider { fn proven(p: Presented) -> Result<Principal, AuthError> }
+export trait SessionStore {
+    fn opened(id: string, now: int) -> Principal?
+    fn ended(id: string) -> bool
+}
+export trait MembershipSource { fn role_of(share: int, who: int) -> int? }
+println("${Allow.Own.allows(0, 0)} ${Allow.Own.allows(7, 7)}")
 ```
