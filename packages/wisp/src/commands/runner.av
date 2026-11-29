@@ -1,0 +1,62 @@
+//! The machine a measurement ran on, as a metric's name carries it: a CPU's seconds are only
+//! comparable on one model, so the model rides every CPU row's name.
+use @std.io.{read_text}
+use @std.process.{cmd, tool}
+use @std.text.{ascii_lower}
+
+/// The runner's CPU model, short and name-safe (`epyc-7763`), or the machine word when none is read.
+export fn cpu_tag() -> string { cpu_tag_of(read_text("/proc/cpuinfo") catch "", machine_word()) }
+
+/// `cpu_tag` over a cpuinfo text: the first `model name` line's family words and model numbers, at
+/// most three, joined by `-`; `machine` when it holds none, `unknown` when that is empty too.
+export fn cpu_tag_of(cpuinfo: string, machine: string) -> string {
+    let line = cpuinfo.split("\n").find(ascii_lower(it).starts_with("model name")) ?? ""
+    let colon = line.index_of(":")
+    let words = model_words(
+        ascii_lower(if colon < 0 { line } else { line.substring(colon + 1, line.length) }),
+    )
+    if !words.is_empty() { return words.take(3).join("-") }
+    if machine != "" { machine } else { "unknown" }
+}
+
+/// The family words a model line names (`epyc`, `xeon`, …) and its model numbers — three to five
+/// digits and the letters after them — in the order they stand, none overlapping.
+export fn model_words(s: string) -> List<string> {
+    mut out: List<string> = []
+    mut i = 0
+    while i < s.length {
+        let w = model_word_at(s, i)
+        if w == "" {
+            i = i + 1
+        } else {
+            out.push(w)
+            i = i + w.length
+        }
+    }
+    out
+}
+
+const FAMILIES: List<string> = ["epyc", "xeon", "platinum", "gold", "silver", "ryzen", "neoverse"]
+
+fn model_word_at(s: string, i: int) -> string {
+    let rest = s.substring(i, s.length)
+    let family? = FAMILIES.find((f) -> rest.starts_with(f)) else { return model_number(rest) }
+    family
+}
+
+fn model_number(s: string) -> string {
+    mut digits = 0
+    while digits < 5 && digits < s.length && is_digit(s.char_code(digits)) { digits = digits + 1 }
+    if digits < 3 { return "" }
+    mut end = digits
+    while end < s.length && s.char_code(end) >= 97 && s.char_code(end) <= 122 { end = end + 1 }
+    s.substring(0, end)
+}
+
+fn is_digit(c: int) -> bool { c >= 48 && c <= 57 }
+
+/// What `uname -m` says, lowered, or "".
+fn machine_word() -> string {
+    let t? = match tool("uname") { .Ok(x) -> x, .Err(_) -> null } else { return "" }
+    match cmd(t, ["-m"]).run() { .Ok(o) -> ascii_lower(o.stdout.trim()), .Err(_) -> "" }
+}
