@@ -34,10 +34,13 @@
 #   WITNESS_ONLY=lawed a law's edit alone; WITNESS_ONLY=modes the fixture built in each mode over a store
 #   the other left, working ahead and alone (modes-whole, modes-layered: one mode's).
 . "$(dirname "$0")/lib/scratch.sh"
+. "$(dirname "$0")/lib/slots.sh"
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
 avra=${1:-build/avra-try}
+# a child of the fan-out below runs the one case `--only` names
+if [ "${2:-}" = --only ]; then WITNESS_ONLY=$3; export WITNESS_ONLY; fi
 [ -x "$avra" ] || { echo "witness_program_edit: no compiler at $avra" >&2; exit 1; }
 scratch_dir tmp
 # every edited source is put back and the scratch removed however the run ends, a signal included
@@ -244,6 +247,19 @@ app/src/cache.av|    "packs ${before.length} → ${after.length} · bytes ${octe
 app/src/cache.av|fn octets_of(packs: List<Pack>) -> int { packs.fold(0, (sum, p) -> sum + p.octets) }|fn cycle_a(n: int) -> int { if n > 0 { cycle_b(n - 1) } else { 0 } }\n\nfn cycle_b(n: int) -> int { if n > 0 { cycle_a(n - 1) } else { 0 } }\n\nfn octets_of(packs: List<Pack>) -> int { packs.fold(cycle_a(2), (sum, p) -> sum + p.octets) }'
 
 mkdir -p "$tmp/orig"
+
+# EVERY CASE AT ONCE, AS THE MACHINE HOLDS THEM: with no case named, each case runs as a child of its
+# own — its own scratch, fixture and machine store, so no two share a file — as many at once as the
+# cores and the memory's slots allow, every child's words said in the cases' order.
+if [ -z "${WITNESS_ONLY:-}" ]; then
+    {
+        printf '%s\n' check embed infer derived lawed composed gathered
+        n=0
+        printf '%s\n' "$edits" | while read -r _edit; do n=$((n + 1)); echo "$n"; done
+        printf '%s\n' rename modes-whole-1 modes-whole-2 modes-layered-1 modes-layered-2
+    } | slots_run "$tmp/cases" "${WITNESS_SLOT_MB:-800}" sh "$0" "$avra" --only
+    exit $?
+fi
 
 # The embedded file's edit, over a package of its own.
 embedded_edit() {
