@@ -596,6 +596,8 @@ share_row() {
 slice_cli() {
     cold cli
     find "$out/children" -delete 2>/dev/null || :
+    # THE KEEPER OF EVERY CHILD PROVES ITSELF FIRST: a wait that spun would hold a core through every case
+    row child-kept bash tools/gate/child_kept.sh --self-test
     rows_held=0
     rows_empty=0
     # a row each of the share's tests, its children kept apart (children/<row>/), each row its seconds
