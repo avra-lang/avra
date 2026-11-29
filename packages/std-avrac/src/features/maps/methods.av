@@ -136,6 +136,32 @@ fn removed_reg(mut cx: LowerCx, e: ExprId, subject: ExprId, key: ExprId) -> Reg 
     cx.loaded(e, cell)
 }
 
+/// `s.add(key)`: a key written into a set — a map whose values are void — answering whether it was
+/// not in it, through a `mut` place, as every write is.
+export fn check_add(mut cx: TypeCx, mc: MethodCall) -> TypeId {
+    let value? = value_held(cx, mc, "add") else { return cx.error_type }
+    let root? = cx.view.store.place_root(mc.subject) else { return cx.not_a_place_call(mc.e, "add") }
+    if !cx.is_mut(root) { return cx.not_mut_call(mc.e, "add", cx.view.store.ident_name(root) ?? "this name") }
+    cx.alias_copy_law(mc.e, mc.subject, root)
+    if !(cx.view.types.shape_of(value) is .Void) {
+        return cx
+            .spoken(said_as("type.set_add", cx.loc_of(mc.e), add_valued(cx.view.types.name_of(value))))
+    }
+    if mc.args.length != 1 {
+        cx.wrong_arity(mc.e, "add", 1, mc.args.length)
+        return cx.error_type
+    }
+    let key = key_held(cx, mc.subject)
+    if !cx.accepts(mc.args[0], key) { cx.wrong_argument("add", 0, key, mc.args[0]) }
+    cx.type(bool)
+}
+
+export fn lower_add(mut cx: LowerCx, mc: MethodCall) -> Reg {
+    let set = cx.unique_box(mc.subject)
+    let key = cx.reg_of(mc.args[0])
+    cx.call(Type.Bool, cx.map_row("avra_set_add", key), [set, key])
+}
+
 export fn lower_remove(mut cx: LowerCx, mc: MethodCall) -> Reg {
     removed_reg(cx, mc.e, mc.subject, mc.args[0])
 }
@@ -381,3 +407,11 @@ export fn check_map_length(mut cx: TypeCx, e: ExprId, ty: TypeId) -> TypeId {
     cx.type(int)
 }
 
+/// `add` called on a map whose values are `value`: a key is added only to a set, whose values are void.
+export fn add_valued(value: string) -> Voice {
+    Voice {
+        message: "`add` writes a key into a set, a map whose values are void — this map's values are `${value}`",
+        label: "added here",
+        help: "write the key with its value — `m.set(key, value)` — or hold the keys alone in a `Set<K>`",
+    }
+}
