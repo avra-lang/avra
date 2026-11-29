@@ -12,7 +12,7 @@
 . "$(dirname "$0")/lib/scratch.sh"
 set -u
 root=$(cd "$(dirname "$0")/.." && pwd)
-PLANTS="fmt-lossless traps clock-holds wasm-refuses tool-witnesses runtime-tests witness-place-kill witness-machine-store inputs externs layers bash-parse dogfooding-rules rt-header pkgs-witness"
+PLANTS="fmt-lossless traps clock-holds wasm-refuses tool-witnesses runtime-tests runtime-mutations witness-place-kill witness-machine-store inputs externs layers bash-parse dogfooding-rules rt-header pkgs-witness"
 case ${1:-} in
     --list) printf '%s\n' $PLANTS; exit 0 ;;
     --pick)
@@ -64,6 +64,13 @@ case $plant in
     runtime-tests)
         printf '#include <stdio.h>\nint main(void) { puts("planted_test: a planted failure"); return 1; }\n' >runtime/tests/planted_test.c
         word='planted_test'
+        ;;
+    runtime-mutations)
+        # a break that changes nothing, so every test survives it; first in the list and the only one
+        # run, so the plant costs one break, never the keeper's whole run
+        sed -i.planted 's|^        // MUTATIONS$|        Break { name: "planted_break", file: Unit.Fiber, edits: [Edit { old: VTASK_ASKED, new: VTASK_ASKED }] },\n        // MUTATIONS|' packages/wisp/src/commands/mutation_rows.av
+        run="env MUTATION_SHARD=0/1000000 make -s -o avra runtime-mutations"
+        word='planted_break: SURVIVED'
         ;;
     witness-place-kill | witness-machine-store)
         printf '#!/bin/sh\necho "planted compiler: it builds nothing"\nexit 1\n' >"$tmp/planted-avra"

@@ -119,7 +119,7 @@ cost-matrix-check-laid|2|cost.sh --uncounted, COST_PART=matrix-check-laid: the w
 cost-matrix-build-laid|4|cost.sh --uncounted, COST_PART=matrix-build-laid: the same, generation 2's std answers laid
 keepers-b|3|every keeper of KEEPERS_B no other slice runs, a row each, dealt in turn, the browser's libraries beside it
 keepers-tw|4|tool-witnesses, a share of its witnesses each (TOOL_WITNESS_SHARD), every witness its seconds
-keepers-alone|2|KEEPERS_ALONE, held to a clock and alone on its runner: runtime-tests, and runtime-mutations' part (MUTATION_SHARD)
+keepers-alone|2|KEEPERS_ALONE, held to a clock and alone on its runner: runtime-mutations' part (MUTATION_SHARD); the runtime tests are program's rows
 EOF
 }
 
@@ -1017,7 +1017,7 @@ part_of() {
             [ -n "$names" ] || return 0
             export MUTATION_SHARD="$(($2 - 1))/$3"
             keeper_share=$MUTATION_SHARD keeper_via="sh tools/memcap.sh 6000" keepers_run $names
-            planted_row runtime-tests
+            planted_row runtime-mutations
             ;;
     esac
 }
