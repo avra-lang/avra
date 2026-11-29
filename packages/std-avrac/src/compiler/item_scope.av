@@ -87,11 +87,16 @@ export type NameClash = { lost: DeclaredName, holder: DeclaredName, imported: bo
 export type ModuleBindings = { shared: Bound, apart: List<DeclaredName>, clashes: List<NameClash> }
 
 @cut_query("resolve")
-export fn module_bindings(engine: QueryEngine, package: string, local: List<string>, as_root: bool) -> ModuleBindings {
+export fn module_bindings(
+    engine: QueryEngine,
+    package: string,
+    local: List<string>,
+    with_program: bool,
+) -> ModuleBindings {
     mut held = nothing_bound()
     mut apart: List<DeclaredName> = []
     mut clashes: List<NameClash> = []
-    for d in module_names(engine, module_files(engine, package, local, as_root)) {
+    for d in module_names(engine, module_files(engine, package, local, with_program)) {
         let space = space_of(d.kind)
         let prior? = held.held(space, d.name) else {
             held.bind(space, d.name, d)
@@ -137,14 +142,25 @@ fn without(held: Bound, apart: List<DeclaredName>) -> Bound {
 /// A module's shared winners, one part per name, each holding that name's winner in every space it
 /// binds in, so a reader of one name stands when another moves.
 @parted_query("resolve")
-export fn module_winners(engine: QueryEngine, package: string, local: List<string>, as_root: bool) -> AnswerParts {
-    parts_by_name(module_bindings(engine, package, local, as_root).shared.declarations())
+export fn module_winners(
+    engine: QueryEngine,
+    package: string,
+    local: List<string>,
+    with_program: bool,
+) -> AnswerParts {
+    parts_by_name(module_bindings(engine, package, local, with_program).shared.declarations())
 }
 
 /// The winner `file`'s module shares for `name` in `space`, absent for none.
 fn winner(engine: QueryEngine, file: SourceFileAddress, space: Space, name: string) -> DeclaredName? {
     declarations_kept(
-        module_winners_part_kept(engine, file.package_name, module_segments(file), true, name),
+        module_winners_part_kept(
+            engine,
+            file.package_name,
+            module_segments(file),
+            sees_its_program(engine, file),
+            name,
+        ),
     )
         .find(space_of(it.kind) == space)
 }
@@ -155,8 +171,8 @@ fn winner(engine: QueryEngine, file: SourceFileAddress, space: Space, name: stri
 type ModuleKept = { apart: List<DeclaredName>, clashes: List<NameClash> }
 
 @query("resolve")
-fn module_kept(engine: QueryEngine, package: string, local: List<string>, as_root: bool) -> ModuleKept {
-    let bindings = module_bindings(engine, package, local, as_root)
+fn module_kept(engine: QueryEngine, package: string, local: List<string>, with_program: bool) -> ModuleKept {
+    let bindings = module_bindings(engine, package, local, with_program)
     ModuleKept { apart: bindings.apart, clashes: bindings.clashes }
 }
 
@@ -197,7 +213,7 @@ export fn completed_scope(engine: QueryEngine, file: SourceFileAddress) -> FileS
     for p in written.pending {
         let ds = module_declarations_of(
             engine,
-            ModuleAt { package: p.package, local: p.local, as_root: p.as_root },
+            ModuleAt { package: p.package, local: p.local, with_program: p.with_program },
             p.item,
         )
         for d in ds {
@@ -221,7 +237,12 @@ export fn written_file_scope(engine: QueryEngine, file: SourceFileAddress) -> Fi
 /// pending, for `completed_scope` or a read of that name alone (`stratum_resolved`) to bind.
 fn scope_built(engine: QueryEngine, file: SourceFileAddress) -> FileScope? {
     if !file_present(engine, file) { return null }
-    let module = module_kept(engine, file.package_name, module_segments(file), true)
+    let module = module_kept(
+        engine,
+        file.package_name,
+        module_segments(file),
+        sees_its_program(engine, file),
+    )
     mut own = nothing_bound()
     for d in module.apart { if d.file == file { own.bind(space_of(d.kind), d.name, d) } }
     mut clashes: List<NameClash> = []
@@ -234,7 +255,7 @@ fn scope_built(engine: QueryEngine, file: SourceFileAddress) -> FileScope? {
         }
         let privately = tests_of(file, at)
         for j, item in u.items {
-            let written = declarations_of(engine, at.package, at.local, at.as_root, item)
+            let written = declarations_of(engine, at.package, at.local, at.with_program, item)
             if written.is_empty() && !reexports_name(engine, at, item) {
                 pending
                     .push(
@@ -243,7 +264,7 @@ fn scope_built(engine: QueryEngine, file: SourceFileAddress) -> FileScope? {
                             item: item,
                             package: at.package,
                             local: at.local,
-                            as_root: at.as_root,
+                            with_program: at.with_program,
                             privately: privately,
                             claiming: u.exported,
                         },
@@ -278,7 +299,7 @@ export type PendingImport = {
     item: string,
     package: string,
     local: List<string>,
-    as_root: bool,
+    with_program: bool,
     privately: bool,
     /// Whether the `use` is a re-export, which claims the name for its module.
     claiming: bool = false,
@@ -294,7 +315,7 @@ fn pending_bound(
     p: PendingImport,
     space: Space,
 ) -> DeclaredName? {
-    let ds = generated_declarations_of(engine, p.package, p.local, p.as_root, p.item)
+    let ds = generated_declarations_of(engine, p.package, p.local, p.with_program, p.item)
     let d? = ds
         .find((d) -> space_of(d.kind) == space && (d.exported || p.privately && read_privately(ds, d))) else { return null }
     if imported(engine, scope.own, file, p.name, d, p.claiming) != null { return null }
@@ -304,15 +325,15 @@ fn pending_bound(
 /// Every declaration of `name` the module `at` makes: what its files write or re-export, and only
 /// where they do neither, what its generators declare.
 fn module_declarations_of(engine: QueryEngine, at: ModuleAt, name: string) -> List<DeclaredName> {
-    let written = declarations_of(engine, at.package, at.local, at.as_root, name)
+    let written = declarations_of(engine, at.package, at.local, at.with_program, name)
     if !written.is_empty() || imports_name(engine, at, name) { return written }
-    generated_declarations_of(engine, at.package, at.local, at.as_root, name)
+    generated_declarations_of(engine, at.package, at.local, at.with_program, name)
 }
 
 /// Whether an `export use` line of the module `at`'s files puts `name` on its surface: the name is
 /// then the re-export's, whatever stands behind it, and no generator's.
 fn reexports_name(engine: QueryEngine, at: ModuleAt, name: string) -> bool {
-    module_files(engine, at.package, at.local, at.as_root)
+    module_files(engine, at.package, at.local, at.with_program)
         .any(
             (f) -> file_words(engine, f)
                 .uses
@@ -325,7 +346,7 @@ fn reexports_name(engine: QueryEngine, at: ModuleAt, name: string) -> bool {
 /// it, and no generator's, so asking it runs none (a generator's run asks every file's scope, and a
 /// scope asking it back would loop).
 fn imports_name(engine: QueryEngine, at: ModuleAt, name: string) -> bool {
-    module_files(engine, at.package, at.local, at.as_root)
+    module_files(engine, at.package, at.local, at.with_program)
         .any(
             (f) -> file_words(engine, f)
                 .uses
@@ -471,7 +492,13 @@ const SPACES: List<Space> = [Space.Value, Space.Type, Space.Syntax]
 /// among several; private ones several of its siblings each made, none of them its own, are refused
 /// as kept apart. Unbound for none.
 fn generated_resolution(engine: QueryEngine, file: SourceFileAddress, space: Space, name: string) -> Resolution {
-    let made = [d for d in generated_declarations_of(engine, file.package_name, module_segments(file), true, name) if space_of(d.kind) == space]
+    let made = [d for d in generated_declarations_of(
+        engine,
+        file.package_name,
+        module_segments(file),
+        sees_its_program(engine, file),
+        name,
+    ) if space_of(d.kind) == space]
     let first? = made.first() else { return Resolution.Unbound }
     let mine? = made.find(same_file(it.file, file)) else {
         if made.length == 1 { return Resolution.Named(first) }
@@ -564,7 +591,13 @@ impl FileScope {
 export fn seen_names(engine: QueryEngine, scope: FileScope, file: SourceFileAddress, space: Space) -> List<
     string,
 > {
-    let shared = module_bindings(engine, file.package_name, module_segments(file), true).shared
+    let shared = module_bindings(
+        engine,
+        file.package_name,
+        module_segments(file),
+        sees_its_program(engine, file),
+    )
+        .shared
     let prelude = if of_prelude(file) { [] } else { module_names(engine, module_files(engine, PRELUDE, [], false)) }
     let apart = scope.apart_in(space)
     distinct(
