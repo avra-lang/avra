@@ -116,13 +116,15 @@ export fn row_package_of(path: string) -> string {
 }
 
 /// A package's three pin files, each its text or null where there is none.
-export type PinTexts = { names: string?, traps: string?, unproved: string? }
+/// The pin files' texts, and the tickets the tree holds closed (tools/gate/closed.tickets, one a line).
+export type PinTexts = { names: string?, traps: string?, unproved: string?, closed: string? = null }
 
 fn row_pin_texts(pkg: string) -> PinTexts {
     PinTexts {
         names: row_pin_text("tools/gate/${pkg}.names"),
         traps: row_pin_text("tools/gate/${pkg}.traps"),
         unproved: row_pin_text("tools/gate/${pkg}.unproved"),
+        closed: row_pin_text("tools/gate/closed.tickets"),
     }
 }
 
@@ -153,6 +155,7 @@ export type SuiteRow = {
     pinned_programs: List<string>?,
     unproved_words: List<string>,
     pin_words: List<string>,
+    told: List<string> = [],
     empty: bool,
     verdict: int,
 }
@@ -210,9 +213,11 @@ export fn suite_judged(
         unproved: unproved,
         pinned_programs: pinned_programs,
         unproved_words: unproved_words,
+        told: row_flakes_told(pins.names, failed, !trapped.is_empty() || !row_ran_any(lines)),
         pin_words: row_pins_said(
             pkg,
             pins.names,
+            pins.closed,
             failed,
             !trapped.is_empty() || !row_ran_any(lines),
             scope,
@@ -247,6 +252,7 @@ fn row_verdict(row: SuiteRow, status: int, empty_passes: bool, lines: List<strin
 fn row_pins_said(
     pkg: string,
     names: string?,
+    closed: string?,
     failed: List<string>,
     unseen: bool,
     scope: List<string>,
@@ -255,7 +261,8 @@ fn row_pins_said(
     let text? = names else { return [] }
     let pin = "tools/gate/${pkg}.names"
     let scopes = [if s.ends_with("/") { s.substring(0, s.length - 1) } else { s } for s in scope]
-    [w! for l in row_pin_lines(text) for w in [row_pin_said(pkg, pin, l, failed, unseen, scopes, present)] if w != null]
+    let shut = row_closed_of(closed)
+    [w! for l in row_pin_lines(text) for w in [row_pin_said(pkg, pin, l, shut, failed, unseen, scopes, present)] if w != null]
 }
 
 /// Whether the run ran any case: a suite that did not build says no tally, so it passed nothing.
@@ -265,6 +272,7 @@ fn row_pin_said(
     pkg: string,
     pin: string,
     line: string,
+    shut: List<string>,
     failed: List<string>,
     unseen: bool,
     scopes: List<string>,
@@ -275,9 +283,29 @@ fn row_pin_said(
     if words.length < 3 { return row_pin_ownerless(pin, name) }
     let file = "packages/${pkg}/src/${words[0]}"
     if !present(file) { return row_pin_file_gone(pin, name, words[0]) }
+    // A TOLD FLAKE fails or passes as it falls, and is said either way; it holds while its ticket is open
+    if row_flake(words) { return if shut.contains(words[2]) { row_flake_closed(pin, words[1], words[2], name) } else { null } }
     if unseen || failed.contains(name) { return null }
     let scoped = scopes.any((s: string) -> file == s || file.starts_with("${s}/"))
     if scoped { row_pin_passes(pin, words[1], words[2], name) } else { null }
+}
+
+/// Whether a pin's words mark it a told flake: `<file> <owner> <ticket> flake`.
+fn row_flake(words: List<string>) -> bool { words.length >= 4 && words[3] == "flake" }
+
+/// The tickets the tree holds closed, one a line.
+fn row_closed_of(text: string?) -> List<string> {
+    let t? = text else { return [] }
+    [l.trim() for l in t.split("\n") if !l.starts_with("#") && l.trim() != ""]
+}
+
+/// Each told flake whose case passed in a run that ran its cases, said with its debt: a pinned failure says
+/// the other outcome, so every run says which way each fell.
+fn row_flakes_told(names: string?, failed: List<string>, unseen: bool) -> List<string> {
+    let text? = names else { return [] }
+    if unseen { return [] }
+    [row_flake_passed(row_case_of(l), row_word_at(l, 1), row_word_at(l, 2)) for l in row_pin_lines(text) if row_flake([w for w in row_after_tab(l).split(" ") if w != ""]) &&
+        !failed.contains(row_case_of(l))]
 }
 
 /// The failed cases a pin file pins, each with its owner and ticket.
@@ -359,6 +387,7 @@ export fn row_said(row: SuiteRow) -> List<string> {
         .concat([row_unpinned_failure(f) for f in row.unpinned])
         .concat([row_unlisted_trap(t) for t in row.untrapped])
         .concat(row.unproved_words)
+        .concat(row.told)
         .concat(row.pin_words)
         .concat(["verdict ${row.verdict}"])
         .concat(
@@ -386,6 +415,12 @@ fn row_pin_file_gone(pin: string, name: string, file: string) -> string { "a pin
 
 fn row_pin_passes(pin: string, owner: string, ticket: string, name: string) -> string {
     "passes, and ${pin} still pins it (${owner} ${ticket}) — strike its line: ${name}"
+}
+
+fn row_flake_passed(name: string, owner: string, ticket: string) -> string { "told flake: ${name} passed — ${owner} ${ticket}" }
+
+fn row_flake_closed(pin: string, owner: string, ticket: string, name: string) -> string {
+    "a told flake whose ticket is closed — ${ticket} is in tools/gate/closed.tickets, so its fix strikes this line in ${pin} (${owner}): ${name}"
 }
 
 fn row_test_no_package() -> string { "wisp test: name a path under packages/, or `--package=<name>`" }
