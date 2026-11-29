@@ -93,8 +93,8 @@ type ReadSurvey = {
     rehoming: Cell<bool>,
     boxes: Cell<List<BoxMark>>,
     unsettled: Cell<bool>,
-    /// Whether a round met a body it was still walking, which answered what the round before found.
-    recursed: Cell<bool>,
+    /// The bodies a round met while still walking them, each answering what the round before found.
+    leaned: Cell<List<string>>,
 }
 
 /// A set of symbols holding none.
@@ -106,6 +106,7 @@ fn read_survey(engine: QueryEngine, package: string) -> ReadSurvey {
     let called: List<CalledFn> = []
     let valued: List<CalledFn> = []
     let lifted: List<LiftRead> = []
+    let leaning: List<string> = []
     ReadSurvey {
         engine: engine,
         package: package,
@@ -120,7 +121,7 @@ fn read_survey(engine: QueryEngine, package: string) -> ReadSurvey {
         rehoming: Cell.new(false),
         boxes: Cell.new(made),
         unsettled: Cell.new(false),
-        recursed: Cell.new(false),
+        leaned: Cell.new(leaning),
     }
 }
 
@@ -135,7 +136,7 @@ impl ReadSurvey {
             self.before.set(self.memo.get())
             self.memo.set({})
             self.unsettled.set(false)
-            self.recursed.set(false)
+            self.leaned.set([])
             walked = self.walk(f.ins, f, f.marks)
             round = round + 1
         }
@@ -143,14 +144,13 @@ impl ReadSurvey {
     }
 
     /// Whether the round just walked is no answer yet: it met a box, a fn value, a lambda or a rehoming
-    /// it hadn't, or a body still being walked answered what the round before found and some body
-    /// reads other than it did then. A round that reads what the one before it read is the fixed point.
+    /// it hadn't, or a body it met while still walking it answered what the round before found and
+    /// reads otherwise now. A round whose every such answer stood is the fixed point.
     fn moved() -> bool {
         if self.unsettled.get() { return true }
-        if !self.recursed.get() { return false }
         let before = self.before.get()
         let now = self.memo.get()
-        now.length != before.length || now.any((e) -> before.get(e.key) != e.value)
+        self.leaned.get().any((s) -> now.get(s) ?? [] != before.get(s) ?? [])
     }
 
     /// What a call of `c` reads; a body still being walked answers what is known of it.
@@ -158,7 +158,7 @@ impl ReadSurvey {
         let kept = self.memo.get().get(c.symbol)
         if kept != null { return kept! }
         if self.open_seen.get().get(c.symbol) ?? false {
-            self.recursed.set(true)
+            self.leaned.push(c.symbol)
             return self.before.get().get(c.symbol) ?? []
         }
         let body? = reached_body(self.engine, c) else { return [] }
