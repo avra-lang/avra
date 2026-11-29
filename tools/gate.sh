@@ -31,6 +31,7 @@
 # A test row runs every suite (AVRA_SUITE_ALL=1), so it names every failing case, never only the first.
 #
 . "$(dirname "$0")/lib/scratch.sh"
+. "$(dirname "$0")/lib/rows.sh"
 set -u
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root" || exit 1
@@ -364,125 +365,12 @@ rows_beside() {
     case $slice in
         keepers-clock | keepers-alone-* | keepers-determinism) echo 1; return ;;
     esac
-    avail=$(awk '/^MemAvailable:/ { print int($2 / 1024) }' /proc/meminfo 2>/dev/null)
-    n=$(( ${avail:-0} / ${AVRA_SLOT_MB:-3500} ))
-    [ "$n" -ge 1 ] || n=1
+    n=$(rows_slots)
     if [ "$n" -gt 1 ]; then
         make -s -o avra objects >"$out/beside-prerequisites.log" 2>&1 || :
         case $slice in keepers-wasm) make -s -o avra wasm-runtime wasm-packages >>"$out/beside-prerequisites.log" 2>&1 || : ;; esac
     fi
     echo "$n"
-}
-
-# ROWS THAT WRITE WHAT OTHER ROWS READ, OR READ A STOPWATCH, RUN ALONE where rows run beside one another:
-# wasm-tasks-mutations swaps each break into the shared wasm runtime archive for one build, and
-# warm-edit edits a source file, sets the tree's store aside and times what it runs.
-ROWS_ALONE=" keeper-wasm-tasks-mutations keeper-warm-edit "
-
-# the slots the row `$1` holds while it runs beside others: every one for a row that runs alone, else
-# its measured peak (tools/gate/row.peaks, `measured`) in AVRA_SLOT_MB slots, at least one and at most `beside`
-row_weight() {
-    case $ROWS_ALONE in *" $1 "*) echo "$beside"; return ;; esac
-    r_slot=${AVRA_SLOT_MB:-3500}
-    r_peak=$(awk -v n="$1" '$1 == n { print $2; exit }' "$root/tools/gate/row.peaks" 2>/dev/null)
-    r_w=$(( (${r_peak:-0} + r_slot - 1) / r_slot ))
-    [ "$r_w" -ge 1 ] || r_w=1
-    [ "$r_w" -le "$beside" ] || r_w=$beside
-    echo "$r_w"
-}
-
-# the resident megabytes of the process `$1` and every process under it, now
-tree_mb() {
-    ps -A -o pid= -o ppid= -o rss= 2>/dev/null | awk -v root="$1" '
-        { up[$1] = $2; kb[$1] = $3 }
-        END {
-            inside[root] = 1
-            do { grew = 0; for (p in up) if (!(p in inside) && (up[p] in inside)) { inside[p] = 1; grew = 1 } } while (grew)
-            for (p in inside) sum += kb[p]
-            print int(sum / 1024)
-        }'
-}
-
-# EVERY ROW STILL RUNNING WHEN THE RUN ENDS ENDS WITH IT: each carries the run's `ROWS_OF` token in
-# its environment, and every process that carries it is sent TERM. A token, never a walk of parents:
-# a bound's signal reaches the run's whole group at once, so the shells between a row and its command
-# are gone before this runs, and the command is a child of nobody it can be found under.
-rows_abandoned() {
-    [ -n "${rows_token:-}" ] || return 0
-    for r_p in /proc/[0-9]*; do
-        tr '\0' '\n' < "$r_p/environ" 2> /dev/null | grep -qx "ROWS_OF=$rows_token" && kill -TERM "${r_p#/proc/}" 2> /dev/null
-    done
-    return 0
-}
-
-# a row's command, bounded, its words to `$1`, its peak in MB — the most its process tree held at
-# once, sampled each second beside it — written to `$2`: its status
-measured() {
-    m_log=$1; m_peak=$2; shift 2
-    sh tools/bounded.sh "$ROW_SECS" "$@" >"$m_log" 2>&1 9>&- &
-    m_cmd=$!
-    ( m_most=0
-      while kill -0 "$m_cmd" 2>/dev/null; do
-          m_now=$(tree_mb "$m_cmd")
-          [ "${m_now:-0}" -le "$m_most" ] || { m_most=$m_now; echo "$m_most" >"$m_peak"; }
-          sleep 1
-      done ) 9>&- &
-    m_sampler=$!
-    wait "$m_cmd"
-    m_st=$?
-    kill "$m_sampler" 2>/dev/null
-    wait "$m_sampler" 2>/dev/null
-    return "$m_st"
-}
-
-# a row launched beside the others once its slots are free (`row_weight`): its words whole in its own
-# log, its verdict and peak kept for `rows_joined` under its place in the order the rows were named.
-# The slots are tokens in a pipe (fd 9) — a row takes its slots to start and gives them back when it
-# ends — so a row waits on a read, never on a clock. Only this shell takes tokens, one row at a time,
-# so a row waiting for several never holds some while another waits.
-row_beside() {
-    name=$1; shift
-    rows=$((rows + 1))
-    if [ -z "${slots:-}" ]; then
-        [ -n "${rows_armed:-}" ] || { rows_token="rows-$$-$(date +%s)"; scratch_also rows_abandoned; rows_armed=1; }
-        mkdir -p "$out/.beside"
-        slots=$out/.beside/slots
-        mkfifo "$slots"
-        exec 9<>"$slots"
-        r_i=0
-        while [ "$r_i" -lt "$beside" ]; do echo >&9; r_i=$((r_i + 1)); done
-    fi
-    r_w=$(row_weight "$name")
-    r_i=0
-    while [ "$r_i" -lt "$r_w" ]; do read -r _ <&9; r_i=$((r_i + 1)); done
-    beside_n=$(( ${beside_n:-0} + 1 ))
-    r_id=$(printf '%05d' "$beside_n")
-    echo "$name" >>"$out/.running"
-    (
-        ROWS_OF=$rows_token
-        export ROWS_OF
-        t0=$(date +%s)
-        if measured "$out/$name.log" "$out/.beside/$r_id.peak" "$@"; then r_v=pass; else r_v=FAIL; fi
-        echo "$name $r_v $(( $(date +%s) - t0 )) $(cat "$out/.beside/$r_id.peak" 2>/dev/null || echo 0)" >"$out/.beside/$r_id.done"
-        r_i=0
-        while [ "$r_i" -lt "$r_w" ]; do echo >&9; r_i=$((r_i + 1)); done
-    ) </dev/null &
-}
-
-# every row launched beside the others waited out, each judged in the order it was named
-rows_joined() {
-    wait
-    for r_d in "$out"/.beside/*.done; do
-        [ -f "$r_d" ] || continue
-        read -r r_n r_v r_s r_p <"$r_d"
-        echo "row $r_n $r_v ${r_s}s" >>"$out/rows"
-        [ "${r_p:-0}" = 0 ] || echo "fact peak $r_n $r_p" >>"$out/rows"
-        [ "$r_v" = pass ] || { failed=$((failed + 1)); failures="$failures $r_n"; }
-    done
-    if [ -n "${slots:-}" ]; then exec 9>&-; slots=; fi
-    [ ! -d "$out/.beside" ] || find "$out/.beside" -delete
-    : >"$out/.running"
-    beside=1
 }
 
 # a row that judges what an earlier row left: `$1` its name, `$2` the verdict (0 holds)
@@ -1049,6 +937,7 @@ keeper_wants() {
 # each keeper named, a row, under the words `keeper_via` names before its make; an owed one (tools/gate/keepers.owed) is judged by its line, not its run
 keepers_run() {
     beside=$(rows_beside)
+    rows_solo=$(rows_solo_of keeper-)
     for k in "$@"; do
         keeper_wants "$k" || { judged "keeper-$k-wants" 1; continue; }
         # A RUNG TRAIN'S SEED IS OWED BY THE NEXT ONE: no seed reads a rung, so seed-check stands down, said,

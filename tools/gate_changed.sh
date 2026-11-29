@@ -22,6 +22,7 @@
 # `--no-keepers` is for a caller that already ran them (the gate's own
 # keepers jobs).
 set -eu
+. "$(dirname "$0")/lib/rows.sh"
 avra=${AVRA:-build/avra}
 files=""
 packages=""
@@ -106,13 +107,39 @@ if [ -z "$files" ] && [ -z "$packages" ]; then
     echo "gate_changed: nothing changed — no .av, no affected package"
     exit 0
 fi
-if [ "$keepers" = 1 ]; then
-    make -s -o avra keepers || { echo "gate_changed: a keeper refused" >&2; exit 1; }
-fi
 [ -z "$files" ] || "$avra" fmt --check $files
+# EVERY KEEPER AND EVERY AFFECTED PACKAGE'S CHECK A ROW, run beside one another as memory holds
+# (tools/lib/rows.sh); a keeper the registry names solo runs alone. Each row's words are said in the
+# order the rows were named, a refusal's whole.
+root=$PWD
+out=build/gate_changed
+ROW_SECS=${GATE_CHANGED_ROW_SECS:-3600}
+rows=0
+failed=0
+failures=""
+mkdir -p "$out"
+find "$out" -mindepth 1 -delete
+: >"$out/rows"
+beside=$(rows_slots)
+[ "$beside" -le 1 ] || make -s -o avra objects >"$out/beside-prerequisites.log" 2>&1 || :
+if [ "$keepers" = 1 ]; then
+    rows_solo=$(rows_solo_of keeper-)
+    for k in $(./wisp keepers --sets | awk '$1 == "KEEPERS" { for (i = 3; i <= NF; i++) print $i }'); do
+        row_beside "keeper-$k" make -s -o avra "$k"
+    done
+fi
 for p in $packages; do
     [ -d "packages/$p/src" ] || continue
-    "$avra" check "packages/$p" --baseline tools/idioms.baseline \
-        || { echo "gate_changed: idioms refused packages/$p" >&2; exit 1; }
+    row_beside "idioms-$p" "$avra" check "packages/$p" --baseline tools/idioms.baseline
 done
-echo "gate_changed: clean — changed .av and affected idioms hold"
+rows_joined
+while read -r word name verdict secs; do
+    [ "$word" = row ] || continue
+    echo "gate_changed: $name $verdict $secs"
+    [ "$verdict" = pass ] || { sed 's/^/  /' "$out/$name.log"; }
+done <"$out/rows"
+if [ "$failed" -gt 0 ]; then
+    echo "gate_changed: REFUSED:$failures" >&2
+    exit 1
+fi
+echo "gate_changed: clean — $rows row(s) beside one another, $beside slot(s): every keeper asked and the affected idioms hold"
