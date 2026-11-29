@@ -1226,7 +1226,6 @@ row carried-store-attack env CARRIED_ATTACK_AVRA="$root/build/avra" sh tools/car
 row derive-members-witness sh tools/derive_members_witness.sh build/avra
 row ledger-witness sh tools/witness_program_ledger.sh build/avra
 row suites-witness sh tools/witness_program_suites.sh build/avra
-row differential-witness sh tools/witness_program_differential.sh build/avra
 EOF
     # the doors witness a row for each of its cases, so a part holds a share of the doors
     sh tools/witness_program_doors.sh --cases | while read -r c; do echo "row doors-witness-$c sh tools/witness_program_doors.sh build/avra $c"; done
@@ -1402,7 +1401,7 @@ part_of() {
         keepers-tw)
             export TOOL_WITNESS_SHARD="$(($2 - 1))/$3"
             # the witnesses this gate runs by rows of its own (the edit witness: edit)
-            export TOOL_WITNESS_ELSEWHERE="witness_compiler_key.sh witness_program_differential.sh witness_program_doors.sh witness_program_fixes.sh witness_program_ledger.sh witness_program_needs.sh witness_program_refusal.sh witness_program_runs.sh witness_program_suites.sh witness_program_waits.sh witness_program_warnings.sh witness_program_edit.sh witness_place_kill.sh witness_machine_store.sh"
+            export TOOL_WITNESS_ELSEWHERE="witness_compiler_key.sh witness_program_doors.sh witness_program_fixes.sh witness_program_ledger.sh witness_program_needs.sh witness_program_refusal.sh witness_program_runs.sh witness_program_suites.sh witness_program_waits.sh witness_program_warnings.sh witness_program_edit.sh witness_place_kill.sh witness_machine_store.sh"
             keeper_share=$TOOL_WITNESS_SHARD keepers_run tool-witnesses
             planted_row tool-witnesses
             ;;
