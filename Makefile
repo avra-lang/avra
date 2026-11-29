@@ -629,6 +629,7 @@ compiler:
 	    { [ -d "$$base_tree" ] || { mkdir -p "$(LADDER_DIR)" && git worktree add -q --detach "$$base_tree" "$(LADDER_BASE)"; }; } && \
 	    driver=$$("$$base_tree/wisp" --compiler "$$PWD/build/avra" --path) || \
 	    { echo "compiler: the base's wisp did not stand at $(LADDER_BASE) — the ladder has no driver"; exit 1; }; \
+	    case $$driver in /*) ;; *) driver="$$base_tree/$$driver" ;; esac; \
 	  fi; \
 	  product=$$($$driver ladder build/avra $(RUNGS) --base="$(LADDER_BASE)" --seconds=$(LADDER_BOUND) --dir="$(LADDER_DIR)" $(if $(LADDER_CACHE),--cache="$(LADDER_CACHE)")) \
 	    || { echo "compiler: the ladder failed — a rung did not build with the compiler of the rung before it"; exit 1; }; \
