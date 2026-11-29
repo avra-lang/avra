@@ -105,8 +105,8 @@ named by its rule — `<module>.<rule>`, never a number.
   as methods, so drivers read as prose. The free state fns the
   bootstrap habit left (`eval_node(ev, cx, e)`, the interpreter's
   `put(m, …)`, the backend's `define(em, …)`) are methods now, and
-  so are the pass contexts' whole vocabularies (`cx.accepts(e,
-  want)`, `cx.open_region(c)`, `ws.sig(d)` — 320 verbs, one sweep);
+  so are the pass contexts' whole vocabularies (`Checking`'s
+  `cx.agreed(…)`, `Lowering`'s `cx.region(…)`, `ws.sig(d)`);
   style.free_state_verb refuses a new free verb in the pass's own files. A PASS ENTRY
   POINT (`lower(a: Analysis)`, `memory(l: Lowered)`) keeps the one
   standard signature and is not a verb.
@@ -268,24 +268,29 @@ registry is the idiom engine's spec, written by dogfooding.
 - A BODY IS TYPED UNDER ITS SIGNATURE, so a declaration whose
   SIGNATURE WAS REFUSED has no scope for its body to be typed in —
   and the empty list that stands in for the missing one is read as
-  a real scope by every seat. `walk_under` sets `self.scope =
-  sig?.params ?? []`, the plausible default the protocol law
-  refuses, and `target_type`'s `.Param(i) -> self.scope[i]` then
-  indexed past the end: a generic METHOD is refused whole (F2031,
-  no sig recorded) and its body still walks, so `fn f<T: Tr>(x: T)
-  { x.m() }` inside an `impl` CRASHED THE COMPILER while the same
-  fn at the top level was fine. The tell was a SIBLING PAIR
-  disagreeing in one match — `.Receiver -> self.scope.first() ??
-  self.error_type` was total and `.Param(i)` was not, four lines
-  apart, so one seat kind had the guard and the other did not.
+  a real scope by every seat. The retired typing pass did exactly
+  that: it set its scope to `sig?.params ?? []`, the plausible
+  default the protocol law refuses, and a positional parameter read
+  then indexed past the end. A generic METHOD is refused whole
+  (F2031, no sig recorded) and its body still walked, so `fn f<T:
+  Tr>(x: T) { x.m() }` inside an `impl` CRASHED THE COMPILER while
+  the same fn at the top level was fine. The tell was a SIBLING PAIR
+  disagreeing in one match: the receiver's read was total and the
+  parameter's was not, four lines apart, so one seat kind had the
+  guard and the other did not.
   SEVERAL SPELLINGS OF ONE QUESTION IS THE DEFECT, not the missing
   bound: every one asks "what type does seat i wear", and one file
   held five — two receiver reads, total, and three parameter reads,
   none of them. The split was invisible because each pair sat
   inside ONE match, arms apart, so a reader checking either arm saw
-  a guard right beside it. There is one reader now (`seat_type`),
-  and the refusal was already spoken before the body ran, which is
-  what makes Error the honest answer rather than a defect voice.
+  a guard right beside it. In the program layer a seat is BOUND, by
+  name, once per parameter (`Checking.bind_seat`, compiler/
+  item_typed.av), its `ty` a `SignedType?` that is absent where the
+  signature names none, and `Checking.answer` is absent the same way.
+  No positional scope exists to index past, and an unknown seat
+  reads as no type rather than as a guess. The refusal was already
+  spoken before the body ran, which is what makes "unknown" the
+  honest answer rather than a defect voice.
 - A COPIED TEMPLATE'S SPANS ARE ITS ORIGIN FILE'S OFFSETS — so its
   errors point home — and any pass that reads a span as THIS file's
   offset must ask `store.spanned_elsewhere(e)` first. `range_bodies`
@@ -428,14 +433,16 @@ registry is the idiom engine's spec, written by dogfooding.
   features/fns/tests/borrowed_params, each rule witnessed failing
   without it under `AVRA_RC_GUARD=1`. AND THE TYPE STILL DECIDES: a
   seat typed as unmanaged (`Ptr`, `Int`) is a view never held and an
-  answer never retained — a read of freed memory. The capture lane
-  read as `Ptr` was one (`callee_binding`), and a mut fn CELL loaded
-  at the call's answer type was its twin (the box read as `i64`, LLVM
-  refused). The fourth and fifth instances of A READ WEARS THE
-  TYPE OF WHAT IS READ: a capture wears the CAPTURED binding's
-  type, seated by typing (`TypeFacts.captures`), a cell's load the
-  DEFINITION's (`def_type_of`) — at every read that MINTS, which
-  in `callee_binding` is exactly those two.
+  answer never retained — a read of freed memory. A capture lane
+  read as `Ptr` was one, and a mut fn CELL loaded at the call's
+  answer type was its twin (the box read as `i64`, LLVM refused),
+  both in the retired lowering pass's callee read. The fourth and
+  fifth instances of A READ WEARS THE TYPE OF WHAT IS READ. In the
+  program layer a name resolves to a `Bound` (core/lowering.av) that
+  carries the BINDING's own type, and `Lowering.held(b)` reads every
+  kind at it: a capture's lane (`Bound.Outer`) at the captured
+  binding's type, a cell's load (`Bound.Slot`) at the binding's,
+  never at the type of the node doing the reading.
 - A FN TYPE CARRIES ITS SEATS' CONTRACT: `fn(mut Cx, int) -> int`
   is a DIFFERENT TYPE from `fn(Cx, int) -> int`, and the interner
   keeps them apart (the marks ride the key). That is the missing
@@ -1490,48 +1497,38 @@ registry is the idiom engine's spec, written by dogfooding.
   site), a scaffold (`avra new ins`), and a keeper (`make vocab`).
   Per-instruction spec files were measured and REFUSED (ROADMAP);
   re-measure at ~40 instructions, do not re-argue.
-- THE EMISSION VOCABULARY (features/emit.av): a feature's lowering
-  emits its own VALUE shape and SPEAKS every control shape —
-  `cx.open_region`/`arm_end`/`close_region`, `loop_start`/`loop_cond`/
-  `loop_end`, the walk (`opened`/`counted`/`turn_*`), the cells,
-  `const_int`/`const_bool`, `measured_reg`/`measure_of` — never a
-  raw `cx.emit(Ins.IfStart…)` or `Ins.LoopStart`. A TWO-ARMED REGION
-  IS ONE EXPRESSION: `cx.region(c, e) { cx -> … } else { cx -> … }`,
-  `region_as`, `presence` (the present arm handed what the value
-  carries), `void_region`/`void_branches` — the brackets spoken once
-  inside the verb, so no site can mismatch them; the open/arm/close
-  verbs remain for folds and switches. The block takes the context
-  as a `mut` seat heard from the slot, never as a capture. RUNTIME
-  CALLS route through ONE door too: `call`/`call_at`/`call_void`
-  mint-and-emit `Ins.CallRt(Void)?`, and every row's OWN generated
-  method (`cx.<name>(sh, args)`, `features/rt.av`, from
-  `core/rt_namespace.av`'s projection of `rt_sigs()`) calls through
-  one of the three — a bare `Ins.CallRt(dst, "avra_x", args)` outside
-  them is style.raw_rt_call's own refusal, and a misspelled or wrong-arity call
-  through the generated method is the ordinary "no method"/method-
-  arity refusal (F2030) at typing, for free. EVERY OTHER VALUE-
-  PRODUCING SHAPE mints and emits in ONE call too, the same
-  `verb(sh, …)`/`verb_at(e, …)` split as `call`/`call_at` — a fixed
-  shape (or an explicit `TypeId`) beside a node's own answer type:
-  `bin`/`bin_at`, `un`/`un_at`, `pack` (a `TypeId` always, no site
-  needs the node's), `call_decl`/`call_decl_at` (a declared fn's own
-  symbol — never a runtime row, that is `call`), `call_ptr_at` (a
-  call THROUGH a register holding code), and the literal twins
-  `const_int_at`/`const_bool_at`/`const_str_at` beside the fixed-shape
-  three — a source LITERAL's own node may carry a NAMED seat's type
-  (a literal fills a named seat directly), never the raw scalar the
-  fixed forms mint at, so a literal's defining register needs the
-  node-tied verb. A raw `let dst = cx.mint_shape(sh); cx.emit(Ins.…
-  (dst, …))` outside `emit.av` is style.raw_mint_emit's refusal; a shape with only
-  ONE call site (`FnAddr`, `ConstFloat`, a bare uninitialized
-  `Alloca`) has no covering verb and stays a two-statement pair, and
-  a site whose one register answers several branches — a mint shared
-  across match arms, a mint at neither a fixed shape nor a node's own
-  type — is licensed at the site. Two
-  engines read one instruction stream by construction; style.raw_region ratchets
-  the raw brackets, style.free_state_verb the free verbs, style.raw_rt_call the raw runtime-call
-  string, style.raw_mint_emit the raw mint-then-emit split, and the vocabulary grows
-  with the next shared shape.
+- THE EMISSION VOCABULARY IS `Lowering`'s (core/lowering.av, and
+  the `impl Lowering` blocks across core/): a feature's lowering
+  rule (`impl Lowers`, `impl StmtLowers`) SPEAKS every shape through
+  its verbs and never emits an instruction itself. A value shape one
+  feature alone mints is a verb in that feature's own `impl
+  Lowering` (features/floats/lowers.av's `unary`), minting and
+  emitting as core's verbs do. A TWO-ARMED REGION
+  IS ONE EXPRESSION: `cx.region(c, l) { cx -> … } else { cx -> … }`
+  answers a value of layout `l`, and `switched` (N arms over a
+  selector), `void_region` and `void_branches` are its siblings. Each
+  speaks its brackets once, inside the verb, so no rule can open a
+  bracket it does not close, and the answer mints after every arm's.
+  The block takes the context as a `mut` seat heard from the slot,
+  never as a capture. Loops are `loop_start`/`loop_cond`/`loop_end`,
+  and a walk is `walk_list`/`walk_map`/`walk_range`/`walk_octets`.
+  Cells are `seeded_cell`/`loaded`/`stored`, constants
+  `const_int`/`const_bool`/`const_str`/`const_float`, and operations
+  `bin`/`not`/`pack`. CALLS have one door per kind of callee:
+  `call_fn` calls a declared fn by its symbol, noting it reached and
+  testing for an unwind after it. A runtime row goes through
+  `call_row`/`run_row`, or `call_words`/`run_words` where each value
+  crosses as one word, and a fn C defines through `call_c`. Every
+  value-producing verb MINTS AND EMITS IN ONE CALL, operands first and
+  the answer last (THE MINT LAW), so no rule holds a minted register
+  its instruction has not defined yet. The raw `Ins.IfStart`/
+  `ArmEnd`/`RegionEnd`/`LoopStart`/`LoopCond`/`LoopEnd`/
+  `ScopeEnter`/`ScopeExit` emits stand inside the verbs alone, each
+  licensed there ("this IS the verb"), and `compiler.if_start_raw`
+  and its siblings refuse one anywhere else. Two engines read one
+  instruction stream by construction, and the vocabulary grows with
+  the next shared shape: a verb a second rule would spell again
+  belongs to core's `impl Lowering`, never to the feature.
 - A DERIVE RUN TYPES THE DERIVE FN AND WHAT IT REACHES, NEVER ITS FILE.
   A compile-time run lowers its unit against `analyzed_decl` (only
   `typed(d)`), so a derive's file may hold fns that call methods of the
@@ -1550,10 +1547,13 @@ registry is the idiom engine's spec, written by dogfooding.
   `cx.type(Map<string, want>)` — a type literal, the type in its own
   spelling folded ONCE by its receiver's `interned` (core/types.av's
   `TypeLit`); a name that spells no shape is a HOLE, the `TypeId`
-  binding it names. `intern(Type.Opt(intern(Type.Str)))` is style.interned_by_hand. The
-  receiver is any value with `interned`: the registry, TypeCx,
-  LowerCx, Decls. A declared type has no spelling — bind its id and
-  name the binding.
+  binding it names. `intern(Type.Opt(intern(Type.Str)))` is the rebuilt form, and no rule finds it today. The
+  receiver is any value with `interned`: the registry, Decls. A
+  declared type has no spelling — bind its id and name the binding.
+  The program layer's currency is the `SignedType` VALUE, compared by
+  its spelling (`t.spelled()`) and built by its head's own verbs —
+  `owned_type("int")`, `list_of(t)`, `null_type()`, `t with { args:
+  … }` (core/checking.av, core/signed_types.av).
 - THE IR's BOOL LAW (ours, enforced by the evaluator): `&&`/`||`
   are never `Bin` over bool registers — they are lazy regions
   (`IfStart … ArmEnd … RegionEnd`); a `Bin(Or)` on bools is the
@@ -1563,35 +1563,46 @@ registry is the idiom engine's spec, written by dogfooding.
   constant it compares to), the answer last.
 - A feature is a directory: `mod.av` is the declarative manifest
   (component + tables), `builders.av` holds parse lowering,
-  `semantics.av` holds its `Meaning` impl (the record's own
-  passes, dispatch one-liners), and rule bodies live by
-  concern — `check.av` for typing, `lower.av` for MEANING (lowering
-  is the one semantics; the IR interpreter and the backend both
+  `semantics.av` holds its `Meaning` impl (its resolve and, for a
+  sugar, what it means), and rule bodies live by concern —
+  `checks.av` for typing (`impl Checks`, `impl StmtChecks`),
+  `lowers.av` for MEANING (`impl Lowers`, `impl StmtLowers`; lowering
+  is the one semantics, and the IR interpreter and the backend both
   consume it). Passes NEVER match feature nodes: an expression's
-  passes (`resolve`/`type_of`/`lower`) are the record's own
-  `impl Meaning`, reached on the `Expr` value through
-  `@delegates(Expr)`; its walk (`kids`, `heirs`) is derived per member by
-  `collect enum Expr: Kids, Heirs`, and an `impl Kids`/`impl Heirs` is
-  the override of a node that hides or forwards; a pattern's are its
-  record's `impl PatSemantics` through `pat_semantics_of`; the trait
-  impl forces every pass method at compile time.
+  rules are the record's own impls, and `collect enum Expr: …,
+  Checks, Lowers` (core/nodes.av) dispatches them on the `Expr`
+  value — `Stmt` likewise over `StmtChecks, StmtLowers`, a pattern's
+  typing over `Pat: PatChecks`. A member with no rule of its own
+  takes the derived default: its lowering says it is not lowered yet,
+  its typing checks what it holds, and a member that BINDS a name
+  gets no typing default at all, so it does not build until its
+  feature writes the rule. Its walk (`kids`, `heirs`) is derived per
+  member by the same collect, and an `impl Kids`/`impl Heirs` is the
+  override of a node that hides or forwards. A sugar is checked and
+  lowered as what it means (`Checks.meaning_expected`,
+  `StmtLowers.meant_lowered`).
 - A pass CONTEXT carries the pass's STATE verbs only — walk, look
   up, record, emit, mint, slots — never a feature's rule. A
   feature-named fn on a cx (`check_mut`, `emit_loop`) is a rule
   body living in a driver; it moves home to the feature dir and
-  reaches state through general verbs. contract.av changes only
-  when a feature needs a verb NO feature has ever needed. The
-  statement and expression spines share ONE context per pass
-  (`type_stmt(mut cx: TypeCx, s)`): the context IS the pass's
-  state, and the walk's verbs are its methods, written where the
-  walk lives (compiler/typing.av's `impl TypeCx`).
+  reaches state through general verbs. The program layer's two
+  contexts are `Checking` (core/checking.av), one body being typed,
+  and `Lowering` (core/lowering.av), one body being lowered; each is
+  an identity whose tables are Cells, so every rule writes the one
+  table. A context grows only when a feature needs a verb NO feature
+  has ever needed. The statement and expression spines share ONE
+  context per pass (`cx.check_stmt(s)`, `cx.lower_stmt(s)`): the
+  context IS the pass's state, and the walk's verbs are its methods,
+  written in core's `impl Checking`/`impl Lowering` blocks.
 - Keywords are never listed by hand: they derive from the assembled
   grammar's identifier-shaped literals (`g.keywords()`, a method on
   a Grammar VALUE — Avra has no type-qualified call) — a feature's
   gram fragment IS its keyword claim.
-  A feature owning a STATEMENT kind also impls `StmtSemantics`
-  (`stmt.av` or `semantics.av`) — the drivers' one statement loop
-  reaches it on the `Stmt` value through `@delegates(Stmt)`.
+  A feature owning a STATEMENT kind writes its rules as the record's
+  `impl StmtChecks` and `impl StmtLowers`, which `collect enum Stmt`
+  dispatches on the `Stmt` value, and its resolve as `impl
+  StmtSemantics` (`stmt.av` or `semantics.av`), reached through
+  `@delegates(Stmt)`.
   Start a feature with `avra new feature <name>`; prove it with a
   program test (`<feature>/tests/<name>/<name>.av` + `.expected` — a
   program gets a directory of its own, so its names are its own,
@@ -1655,20 +1666,25 @@ registry is the idiom engine's spec, written by dogfooding.
   GB for 60k pushes, 0.26 s and 1.6 MB fixed; the gate's peak fell
   3.4 GB -> 1.9 GB. A loop region opens a scope for its condition;
   lower_test pins the placement.
-- A `defer`'s FRAME IS ITS STATEMENT LIST: a scope bracket
-  (`cx.scope_enter()`/`cx.scope_exit(r)`) or a statement-list arm
-  (`cx.arm_stmts(stmts)`) — never a raw `Ins.ScopeEnter`/`ScopeExit`
-  through a LowerCx, never a bare `cx.lower_stmts` inside an arm. A
-  raw bracket is invisible to the frames, so a `defer` inside it
-  runs at the ENCLOSING frame's end (an `if` statement's branch did
-  exactly that). The seats' bracket in lower_fn/lower_lambda is
-  `seats_enter/seats_exit` — no statement list, no frame — so a
-  body's block is depth 1 and its close is the fn's TAIL. And an
-  early exit calls `cx.leaving(answer)` (an answer — an `errdefer`
-  runs behind its tag when it is a failing `Result`) or
-  `cx.failing()` (the failure channel — `fail`, `?` — which runs
-  `errdefer`s unconditionally) BEFORE its `Ins.FnExit`: the value is
-  computed, the deferred calls come next, then the exit.
+- A `defer`'s FRAME IS ITS STATEMENT LIST. `Lowering` keeps two
+  brackets, and they are different things: the memory pass's scope
+  (`cx.scope_enter()`/`cx.scope_exit(r)`, which emit `ScopeEnter`/
+  `ScopeExit`) and the FRAME (`cx.opened()`/`cx.closed()`/
+  `cx.closed_giving(r)`, core/endings.av), the names a scope binds
+  and what it ends — tasks joined, deferred bodies run. A statement
+  list opens both, as a block does (features/block/lowers.av), or is
+  lowered as an arm through `cx.arm_stmts(value)`, which opens its
+  frame — never a bare loop of `cx.lower_stmt` inside an arm. A
+  memory scope with no frame is invisible to `defer`, so a `defer`
+  inside it runs at the ENCLOSING frame's end (an `if` statement's
+  branch did exactly that). And every exit ends what every frame
+  holds BEFORE its `Ins.FnExit`: `cx.answer_exit(answer)` (an
+  answer — an `errdefer` runs behind its tag when it is a failing
+  `Result`), `cx.fail_exit(failure)` (the failure channel — `fail`,
+  `?` — which runs `errdefer`s unconditionally) and
+  `cx.unwound_exit()` (an unwind, its deferred calls shielded from
+  the cancel). The value is computed, the deferred calls come next,
+  then the exit.
 
 ## The subset today
 
@@ -1867,8 +1883,8 @@ Runtime facts, ours to ratify:
   `Memo.settle` (family, arg, fingerprint) in @std/relation's
   engine/answers.av, every
   `Binder.declare` (name, file) in features/namespace.av, every
-  failed `named_type` lookup in compiler/typing/declare.av, every
-  file a check PARSES (`Q parse <path>`, compiler/program.av), every
+  code hash a program answers (`Q hash`, compiler/item_program.av),
+  every file a check PARSES (`Q parse <path>`, compiler/program.av), every
   ATTEMPT a derivation makes (`Q attempt <turn> hold … reading <n>`,
   compiler/derive.av) — behind
   `avra_qtrace` (runtime/avra_runtime.c), inert without the flag.
