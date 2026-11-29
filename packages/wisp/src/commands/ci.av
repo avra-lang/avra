@@ -1,6 +1,8 @@
 //! `wisp ci <verb> …` — what a CI step asks of the run it stands in.
 //!
 //!     wisp ci step-cpu [--state] <label> -- <command…>
+//!     wisp ci dup-run --repo <owner/repo> --sha <head> --run <own run id> [--accept <key>] [--any]
+//!     wisp ci dup-run --self-test
 //!
 //! STEP-CPU RUNS ONE CI STEP AND RECORDS WHAT IT COST: the largest process's peak RSS (said), and the
 //! step's user+sys CPU appended to speed.log as `speed cpu-<cpu>-<label>[-warm|-cold|-part] <seconds>`.
@@ -12,10 +14,20 @@
 //! (tools/speed_note.sh compares like with like). A step that prints no `held` line has no state and
 //! keeps the bare name; only a step asked with `--state` reads one, and it also records the compile's
 //! own seconds as `phases-…`. The step's stderr passes through as it is said.
-use @std.cli.{CliResult, Runnable, arg, command, flag}
-use @std.io.{append_bytes, read_text, remove, this_process}
+//!
+//! DUP-RUN: a `labeled` run never doubles a gate another run on its head is already giving. The label
+//! and the open of one draft start two checks runs on one head; both read the PR's mode at run time,
+//! so both give the full gate. A labeled run waits for the other runs on its head, then mirrors the
+//! verdict of the one that did the work, so the head's required check states exactly one result. A
+//! run that did no full work (a light run) is not a verdict: the labeled run does the work. `--any`
+//! counts a light run's verdict too: a label other than `full-ci` only restates it. Prints `work`, or
+//! `mirror <conclusion> <run id>`.
+use @std.cli.{CliResult, Runnable, arg, argv, command, flag, option}
+use @std.io.{append_bytes, env_or, read_text, remove, this_process}
+use @std.json.{Json, parse}
 use @std.process.{children_spent, cmd, inherited, tool}
 use @std.text.{ascii_lower}
+use @std.time.{secs, sleep}
 use commands.runner.{cpu_tag}
 
 type CiCmd = {}
@@ -25,15 +37,16 @@ impl Runnable for CiCmd {
         let rest = args.args_of("rest")
         match args.arg("verb") {
             "step-cpu" -> if rest.length >= 2 { step_cpu(args.has_flag("state"), rest[0], rest.drop(1)) } else { usage() },
+            "dup-run" -> if args.has_flag("self_test") { dup_self_test() } else { dup_run(args) },
             _ -> usage(),
         }
     }
 }
 
 export command ci {
-    description: "What a CI step asks of its run: `step-cpu`, a step's CPU and peak recorded"
+    description: "What a CI step asks of its run: `step-cpu`, a step's CPU and peak recorded; `dup-run`, whether a labeled run works or mirrors"
     arg verb {
-        description: "`step-cpu`"
+        description: "`step-cpu` or `dup-run`"
         required: true
     }
     arg rest {
@@ -41,11 +54,19 @@ export command ci {
         variadic: true
     }
     flag state { description: "step-cpu: read the store's state from the step's `held` and `time:` lines" }
+    option repo { description: "dup-run: the repository, owner/name" }
+    option sha { description: "dup-run: the head the runs stand on" }
+    option run { description: "dup-run: this run's id" }
+    option accept { description: "dup-run: the waiver key this run judges under" }
+    flag any { description: "dup-run: a light run's verdict counts too" }
+    flag self_test { description: "dup-run: the decision held to its cases" }
     run: CiCmd {}
 }
 
 fn usage() -> int {
-    eprintln("usage: wisp ci step-cpu [--state] <label> -- <command…>")
+    eprintln(
+        "usage: wisp ci step-cpu [--state] <label> -- <command…> | dup-run --repo <r> --sha <s> --run <id> [--accept <key>] [--any] | dup-run --self-test",
+    )
     2
 }
 
@@ -198,3 +219,276 @@ fn digits_end(s: string, from: int) -> int {
 }
 
 fn number(s: string, from: int, to: int) -> int { (from..to).fold(0, (n, i) -> n * 10 + s.char_code(i) - 48) }
+
+// ── dup-run ──
+
+/// The workflow whose runs are judged.
+const WORKFLOW: string = "checks"
+
+/// The step `test` reaches only for a run that planned the full gate.
+const VERDICT_STEP: string = "verdict"
+
+/// How long a wait for an earlier run sleeps between asks, and when it gives up and works.
+const WAIT_S: int = 30
+
+const GIVE_UP_S: int = 2700
+
+/// Another run on the head: its id, its status and conclusion, whether it gave the full gate, and the
+/// waiver key it judged under (null for a run that predates the step).
+export type Sibling = { id: int, status: string, conclusion: string, full: bool, accept: string? = null }
+
+/// What a labeled run does: `work` when no run carries the verdict, `wait` while an EARLIER one is
+/// live, else `mirror <conclusion> <id>` of the newest that finished under this run's waiver.
+/// A RUN WAITS ONLY ON THE RUNS THAT STARTED BEFORE IT: a `labeled` and an `unlabeled` run sit in
+/// different concurrency groups, so a wait on a LATER sibling is a wait on a run that is itself waiting
+/// on this one, and ids are a total order, so the earliest decides first and nothing cycles. A
+/// cancelled (or skipped, or never-concluded) run carries no verdict, and only a verdict given under
+/// this run's waiver counts: the speed judge reads the PR body fresh, so an edited body is judged again.
+export fn decide(own: int, others: List<Sibling>, any_run: bool, accept: string?) -> string {
+    if others.any(it.status != "completed" && it.id < own) { return "wait" }
+    let done = others.filter(carries_verdict(it, any_run, accept))
+    let first? = done.first() else { return "work" }
+    let newest = done.fold(first, (a: Sibling, b: Sibling) -> if b.id > a.id { b } else { a })
+    "mirror ${newest.conclusion} ${newest.id}"
+}
+
+fn carries_verdict(o: Sibling, any_run: bool, accept: string?) -> bool {
+    (o.full || any_run) &&
+        (o.conclusion == "success" || o.conclusion == "failure") &&
+        (accept == null || o.accept == accept)
+}
+
+/// A run gave the full gate when its `test` job reached the `verdict` step: a light run's `test`
+/// refuses it in `light draft` instead, and a mirrored one never reaches it at all. NO HEAVY LEG CAN
+/// ANSWER THIS: a run whose diff owes no compiler plans the full gate and still skips `keepers-a`.
+/// A renamed step leaves this answering false, which spends a gate rather than mirroring a light run.
+export fn ran_full(jobs: List<Json>) -> bool {
+    jobs.any((j) -> text_at(j, "name") == "test" && items_at(j, "steps").any(reached_verdict(it)))
+}
+
+fn reached_verdict(step: Json) -> bool { text_at(step, "name") == VERDICT_STEP && text_at(step, "conclusion") != "skipped" }
+
+/// The waiver key a run judged under: the `accepts <key>` step of its `test` job, or null.
+export fn accept_of(jobs: List<Json>) -> string? {
+    let test? = jobs.find(text_at(it, "name") == "test") else { return null }
+    let step? = items_at(test, "steps").find(text_at(it, "name").starts_with("accepts ")) else { return null }
+    text_at(step, "name").substring(8, text_at(step, "name").length)
+}
+
+fn member(v: Json, key: string) -> Json {
+    match v { .Obj(fields) -> fields.find(it.key == key)?.value ?? Json.Null, rest -> Json.Null }
+}
+
+fn text_at(v: Json, key: string) -> string { match member(v, key) { .Str(s) -> s, rest -> "" } }
+
+fn int_at(v: Json, key: string) -> int { match member(v, key) { .Int(n) -> n, rest -> 0 } }
+
+fn items_at(v: Json, key: string) -> List<Json> { match member(v, key) { .Arr(items) -> items, rest -> [] } }
+
+fn dup_run(args: CliResult) -> int {
+    let repo = args.option("repo")
+    let sha = args.option("sha")
+    let own = number(args.option("run"), 0, args.option("run").length)
+    if repo == "" || sha == "" || own == 0 { return usage() }
+    let accept = if argv().contains("--accept") { args.option("accept") } else { null }
+    let token = env_or("GH_TOKEN", "")
+    mut waited = 0
+    while true {
+        let verdict = decide(own, siblings(repo, sha, own, token), args.has_flag("any"), accept)
+        if verdict != "wait" || waited >= GIVE_UP_S {
+            println(if verdict == "wait" { "work" } else { verdict })
+            return 0
+        }
+        sleep(secs(WAIT_S))
+        waited = waited + WAIT_S
+    }
+    0
+}
+
+/// The other `checks` runs on the head, each judged by its jobs.
+fn siblings(repo: string, sha: string, own: int, token: string) -> List<Sibling> {
+    let base = "https://api.github.com/repos/${repo}/actions/runs"
+    let runs = items_at(
+        fetched("${base}?head_sha=${sha}&event=pull_request&per_page=100", token),
+        "workflow_runs",
+    )
+    [sibling_of(r, items_at(fetched("${base}/${int_at(r, "id")}/jobs?per_page=100", token), "jobs")) for r in runs if int_at(r, "id") != own && text_at(r, "name") == WORKFLOW]
+}
+
+fn sibling_of(r: Json, jobs: List<Json>) -> Sibling {
+    Sibling {
+        id: int_at(r, "id"),
+        status: text_at(r, "status"),
+        conclusion: text_at(r, "conclusion"),
+        full: ran_full(jobs),
+        accept: accept_of(jobs),
+    }
+}
+
+/// The API's answer at `url`, or null JSON when it did not answer.
+fn fetched(url: string, token: string) -> Json {
+    let curl? = match tool("curl") { .Ok(t) -> t, .Err(_) -> null } else { return Json.Null }
+    let words = [
+        "-fsS",
+        "-m",
+        "30",
+        "-H",
+        "Authorization: Bearer ${token}",
+        "-H",
+        "Accept: application/vnd.github+json",
+        url,
+    ]
+    match (cmd(curl, words) with { env: inherited(), timeout: secs(60) }).run() {
+        .Ok(o) -> parse(o.stdout) catch Json.Null,
+        .Err(_) -> Json.Null,
+    }
+}
+
+// ── dup-run's cases ──
+
+/// A decision case: its name, the siblings, whether light verdicts count, the waiver, the answer.
+export type DupCase = { name: string, rows: List<Sibling>, any_run: bool = false, accept: string? = null, want: string }
+
+/// A full-run case: its name, a run's jobs, and whether it gave the full gate.
+export type FullCase = { name: string, jobs: string, want: bool }
+
+fn done(id: int, conclusion: string, full: bool) -> Sibling { Sibling { id: id, status: "completed", conclusion: conclusion, full: full } }
+
+fn live(id: int, full: bool) -> Sibling { Sibling { id: id, status: "in_progress", conclusion: "", full: full } }
+
+/// Every decision case, each judged for run 9.
+export fn dup_cases() -> List<DupCase> {
+    [
+        DupCase { name: "no other run: this run works", rows: [], want: "work" },
+        DupCase { name: "another run still live: wait for it", rows: [live(5, true)], want: "wait" },
+        DupCase {
+            name: "opened + labeled: the other full run's verdict is mirrored",
+            rows: [done(5, "success", true)],
+            want: "mirror success 5",
+        },
+        DupCase {
+            name: "a failed full run is mirrored, not re-gated",
+            rows: [done(5, "failure", true)],
+            want: "mirror failure 5",
+        },
+        DupCase {
+            name: "a light run is not a verdict: this run does the work",
+            rows: [done(5, "failure", false)],
+            want: "work",
+        },
+        DupCase {
+            name: "a light run beside a full one: the full verdict stands",
+            rows: [done(4, "failure", false), done(5, "success", true)],
+            want: "mirror success 5",
+        },
+        DupCase {
+            name: "a cancelled full run carries nothing: this run does the work",
+            rows: [done(5, "cancelled", true)],
+            want: "work",
+        },
+        DupCase {
+            name: "a cancelled run beside a finished one: the finished verdict stands",
+            rows: [done(4, "success", true), done(5, "cancelled", true)],
+            want: "mirror success 4",
+        },
+        DupCase {
+            name: "a failure under another waiver is not mirrored: the edited body is judged again",
+            rows: [done(5, "failure", true) with { accept: "aaa" }],
+            accept: "bbb",
+            want: "work",
+        },
+        DupCase {
+            name: "a verdict under the same waiver is mirrored",
+            rows: [done(5, "failure", true) with { accept: "bbb" }],
+            accept: "bbb",
+            want: "mirror failure 5",
+        },
+        DupCase {
+            name: "a run that predates the key carries no verdict under a waiver",
+            rows: [done(5, "success", true)],
+            accept: "bbb",
+            want: "work",
+        },
+        DupCase {
+            name: "another label restates a light run's verdict too",
+            rows: [done(5, "success", false)],
+            any_run: true,
+            want: "mirror success 5",
+        },
+        DupCase {
+            name: "another label with no finished run does the work",
+            rows: [done(5, "cancelled", false)],
+            any_run: true,
+            want: "work",
+        },
+        DupCase {
+            name: "two label runs live together: the later one is not waited for, so the pair cannot stall",
+            rows: [live(12, false)],
+            want: "work",
+        },
+        DupCase {
+            name: "an earlier live run is waited for and a later one is not",
+            rows: [live(4, false), live(12, false)],
+            want: "wait",
+        },
+    ]
+}
+
+/// Every full-run case, a run's jobs as the API spells them.
+export fn full_cases() -> List<FullCase> {
+    [
+        FullCase {
+            name: "a light run's test refuses it in `light draft`: not a full run",
+            jobs: "[{\"name\": \"test\", \"conclusion\": \"failure\", \"steps\": [{\"name\": \"mirror\", \"conclusion\": \"skipped\"}, {\"name\": \"light draft\", \"conclusion\": \"failure\"}, {\"name\": \"verdict\", \"conclusion\": \"skipped\"}]}]",
+            want: false,
+        },
+        FullCase {
+            name: "a run that owed no compiler gave the full gate anyway: keepers-a skipped, verdict ran",
+            jobs: "[{\"name\": \"prepare\", \"conclusion\": \"success\"}, {\"name\": \"keepers-a\", \"conclusion\": \"skipped\"}, {\"name\": \"test\", \"conclusion\": \"success\", \"steps\": [{\"name\": \"light draft\", \"conclusion\": \"skipped\"}, {\"name\": \"verdict\", \"conclusion\": \"success\"}]}]",
+            want: true,
+        },
+        FullCase {
+            name: "a mirrored run carries a verdict but gave no gate: not a full run",
+            jobs: "[{\"name\": \"test\", \"conclusion\": \"failure\", \"steps\": [{\"name\": \"mirror\", \"conclusion\": \"failure\"}, {\"name\": \"verdict\", \"conclusion\": \"skipped\"}]}]",
+            want: false,
+        },
+        FullCase {
+            name: "a verdict still running counts as the full run's",
+            jobs: "[{\"name\": \"test\", \"conclusion\": null, \"steps\": [{\"name\": \"verdict\", \"conclusion\": null}]}]",
+            want: true,
+        },
+        FullCase {
+            name: "no test job at all: not a full run",
+            jobs: "[{\"name\": \"prepare\", \"conclusion\": \"success\"}]",
+            want: false,
+        },
+    ]
+}
+
+/// The jobs a case spells.
+export fn jobs_of(text: string) -> List<Json> { match parse(text) catch Json.Null { .Arr(items) -> items, rest -> [] } }
+
+/// Each case that does not hold, said; the waiver key's read counted beside them.
+export fn dup_misses() -> List<string> {
+    let decided = [c.name for c in dup_cases() if decide(9, c.rows, c.any_run, c.accept) != c.want]
+    let full = [c.name for c in full_cases() if ran_full(jobs_of(c.jobs)) != c.want]
+    let keyed = accept_of(
+            jobs_of(
+                "[{\"name\": \"test\", \"steps\": [{\"name\": \"mirror\"}, {\"name\": \"accepts abc123\"}]}, {\"name\": \"x\"}]",
+            ),
+        ) == "abc123" &&
+        accept_of(jobs_of("[{\"name\": \"test\", \"steps\": [{\"name\": \"verdict\"}]}]")) == null
+    decided
+        .concat(full)
+        .concat(if keyed { [] } else { ["the waiver key is read from the test job's `accepts` step"] })
+}
+
+fn dup_self_test() -> int {
+    let missed = dup_misses()
+    for m in missed { println("ci_dup_run: FAILED — ${m}") }
+    if !missed.is_empty() { return 1 }
+    println(
+        "ci_dup_run: self-test clean — ${dup_cases().length + full_cases().length + 1} case(s)",
+    )
+    0
+}
