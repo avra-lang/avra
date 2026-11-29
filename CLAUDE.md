@@ -951,12 +951,8 @@ registry is the idiom engine's spec, written by dogfooding.
   package is a PIN and wins for the whole graph. The old blocker —
   one directory under two spellings refusing as F4014 — is paid in
   `admitted`, which compares `host.absolute(...)` of both roots.
-  RECORDED TRIGGER: the compiler's own manifests (`packages/std-*`,
-  `packages/cli`) still declare their `@std/*` rows, and must, until
-  `make seed` on main carries this resolver — the committed seed
-  compiles HEAD in `seed-check`, and a seed that predates the door
-  cannot read a manifest with no rows. Strip them in the slice after
-  that refresh, and the pin law holds across the tree.
+  The compiler's own manifests carry no `@std/*` row, so its std
+  answers are shared and ship.
 - THE PRELUDE IS THE FLOOR: `@std/prelude` (packages/std-prelude) is
   seen by every file in every package without a `use` — `println`,
   `eprintln`, `Entry<K, V>` (what `m.entries()` answers) and
