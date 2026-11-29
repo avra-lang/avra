@@ -127,6 +127,9 @@ export const targets = table<Target> {
 - A dial changes the SHEET, not the html, so a semantic snapshot is per case × target, plus one sheet
   snapshot per dial. In the browser, every case is drawn under every dial.
 - A native target is one more row (`.Native`). Parity (§5c) compares rows, not stories.
+- A setting the reader's ENGINE imposes on the whole page (forced colours, reduced motion, a text
+  spacing sheet) is no dial: no frame can wear it beside another. It is a READER'S PASS — the page
+  opened again under it, its light frames judged by the families the pass names (§10, slice 10).
 
 ## 5. Three uses of one set (all inside `@std/ui_gallery`)
 
@@ -200,7 +203,7 @@ The browser numbers are estimates from the board's measured rows. The snapshot n
 | # | Ask | Today | Needed for |
 |---|---|---|---|
 | A1 | **A collect projects any declaration it gathers as its compile-time description**, a component as a record type is (`kind: it` → `Type`) | P2: refused for a component, accepted for a `type` | Optional: removes the `@viewed` row; the derive's row works without it |
-| A2 | **A build-time law over a settled value**: a const or collection whose check refuses the BUILD, naming what it found (here: a gathered declaration of one kind with no partner of another) | the check is a test (P6) | "one with no story is refused" as a compile error, not a red suite |
+| A2 | **A build-time law over a settled value**: a const or collection whose check refuses the BUILD, naming what it found (here: a gathered declaration of one kind with no partner of another) | the check is a test (P6), and stays one: a `rule` matches syntax, and this law reads a gathered value, so it waits on a compiler lane taking A2 | "one with no story is refused" as a compile error, not a red suite |
 | A3 | **A declaration's own source text, at compile time** (`Fn.text`, or `Loc.file` as a readable path) | `f.at` gives `p5/src/button_story.av#801238622:8-53`: a module key, not a path | showing the base's own source; derived cases need nothing |
 | A4 | **A value scoped to a subtree** (`ctx theme`, already planned in UI.md) | absent | light and dark side by side on ONE page; two frames until then |
 
@@ -577,4 +580,24 @@ un-indents the words under a refused field parts a case.
 
 **The cost.** One turn per 80 ms while a busy mark is on a live screen, none otherwise. A refused
 field's words, once per target; an id per refused field with words.
+
+### Slice 10 — the readers' passes: text spacing, forced colours, reduced motion
+
+| Pass | The reader's setting | Families asked of every light frame |
+|---|---|---|
+| `spacing` | WCAG 1.4.12's sheet over the frames: line height 1.5, paragraphs 2, letters 0.12 and words 0.16 of the type | `contained@spacing`, `input-held@spacing`, `clipped`: no box that hides its overflow cuts words off |
+| `forced` | Firefox's forced colours (`browser.display.document_color_use`) | `bounded`: every control keeps a border, an outline, a link's underline or the engine's own widget; `marked`: a selected, pressed, current or ticked state differs from its stateless twin in something the system's colours leave standing |
+| `still` | Firefox's reduced motion (`ui.prefersReducedMotion`) | `still`: no animation runs in a frame |
+
+Each family says what it examined, and one that examined nothing reads `empty`, never `ok`: on the
+static page, `clipped` 125 worded elements, `bounded` 67 controls, `marked` 1 state, `still` 312
+elements. Every pass family has its mutant (a box hiding a word's overflow, controls stripped of
+border, outline and appearance, a selected twin differing in background only, an animation on every
+button), each caught. The passes run in Firefox, whose prefs set them; another engine says so.
+
+**What it found.** Nothing: std-ui's controls carry borders, a link its underline, and nothing it
+draws animates. `marked` has one state to judge, since std-ui draws no selection in HTML beyond the
+engine's own widgets; its next subject is the first view that does.
+
+**The cost.** Three more page loads of the light frames, plus four mutant loads: no runtime bytes.
 

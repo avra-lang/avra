@@ -7,6 +7,10 @@
 // THE MUTANT: each family is asked again of a page broken in exactly what it asserts, and must
 // fail there — a family that holds over a page that breaks it asserts nothing.
 //
+// THE READERS' PASSES: a setting the reader's engine imposes on the whole page (text spacing,
+// forced colours, reduced motion) is judged on a page opened again under it (`passes`), and each
+// of its families says what it examined; one that examined nothing reads `empty`.
+//
 //   node claims.mjs <page url> [--engine firefox|webkit|chromium] [--device "iPhone 15"] [--no-mutants]
 //
 // PLAYWRIGHT_DIR names the directory holding node_modules/playwright (webkit, chromium); Firefox is
@@ -28,11 +32,11 @@ const only = word("--view");
 
 // ── the engine ────────────────────────────────────────────────────
 
-async function opened() {
+async function opened(prefs = {}) {
   if (engine === "firefox") {
     const binary = firefoxBinary();
     if (!binary) { console.log("storyboard: no Firefox on this machine (FIREFOX names one)"); process.exit(3); }
-    return openFirefox(binary, url, { width: 1280, height: 900 });
+    return openFirefox(binary, url, { width: 1280, height: 900, prefs });
   }
   const pw = await import(pathToFileURL(path.join(process.env.PLAYWRIGHT_DIR ?? ".", "node_modules/playwright/index.mjs")).href).catch((e) => ({ said: String(e.message).split("\n")[0] }));
   const launcher = pw[engine];
@@ -74,11 +78,11 @@ const HEARD = `(() => {
   return counts;
 })()`;
 
-async function ready(page) {
+async function ready(page, ticked = ["more", "large", "narrow", "rtl"]) {
   // the module mounts after the load: a box pressed before it hears nothing
   await page.read(`new Promise((done) => { const look = () => document.querySelector("article, section h2, h2") ? done(1) : setTimeout(look, 50); look(); })`);
   await page.frame();
-  for (const dial of ["more", "large", "narrow", "rtl"]) {
+  for (const dial of ticked) {
     const ticked = await page.read(`(() => { const box = [...document.querySelectorAll("label")].find((l) => l.textContent.trim() === ${JSON.stringify(dial)})?.querySelector("input"); return box ? box.checked : null; })()`);
     if (ticked === false) await page.press(`[...document.querySelectorAll("label")].find((l) => l.textContent.trim() === ${JSON.stringify(dial)}).querySelector("input")`);
     await page.frame();
@@ -104,7 +108,7 @@ const LIB = `
   const controls = (canvas) => [...canvas.querySelectorAll("button, input, select, textarea, a[href], [role=switch], [role=slider]")].filter((c) => c.type !== "hidden" && c.getClientRects().length > 0);
   const named = (c) => (c.getAttribute("aria-label") ?? "").trim() || (c.closest("label")?.textContent ?? "").trim() || (c.textContent ?? "").trim() || (c.getAttribute("alt") ?? "").trim();
   const worded = (canvas) => [...canvas.querySelectorAll("*")].filter((e) => [...e.childNodes].some((n) => n.nodeType === 3 && n.textContent.trim()) && e.getClientRects().length > 0);
-  const frames = [...document.querySelectorAll("[data-sb]")];
+  const frames = [...document.querySelectorAll(SEL)];
   const laidAs = (f) => f.dataset.sb.endsWith("/rtl") ? "rtl" : "ltr";
   const RTL = /[\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufefc]/, LTR = /[A-Za-z\u00c0-\u024f\u0370-\u03ff\u0400-\u04ff\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/;
   const own = (e) => [...e.childNodes].filter((n) => n.nodeType === 3).map((n) => n.textContent).join("");
@@ -179,6 +183,61 @@ const families = [
     check: `(f) => controls(f).map((c) => { const off = c.disabled || c.getAttribute("aria-disabled") === "true"; c.focus(); const took = document.activeElement === c && c.tabIndex >= 0; c.blur();
       return off === took ? (off ? c.tagName.toLowerCase() + " is disabled and takes the focus" : c.tagName.toLowerCase() + " is not reachable by key") : null; }).filter(Boolean)`,
   },
+  {
+    name: "clipped",
+    under: "spacing",
+    examined: `(f) => worded(f).length`,
+    holds: "no words a frame draws are cut off by a box that hides what overflows it",
+    check: `(f) => { const hides = (o) => o === "hidden" || o === "clip"; const words = (e) => own(e).trim() !== "" || [...e.querySelectorAll("*")].some((k) => own(k).trim() !== "");
+      return [f, ...f.querySelectorAll("*")].filter((e) => e.getClientRects().length > 0 && words(e)).filter((e) => { const s = getComputedStyle(e);
+        return (hides(s.overflowX) && e.scrollWidth > e.clientWidth + 1) || (hides(s.overflowY) && e.scrollHeight > e.clientHeight + 1); })
+      .map((e) => e.tagName.toLowerCase() + " hides " + Math.max(e.scrollWidth - e.clientWidth, e.scrollHeight - e.clientHeight) + " px of its words").slice(0, 2); }`,
+  },
+  {
+    name: "bounded",
+    under: "forced",
+    examined: `(f) => controls(f).length`,
+    holds: "every control a frame draws keeps a boundary where the system draws its colours: a border, an outline, a link's underline or the engine's own widget, never a background alone",
+    check: `(f) => controls(f).filter((c) => { const s = getComputedStyle(c); const sides = ["Top", "Right", "Bottom", "Left"].filter((d) => s["border" + d + "Style"] !== "none" && parseFloat(s["border" + d + "Width"]) > 0).length;
+      const native = c.tagName === "INPUT" && ["checkbox", "radio", "range"].includes(c.type) && s.appearance !== "none";
+      const underlined = c.tagName === "A" && s.textDecorationLine.includes("underline");
+      return !(native || underlined || sides === 4 || (s.outlineStyle !== "none" && parseFloat(s.outlineWidth) > 0)); }).map((c) => c.tagName.toLowerCase() + (c.textContent.trim() ? " '" + c.textContent.trim().slice(0, 24) + "'" : "") + " has no boundary")`,
+  },
+  {
+    name: "marked",
+    under: "forced",
+    examined: `(f) => [...f.querySelectorAll("[aria-selected], [aria-pressed], [aria-current], [aria-checked]")].filter((e) => (e.getAttribute("aria-selected") ?? e.getAttribute("aria-pressed") ?? e.getAttribute("aria-current") ?? e.getAttribute("aria-checked")) !== "false").length`,
+    holds: "a state a frame draws — selected, pressed, current, ticked — shows in something the system's colours leave standing, never in the background alone",
+    check: `(f) => { const on = (e) => ["aria-selected", "aria-pressed", "aria-current", "aria-checked"].some((a) => (e.getAttribute(a) ?? "false") !== "false");
+      const seen = (e) => { const s = getComputedStyle(e), b = getComputedStyle(e, "::before"), a = getComputedStyle(e, "::after");
+        return [s.borderTopStyle, s.borderTopWidth, s.borderLeftWidth, s.outlineStyle, s.outlineWidth, s.textDecorationLine, s.fontWeight, s.fontStyle, b.content, a.content, own(e).trim()].join("|"); };
+      return [...f.querySelectorAll("*")].filter(on).filter((e) => e.getClientRects().length > 0).map((e) => {
+        const twins = [...(e.parentElement?.children ?? [])].filter((k) => k !== e && k.tagName === e.tagName && !on(k));
+        return twins.length && twins.every((k) => seen(k) === seen(e)) ? e.tagName.toLowerCase() + " is " + ["aria-selected", "aria-pressed", "aria-current", "aria-checked"].find((a) => (e.getAttribute(a) ?? "false") !== "false").slice(5) + " in its background alone" : null;
+      }).filter(Boolean); }`,
+  },
+  {
+    name: "still",
+    under: "still",
+    examined: `(f) => f.querySelectorAll("*").length`,
+    holds: "nothing a frame draws moves where the reader asks for reduced motion",
+    check: `(f) => f.getAnimations({ subtree: true }).filter((a) => a.playState === "running").map((a) => (a.effect?.target?.tagName ?? "?").toLowerCase() + " moves")`,
+  },
+];
+
+// THE READERS' PASSES: a setting the reader's own engine imposes on a whole page, not a theme the
+// page draws, so no frame can wear it beside another. The page is opened again under it, its
+// light frames are judged by the families named, and a family that also runs everywhere reads as
+// \`<family>@<pass>\`. The setting is the engine's (Firefox prefs) or the reader's own sheet.
+const passes = [
+  {
+    name: "spacing",
+    holds: "WCAG 1.4.12's text spacing: line height 1.5, paragraphs 2, letters 0.12 and words 0.16 of the type",
+    sheet: "[data-sb] * { line-height: 1.5 !important; letter-spacing: 0.12em !important; word-spacing: 0.16em !important } [data-sb] p { margin-bottom: 2em !important }",
+    families: ["contained", "input-held", "clipped"],
+  },
+  { name: "forced", holds: "the system's forced colours", prefs: { "browser.display.document_color_use": 2 }, families: ["bounded", "marked"] },
+  { name: "still", holds: "the reader's reduced motion", prefs: { "ui.prefersReducedMotion": 1 }, families: ["still"] },
 ];
 
 // Across the dials: a case's canvas, and the surface right under it, darker under `dark` than under `light`.
@@ -197,13 +256,31 @@ const SCHEME = `(() => {
 })()`;
 
 // Every frame's failures, by family.
-async function judged(page) {
+async function judged(page, pass = null, seen = {}) {
   const fails = [];
-  for (const fam of families) {
-    const found = await page.read(`(() => { ${LIB} const check = ${fam.check}; return frames.flatMap((f) => check(f).map((why) => f.dataset.sb + ": " + why)); })()`);
-    for (const line of found) fails.push(`${fam.name} ${line}`);
+  const sel = JSON.stringify(pass ? '[data-sb$="/light"]' : "[data-sb]");
+  const asked = pass ? families.filter((f) => pass.families.includes(f.name)) : families.filter((f) => !f.under);
+  for (const fam of asked) {
+    const found = await page.read(`(() => { const SEL = ${sel}; ${LIB} const check = ${fam.check}; return frames.flatMap((f) => check(f).map((why) => f.dataset.sb + ": " + why)); })()`);
+    for (const line of found) fails.push(`${said(fam, pass)} ${line}`);
+    if (fam.examined) seen[said(fam, pass)] = await page.read(`(() => { const SEL = ${sel}; ${LIB} const count = ${fam.examined}; return frames.reduce((n, f) => n + count(f), 0); })()`);
   }
-  for (const line of await page.read(`(() => { ${LIB} return ${SCHEME}; })()`)) fails.push(`scheme ${line}`);
+  if (!pass) for (const line of await page.read(`(() => { const SEL = ${sel}; ${LIB} return ${SCHEME}; })()`)) fails.push(`scheme ${line}`);
+  return fails;
+}
+
+// The name a family's failures carry: its own, or `<family>@<pass>` where it runs everywhere too.
+const said = (fam, pass) => pass && !fam.under ? `${fam.name}@${pass.name}` : fam.name;
+
+// A page opened under a reader's setting, its own sheet laid over it, and judged by the pass.
+async function read_under(pass, broken = null, seen = {}) {
+  const p = await opened(pass.prefs ?? {});
+  await ready(p, []);
+  if (pass.sheet) await p.read(`(() => { const s = document.createElement("style"); s.textContent = ${JSON.stringify(pass.sheet)}; document.head.append(s); })()`);
+  if (broken) await p.read(broken);
+  await p.frame();
+  const fails = await judged(p, pass, seen);
+  await p.close();
   return fails;
 }
 
@@ -265,6 +342,10 @@ const breaking = {
   tickable: `(() => { const s = document.createElement("style"); s.textContent = "[data-sb] input[type=checkbox] { width: 0 !important; min-width: 0 !important }"; document.head.append(s); })()`,
   reachable: `document.querySelectorAll("[data-sb] button, [data-sb] input").forEach((c) => c.setAttribute("tabindex", "-1"))`,
   scheme: `(() => { const s = document.createElement("style"); s.textContent = "[data-sb] { background: rgb(255,255,255) !important }"; document.head.append(s); })()`,
+  clipped: `(() => { const s = document.createElement("style"); s.textContent = "[data-sb] span { display: inline-block !important; overflow: hidden !important; width: 1ch !important; height: 0.5em !important }"; document.head.append(s); })()`,
+  bounded: `(() => { const s = document.createElement("style"); s.textContent = "[data-sb] button, [data-sb] input, [data-sb] [role] { border: none !important; outline: none !important; appearance: none !important }"; document.head.append(s); })()`,
+  marked: `document.querySelectorAll("[data-sb]").forEach((f) => { const l = document.createElement("div"); for (const on of [true, false]) { const b = document.createElement("span"); b.textContent = "tab"; if (on) b.setAttribute("aria-selected", "true"); l.append(b); } f.append(l); })`,
+  still: `(() => { const s = document.createElement("style"); s.textContent = "@keyframes sb-turn { to { transform: rotate(1turn) } } [data-sb] button { animation: sb-turn 1s linear infinite !important }"; document.head.append(s); })()`,
   operable: `["keydown", "keyup", "keypress", "click", "input", "change", "pointerdown", "pointerup"].forEach((t) => window.addEventListener(t, (e) => { e.stopImmediatePropagation(); e.preventDefault(); }, true))`,
 };
 
@@ -290,22 +371,32 @@ const perDial = {}; for (const m of marks) { const d = m.split("/").pop(); perDi
 console.log(`storyboard: frames by dial ${JSON.stringify(perDial)}`);
 if (marked === 0) { console.log("storyboard: the page drew no frame to judge"); process.exit(1); }
 const touch = !!(device && /iphone|ipad|pixel/i.test(device));
-const found = (await judged(page)).concat(await operated(page, false)).concat(touch ? await operated(page, true) : []);
+const main = (await judged(page)).concat(await operated(page, false)).concat(touch ? await operated(page, true) : []);
 await page.close();
+// a reader's setting is the engine's to impose, and only Firefox's prefs are driven here
+const readers = engine === "firefox" ? passes : [];
+if (!readers.length) console.log(`storyboard: the readers' passes run in Firefox, not ${engine}`);
+const underPasses = [];
+// what each pass family looked at: a family that examined nothing has not held, and says so
+const examined = {};
+for (const pass of readers) underPasses.push(...await read_under(pass, null, examined));
+const found = main.concat(underPasses);
 
 const unpinned = found.filter((l) => !isPinned(l));
 const stale = pinned.filter((p) => !found.some((l) => l.startsWith(p)));
 // A family's verdict: it holds, it fails only where a ruling is pinned, or it FAILS.
 const verdict = (name, holds) => {
+  if (examined[name] === 0) { console.log(`empty  ${name}: examined nothing — ${holds}`); return; }
   const mine = found.filter((l) => l.startsWith(name + " "));
   const open = mine.filter((l) => !isPinned(l)).length;
   const said = mine.length === 0 ? "ok    " : open === 0 ? "pinned" : "FAIL  ";
   console.log(`${said} ${name}: ${holds}${mine.length && !open ? ` (${mine.length} failures, each pinned on its ruling)` : ""}`);
 };
-for (const fam of families) verdict(fam.name, fam.holds);
+for (const fam of families.filter((f) => !f.under)) verdict(fam.name, fam.holds);
 verdict("scheme", "every case's canvas and surface are darker under dark than under light");
 verdict("operable", "a key gesture on a control is heard once (never, when disabled), and what it changed is drawn");
 if (touch) verdict("touched", "a tap is heard once (never, when disabled)");
+for (const pass of readers) for (const fam of families.filter((f) => pass.families.includes(f.name))) verdict(said(fam, pass), `under ${pass.holds}: ${fam.holds}${examined[said(fam, pass)] ? ` (${examined[said(fam, pass)]} examined)` : ""}`);
 for (const l of unpinned) console.log(`FAIL ${l}`);
 for (const p of stale) console.log(`STALE pin, it fails no more: ${p}`);
 console.log(`storyboard: ${marked} frames, ${found.length} failures (${found.length - unpinned.length} pinned), in ${engine}${device ? ` (${device})` : ""}`);
@@ -314,6 +405,15 @@ console.log(`storyboard: ${marked} frames, ${found.length} failures (${found.len
 let survived = 0;
 if (mutants) {
   for (const [fam, broken] of Object.entries(breaking)) {
+    const under = families.find((f) => f.name === fam)?.under;
+    if (under) {
+      const pass = readers.find((r) => r.name === under);
+      if (!pass) continue;
+      const caught = (await read_under(pass, broken)).filter((l) => l.startsWith(fam + " ") && !isPinned(l)).length;
+      console.log(`${caught > 0 ? "ok  " : "FAIL"} mutant ${fam}: a page broken in what it asserts fails it ${caught} times, under ${pass.name}`);
+      if (caught === 0) survived += 1;
+      continue;
+    }
     const p = await opened();
     await ready(p);
     await p.read(broken);
