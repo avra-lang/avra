@@ -34,11 +34,9 @@ use value_shapes.{
     tag_number,
 }
 
-/// What a language tells the tape derive: its tree's type, how it reads its declarations, how an id
-/// reaches its tree, and the order its nodes lie in. Parents first, a node is written where it is
-/// held; children first, a node's record follows its children's, each named by the position of its
-/// root among `roots`, and a node holds a child as a reference back to it.
-export type TapeLanguage = { tree: string, reading: Reading, verbs: TreeVerbs, post_order: bool = false, roots: List<string> = [] }
+/// What a language tells the tape derive: its tree's type, how it reads its declarations, and how an
+/// id reaches its tree.
+export type TapeLanguage = { tree: string, reading: Reading, verbs: TreeVerbs }
 
 /// How generated code reaches a language's tree from an id. Each is handed the tree, then what it
 /// works on, then the name of the node type the id names.
@@ -95,11 +93,12 @@ export fn root_declared(t: MetaType, language: TapeLanguage) -> Declared {
     let layouts = laid_out(t, language.reading)
     let unmade = unmade_fields(t, layouts)
     if !unmade.is_empty() { return nothing_made(unmade) }
-    let root_id = RootId { type_name: id, index: index }
-    if !language.post_order { return node_declared(t, language, layouts, [id_methods(root_id, t, layouts, language)]) }
-    let kind = language.roots.index_of(t.name)
-    if kind < 0 { return nothing_made([no_root_kind(t)]) }
-    node_declared(t, language, layouts, [post_id_methods(root_id, kind, t, layouts, language)])
+    node_declared(
+        t,
+        language,
+        layouts,
+        [id_methods(RootId { type_name: id, index: index }, t, layouts, language)],
+    )
 }
 
 /// The id naming a root's nodes, and the name of the one number it holds.
@@ -134,12 +133,9 @@ fn node_declared(
     layouts: List<Layout>,
     beside_them: List<Decls>,
 ) -> Declared {
-    let children: List<Decls> = if language.post_order { [children_method(t, language, layouts)] } else { [] }
     let source = quote {
         impl ${t} {
             fn taped(${TREE_NAME}: ${language.tree}, mut ${TAPE_NAME}: TapeWriter) { ${taped_body(t, layouts)} }
-
-            ${children}
 
             ${beside_them}
         }
@@ -196,14 +192,6 @@ fn id_methods(id: RootId, root: MetaType, layouts: List<Layout>, language: TapeL
             ${untaped_chosen(root, layouts, name(LEAD_NAME))}
         }
 
-        static fn taped_ref(${TREE_NAME}: ${language.tree}, mut ${TAPE_NAME}: TapeWriter, ${ID_NAME}: ${id.type_name}) {
-            ${name(node)}.taped_id(${tree()}, ${tape()}, ${id_name})
-        }
-
-        static fn untaped_ref(${TREE_NAME}: ${language.tree}, ${TAPE_NAME}: TapeReader) -> ${id.type_name} {
-            ${name(node)}.untaped_id(${tree()}, ${tape()})
-        }
-
         static fn untaped_id(${TREE_NAME}: ${language.tree}, ${TAPE_NAME}: TapeReader) -> ${id.type_name} {
             let ${LEAD_NAME} = ${tape()}.count()
             let earlier = ${tape()}.reference(${name(LEAD_NAME)}, ${variants})
@@ -221,150 +209,6 @@ fn id_methods(id: RootId, root: MetaType, layouts: List<Layout>, language: TapeL
 
 /// What generated code calls the number leading a node an id reaches.
 const LEAD_NAME: string = "lead"
-
-/// An id on a tape, children first: its writer writes the node's children, then the node's record
-/// (its root's `kind`, where it was written, then its own fields, each child a reference back to
-/// one already written), then what the tree keeps beside it, once however many hold it; a holder
-/// refers to it by its number. Its reader reads the record whose kind was just read, putting the
-/// node in the tree; a holder's reference reads back as the id the node was put in at.
-fn post_id_methods(
-    id: RootId,
-    kind: int,
-    root: MetaType,
-    layouts: List<Layout>,
-    language: TapeLanguage,
-) -> Decls {
-    let verbs = language.verbs
-    let node = root.name
-    let kind_text = literal(node)
-    let id_name = name(ID_NAME)
-    let index = quote { ${id_name}.${id.index} }
-    let lead: Code = if says_its_variant(layouts) { quote { ${tape()}.count() } } else { quote { 0 } }
-    let read_node = quote { ${name(node)}.untaped_variant(${tree()}, ${tape()}, ${lead}) }
-    let added = (verbs.added)(tree(), read_node, name(PLACE_NAME), node)
-    let facts_written = (verbs.facts_written)(tree(), tape(), id_name, node)
-    let facts_read = (verbs.facts_read)(tree(), tape(), id_name, node)
-    let chosen_seat = if says_its_variant(layouts) { LEAD_NAME } else { "_${LEAD_NAME}" }
-    let lone_variant: List<Stmts> = if says_its_variant(layouts) { [] } else { [quote { ${tape()}.choice(0) }] }
-    let held = (verbs.node)(tree(), id_name, node)
-    quote {
-        static fn taped_id(${TREE_NAME}: ${language.tree}, mut ${TAPE_NAME}: TapeWriter, ${ID_NAME}: ${id.type_name}) {
-            if ${tape()}.number_of(${kind_text}, ${index}) == null {
-                let ${PLACE_NAME} = ${(verbs.place)(tree(), id_name, node)}
-                ${tape()}.stands(${name(PLACE_NAME)})
-                ${held}.taped_children(${tree()}, ${tape()})
-                let number = ${tape()}.record(${kind}, ${name(PLACE_NAME)})
-                ${tape()}.wrote(${kind_text}, ${index}, number)
-                ${lone_variant}
-                ${held}.taped(${tree()}, ${tape()})
-                ${facts_written}
-                ${tape()}.left()
-            }
-        }
-
-        static fn taped_ref(${TREE_NAME}: ${language.tree}, mut ${TAPE_NAME}: TapeWriter, ${ID_NAME}: ${id.type_name}) {
-            ${tape()}.child(${tape()}.number_of(${kind_text}, ${index})!)
-        }
-
-        static fn untaped_variant(${TREE_NAME}: ${language.tree}, ${TAPE_NAME}: TapeReader, ${chosen_seat}: int) -> ${root} {
-            ${untaped_chosen(root, layouts, name(LEAD_NAME))}
-        }
-
-        static fn untaped_id(${TREE_NAME}: ${language.tree}, ${TAPE_NAME}: TapeReader) -> ${id.type_name} {
-            let ${PLACE_NAME} = ${tape()}.place()
-            let number = ${tape()}.numbered()
-            let ${ID_NAME} = ${added}
-            ${tape()}.made_at(number, ${index})
-            ${facts_read}
-            ${id_name}
-        }
-
-        static fn untaped_ref(${TREE_NAME}: ${language.tree}, ${TAPE_NAME}: TapeReader) -> ${id.type_name} {
-            ${id.type_name} { ${id.index}: ${tape()}.child() }
-        }
-
-    }
-}
-
-/// A node type's children writer, children first: every node its fields hold, written before it.
-fn children_method(t: MetaType, language: TapeLanguage, layouts: List<Layout>) -> Decls {
-    quote {
-        fn taped_children(${TREE_NAME}: ${language.tree}, mut ${TAPE_NAME}: TapeWriter) { ${children_body(t, layouts)} }
-    }
-}
-
-/// Generated statements writing every node a value of `t` holds, in the order its fields are written.
-fn children_body(t: MetaType, layouts: List<Layout>) -> List<Stmts> {
-    if t.variants.is_empty() {
-        let record = layouts[0]
-        return something_written(
-            [s for f in record.fields for s in field_walked(f, quote { self.${f.field.name} })],
-        )
-    }
-    let arms: List<Arms> = [variant_walked(layout) for layout in layouts]
-    [quote { match self { ${arms} } }]
-}
-
-/// One match arm writing the nodes one variant holds. A field holding none binds as unread.
-fn variant_walked(layout: Layout) -> Arms {
-    let walks = [field_walked(f, name("held_${f.field.name}")) for f in layout.fields]
-    let walking = [f.field.name for at, f in layout.fields if !walks[at].is_empty()]
-    let binders = [if walking.contains(h.field.name) { "held_${h.field.name}" } else { "_${h.field.name}" } for h in layout.held]
-    let body = something_written([s for w in walks for s in w])
-    let declared = layout.declared
-    if binders.is_empty() { return quote { .${declared} -> { ${body} } } }
-    quote { .${declared}(${binders}) -> { ${body} } }
-}
-
-/// The statements writing the nodes a field holds; a body's are left out of a face.
-fn field_walked(f: LaidField, value: Code) -> List<Stmts> {
-    let walk = walked(f.shape, value, 0)
-    if walk.is_empty() || !f.body { return walk }
-    [quote { if !${tape()}.facing { ${walk} } }]
-}
-
-/// Generated statements writing every node a value of `shape` holds, children first: none when it
-/// holds no node.
-fn walked(shape: ValueShape, value: Code, depth: int) -> List<Stmts> {
-    match shape {
-        .Id(_, node, _) -> [quote { ${name(node)}.taped_id(${tree()}, ${tape()}, ${value}) }],
-        .Optional(inner) -> {
-            let walk = walked(inner, quote { ${value}! }, depth)
-            if walk.is_empty() { [] } else { [quote { if ${value} != null { ${walk} } }] }
-        },
-        .Listed(inner) -> {
-            let item = "item_${depth}"
-            let walk = walked(inner, name(item), depth + 1)
-            if walk.is_empty() { [] } else { [quote { for ${item} in ${value} { ${walk} } }] }
-        },
-        .Celled(_) or .Renamed(_, _) -> {
-            let w = shape.wrapper()!
-            walked(w.inner, (w.opened)(value), depth)
-        },
-        .Entries(key, held) -> {
-            let key_name = "key_${depth}"
-            let held_name = "value_${depth}"
-            let walk = walked(key, name(key_name), depth + 1)
-                .concat(walked(held, name(held_name), depth + 1))
-            if walk.is_empty() { [] } else { [quote { for ${key_name}, ${held_name} in ${value} { ${walk} } }] }
-        },
-        .Sides(ok, err) -> {
-            let ok_walk = walked(ok, name("ok_${depth}"), depth + 1)
-            let err_walk = walked(err, name("err_${depth}"), depth + 1)
-            if ok_walk.is_empty() && err_walk.is_empty() { return [] }
-            [
-                quote {
-                match ${value} {
-                    .Ok(${"ok_${depth}"}) -> { ${something_written(ok_walk)} },
-                    .Err(${"err_${depth}"}) -> { ${something_written(err_walk)} },
-                }
-            },
-            ]
-        },
-        .Declared(type_name, _) -> if type_name == NAME_TYPE { [] } else { [quote { ${value}.taped_children(${tree()}, ${tape()}) }] },
-        .Int or .Offset or .Float or .Bool or .Text or .Octets or .Placed(_, _) or .Tags(_, _, _) -> [],
-    }
-}
 
 /// Generated statements writing `t` as one node, parents first: its variant when it has more than
 /// one, its flags, then its fields.
@@ -607,8 +451,8 @@ fn tape_form(shape: ValueShape) -> TapeForm {
             read: (_depth: int) -> quote { ${tree()}.${from}(${tape()}.place()) },
         },
         .Id(_, node, _) -> TapeForm {
-            written: (value: Code, _depth: int) -> quote { ${name(node)}.taped_ref(${tree()}, ${tape()}, ${value}) },
-            read: (_depth: int) -> quote { ${name(node)}.untaped_ref(${tree()}, ${tape()}) },
+            written: (value: Code, _depth: int) -> quote { ${name(node)}.taped_id(${tree()}, ${tape()}, ${value}) },
+            read: (_depth: int) -> quote { ${name(node)}.untaped_id(${tree()}, ${tape()}) },
         },
     }
 }
@@ -737,12 +581,6 @@ fn no_bytes(t: MetaType, f: Field) -> Diagnostic {
 
 fn not_one_index(id: MetaType) -> Diagnostic {
     refuse("`${id.name}` names a node, so it's one int, the node's number")
-}
-
-fn no_root_kind(root: MetaType) -> Diagnostic {
-    refuse(
-        "`${root.name}` is a root of a language whose nodes lie children first, so its `roots` name it",
-    )
 }
 
 fn no_own_id(root: MetaType) -> Diagnostic {
