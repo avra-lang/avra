@@ -1,0 +1,237 @@
+//! A TYPE PARAMETER ONLY AN IMPL'S TRAIT ARGUMENTS NAME: `impl Taken<R> for Shown` stands over `R`,
+//! and a call lays `R` out through the seats that name it, so each method names it in a seat. Two
+//! impls of one trait for one type whose trait arguments can meet answer one call twice, so the later
+//! one is one too many. Read off the impls' syntax and the package's impl index.
+use core.{StmtId, SyntaxArena, TypeRef, closest, flatten, some_list}
+use compiler.laws.{Found, law}
+use diagnostics.{Voice}
+use @std.program.query_engine.{QueryEngine}
+
+/// The type parameters the impl `s` of the written item `view` stands over that only its trait's
+/// arguments name: each bare argument naming no written type, as the impls are filed.
+fn free_of(view: ItemView, s: StmtId) -> List<string> {
+    [n for n in bare_trait_args(view.item.store, s) if !names_a_written_type(view.engine, view.file, n)]
+}
+
+/// Every method of an impl the written item `view` shows whose seats leave one of the impl's free
+/// parameters unnamed: the parameter, the trait as written, the method, and the one type in scope a
+/// single edit away from the parameter's name, or nothing.
+fn frees_unseated(view: ItemView) -> List<Found> {
+    let store = view.item.store
+    [Found {
+        at: store.stmt_span(m),
+        args: [p, trait_written(store, s), f!.name, one_edit_from(view, p)],
+    } for s in view.item.stmts if store.impl_parts(s) != null for p in free_of(view, s) for m in store.impl_parts(s)!.fns for f in [store.fn_parts(m)] if f != null && !f!.params.any(names_param(it.ty, p))]
+}
+
+/// The trait the impl `s` implements as it writes it, its arguments included: `Taken<R>`.
+fn trait_written(store: SyntaxArena, s: StmtId) -> string {
+    let p? = store.impl_parts(s) else { return "" }
+    let args = [a.text() for a in p.of_args]
+    if args.is_empty() { p.of ?? "" } else { "${p.of ?? ""}<${args.join(", ")}>" }
+}
+
+/// Whether the written type `t` names the parameter `p`, at any depth.
+fn names_param(t: TypeRef?, p: string) -> bool {
+    let w? = t else { return false }
+    w.name == p || w.applied.any(names_param(it, p)) || names_param(w.answer, p)
+}
+
+/// The type `view`'s file sees whose name is one edit from `name`; empty where none is, or where
+/// `name` is shorter than three letters, as a parameter's usual one-letter name is one edit from any
+/// one-letter type.
+fn one_edit_from(view: ItemView, name: string) -> string {
+    if name.length < 3 { return "" }
+    [c.name for c in some_list(closest(name, names_seen(view.engine, view.file, Space.Type))) if c.distance == 1]
+        .first() ?? ""
+}
+
+/// Every free parameter of an impl the written item `view` shows that a seat names and whose name is
+/// one edit from a type in scope: the parameter, the trait as written, and that type.
+fn frees_near_types(view: ItemView) -> List<Found> {
+    let store = view.item.store
+    [Found { at: store.stmt_span(s), args: [p, trait_written(store, s), near] } for s in view.item.stmts if store.impl_parts(s) != null for p in free_of(view, s) if !seats_miss(store, s, p) for near in [one_edit_from(view, p)] if !near.is_empty()]
+}
+
+/// Whether a method of the impl `s` names `p` in none of its seats.
+fn seats_miss(store: SyntaxArena, s: StmtId, p: string) -> bool {
+    (store.impl_parts(s)?.fns ?? [])
+        .any((m) -> !(store.fn_parts(m)?.params ?? []).any(names_param(it.ty, p)))
+}
+
+// ── Overlap ─────────────────────────────────────────────────────
+
+/// One impl's written type as the overlap reads it: the impl's own type parameters stand open, kept
+/// apart from the other impl's by `side`.
+type Open = { ty: TypeRef, vars: List<string>, side: string }
+
+impl Open {
+    /// The parameter this type is, keyed apart by side; absent for any other type.
+    fn var() -> string? { if is_bare(self.ty) && self.vars.contains(self.ty.name) { "${self.side}:${self.ty.name}" } else { null } }
+
+    /// The type argument `j` of this one, open under the same parameters.
+    fn arg(j: int) -> Open { self with { ty: self.ty.applied[j] } }
+}
+
+/// What `a` stands for under `met`: itself, or what its parameter is met with, followed through.
+fn settled(a: Open, met: Map<string, Open>) -> Open {
+    let v? = a.var() else { return a }
+    let to? = met.get(v) else { return a }
+    settled(to, met)
+}
+
+/// The parameters met so far once `a` and `b` meet as well; absent where they can't. A parameter met
+/// with a type that holds it reads as meeting: no call is refused for it, only an impl.
+fn meet(a: Open, b: Open, met: Map<string, Open>) -> Map<string, Open>? {
+    let x = settled(a, met)
+    let y = settled(b, met)
+    let xv = x.var()
+    if xv != null { return if xv == y.var() { met } else { joined_with(met, xv!, y) } }
+    let yv = y.var()
+    if yv != null { return joined_with(met, yv!, x) }
+    if x.ty.name != y.ty.name ||
+        x.ty.optional != y.ty.optional ||
+        x.ty.applied.length != y.ty.applied.length { return null }
+    meet_all(x, y, 0, met)
+}
+
+/// `meet` over the type arguments of `x` and `y` from `j` on.
+fn meet_all(x: Open, y: Open, j: int, met: Map<string, Open>) -> Map<string, Open>? {
+    if j >= x.ty.applied.length { return met }
+    let next? = meet(x.arg(j), y.arg(j), met) else { return null }
+    meet_all(x, y, j + 1, next)
+}
+
+/// Whether the trait arguments `a` and `b` of two impls, each open under its own parameters, can
+/// meet: argument by argument, under one meeting.
+fn overlaps(a: List<Open>, b: List<Open>) -> bool {
+    a.length == b.length && overlaps_from(a, b, 0, {}) != null
+}
+
+/// `overlaps`' meeting from argument `j` on.
+fn overlaps_from(a: List<Open>, b: List<Open>, j: int, met: Map<string, Open>) -> Map<string, Open>? {
+    if j >= a.length { return met }
+    let next? = meet(a[j], b[j], met) else { return null }
+    overlaps_from(a, b, j + 1, next)
+}
+
+/// `met`, with the parameter `v` met with `to` as well.
+fn joined_with(met: Map<string, Open>, v: string, to: Open) -> Map<string, Open> {
+    mut more = met
+    more.set(v, to)
+    more
+}
+
+/// Every impl of a trait the written item `view` shows whose trait arguments can meet an earlier
+/// impl's of that trait for the same type, the two written apart (written alike, a method of each
+/// is declared twice): the impl as written, the type, and the earlier one's trait as written.
+fn impls_overlapping(view: ItemView) -> List<Found> {
+    let store = view.item.store
+    let filed = item_written_impls(view.engine, view.file, view.at)
+    let blocks = [s for s in view.item.stmts if store.impl_parts(s) != null]
+    flatten(
+        [overlapping_in(view, s, j, filed[j]) for j, s in blocks if j < filed.length && filed[j].implements != null],
+    )
+}
+
+/// The impl `s`, filed as `i`, against each impl of its trait for its type declared before it.
+fn overlapping_in(view: ItemView, s: StmtId, nth: int, i: ItemImpl) -> List<Found> {
+    let d? = impl_target(view.engine, view.file, i) else { return [] }
+    let tr? = impl_named(view.engine, view.file, i.trait_in, i.implements!) else { return [] }
+    let store = view.item.store
+    let mine = opened(store, s, impl_params(view.engine, i, d).concat(free_of(view, s)), "a")
+    [Found { at: store.stmt_span(s), args: [trait_written(store, s), i.target, t!.written] } for f in impls_in(package_impls_part(view.engine, view.file.package_name, d.name), d.file) if same_trait(f.implements, tr) && filed_before(view, f.at, nth) for t in [opened_at(view.engine, f.at, "b")] if t != null && t!.written != trait_written(store, s) && overlaps(mine, t!.args)]
+}
+
+/// Whether `at` is the trait `tr` declares.
+fn same_trait(at: TraitAt?, tr: DeclaredName) -> bool {
+    let t? = at else { return false }
+    t.file == tr.file && t.name == tr.name
+}
+
+/// An impl's trait arguments open under its parameters, and its trait as written.
+type Opened = { args: List<Open>, written: string }
+
+/// The trait arguments the impl `s` writes, open under `vars`, kept apart as `side`.
+fn opened(store: SyntaxArena, s: StmtId, vars: List<string>, side: string) -> List<Open> {
+    [Open { ty: a, vars: vars, side: side } for a in store.impl_parts(s)?.of_args ?? []]
+}
+
+/// The impl at `a`'s trait arguments, open under every parameter it stands over.
+fn opened_at(engine: QueryEngine, a: ImplAt, side: string) -> Opened? {
+    let item = read_item(engine, a.file, a.item)
+    let s? = impl_stmt_at(item, a) else { return null }
+    Opened { args: opened(item.store, s, a.over(), side), written: trait_written(item.store, s) }
+}
+
+/// Whether the impl at `a` is declared before the `nth` impl of the written item `view`: earlier in
+/// the item, or in an item declared before it.
+fn filed_before(view: ItemView, a: ImplAt, nth: int) -> bool {
+    if a.file == view.file && a.item == view.at { a.nth < nth } else { declared_before(view.engine, a, view.file, view.at) }
+}
+
+/// an impl's free type parameter is named by a seat of each of its methods
+export law impl_free_unseated {
+    kind: "type.impl"
+    reads_view: frees_unseated
+    voice: unseated_words
+    witness: "trait Made<R> {\n    static fn made() -> Self\n}\n\ntype M = { n: int }\n\nimpl Made<R> for M {\n    static fn made() -> M { M { n: 1 } }\n}\n"
+}
+
+/// an impl's free type parameter is not one edit from a type in scope
+export law impl_free_near_type {
+    kind: "type.impl"
+    reads_view: frees_near_types
+    voice: near_words
+    warns: true
+    witness: "type Board = { b: int }\n\ntrait Made<R> {\n    static fn made(r: R) -> Self\n}\n\ntype M = { n: int }\n\nimpl Made<Bord> for M {\n    static fn made(r: Bord) -> M { M { n: 1 } }\n}\n"
+}
+
+/// two impls of one trait for one type answer no call alike
+export law impl_overlapping {
+    kind: "type.impl"
+    reads_view: impls_overlapping
+    voice: overlap_words
+    warns: true
+    witness: "trait Shows<T> {\n    fn show(t: T) -> int\n}\n\ntype M = { n: int }\n\nimpl Shows<R> for M {\n    fn show(t: R) -> int { 1 }\n}\n\nimpl Shows<int> for M {\n    fn show(t: int) -> int { t }\n}\n"
+}
+
+// ── voices ──────────────────────────────────────────────────────
+
+fn unseated_words(a: List<string>) -> Voice { if a[3].is_empty() { free_unseated(a[0], a[1], a[2]) } else { free_misspelled(a[0], a[1], a[2], a[3]) } }
+
+fn overlap_words(a: List<string>) -> Voice { impls_overlap(a[0], a[1], a[2]) }
+
+fn near_words(a: List<string>) -> Voice { free_near_type(a[0], a[1], a[2]) }
+
+fn free_unseated(p: string, tr: string, f: string) -> Voice {
+    Voice {
+        message: "`${p}` appears only in `${tr}`, and no seat of `${f}` names it, so no call can say what `${p}` is",
+        label: "no seat names `${p}`",
+        help: "name `${p}` in a seat of `${f}`, or write the type `${tr}` means",
+    }
+}
+
+fn free_misspelled(p: string, tr: string, f: string, near: string) -> Voice {
+    Voice {
+        message: "`${p}` appears only in `${tr}`, and no seat of `${f}` names it, so no call can say what `${p}` is",
+        label: "no seat names `${p}`",
+        help: "did you mean `${near}`?",
+    }
+}
+
+fn impls_overlap(tr: string, target: string, earlier: string) -> Voice {
+    Voice {
+        message: "`impl ${tr} for ${target}` meets `impl ${earlier} for ${target}`: one call could reach either",
+        label: "meets an earlier impl",
+        help: "give the two impls trait arguments no one type fills both of",
+    }
+}
+
+fn free_near_type(p: string, tr: string, near: string) -> Voice {
+    Voice {
+        message: "`${p}` in `${tr}` names no type, so it is a type parameter standing for any type — one edit from `${near}`",
+        label: "a type parameter, not `${near}`",
+        help: "did you mean `${near}`?",
+    }
+}

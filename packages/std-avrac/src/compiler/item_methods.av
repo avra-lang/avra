@@ -24,6 +24,7 @@ use core.{
     owned_type,
     some_list,
 }
+use compiler.typing.{builtin_type_name}
 use @std.meta.{derive}
 use @std.program.address.{SourceFileAddress, source_file}
 use @std.program.query_engine.{QueryDefinition, QueryEngine}
@@ -39,9 +40,45 @@ use @std.program.saved_query.{
 }
 
 /// Where an impl stands: its file, its item there, which of the item's impls it is (its impls in
-/// order, then its components), and its target's type parameters as it names them.
+/// order, then its components), its target's type parameters as it names them, and those only its
+/// trait's arguments name.
 @derive(Saved)
-export type ImplAt = { file: SourceFileAddress, item: ItemId, params: List<string>, nth: int = 0 }
+export type ImplAt = { file: SourceFileAddress, item: ItemId, params: List<string>, nth: int = 0, free: List<string> = [] }
+
+impl ImplAt {
+    /// Every type parameter the impl stands over: its target's, then its trait's own.
+    fn over() -> List<string> { self.params.concat(self.free) }
+}
+
+/// The impl `i`, the `nth` the item `item` of `file` holds, filed under the type `d` it's for.
+fn impl_at(
+    engine: QueryEngine,
+    file: SourceFileAddress,
+    item: ItemId,
+    i: ItemImpl,
+    d: DeclaredAt,
+    nth: int,
+) -> ImplAt {
+    ImplAt {
+        file: file,
+        item: item,
+        params: impl_params(engine, i, d),
+        nth: nth,
+        free: impl_free(engine, file, i),
+    }
+}
+
+/// The type parameters only the impl `i`'s trait arguments name: each bare argument naming no
+/// written type, read so no generator runs, since the generators read the impls.
+fn impl_free(engine: QueryEngine, file: SourceFileAddress, i: ItemImpl) -> List<string> {
+    [n for n in i.unapplied if !names_a_written_type(engine, file, n)]
+}
+
+/// Whether `name`, read in `file`, names a type written there or the language's own.
+fn names_a_written_type(engine: QueryEngine, file: SourceFileAddress, name: string) -> bool {
+    resolved_written(engine, file, Space.Type, name).named() != null ||
+        builtin_type_name(avra().rows.types, name)
+}
 
 /// The impl statement `at` names in `item`; absent for a component's.
 fn impl_stmt_at(item: ReadItem, at: ImplAt) -> StmtId? {
@@ -170,7 +207,7 @@ fn filed_impl(
 ) -> FiledImpl {
     let tr = if i.implements == null { null } else { impl_named(engine, f, i.trait_in, i.implements!, written) }
     FiledImpl {
-        at: ImplAt { file: f, item: item, params: impl_params(engine, i, d), nth: nth },
+        at: impl_at(engine, f, item, i, d, nth),
         of: d.file,
         methods: i.methods,
         statics: i.statics,
@@ -445,7 +482,7 @@ fn impl_signed(
     written: WrittenFn,
     implemented: TraitAt?,
 ) -> FnSignature {
-    let type_params = at.params.concat(written.type_params)
+    let type_params = at.over().concat(written.type_params)
     let signing = Signing {
         engine: engine,
         file: at.file,
@@ -457,8 +494,8 @@ fn impl_signed(
         params: [signing.param(p) with { defaulted: p.default != null || trait_seat_default(engine, implemented, name, p.name.text()) != null } for p in written.params],
         answer: signing.signed(written.ret),
         answer_width: null,
-        bounds: target_bounds(engine, at).concat(signing.bounds(written)),
-        defaults: unbound(at.params.length)
+        bounds: target_bounds(engine, at).concat(unbound(at.free.length)).concat(signing.bounds(written)),
+        defaults: unbound(at.over().length)
             .concat([if d == null { null } else { signing.signed(d!) } for d in written.defaults]),
         keys: method_keys(engine, at, written),
     }
@@ -834,7 +871,7 @@ fn given_impl(engine: QueryEngine, at: ImplAt, declared: DeclaredAt, name: strin
 export fn impl_trait_args(engine: QueryEngine, at: ImplAt) -> List<SignedType> {
     let item = read_item(engine, at.file, at.item)
     let s? = impl_stmt_at(item, at) else { return [] }
-    let signing = signing_in(engine, at.file, at.params)
+    let signing = signing_in(engine, at.file, at.over())
     [signing.signed(a) for a in item.store.impl_parts(s)!.of_args]
 }
 
@@ -876,7 +913,7 @@ fn trait_method(engine: QueryEngine, file: SourceFileAddress, declared: string, 
         )
     }
     if givers.length > 1 { return null }
-    let traits = [i.implements! for i in impls_of(engine, file, declared) if i.at.params.is_empty() && i.implements != null]
+    let traits = [i.implements! for i in impls_of(engine, file, declared) if i.at.over().is_empty() && i.implements != null]
         .concat(gathered_traits(engine, file, declared))
     let found = [s! for t in traits for s in [trait_method_signature(engine, t, name, receiver)] if s != null]
     if found.length != 1 { return null }
