@@ -259,10 +259,9 @@ new() {
 # ── Lanes: which worktree holds which Sprite ──────────────────────────
 pool() {
     if [ -n "${AVRA_SPRITES:-}" ]; then echo "$AVRA_SPRITES"; return 0; fi
-    timeout -k 1 15 "$sprite_cli" api /sprites 2>/dev/null | python3 -c '
-import json, sys
-skip = set(sys.argv[1].split())
-print(" ".join(sorted(r["name"] for r in json.load(sys.stdin)["data"] if r["name"] not in skip)))' "${AVRA_SP_EXCLUDE:-web-terminal avra-bench}"
+    timeout -k 1 15 "$sprite_cli" api /sprites 2>/dev/null |
+        jq -r --arg skip "${AVRA_SP_EXCLUDE:-web-terminal avra-bench}" \
+            '($skip | split(" ")) as $s | [.data[].name | select(. as $n | $s | map(. == $n) | any | not)] | sort | join(" ")'
 }
 inside() { git rev-parse --is-inside-work-tree >/dev/null 2>&1 || die "run from inside a worktree"; }
 binding() { echo "$(git -C "${1:-.}" rev-parse --absolute-git-dir)/avra-sprite"; }
@@ -1180,10 +1179,8 @@ stop_() {
 # else, so one that answers nobody is destroyed and created again — a
 # second to create, under a minute to provision; only caches are lost.
 clean_id() {
-    timeout -k 1 20 "$sprite_cli" api "/sprites/$1/checkpoints" -- -s -m 15 2>/dev/null | tail -n 1 | python3 -c '
-import json, sys
-ids = [c["id"] for c in json.load(sys.stdin) if c.get("comment", "").startswith("avra-clean")]
-print(ids[-1] if ids else "")' 2>/dev/null || :
+    timeout -k 1 20 "$sprite_cli" api "/sprites/$1/checkpoints" -- -s -m 15 2>/dev/null | tail -n 1 |
+        jq -r '[.[] | select((.comment // "") | startswith("avra-clean")) | .id] | last // ""' 2>/dev/null || :
 }
 ready_info() { woken "$1" "$2" ready - $(health_packages_list) 2>/dev/null; }
 unwell() { [ -z "$1" ] || printf '%s\n' "$1" | grep -q '^unprovisioned=\|^home=no'; }
@@ -1193,9 +1190,7 @@ running_here() {
     { read -r rp rb < "$(git -C "$1" rev-parse --absolute-git-dir 2>/dev/null)/avra-run"; } 2>/dev/null && owner_live "$rp" "$rb"
 }
 api_state() {
-    timeout -k 1 15 "$sprite_cli" api /sprites 2>/dev/null | python3 -c '
-import json, sys
-for r in json.load(sys.stdin)["data"]: print(r["name"], r["status"])' 2>/dev/null || :
+    timeout -k 1 15 "$sprite_cli" api /sprites 2>/dev/null | jq -r '.data[] | "\(.name) \(.status)"' 2>/dev/null || :
 }
 
 # A SPRITE A LANE HOLDS IS THAT LANE'S: an unnamed fix passes it by and
