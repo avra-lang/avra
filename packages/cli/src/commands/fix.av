@@ -11,8 +11,8 @@
 //! <kind>` limits to one rule's `<module>.<name>` or one diagnostic's
 //! own kind.
 use @std.cli.{CliResult, Runnable, command, flag, option}
-use @std.io.{write_text}
-use @std.avrac.compiler.{Application, fix_applied, fighting_pair, rule_doc}
+use @std.io.{renamed, write_text}
+use @std.avrac.compiler.{Application, fixes_applied, fighting_pair, rule_doc}
 use @std.avrac.core.{joined}
 use @std.errors.{Edit}
 use @std.avrac.features.{Analysed}
@@ -30,24 +30,52 @@ impl Runnable for FixCmd {
 /// What `avra fix` does with the applications `apps` over the file `path` whose text is `text`:
 /// says them, then writes the accepted ones spliced in at once — or under `--dry` says the diff and
 /// writes nothing.
-fn fixes_written(path: string, text: string, apps: List<Application>, args: CliResult) -> Result<
-    int,
-    string,
-> {
+fn fixes_written(
+    path: string,
+    text: string,
+    apps: List<Application>,
+    args: CliResult,
+    read: fn(string) -> string?,
+) -> Result<int, string> {
     let json = args.has_flag("json")
     report(text, apps, json)
     if apps.is_empty() { return 0 }
-    let after? = fix_applied(text, apps) else { fail fight_report(apps) }
+    let after? = fixes_applied(path, text, apps, read) else { fail fight_report(apps) }
+    let moved = [p for p, t in after if t != if p == path { text } else { read(p) ?? "" }]
     if args.has_flag("dry") {
-        if !json { println(diff_of(text, after)) }
+        if !json { for p in moved { println(diff_of(if p == path { text } else { read(p) ?? "" }, after.get(p)!)) } }
         return 0
     }
-    if after == text {
+    if moved.is_empty() {
         if !json { println("avra fix: nothing here is PROVED — every finding stays shown, not applied") }
         return 0
     }
-    match write_text(path, after) { .Ok(_) -> 0, .Err(e) -> host_refused(e.describe().message) }
+    written_whole([FileWrite { path: p, text: after.get(p)! } for p in moved])
 }
+
+/// One file's new text.
+type FileWrite = { path: string, text: string }
+
+/// Every one of `writes` written, or none: each laid beside its file first, then each moved over
+/// its file once every one is laid.
+fn written_whole(writes: List<FileWrite>) -> Result<int, string> {
+    for w in writes {
+        match write_text(beside_of(w.path), w.text) {
+            .Ok(_) -> {},
+            .Err(e) -> { return host_refused(e.describe().message) },
+        }
+    }
+    for w in writes {
+        match renamed(beside_of(w.path), w.path) {
+            .Ok(_) -> {},
+            .Err(e) -> { return host_refused(e.describe().message) },
+        }
+    }
+    .Ok(0)
+}
+
+/// Where a file's new text is laid before it moves over the file.
+fn beside_of(path: string) -> string { "${path}.avra-fix" }
 
 /// The findings, printed either as prose lines or as one JSON array
 /// (--json: kind, every edit's before/after text, WHY it was

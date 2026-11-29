@@ -3,7 +3,7 @@
 //! kind of APPLICATION — proved (IR-equal) or merely shown — then the
 //! proved ones spliced at once. The CLI command's whole job is
 //! arguments in, this out; nothing here touches a filesystem.
-use core.{SyntaxArena, Remark, flatten}
+use core.{SyntaxArena, Remark, distinct, flatten}
 use features.{Analysed, Decl}
 use diagnostics.{spliced, Diag, is_error}
 use @std.errors.{Edit, Loc, Suggestion}
@@ -40,20 +40,23 @@ fn errors_spoken(ds: List<Diag>) -> List<string> {
 
 /// A suggestion `avra fix --repair` may apply unasked: fixable at all,
 /// and certain — the editor's own `Confidence.High`.
-fn repairable(store: SyntaxArena, sg: Suggestion) -> bool {
-    fixable(store, sg) && match sg.confidence { .High -> true, .Medium or .Low -> false }
+fn repairable(store: SyntaxArena, sg: Suggestion, home: string) -> bool {
+    fixable(store, sg, home) && match sg.confidence { .High -> true, .Medium or .Low -> false }
 }
 
 /// Whether `sg` has anything for `avra fix` to even consider: at
-/// least one edit, none of them over a REMARK or a `// LICENSED`
-/// site — the same two guards `rewrite_application` holds a rule's
+/// least one edit, none of them in the file `home` over a REMARK or a
+/// `// LICENSED` site — the same two guards `rewrite_application` holds a rule's
 /// own rewrite to, carried into the general gate so a licensed site
 /// refuses ANY automated fix over it, rule-derived or not.
-fn fixable(store: SyntaxArena, sg: Suggestion) -> bool {
+fn fixable(store: SyntaxArena, sg: Suggestion, home: string) -> bool {
     !sg.edits.is_empty() &&
         sg
             .edits
-            .all((e: Edit) -> !holds_remark(store, e.loc) && !licensed_just_above(store, e.loc.lo))
+            .all(
+                (e: Edit) -> e.loc.file ?? home != home ||
+                    !holds_remark(store, e.loc) && !licensed_just_above(store, e.loc.lo),
+            )
 }
 
 /// A rule's own `///` sentence, by `<module>.<name>` — the table's
@@ -113,6 +116,26 @@ export fn fix_applied(text: string, apps: List<Application>) -> string? {
     spliced(text, flatten([ap.edits for ap in apps if ap.accepted()]))
 }
 
+/// Each file the accepted applications of `apps` write in, by its path, its text with their edits
+/// spliced in: `home`'s `text` where an edit names no file, any other's as `read` answers it; absent
+/// where a file it writes in has no text or two of its edits overlap.
+export fn fixes_applied(
+    home: string,
+    text: string,
+    apps: List<Application>,
+    read: fn(string) -> string?,
+) -> Map<string, string>? {
+    let edits = flatten([ap.edits for ap in apps if ap.accepted()])
+    mut out: Map<string, string> = {}
+    for path in distinct([e.loc.file ?? home for e in edits]) {
+        let base: string? = if path == home { text } else { read(path) }
+        let b? = base else { return null }
+        let after? = spliced(b, [e for e in edits if e.loc.file ?? home == path]) else { return null }
+        out.set(path, after)
+    }
+    out
+}
+
 /// The first two ACCEPTED applications with an overlapping edit
 /// between them, named — two rules (or a rule and a suggestion) that
 /// fight over the same code is a defect worth SAYING, not just a
@@ -133,5 +156,5 @@ fn applications_overlap(a: Application, b: Application) -> bool {
 }
 
 fn overlaps(a: Loc, b: Loc) -> bool {
-    a.lo < b.hi && b.lo < a.hi
+    a.file == b.file && a.lo < b.hi && b.lo < a.hi
 }

@@ -1721,25 +1721,31 @@ help: it exports nothing — mark the declaration `export` to share it
 a `use` names a package this package's manifest does not depend on
 
 ```
-// /w/src/main.av
-use @x.y.{z}
-1
-
 // /w/avra.toml
 [package]
 name = "app"
 version = "0.1.0"
 
+[dependencies]
+"@x/greet" = { path = "vendor/greet" }
+
+// /w/src/main.av
+use @x.words.{word}
+word(1)
+
 ```
 
 ```
-error[resolve.not_a_dependency]: `@x/y` is not a dependency of this package
+error[resolve.not_a_dependency]: `@x/words` is not a dependency of this package
   ╭─[/w/src/main.av:1:1]
-1 │ use @x.y.{z}
+1 │ use @x.words.{word}
   · ┬
   · ╰── in this use
 ──╯
-help: declare it under `[dependencies]` in `/w/avra.toml` — `"@x/y" = { path = "…" }`
+help: declare it under `[dependencies]` in `/w/avra.toml` — `"@x/words" = { path = "…" }`
+fix (high): declare `@x/words` at `vendor/words` under `[dependencies]`
+  
+"@x/words" = { path = "vendor/words" }
 ```
 
 ## resolve.export_kind

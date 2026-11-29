@@ -1,0 +1,35 @@
+// A structured fix on a package witness is judged over the package: each of its edits spliced into
+// the file it names, the package must no longer say what drew it, and must still read.
+use compiler.dev.{package_splice_fails, witnesses}
+use @std.avrac.testing.{held_at}
+use @std.avrac.diagnostics.{Diag}
+use @std.errors.{Edit, Loc, Suggestion}
+
+const KIND: string = "resolve.not_a_dependency"
+
+/// The package witness of the missing-dependency law.
+fn files() -> Map<string, string> {
+    match witnesses().find(it.code == KIND)!.witness { .Package(fs) -> fs, rest -> {} }
+}
+
+/// What the witness draws: the law's refusal, its fix with it.
+fn drawn() -> Diag { held_at(files(), "/w").judged_at("/w/src/main.av").diagnostics.find(it.kind == KIND)! }
+
+fn fix() -> Suggestion { drawn().suggestions.first()! }
+
+spec "compiler/dev — a package witness's fix" {
+    given "the fix the law offers" {
+        then "it writes the root manifest" { fix().edits.all(it.loc.file == "/w/avra.toml") }
+        then "spliced in, it clears the refusal" { !package_splice_fails(KIND, files(), drawn(), fix()) }
+    }
+    given "a fix that does not do what it says" {
+        then "an edit that writes nothing leaves the refusal standing, and fails" {
+            let empty = fix() with { edits: [e with { replacement: "" } for e in fix().edits] }
+            package_splice_fails(KIND, files(), drawn(), empty)
+        }
+        then "an edit in a file the package does not hold fails" {
+            let away = fix() with { edits: [Edit { loc: Loc { file: "/w/nowhere.toml", lo: 0, hi: 0 }, replacement: "x" }] }
+            package_splice_fails(KIND, files(), drawn(), away)
+        }
+    }
+}

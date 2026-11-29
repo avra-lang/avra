@@ -9,11 +9,11 @@
 //!   form applied: the refusal must still be what the row says, and the
 //!   applied program must come out as the row says — clean, or a named
 //!   other refusal — and never unparseable.
-use core.{flatten}
+use core.{distinct, flatten}
 use diagnostics.{new_source_file, spliced, Diag}
 use @std.errors.{Suggestion}
 use compiler.{avra}
-use testing.held.{entry_of, held_alone}
+use testing.held.{entry_of, held_alone, held_at}
 
 /// What an applied remedy must come to — `becomes`.
 export enum Then {
@@ -812,14 +812,43 @@ export fn unsound_fixes(runs: List<Shown>) -> List<string> {
 }
 
 fn unsound(s: Shown) -> bool {
-    let text = match s.witness {
-        .Source(t) -> t,
-        .Package(_) or .Built(_) or .Unread(_, _) or .Absent or .Beyond(_) -> "",
+    match s.witness {
+        .Source(t) -> lone_unsound(s.code.kind, t),
+        .Package(files) -> package_unsound(s.code.kind, files),
+        .Built(_) or .Unread(_, _) or .Absent or .Beyond(_) -> false,
     }
-    if text.is_empty() { return false }
-    let drawn = [d for d in held_alone(text).judged(entry_of("alone")).diagnostics if d.kind == s.code.kind]
-    [spliced_fails(s.code.kind, text, d, sg) for d in drawn for sg in d.suggestions].any(it)
 }
+
+/// Whether a fix of `kind` drawn over the lone source `text` fails, spliced in.
+fn lone_unsound(kind: string, text: string) -> bool {
+    if text.is_empty() { return false }
+    let drawn = [d for d in held_alone(text).judged(entry_of("alone")).diagnostics if d.kind == kind]
+    [spliced_fails(kind, text, d, sg) for d in drawn for sg in d.suggestions].any(it)
+}
+
+/// Whether a fix of `kind` drawn over the package `files`, from its entry, fails, each of its edits
+/// spliced into the file it names.
+fn package_unsound(kind: string, files: Map<string, string>) -> bool {
+    if !files.has(PACKAGE_ENTRY) { return false }
+    let drawn = [d for d in held_at(files, "/w").judged_at(PACKAGE_ENTRY).diagnostics if d.kind == kind]
+    [package_splice_fails(kind, files, d, sg) for d in drawn for sg in d.suggestions].any(it)
+}
+
+/// Whether `sg`, its edits spliced into the files of the package `files` they name, leaves the
+/// package unreadable or still saying `d`.
+fn package_splice_fails(kind: string, files: Map<string, string>, d: Diag, sg: Suggestion) -> bool {
+    mut after = files
+    for path in distinct([e.loc.file ?? PACKAGE_ENTRY for e in sg.edits]) {
+        let base? = files.get(path) else { return true }
+        let text? = spliced(base, [e for e in sg.edits if e.loc.file ?? PACKAGE_ENTRY == path]) else { return true }
+        after.set(path, text)
+    }
+    let out = held_at(after, "/w").judged_at(PACKAGE_ENTRY).report()
+    unreadable(out) || out.contains("[${kind}]: ${d.message}")
+}
+
+/// The entry a package witness's program runs from.
+const PACKAGE_ENTRY: string = "/w/src/main.av"
 
 fn spliced_fails(kind: string, text: string, d: Diag, sg: Suggestion) -> bool {
     let after? = spliced(text, sg.edits) else { return true }

@@ -15,7 +15,7 @@ which only shrinks.
 | build | 1 | 1 | 0 | 0 |
 | language | 1 | 0 | 0 | 0 |
 | block | 1 | 1 | 1 | 0 |
-| resolve | 34 | 33 | 33 | 3 |
+| resolve | 34 | 33 | 33 | 4 |
 | lower | 10 | 9 | 9 | 0 |
 | type | 145 | 131 | 131 | 7 |
 | flow | 16 | 12 | 12 | 0 |
@@ -28,7 +28,7 @@ which only shrinks.
 | const | 6 | 6 | 6 | 0 |
 | shape | 1 | 0 | 0 | 0 |
 | loop | 2 | 2 | 2 | 0 |
-| **all** | 307 | 272 | 271 | 12 |
+| **all** | 307 | 272 | 271 | 13 |
 
 ## Rules
 

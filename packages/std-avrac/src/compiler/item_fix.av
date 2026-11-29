@@ -3,7 +3,7 @@
 //! (`repairable`), the law a rule declares for its rewrite, and the program's code read whole, so an
 //! edit is PROVED where the code is the same before and after it. The command splices and writes;
 //! nothing here touches a filesystem.
-use core.{Ins, SyntaxArena, alpha_renamed, flatten, same_ins_list}
+use core.{Ins, SyntaxArena, alpha_renamed, distinct, flatten, same_ins_list}
 use diagnostics.{Diag, is_error, spliced}
 use @std.errors.{Edit, Suggestion}
 use compiler.backend.{trimmed}
@@ -98,15 +98,17 @@ export fn rule_rewrite(text: string, e: Edit) -> Edit {
 
 /// The file a fix stands over: the engine that read it, the file, the program it is read in, its
 /// text and that text parsed whole, and the world a fix asks again in — `edited` enters the program
-/// with a text laid over the file and answers an engine over it, `restored` enters it as it stands.
+/// with each text laid over the file at its path and answers an engine over it, `restored` enters it
+/// as it stands, and `read` answers any other file's text, by its path.
 export type Fixing = {
     engine: QueryEngine,
     h: ProgramFile,
     program: string,
     text: string,
     store: SyntaxArena,
-    edited: fn(string) -> QueryEngine,
+    edited: fn(Map<string, string>) -> QueryEngine,
     restored: fn(),
+    read: fn(string) -> string?,
 }
 
 /// A fix over the file `h` of the program `program`, as `engine` reads its text `text`.
@@ -115,8 +117,9 @@ export fn fixing(
     h: ProgramFile,
     program: string,
     text: string,
-    edited: fn(string) -> QueryEngine,
+    edited: fn(Map<string, string>) -> QueryEngine,
     restored: fn(),
+    read: fn(string) -> string?,
 ) -> Fixing {
     Fixing {
         engine: engine,
@@ -126,6 +129,7 @@ export fn fixing(
         store: fix_store(engine, h.file),
         edited: edited,
         restored: restored,
+        read: read,
     }
 }
 
@@ -148,12 +152,13 @@ impl Fixing {
     fn proved(diags: List<Diag>) -> List<Application> {
         let before = file_code(self.engine, self.h.file)
         flatten(
-            [[self.proved_one(before, d.kind, sg) for sg in d.suggestions if fixable(self.store, sg)] for d in diags],
+            [[self.proved_one(before, d.kind, sg) for sg in d.suggestions if fixable(self.store, sg, self.h.full)] for d in diags],
         )
     }
 
     fn proved_one(before: FileCode?, kind: string, sg: Suggestion) -> Application {
-        let provable = edits_provable(self.engine, self.h.file, sg.edits)
+        let provable = sg.edits.all((e) -> self.edit_path(e) == self.h.full) &&
+            edits_provable(self.engine, self.h.file, sg.edits)
         let after = self.after(sg.edits)
         let proved = provable && after != null && same_code(before, file_code(after!, self.h.file))
         let law = rule_law(kind)
@@ -174,7 +179,7 @@ impl Fixing {
                 proved: false,
                 by_law: null,
                 repaired: if is_error(d) { self.clears(was, sg.edits) } else { self.silences(was, d, diags, sg.edits) },
-            } for sg in d.suggestions if repairable(self.store, sg)] for d in diags if is_error(d) || fix_owed(d)],
+            } for sg in d.suggestions if repairable(self.store, sg, self.h.full)] for d in diags if is_error(d) || fix_owed(d)],
         )
     }
 
@@ -192,21 +197,40 @@ impl Fixing {
     /// Whether `edits` leave the program erring nowhere, or its file with fewer of the errors `was`
     /// lists and none it didn't.
     fn clears(was: List<string>, edits: List<Edit>) -> bool {
+        let refused = manifests_refused(self.engine, self.program)
         let after? = self.after(edits) else { return false }
         let now = errors_spoken(file_law_diags(after, self.h))
         let clear = program_erring(after, self.program).is_empty()
+        let manifests_held = manifests_refused(after, self.program).all((m) -> refused.contains(m))
         (self.restored)()
+        if !manifests_held { return false }
         if clear { return true }
         now.length < was.length && now.all((e) -> was.contains(e))
     }
 
-    /// An engine over the program with `edits` spliced into the file, its world entered; absent where
-    /// one reaches outside the file or two overlap.
+    /// An engine over the program with `edits` spliced into each file they write in, its world
+    /// entered; absent where there are none, a file they write in has no text, or two overlap.
     fn after(edits: List<Edit>) -> QueryEngine? {
-        if edits.is_empty() || edits.any(it.loc.file != null && it.loc.file! != self.h.full) { return null }
-        let text? = spliced(self.text, edits) else { return null }
-        (self.edited)(text)
+        if edits.is_empty() { return null }
+        let texts? = self.spliced_files(edits) else { return null }
+        (self.edited)(texts)
     }
+
+    /// Each file `edits` write in, by its path, its text with its own edits spliced in; absent where
+    /// one has no text or two of its edits overlap.
+    fn spliced_files(edits: List<Edit>) -> Map<string, string>? {
+        mut out: Map<string, string> = {}
+        for path in distinct([self.edit_path(e) for e in edits]) {
+            let base: string? = if path == self.h.full { self.text } else { (self.read)(path) }
+            let b? = base else { return null }
+            let text? = spliced(b, [e for e in edits if self.edit_path(e) == path]) else { return null }
+            out.set(path, text)
+        }
+        out
+    }
+
+    /// The path of the file the edit `e` writes in: the fix's own where it names none.
+    fn edit_path(e: Edit) -> string { e.loc.file ?? self.h.full }
 }
 
 /// Whether `avra fix --repair` takes the warning `d`: its registry row owes a fix.
