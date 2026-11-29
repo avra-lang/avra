@@ -15,23 +15,23 @@ which only shrinks.
 | build | 1 | 1 | 0 | 0 |
 | language | 1 | 0 | 0 | 0 |
 | block | 1 | 1 | 1 | 0 |
-| resolve | 34 | 33 | 33 | 3 |
+| resolve | 34 | 33 | 33 | 2 |
 | lower | 9 | 8 | 8 | 0 |
-| type | 145 | 131 | 131 | 7 |
+| type | 141 | 128 | 128 | 6 |
 | flow | 16 | 12 | 12 | 0 |
-| annotation | 20 | 15 | 15 | 2 |
+| annotation | 17 | 12 | 12 | 0 |
 | source | 4 | 4 | 4 | 0 |
-| manifest | 34 | 31 | 31 | 0 |
+| manifest | 31 | 29 | 29 | 0 |
 | collect | 13 | 13 | 13 | 0 |
 | collect_enum | 7 | 7 | 7 | 0 |
 | ctx | 5 | 0 | 0 | 0 |
 | const | 6 | 6 | 6 | 0 |
 | shape | 1 | 0 | 0 | 0 |
 | loop | 2 | 2 | 2 | 0 |
-| **all** | 306 | 271 | 270 | 12 |
+| **all** | 296 | 263 | 262 | 8 |
 
 ## Rules
 
 | rules | documented | with a `@fixes` example |
 |---|---|---|
-| 85 | 85 | 19 |
+| 83 | 83 | 19 |

@@ -11,7 +11,6 @@
 //! are a tiny closed enum; arrays, mut cells, and register frames
 //! live in machine tables addressed by handle, and calls run on the
 //! machine's own stack, never the host's.
-use core.settings.{avrac_settings}
 use core.{
     EmbedKind,
     digest_of_octets,
@@ -130,12 +129,6 @@ impl Spares {
 /// The machine: the program, its heaps, the register frame stack
 /// (innermost last — mutated through element aliases), its output,
 /// and its refusal.
-/// A declaration a run named, and the value it crossed as.
-type NamedVal = { name: string, val: Val }
-
-/// A task's last descriptor read: the token the read answered and the bytes it landed.
-type Landing = { token: int, bytes: Bytes }
-
 type Machine = {
     l: Lowered,
     // the runtime's rows by name, built once per machine — the
@@ -159,9 +152,6 @@ type Machine = {
     // the unwinds in progress, innermost last: a trap a guard caught, whose frames'
     // cleanup regions run before the guarded call answers
     unwinding: List<Unwinding> = [],
-    // each task's last descriptor read, by the task: its token and the bytes it landed, taken from
-    // the runtime at the read so no other task's read lands between them
-    landings: Map<string, Landing> = {},
     entering: Val?,
     resume: Place?,
     caught: string,
@@ -181,18 +171,11 @@ type Machine = {
     // the tasks a timer ends that have not ended, by place: the heap
     // ends each where its time comes, and the machine hears it here
     clocked: List<int> = [],
-    // the recordings of what open queries hear of contexts while no task stands: a run at compile
-    // time, which files no task, keeps them here rather than in a task's slot
-    loose_heard: Val = Val.N,
     arrays: List<List<Val>>,
     // an aggregate's reference count, index-aligned with `arrays`:
     // a box holds one on creation, Retain/Release move it, and zero
     // frees the box, releasing everything it holds; -1 never dies
     counts: List<int>,
-    // the cell of an aggregate marked as its frame of contexts (the
-    // runtime's `MARK_FRAME`), by the aggregate's handle: the one cell a
-    // reframe replaces. Only a box that carries a frame is here.
-    frame_cells: Map<string, int> = {},
     // the array ids freed and not yet handed out again
     spare: Spares,
     // whether a box at zero is FREED. A standalone program run — the
@@ -216,17 +199,11 @@ type Machine = {
     onces: Map<string, Val>,
     // a static's value, built once per run under its name
     statics: Map<string, Val>,
-    // each declaration `type_named` answered in this run, crossed once under its name and held by
-    // the run, each later ask a reference more: the workspace answers one name alike all run, and a
-    // generator asks the same names again and again
-    named_types: List<NamedVal> = [],
     // the array and map handles a static's boxes were built as
     frozen: Map<string, bool> = {},
-    // the boxes a site watches, each at its key with the turn it last logged
-    // under (0: not yet, -1: not watched), how many are watched, the turn's
-    // stamp, and the keys written under it
-    watched: List<int> = [],
-    watching: int = 0,
+    // the boxes a site watches, each with the turn it last logged under
+    // (0: not yet), the turn's stamp, and the keys written under it
+    watched: Map<string, int> = {},
     turn: int = 1,
     changed: List<int> = [],
     out: List<string>,
@@ -279,9 +256,6 @@ type Machine = {
     // stands — an ordinary program run carries the one that always
     // answers absent, since it has no workspace to stand in
     named: fn(string) -> Lifted,
-    // `decl`'s door back to the workspace: the fn an annotation names, by the identity it carries,
-    // made only when a run asks; one outside a derive's run answers absent
-    declared: fn(string) -> Lifted,
     /// THE DOOR A LAZILY MADE PROGRAM GROWS BY: the piece the program as it stands lacks to run the
     /// fn it defers under a name, absent where none is made; an ordinary run's answers none.
     late: fn(Lowered, string) -> Lowered?,
@@ -377,9 +351,6 @@ fn opened(stem: string) -> int {
 /// program, or a run nobody armed the door for.
 fn no_named_type(_name: string) -> Lifted { crossed_answer(MetaVal.Absent, new_meta_heap()) }
 
-/// `decl` outside a derive's run, which stands in no workspace: absent.
-fn nothing_declared(_key: string) -> Lifted { crossed_answer(MetaVal.Absent, new_meta_heap()) }
-
 /// The door of a program made whole: no body is made late.
 fn made_nothing(_have: Lowered, _name: string) -> Lowered? { null }
 
@@ -430,18 +401,23 @@ fn fresh_machine(l: Lowered, named: fn(string) -> Lifted = no_named_type, plan: 
         libs: opened_libraries(l),
         symbols: {},
         named: named,
-        declared: nothing_declared,
         late: made_nothing,
         awaited: {},
         embeddable: false,
         unmade: null,
         plan: plan ?? planned(hosted),
-        checking: avrac_settings().debug.eval_jumps_check,
+        // LICENSED input.debug_flag: a debug flag is the process's own, not an input
+        checking: avra_host_env("AVRA_EVAL_JUMPS_CHECK") == "1",
     }
 }
 
 /// The words a body made late says where it reaches the world, as `world_reached` says it.
 fn late_world(b: Body) -> string { "`${as_symbolled(b.name)}` reaches the world" }
+
+/// Run a lowered program: its printed output, or the refusal.
+export fn run_lowered(l: Lowered) -> Result<string, string> {
+    .Ok(printed(ran(l, l.entry)?))
+}
 
 /// What a run left behind: the boxes and maps `held` — still counted
 /// when it ended, where a run that frees what it lets go leaves none —
@@ -473,6 +449,15 @@ export enum Ended {
     Clean
     Trapped(words: string)
     Cancelled(words: string)
+}
+
+/// Run a lowered program LIVE — what `avra run` is: every line printed
+/// as it is printed, so a program that never ends (a server) is heard,
+/// and a trap does not take the lines before it along.
+export fn run_live(l: Lowered) -> Ended {
+    mut m = fresh_machine(l) with { live: true, freeing: true }
+    let _ = m.run_body(l.entry, [])
+    m.ending()
 }
 
 /// One PROGRAM of a programs binary, run in the evaluator: its body by
@@ -648,8 +633,7 @@ export type EmbedReader = { read: fn(string, EmbedKind) -> Result<Bytes, string>
 /// A fn run at compile time over crossing values: the body under its
 /// arguments, its answer crossed back. The reach law holds here — no
 /// world, and no embed unless `embeds` reads them — and names each body
-/// as `spelled` names it to its reader, and the run on the settle line as
-/// `settled_as` where the symbol alone doesn't say what it ran over.
+/// as `spelled` names it to its reader.
 export fn run_lifted(
     l: Lowered,
     symbol: string,
@@ -661,8 +645,6 @@ export fn run_lifted(
     plan: EvalPlan? = null,
     spelled: fn(string) -> string = as_symbolled,
     late: fn(Lowered, string) -> Lowered? = made_nothing,
-    settled_as: string = "",
-    declared: fn(string) -> Lifted = nothing_declared,
 ) -> Result<Lifted, Unsettled> {
     let world: string? = world_reached(l, embeds != null, spelled)
     if world != null { return .Err(Unsettled.Reach(world!)) }
@@ -670,11 +652,10 @@ export fn run_lifted(
     mut m = budgeted_machine(l, budgets, named, plan)
     if embeds != null { m.embed = embeds!.read }
     m.late = late
-    m.declared = declared
     m.embeddable = embeds != null
     let vals = [m.val_of(heap, a) for a in args]
     let answer: Val? = m.run_body(target, vals)
-    m.spent(if settled_as.is_empty() { symbol } else { settled_as }, budgets)
+    m.spent(symbol, budgets)
     if m.unmade != null { return .Err(Unsettled.Reach(m.unmade!)) }
     if m.exhausted != null { return .Err(Unsettled.Budget(m.exhausted!)) }
     if !m.failures.is_empty() { return .Err(Unsettled.Trap(m.failures.first()!)) }
@@ -814,6 +795,11 @@ fn walk_calls(by: Map<string, Body>, from: string, to: string, seen: List<string
 
 /// The first call in `b` of a row a compile-time call may not run; absent where it makes none.
 fn world_in(rows: Map<string, RtSig>, b: Body, permits_embed: bool) -> Ins? { b.ins.find(reaches_out(rows, it, permits_embed)) }
+
+/// Whether one body calls a row a compile-time call may not run.
+export fn reaches_world(b: Body, permits_embed: bool) -> bool {
+    world_in(rt_index(), b, permits_embed) != null
+}
 
 /// A row a compile-time call may not run: one the registry marks
 /// World, an embed without an input-carrying result — or one unknown,
@@ -1306,16 +1292,9 @@ impl Machine {
     /// `type_named`: the workspace's own answer, crossed straight
     /// into this run's values — the door every OTHER row reaches C
     /// through, reached here into the compiler instead.
-    mut fn type_named_val(name: string) -> Val {
-        let held? = self.named_types.find(it.name == name) else {
-            let r = self.named_door(name)
-            let v = self.val_of(r.heap, r.answer)
-            self.retains(v)
-            self.named_types.push(NamedVal { name: name, val: v })
-            return v
-        }
-        self.retains(held.val)
-        held.val
+    fn type_named_val(name: string) -> Val {
+        let r = self.named_door(name)
+        self.val_of(r.heap, r.answer)
     }
 
     /// EVERY CALL OUT OF A RUN INTO THE COMPILER IS A `*_door` VERB, and a door
@@ -1329,18 +1308,6 @@ impl Machine {
         let r = self.named(name)
         self.past_door(Billing.Unbilled, before)
         r
-    }
-
-    fn declared_door(key: string) -> Lifted {
-        let before = avra_mem_live()
-        let r = self.declared(key)
-        self.past_door(Billing.Unbilled, before)
-        r
-    }
-
-    fn fn_declared_val(key: string) -> Val {
-        let r = self.declared_door(key)
-        self.val_of(r.heap, r.answer)
     }
 
     fn embed_door(path: string, kind: EmbedKind) -> Result<Bytes, string> {
@@ -1381,7 +1348,6 @@ impl Machine {
             .Unwinding -> Val.B(self.running >= 0 && avra_vtask_unwinding(self.tasks[self.running].vt) != 0),
             .Tick -> Val.B(true),
             .Frame -> self.ctx_frame(),
-            .Heard -> self.ctx_heard_now(),
         }
     }
 
@@ -1804,7 +1770,7 @@ impl Machine {
         let frame? = self.frames.last() else { return }
         for at in self.slots_of(b) {
             match frame[at] ?? Val.N {
-                .C(id) -> { if self.watch_of(box_key(Val.C(id))) == null { self.idle_cells.push(id) } },
+                .C(id) -> { if !self.watched.has("${box_key(Val.C(id))}") { self.idle_cells.push(id) } },
                 rest -> nothing(),
             }
         }
@@ -2003,8 +1969,8 @@ impl Machine {
             .BytesGathered -> self.bytes_gathered_val(vals[0]),
             .BytesAdopted -> self.adopted_val(vals),
             // LICENSED input.evaluator_effect: the interpreted program's own effect, never an input of what is built
-            .FdRead -> self.read_landed(avra_fd_read(self.whole(vals[0]), self.whole(vals[1]))),
-            .FdTaken -> self.landing_taken(self.whole(vals[0])),
+            .FdRead -> Val.I(avra_fd_read(self.whole(vals[0]), self.whole(vals[1]))),
+            .FdTaken -> Val.Y(avra_fd_taken(self.whole(vals[0]))),
             .FdWrite -> Val.I(avra_fd_write(self.whole(vals[0]), self.octets(vals[1]), self.whole(vals[2]))),
             .ErrnoText -> Val.S(avra_errno_text(self.whole(vals[0]))),
             // LICENSED input.evaluator_effect: the interpreted program's own effect, never an input of what is built
@@ -2075,18 +2041,7 @@ impl Machine {
             .CtxBack -> self.ctx_back_val(),
             .CtxFrame -> self.ctx_frame_val(),
             .CtxEnter -> self.ctx_enter_val(vals),
-            .CtxFramePushed -> self.ctx_frame_pushed_val(vals),
             .CtxReframed -> self.ctx_reframed_val(vals),
-            .CtxEntry -> self.ctx_entry_val(vals),
-            .CtxHeard -> self.ctx_heard_val(vals),
-            .CtxListen -> self.ctx_listen_val(),
-            .CtxListened -> self.ctx_listened_val(),
-            .CtxHolds -> self.ctx_holds_val(vals),
-            .CtxHeardDrop -> {
-                self.releases_val(vals[0])
-                Val.I(0)
-            },
-            .CtxReheard -> self.ctx_reheard_val(vals),
             .TaskId -> self.task_id_val(),
             .TaskEndedBy -> self.task_ended_by_val(vals),
             .UnwindPush -> self.unwind_push_val(vals),
@@ -2096,7 +2051,6 @@ impl Machine {
             .SpawnStatus -> self.spawn_status_val(vals),
             .SpawnIn -> self.spawn_in_val(vals),
             .TypeNamed -> self.type_named_val(self.text_val(vals[0])),
-            .FnDeclared -> self.fn_declared_val(self.text_val(vals[0])),
             // no arm of its own: the row's C body, called by name through
             // the uniform frame, the row its witness — the host holds
             // every row (runtime/avra_rt.h), so the symbol is there
@@ -2427,7 +2381,6 @@ impl Machine {
         }
         self.arrays.set(id, elems)
         self.counts.set(id, 1)
-        if self.frame_cells.length > 0 { self.frame_cells.remove(Val.A(id).handle()) }
         Val.A(id)
     }
 
@@ -2580,8 +2533,7 @@ impl Machine {
         self.shared_array(self.arrays[a!].concat(self.arrays[b!]))
     }
 
-    /// `src`'s slots appended to `dst`, which the caller sized for them; `dst` takes its own
-    /// reference to each, as the C body's append does.
+    /// `src`'s slots appended to `dst`, which the caller sized for them.
     fn array_extend_val(vals: List<Val>) -> Val {
         let d: int? = array_id(vals[0])
         let s: int? = array_id(vals[1])
@@ -2590,8 +2542,7 @@ impl Machine {
     }
 
     mut fn extended(d: int, s: int) -> Val {
-        if self.freed(d) || self.freed(s) { return self.read_freed() }
-        for v in self.arrays[s] { self.retains(v) }
+        if self.freed(d) { return self.read_freed() }
         self.arrays[d] = self.arrays[d].concat(self.arrays[s])
         Val.I(0)
     }
@@ -2646,12 +2597,7 @@ impl Machine {
         match v {
             // a word is its own copy
             .F(_) -> v,
-            .A(id) -> {
-                let copy = self.shared_array([x for x in self.arrays[id]])
-                let at = self.frame_cells.get(v.handle())
-                if at != null { self.frame_cells.set(copy.handle(), at!) }
-                copy
-            },
+            .A(id) -> { self.shared_array([x for x in self.arrays[id]]) },
             .M(id) -> self.map_copy(id),
             .I(_) or .B(_) or .S(_) or .Y(_) or .P(_) or .C(_) or .N or .Gone -> v,
         }
@@ -2666,12 +2612,12 @@ impl Machine {
 
     fn map_has_val(vals: List<Val>) -> Val {
         let id? = map_id(vals[0]) else { return self.unlooked() }
-        Val.B(self.map_slot(id, self.key_text(vals[1])) >= 0)
+        Val.B(self.map_slot(id, self.text_val(vals[1])) >= 0)
     }
 
     fn map_get_val(vals: List<Val>) -> Val {
         let id? = map_id(vals[0]) else { return self.defect_val("a read from a non-map") }
-        self.map_read(id, self.key_text(vals[1]))
+        self.map_read(id, self.text_val(vals[1]))
     }
 
     fn map_read(id: int, key: string) -> Val {
@@ -2682,11 +2628,11 @@ impl Machine {
 
     fn map_set_val(vals: List<Val>) -> Val {
         let id? = map_id(vals[0]) else { return self.defect_val("a write into a non-map") }
-        self.map_write(id, vals[1], vals[2])
+        self.map_write(id, self.text_val(vals[1]), vals[2])
     }
 
-    fn map_write(id: int, key: Val, v: Val) -> Val {
-        self.map_append(id, self.key_text(key), key, v, true)
+    fn map_write(id: int, key: string, v: Val) -> Val {
+        self.map_append(id, key, v, true)
         Val.I(0)
     }
 
@@ -2852,13 +2798,13 @@ impl Machine {
 
     fn map_value_present_val(vals: List<Val>) -> Val {
         let id? = map_id(vals[0]) else { return self.unlooked() }
-        let s = self.map_slot(id, self.key_text(vals[1]))
+        let s = self.map_slot(id, self.text_val(vals[1]))
         Val.I(if s >= 0 && !(self.map_stored(id, s) is .Gone) { 1 } else { 0 })
     }
 
     fn map_slot_val(vals: List<Val>) -> Val {
         let id? = map_id(vals[0]) else { return self.unlooked() }
-        Val.I(self.map_slot(id, self.key_text(vals[1])))
+        Val.I(self.map_slot(id, self.text_val(vals[1])))
     }
 
     fn map_value_at_val(vals: List<Val>) -> Val {
@@ -2873,7 +2819,7 @@ impl Machine {
 
     fn map_keys_val(vals: List<Val>) -> Val {
         let id? = map_id(vals[0]) else { return self.unlooked() }
-        self.fresh_array(self.map_held(id))
+        self.fresh_array([Val.S(k) for k in self.map_keys(id)])
     }
 
     fn map_vals_val(vals: List<Val>) -> Val {
@@ -2883,18 +2829,9 @@ impl Machine {
 
     fn map_remove_val(vals: List<Val>) -> Val {
         let id? = map_id(vals[0]) else { return self.unlooked() }
-        let key = self.key_text(vals[1])
-        if self.map_slot(id, key) >= 0 { self.map_append(id, key, vals[1], Val.N, false) }
+        let key = self.text_val(vals[1])
+        if self.map_slot(id, key) >= 0 { self.map_append(id, key, Val.N, false) }
         Val.I(0)
-    }
-
-    /// The text a map files a key under: a text key's own, a word key's number.
-    fn key_text(key: Val) -> string {
-        match key {
-            .I(i) -> "${i}",
-            .B(b) -> if b { "1" } else { "0" },
-            .S(_) or .F(_) or .Y(_) or .A(_) or .P(_) or .C(_) or .M(_) or .N or .Gone -> self.text_val(key),
-        }
     }
 
     fn unread_presence() -> Val { self.defect_val("a presence read of a non-array") }
@@ -3021,29 +2958,7 @@ impl Machine {
     fn io_list_val(vals: List<Val>) -> Val {
         let path? = self.named_act(vals[0]) else { return Val.I(0) }
         // LICENSED input.evaluator_effect: the interpreted program's own effect, never an input of what is built
-        self.read_landed(avra_io_list(path))
-    }
-
-    /// The task a landing is filed under: the program's own run before any task is filed, and after.
-    fn lander() -> string { "${if self.running < 0 { 0 } else { self.running }}" }
-
-    /// A read's `token`, its bytes taken from the runtime at once and filed under the running task.
-    mut fn read_landed(token: int) -> Val {
-        if token > 0 { self.landings.set(self.lander(), Landing { token: token, bytes: avra_fd_taken(token) }) }
-        Val.I(token)
-    }
-
-    /// The bytes the running task's last read landed, handed over once; any other token is refused in
-    /// the runtime's words.
-    mut fn landing_taken(token: int) -> Val {
-        let own? = self.landings.get(self.lander()) else { return Val.Y(avra_fd_taken(token)) }
-        if token <= 0 { return Val.Y(avra_fd_taken(token)) }
-        if token != own.token {
-            self.trapped(take_superseded(token, own.token))
-            return Val.I(0)
-        }
-        self.landings.set(self.lander(), own with { bytes: "".bytes() })
-        Val.Y(own.bytes)
+        Val.I(avra_io_list(path))
     }
 
     fn eputs_row(vals: List<Val>) -> Val {
@@ -3142,6 +3057,3 @@ fn library_without(package: string) -> string {
 fn plan_parted(body: string, pc: int, kept: int, scanned: int) -> string {
     "the evaluator's plan lands the transfer at ${body}:${pc} on ${kept}, the scan on ${scanned}"
 }
-
-/// A take of `token` where the task's last read is `last`, in the runtime's words.
-fn take_superseded(token: int, last: int) -> string { "a take of read ${token}, but read ${last} has landed since" }

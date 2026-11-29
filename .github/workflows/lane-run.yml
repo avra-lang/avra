@@ -78,67 +78,8 @@ jobs:
             echo "full=$full"
           } >> "$GITHUB_OUTPUT"
           echo "lane-run: $lane, bound ${minutes} min, compiler avrac-$key$([ "$full" = 1 ] || echo ' (builder)'): $(printf '%s' "$cmd" | head -n 1 | cut -c1-200)"
-      # A TREE BUILT ON PROGRAM IS BUILT FROM PROGRAM'S COMPILER, as gate.yml builds it: main's would climb
-      # program's rungs from a compiler that refuses program's own source. A tree is program's where its
-      # merge-base with program holds a commit main lacks; it then lays down the gate-builder release,
-      # which stands as its compiler where the compiler source is the release's, and builds generations 1
-      # and 2 from it where it is not. Any other tree takes its compiler as before.
-      - id: program
-        name: program's compiler
-        timeout-minutes: 56
-        env:
-          LLVM_PREFIX: /usr/lib/llvm-22
-          FULL: ${{ steps.order.outputs.full }}
-        run: |
-          # GitHub's compare answers a merge-base and how far past main it stands; a question it can't answer
-          # is said, and the tree takes its compiler as before
-          asked() {
-            curl -fsS --retry 3 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
-              "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/compare/$1" | python3 -c "import json, sys; print(json.load(sys.stdin)$2)"
-          }
-          head=$(git rev-parse HEAD)
-          base=$(asked "program...$head" '["merge_base_commit"]["sha"]') || { echo "lane-run: GitHub did not answer this tree's merge-base with program — its compiler as before"; exit 0; }
-          ahead=$(asked "main...$base" '["ahead_by"]') || { echo "lane-run: GitHub did not answer how far $base stands past main — its compiler as before"; exit 0; }
-          if [ "$ahead" -gt 0 ] 2>/dev/null; then :; else echo "lane-run: a tree of main's (its merge-base with program, $base, is main's) — its compiler as before"; exit 0; fi
-          echo "lane-run: a tree of program's (merge-base $base, $ahead commit(s) past main) — program's compiler"
-          echo "program=1" >> "$GITHUB_OUTPUT"
-          # EVERY FAILURE HERE IS SAID HERE, the step that failed named, and the run ends 70 before the command
-          refused() { echo "::error::lane-run: $1"; exit 70; }
-          curl -fsSL --retry 3 -o gate-builder.tar.gz https://github.com/avra-lang/avra/releases/download/gate-builder/compiler.tar.gz \
-            || refused "the gate-builder release did not download — this tree of program's has no compiler"
-          gzip -t gate-builder.tar.gz || refused "the gate-builder release did not download whole"
-          have=$(tar -xzOf gate-builder.tar.gz build/.avra-built-from | cut -d' ' -f1)
-          if [ "$FULL" = 0 ]; then
-            # THE BUILDER of a tree of program's is its merge-base's own compiler: the release's where it was
-            # built from that source, else that source's generations 1 and 2 built from it; never this tree's
-            git cat-file -e "$base^{commit}" 2>/dev/null || git fetch -q --depth=1 origin "$base" || refused "the merge-base $base did not fetch"
-            mb="$RUNNER_TEMP/merge-base"
-            git worktree add -q --detach "$mb" "$base" || refused "the merge-base $base did not check out"
-            want=$(sh tools/work compiler-hash "$mb")
-            mkdir -p build
-            if [ "$have" = "$want" ]; then
-              tar -xzf gate-builder.tar.gz build/avra build/.avra-built-from
-              echo "lane-run: the gate-builder release is the merge-base's compiler — it stands as the builder"
-            else
-              echo "lane-run: the gate-builder release was built from compiler source $have, the merge-base's is $want — its generations 1 and 2 built from it, as the builder"
-              tar -xzf gate-builder.tar.gz -C "$mb" build/avra build/.avra-built-from
-              for g in 1 2; do
-                (cd "$mb" && make -s avra) > "$RUNNER_TEMP/merge-base-gen$g.log" 2>&1 || { tail -n 60 "$RUNNER_TEMP/merge-base-gen$g.log"; refused "generation $g of the merge-base's compiler source did not build from the gate-builder release"; }
-              done
-              cp -p "$mb/build/avra" build/avra
-              cp -p "$mb/build/.avra-built-from" build/.avra-built-from
-            fi
-          elif sh tools/gate.sh unpack gate-builder.tar.gz; then
-            echo "lane-run: the gate-builder release stands as this tree's compiler; nothing built"
-          else
-            echo "lane-run: the gate-builder release was built from compiler source $have, this tree's is another — generations 1 and 2 built from it"
-            tar -xzf gate-builder.tar.gz build/avra
-            sh tools/gate.sh seed || { find build/gate/pack -type f -exec sh -c 'echo "== $1"; tail -n 60 "$1"' _ {} \; ; refused "this tree's compiler source did not build from the gate-builder release (generations 1 and 2, tools/gate.sh seed)"; }
-          fi
-          build/avra --version
       # THE LANE'S OWN SAVE FIRST, then main's for this key, then the lane's newest, then main's newest.
       - id: compiler
-        if: steps.program.outputs.program != '1'
         uses: ./.github/actions/compiler
         timeout-minutes: 56
         with:
@@ -151,19 +92,6 @@ jobs:
             avrac-
           full: ${{ steps.order.outputs.full }}
           rungs: ${{ steps.order.outputs.full == '1' }}
-      # THE TRUNKS, BESIDE THE SNAPSHOT: its checkout holds its own history alone, so a command that asks where
-      # the tree leaves its trunk (tools/gate_changed.sh) finds origin/program and origin/main, fifty deep, and
-      # the snapshot's own line as deep; a trunk that does not fetch is said, and the command runs without it
-      - name: trunk refs
-        timeout-minutes: 5
-        run: |
-          for t in program main; do
-            git fetch -q --depth=50 origin "+refs/heads/$t:refs/remotes/origin/$t" || echo "lane-run: origin/$t did not fetch — the command runs without it"
-          done
-          git fetch -q --deepen=30 origin "$(git rev-parse HEAD)" 2>/dev/null || git fetch -q --deepen=30 2>/dev/null || :
-          for t in program main; do
-            b=$(git merge-base HEAD "origin/$t" 2>/dev/null) && echo "lane-run: origin/$t stands, its merge-base $b" || echo "lane-run: origin/$t names no merge-base within this history"
-          done
       - name: libraries
         timeout-minutes: 15
         run: |

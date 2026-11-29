@@ -15,23 +15,13 @@ trap 'exit 130' INT TERM
 
 . "$here/lib/checks.sh"
 
-# THE FOLLOWER'S PACE: 30 s for two minutes, then 120 s; under 500 calls left this hour, 300 s throughout.
-pace_fn=$(sed -n '/^gh_low() {/p;/^poll_pace() {/,/^}$/p' "$here/work")
-pace() { sh -c "$pace_fn; gh_left=$2; poll_pace $1"; }
-check "$(pace 0 '') $(pace 119 4000) $(pace 120 4000) $(pace 3000 4000)" "30 30 120 120" "work run: the follower polls every 30 s for two minutes, then every 120 s"
-check "$(pace 0 499) $(pace 3000 12) $(pace 0 500)" "300 300 30" "work run: under 500 API calls left this hour the follower polls every 300 s"
-
-# A ZOMBIE IS NO OWNER: an exited process its parent has not reaped keeps its pid and its birth, so a lease
-# read by both alone stays held by the dead (the parent here execs away without ever reaping its child).
-live_fn=$(sed -n '/^born() {/p;/^owner_live() {/,/^}$/p' "$here/sprite-lib.sh")
-sh -c 'sleep 0 & echo $! > "$1"; exec sleep 4' _ "$scratch/zombie" &
-sleep 1
-z=$(cat "$scratch/zombie")
-sleep 30 &
-live=$!
-owned() { sh -c "$live_fn; owner_live $1 \"\$(born $1)\" && echo live || echo gone"; }
-check "$(LC_ALL=C ps -o stat= -p "$z" | cut -c1) $(owned "$z") $(owned "$live")" "Z gone live" "owner_live: a zombie keeps its pid and its birth and is no owner; a running process is"
-kill "$live" 2>/dev/null
+# The land guard's decision, proved on fixtures: the non-draft PRs of OTHER
+# branches whose test check is still running.
+midci_fn=$(sed -n '/^midci_of() {/,/^}$/p' "$here/work")
+midci() { printf '%s' "$1" | sh -c "$midci_fn; midci_of mine"; }
+check "$(midci '[{"number":5,"headRefName":"a","isDraft":false,"statusCheckRollup":[{"name":"test","status":"IN_PROGRESS"}]},{"number":6,"headRefName":"mine","isDraft":false,"statusCheckRollup":[{"name":"test","status":"IN_PROGRESS"}]},{"number":7,"headRefName":"d","isDraft":true,"statusCheckRollup":[{"name":"test","status":"IN_PROGRESS"}]},{"number":8,"headRefName":"e","isDraft":false,"statusCheckRollup":[{"name":"test","status":"COMPLETED"}]}]')" "#5" "land guard: names the other non-draft PR mid-CI, not its own branch, a draft, or a finished one"
+check "$(midci '[{"number":9,"headRefName":"f","isDraft":false,"statusCheckRollup":[{"name":"gate","status":"IN_PROGRESS"},{"name":"test","status":"QUEUED"}]}]')" "#9" "land guard: a queued test check counts as mid-CI"
+check "$(midci '[{"number":10,"headRefName":"g","isDraft":false,"statusCheckRollup":[]}]')" "" "land guard: a PR with no checks yet is not mid-CI"
 
 # The scratch repository: origin, a main checkout carrying the tools
 # under test, and room beside it for lanes.
@@ -296,11 +286,12 @@ check "$(ls "$dp2" | tr '\n' ' ')" "hashC " "work deposit: only the newest AVRA_
 bk=$scratch/bk
 git init -q -b main "$bk"
 mkdir -p "$bk/tools"
-cat > "$bk/wisp" <<'STUB'
-case $2 in
-    (key-of) echo "k-$(git show "$3:keyfile")" ;;
-    (probe) tr ' ' '\n' < "$PUBLISHED" | grep -qx -- "$3" ;;
-esac
+cat > "$bk/tools/compiler_release.py" <<'STUB'
+import os, subprocess, sys
+if sys.argv[1] == "key-of":
+    print("k-" + subprocess.check_output(["git", "show", sys.argv[2] + ":keyfile"], text=True).strip())
+elif sys.argv[1] == "probe":
+    sys.exit(0 if sys.argv[2] in open(os.environ["PUBLISHED"]).read().split() else 1)
 STUB
 bkg() { git -C "$bk" -c user.name=t -c user.email=t@t "$@"; }
 echo old > "$bk/keyfile"; bkg add -A; bkg commit -q -m a
@@ -313,32 +304,11 @@ printf 'k-old\nk-new\n' > "$scratch/published"
 check "$(PUBLISHED="$scratch/published" sh "$slw" builder-key "$bk")" "k-new exact" "work builder-key: the merge-base's own key, published, is exact (a commit with no compiler change shares it)" "$scratch/out"
 : > "$scratch/published"
 check "$(PUBLISHED="$scratch/published" sh "$slw" builder-key "$bk")" "" "work builder-key: nothing published answers nothing" "$scratch/out"
-# WISP'S KEY IS WHAT A BUILD READS: a clean package is keyed by git's index, so its key is the published one;
-# an edit git does not hold, or a new file, moves the key and says so, so no binary of the older source is served.
-tk=$scratch/tk
-git init -q -b main "$tk"
-mkdir -p "$tk/packages/wisp/src"
-cp "$here/../wisp" "$tk/wisp"
-echo '[package]' > "$tk/packages/wisp/avra.toml"; echo 'fn a() {}' > "$tk/packages/wisp/src/a.av"
-git -C "$tk" add -A; git -C "$tk" -c user.name=t -c user.email=t@t commit -q -m wisp
-tkey() { sh "$tk/wisp" --key 2> "$scratch/tk.err"; }
-clean=$(tkey)
-echo 'fn b() {}' >> "$tk/packages/wisp/src/a.av"
-edited=$(tkey)
-check "$([ "$edited" != "$clean" ] && echo moved) $(grep -c 'keyed by the bytes the tree holds' "$scratch/tk.err")" "moved 1" "wisp --key: an edit git's index does not hold moves the key, and says so" "$scratch/tk.err"
-git -C "$tk" checkout -q -- packages/wisp/src/a.av
-check "$(tkey)" "$clean" "wisp --key: the edit undone, the key is the clean one again"
-echo 'fn c() {}' > "$tk/packages/wisp/src/c.av"
-check "$([ "$(tkey)" != "$clean" ] && echo moved)" "moved" "wisp --key: a new file git does not track moves the key"
-rm "$tk/packages/wisp/src/c.av"
-mkdir -p "$tk/packages/wisp/src/tests"; echo 'fn t() {}' > "$tk/packages/wisp/src/tests/t.av"
-check "$(tkey)" "$clean" "wisp --key: a file under tests/, which no build reads, moves nothing"
-
 # A LANE OFF A BASE BRANCH stands on the base's compiler, though main's own key is another.
 bb=$scratch/bb
 git init -q -b main "$bb"
 mkdir -p "$bb/tools" "$bb/.github/workflows"
-cp "$bk/wisp" "$bb/"
+cp "$bk/tools/compiler_release.py" "$bb/tools/"
 bbg() { git -C "$bb" -c user.name=t -c user.email=t@t "$@"; }
 echo old > "$bb/keyfile"; bbg add -A; bbg commit -q -m m
 bbg update-ref refs/remotes/origin/main HEAD
@@ -348,45 +318,6 @@ bbg update-ref refs/remotes/origin/hd-gate HEAD
 echo lane > "$bb/lane"; bbg add -A; bbg commit -q -m lane
 echo k-new > "$scratch/published"
 check "$(PUBLISHED="$scratch/published" sh "$slw" builder-key "$bb")" "k-new exact" "work builder-key: a lane off a base branch takes the base's published compiler" "$scratch/out"
-# A TREE OF PROGRAM'S stands on the gate-builder release, never on an `avrac-*` key, however near one is published.
-pp=$scratch/pp
-git init -q -b main "$pp"
-mkdir -p "$pp/tools"
-cp "$bk/wisp" "$pp/"
-ppg() { git -C "$pp" -c user.name=t -c user.email=t@t "$@"; }
-echo old > "$pp/keyfile"; ppg add -A; ppg commit -q -m m
-ppg update-ref refs/remotes/origin/main HEAD
-ppg update-ref refs/remotes/origin/program HEAD
-echo k-old > "$scratch/published"
-check "$(PUBLISHED="$scratch/published" sh "$slw" builder-key "$pp")" "k-old exact" "work builder-key: a tree of main's takes main's key though origin/program stands on it" "$scratch/out"
-echo new > "$pp/keyfile"; ppg commit -q -am program
-ppg update-ref refs/remotes/origin/program HEAD
-echo lane > "$pp/lane"; ppg add -A; ppg commit -q -m lane
-check "$(PUBLISHED="$scratch/published" sh "$slw" builder-key "$pp")" "gate-builder program" "work builder-key: a lane off program takes the gate-builder release, never main's published ancestor" "$scratch/out"
-pg=$(sed -n '/^program_base() {/,/^}$/p' "$here/work")
-check "$(sh -c "$pg; program_base '$pp'")" "$(git -C "$pp" rev-parse HEAD~1)" "work program_base: a lane off program answers its merge-base with program" "$scratch/out"
-ppg update-ref -d refs/remotes/origin/program
-check "$(PUBLISHED="$scratch/published" sh "$slw" builder-key "$pp")" "k-old exact" "work builder-key: with no program ref the tree is main's" "$scratch/out"
-# A PROGRAM TREE'S RUN WHOSE RELEASE DOES NOT ANSWER says so before anything starts: 74, nothing pushed.
-ppg update-ref refs/remotes/origin/program HEAD~1
-ps=$(sed -n '/^program_said() {/,/^}$/p;/^gate_builder_answers() {/,/^}$/p' "$here/work")
-st=0; AVRA_GATE_BUILDER_ASKED=1 sh -c "gate_builder_url=u; $ps; program_said abcdef0123" 2>"$scratch/said" || st=$?
-check "$st $(grep -c 'did not answer. Nothing was started' "$scratch/said")" "1 1" "work run: a tree of program's whose release does not answer is refused at once, saying why" "$scratch/out"
-
-# THE MAC'S PUBLISHED COMPILER is laid into the depot by `work compiler`, and a lane of its source takes it;
-# a pack that does not download leaves the depot as it was. `curl` is a stub handing over a pack made here.
-lane macme
-mkdir -p "$scratch/macpack/build" "$scratch/maccurl"
-printf 'mac compiler\n' > "$scratch/macpack/build/avra"; chmod +x "$scratch/macpack/build/avra"
-echo "$(sh "$slw" compiler-hash "$sl/macme") $(git -C "$sl/macme" rev-parse HEAD) 2" > "$scratch/macpack/build/.avra-built-from"
-tar -czf "$scratch/mac.tar.gz" -C "$scratch/macpack" build
-printf '#!/bin/sh\nwhile [ $# -gt 0 ]; do [ "$1" = -o ] && { cp "$MAC_PACK" "$2"; exit 0; }; shift; done\nexit 22\n' > "$scratch/maccurl/curl"
-chmod +x "$scratch/maccurl/curl"
-(cd "$sl/macme" && MAC_PACK="$scratch/nothing" PATH="$scratch/maccurl:$PATH" AVRA_MAC_COMPILER=1 AVRA_COMPILER_DEPOT="$scratch/macdepot" sh "$slw" compiler) > "$scratch/out" 2>&1
-check "$(grep -c 'did not download whole' "$scratch/out") $(ls "$scratch/macdepot" 2>/dev/null | wc -l | tr -d ' ')" "1 0" "work compiler: a Mac pack that does not download is said, and the depot is as it was" "$scratch/out"
-(cd "$sl/macme" && MAC_PACK="$scratch/mac.tar.gz" PATH="$scratch/maccurl:$PATH" AVRA_MAC_COMPILER=1 AVRA_COMPILER_DEPOT="$scratch/macdepot" sh "$slw" compiler) > "$scratch/out" 2>&1
-check "$(grep -c 'the depot holds the Mac' "$scratch/out") $(cat "$sl/macme/build/avra" 2>/dev/null) $(grep -c "it is this tree's" "$scratch/out")" "1 mac compiler 1" "work compiler: on a Mac the published compiler is laid into the depot, and a lane of its source takes it" "$scratch/out"
-find "$sl/macme/build" -type f -delete
 
 # `compiler --get`: a held compiler for this source needs no build; none held and none published builds.
 lane getme
@@ -413,7 +344,7 @@ export SPRITE_LOG="$scratch/sprite.log"
 : > "$SPRITE_LOG"; : > "$GH_LOG"
 before=$(git -C "$main" worktree list | wc -l)
 cd "$scratch/avra-after" || exit 1
-for v in new run test status sprites done bind attach stop; do
+for v in new run test land status sprites done bind wait attach stop; do
     for h in -h --help help; do
         sh "$work" "$v" "$h" > "$scratch/out" 2> "$scratch/err"
         st=$?
@@ -424,7 +355,7 @@ done
 [ -d "$scratch/avra-after" ] && lane=stands || lane=gone
 check "$(cat "$scratch/helpfail" 2>/dev/null | head -n 3 | tr '\n' ' ')|$(cat "$SPRITE_LOG" "$GH_LOG" | wc -l | tr -d ' ')|$lane|$(($(git -C "$main" worktree list | wc -l) - before))" "|0|stands|0" "work <verb> -h/--help/help: one usage line, exit 0, and no Sprite, no GitHub, no worktree is touched" "$scratch/helpfail"
 for h in "" -h --help help; do sh "$work" $h > "$scratch/out.$total.$h" 2>&1 || echo "bare '$h' failed" >> "$scratch/helpfail"; done
-check "$(cat "$scratch/helpfail" 2>/dev/null | wc -l | tr -d ' ') $(grep -c 'sh tools/work' "$scratch/out.$total.")" "0 6" "work, bare or asked for help: the six verbs, exit 0" "$scratch/helpfail"
+check "$(cat "$scratch/helpfail" 2>/dev/null | wc -l | tr -d ' ') $(grep -c 'sh tools/work' "$scratch/out.$total.")" "0 7" "work, bare or asked for help: the seven verbs, exit 0" "$scratch/helpfail"
 sh "$work" run --sprite --verbose true > "$scratch/out" 2>&1
 check "$? $(grep -c 'has no flag .--verbose' "$scratch/out") $(grep -c '^usage: sh tools/work run' "$scratch/out") $(cat "$SPRITE_LOG" | wc -l | tr -d ' ')" "64 1 1 0" "work run: a flag it does not know is refused with the usage and 64, and nothing runs" "$scratch/out"
 sh "$work" run --sprite --for soon true > "$scratch/out" 2>&1
@@ -542,6 +473,13 @@ cd "$main" || exit 1
 [ -e "$scratch/avra-after" ] && stands=stands || stands=absent
 check "$st $stands $(grep -c 'Mine-2 stopped' "$scratch/out") $(grep -c '^stop Mine-2' "$scratch/fake/calls")" "0 absent 1 1" "work done: the lane's live run is stopped before its Sprite is freed" "$scratch/out"
 cd "$main" || exit 1
+
+# ══ THE PR STATE: status shows the check, the merge state and whether
+# auto-merge is armed, and reaches no queue mutation ═══════════════════
+cd "$main" || exit 1
+: > "$GH_LOG"
+sh "$work" status > "$scratch/out" 2>&1
+check "$(grep -c '#7  lane-a  armed  CLEAN' "$scratch/out") $(grep -c 'queue\|enqueue\|mergeQueue' "$GH_LOG")" "1 0" "work status: a PR shows its armed/CLEAN state and no queue mutation is reached" "$scratch/out"
 
 # ══ THE SYNC, THE SPRITE BEING A DIRECTORY HERE: this machine's own rsync
 # carries the tree, and the Sprite's half answers from $scratch/sync-home.
@@ -698,10 +636,8 @@ STUB
     timeout 60 sh "$work" run --sprite true > "$scratch/out2" 2> "$scratch/busy"
     busy=$?
     timeout 90 sh "$work" attach > "$scratch/out" 2> "$scratch/err"
-    at=$?
-    { echo "-- the second run said:"; cat "$scratch/busy"; echo "-- attach said:"; cat "$scratch/err"; } > "$scratch/killed"
-    check "$at|$([ "$going" -gt 0 ] && echo going)|$busy $(grep -c '^work: BUSY — .* is live on L with nobody here following it' "$scratch/busy")|$(grep '^line' "$scratch/out" | tr '\n' ' ')|$(quiet 10)" "9|going|76 1|$want|0" \
-        "end to end: with its follower killed outright the run goes on, a second run is BUSY, and attach has every line and the status" "$scratch/killed"
+    check "$?|$([ "$going" -gt 0 ] && echo going)|$busy $(grep -c '^work: BUSY — .* is live on L with nobody here following it' "$scratch/busy")|$(grep '^line' "$scratch/out" | tr '\n' ' ')|$(quiet 10)" "9|going|76 1|$want|0" \
+        "end to end: with its follower killed outright the run goes on, a second run is BUSY, and attach has every line and the status" "$scratch/err"
 
     timeout 90 sh "$work" run --sprite 'setsid sleep 4260 & sleep 4261' > "$scratch/out" 2> "$scratch/err" &
     job=$!

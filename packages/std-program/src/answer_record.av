@@ -109,40 +109,14 @@ export type Question = { query_name: string, code_hash: string, arguments: Bytes
 /// changed query never finds its old answers. The name and the code are counted, so they can't
 /// trade octets with the arguments.
 export fn question(query_name: string, code_hash: string, arguments: Bytes) -> Question {
-    let counted = counted_for(query_name, code_hash).saved
+    let counted = "saved ${QUESTION_SHAPE} ${query_name.length}:${query_name}${code_hash.length}:${code_hash}"
+        .bytes()
     Question {
         query_name: query_name,
         code_hash: code_hash,
         arguments: arguments,
         known_as: content_hash(counted.concat(arguments)),
     }
-}
-
-/// What a query's questions are counted from ahead of their arguments: its code's hash, and its name
-/// and that hash counted, for a question saving its arguments and for one spelling their keys.
-type Counted = { code_hash: string, saved: Bytes, keyed: Bytes }
-
-/// Each query's counted words, by its name: minted the first time it asks, and again where its code
-/// moved.
-once fn counted_by_query() -> Cell<Map<string, Counted>> { Cell.new({}) }
-
-/// The counted words of the query `query_name` whose code hashes as `code_hash`.
-fn counted_for(query_name: string, code_hash: string) -> Counted {
-    let held = counted_by_query().get().get(query_name)
-    if held != null && held!.code_hash == code_hash { return held! }
-    let made = Counted {
-        code_hash: code_hash,
-        saved: counted_words("saved", query_name, code_hash),
-        keyed: counted_words("keyed", query_name, code_hash),
-    }
-    counted_by_query().put(query_name, made)
-    made
-}
-
-/// The query's name and code's hash counted under `kind`, in the question's shape.
-fn counted_words(kind: string, query_name: string, code_hash: string) -> Bytes {
-    "${kind} ${QUESTION_SHAPE} ${query_name.length}:${query_name}${code_hash.length}:${code_hash}"
-        .bytes()
 }
 
 /// THE SHAPE A QUESTION'S IDENTITY IS MADE IN: how its arguments are written into what it's known
@@ -153,7 +127,8 @@ export const QUESTION_SHAPE: string = "3"
 /// A question whose arguments are spelled as their keys. It's counted apart from one whose arguments
 /// are saved bytes, so no question of one kind is ever known as one of the other.
 export fn keyed_question(query_name: string, code_hash: string, arguments: Bytes) -> Question {
-    let counted = counted_for(query_name, code_hash).keyed
+    let counted = "keyed ${QUESTION_SHAPE} ${query_name.length}:${query_name}${code_hash.length}:${code_hash}"
+        .bytes()
     Question {
         query_name: query_name,
         code_hash: code_hash,
@@ -174,12 +149,12 @@ export type PartSeen = { part_name: ContentHash, part_hash: ContentHash }
 @derive(Saved)
 export type RecordedRead = { question: ContentHash, whole_answer: ContentHash, part: PartSeen? }
 
-/// One way a question was answered: the hash that finds the answer's bytes, everything read to get
-/// there, as words, so a record is checked where it lies, and the packages those reads read, sorted.
-/// A whole read is four words, its question then the whole answer it saw; a part read is eight,
-/// those then the part's name and the part's hash.
+/// One way a question was answered: the hash that finds the answer's bytes, and everything read to
+/// get there, as words, so a record is checked where it lies. A whole read is four words, its
+/// question then the whole answer it saw; a part read is eight, those then the part's name and the
+/// part's hash.
 @derive(Saved)
-export type AnswerRecord = { answer: ContentHash, whole_reads: List<int>, part_reads: List<int>, packages: List<string> }
+export type AnswerRecord = { answer: ContentHash, whole_reads: List<int>, part_reads: List<int> }
 
 /// The words of a whole read.
 const WHOLE_READ_WORDS: int = 4
@@ -187,13 +162,12 @@ const WHOLE_READ_WORDS: int = 4
 /// The words of a part read.
 const PART_READ_WORDS: int = 8
 
-/// The record of an answer, what was read to get there, and the packages those reads read.
-export fn answer_record(answer: ContentHash, reads: List<RecordedRead>, packages: List<string>) -> AnswerRecord {
+/// The record of an answer and what was read to get there.
+export fn answer_record(answer: ContentHash, reads: List<RecordedRead>) -> AnswerRecord {
     AnswerRecord {
         answer: answer,
         whole_reads: [word for read in reads.filter(it.part == null) for word in read.words()],
         part_reads: [word for read in reads.filter(it.part != null) for word in read.words()],
-        packages: packages,
     }
 }
 
@@ -203,7 +177,6 @@ impl AnswerRecord {
             answer: self.answer,
             whole_reads: RecordWords.Held(self.whole_reads),
             part_reads: RecordWords.Held(self.part_reads),
-            packages: RecordTexts.Held(self.packages),
         }
     }
 
@@ -243,29 +216,8 @@ impl RecordWords {
     }
 }
 
-/// A record's package names, held in memory or read where they lie, in the bytes beside them.
-export enum RecordTexts {
-    Held(List<string>)
-    Laid(source: SavedSource, texts: SavedList)
-}
-
-impl RecordTexts {
-    /// Every name, held.
-    fn texts() -> List<string> {
-        match self {
-            .Held(texts) -> texts,
-            .Laid(source, texts) -> [t! for i in 0..texts.length for t in [texts.text_at(source, i)] if t != null],
-        }
-    }
-
-    fn same_as(other: List<string>) -> bool {
-        let held = self.texts()
-        held.length == other.length && (0..other.length).all(held[it] == other[it])
-    }
-}
-
 /// A record as the engine checks it, its reads never decoded.
-export type KeptRecord = { answer: ContentHash, whole_reads: RecordWords, part_reads: RecordWords, packages: RecordTexts }
+export type KeptRecord = { answer: ContentHash, whole_reads: RecordWords, part_reads: RecordWords }
 
 /// The record saved at `record` in `source`, read where it lies.
 export fn kept_in_place(source: SavedSource, record: SavedRecord) -> KeptRecord {
@@ -273,7 +225,6 @@ export fn kept_in_place(source: SavedSource, record: SavedRecord) -> KeptRecord 
         answer: ContentHash.read_from(source, AnswerRecord.answer_in_place(source, record)),
         whole_reads: RecordWords.Laid(source, AnswerRecord.whole_reads_in_place(source, record)),
         part_reads: RecordWords.Laid(source, AnswerRecord.part_reads_in_place(source, record)),
-        packages: RecordTexts.Laid(source, AnswerRecord.packages_in_place(source, record)),
     }
 }
 
@@ -281,8 +232,7 @@ impl KeptRecord {
     fn same_as(other: AnswerRecord) -> bool {
         self.answer.same_as(other.answer) &&
             self.whole_reads.same_as(other.whole_reads) &&
-            self.part_reads.same_as(other.part_reads) &&
-            self.packages.same_as(other.packages)
+            self.part_reads.same_as(other.part_reads)
     }
 
     /// The record, its words held.
@@ -291,7 +241,6 @@ impl KeptRecord {
             answer: self.answer,
             whole_reads: self.whole_reads.words(),
             part_reads: self.part_reads.words(),
-            packages: self.packages.texts(),
         }
     }
 
@@ -301,34 +250,24 @@ impl KeptRecord {
         whole: fn(ContentHash, ContentHash) -> bool,
         part: fn(ContentHash, ContentHash, ContentHash, ContentHash) -> bool,
     ) -> bool {
-        (0..self.whole_read_count()).all((i) -> self.whole_read_holds(i, whole)) &&
-            (0..self.part_read_count()).all((i) -> self.part_read_holds(i, part))
-    }
-
-    fn whole_read_count() -> int { self.whole_reads.length() / WHOLE_READ_WORDS }
-
-    fn part_read_count() -> int { self.part_reads.length() / PART_READ_WORDS }
-
-    /// The question whole read `i` asked.
-    fn whole_read_question(i: int) -> ContentHash { self.whole_reads.hash_at(i * WHOLE_READ_WORDS) }
-
-    /// The question part read `i` asked.
-    fn part_read_question(i: int) -> ContentHash { self.part_reads.hash_at(i * PART_READ_WORDS) }
-
-    /// Whether whole read `i` holds: `whole` asked of its question and the answer it saw.
-    fn whole_read_holds(i: int, whole: fn(ContentHash, ContentHash) -> bool) -> bool {
-        whole(self.whole_read_question(i), self.whole_reads.hash_at(i * WHOLE_READ_WORDS + 2))
-    }
-
-    /// Whether part read `i` holds: `part` asked of its question, the answer it saw, the part's name
-    /// and the part's hash.
-    fn part_read_holds(i: int, part: fn(ContentHash, ContentHash, ContentHash, ContentHash) -> bool) -> bool {
-        part(
-            self.part_read_question(i),
-            self.part_reads.hash_at(i * PART_READ_WORDS + 2),
-            self.part_reads.hash_at(i * PART_READ_WORDS + 4),
-            self.part_reads.hash_at(i * PART_READ_WORDS + 6),
-        )
+        let wholes = self.whole_reads
+        let parts = self.part_reads
+        (0..wholes.length() / WHOLE_READ_WORDS)
+                .all(
+                    (i) -> whole(
+                        wholes.hash_at(i * WHOLE_READ_WORDS),
+                        wholes.hash_at(i * WHOLE_READ_WORDS + 2),
+                    ),
+                ) &&
+            (0..parts.length() / PART_READ_WORDS)
+                .all(
+                    (i) -> part(
+                        parts.hash_at(i * PART_READ_WORDS),
+                        parts.hash_at(i * PART_READ_WORDS + 2),
+                        parts.hash_at(i * PART_READ_WORDS + 4),
+                        parts.hash_at(i * PART_READ_WORDS + 6),
+                    ),
+                )
     }
 
     /// The question of every read, whole reads first.
@@ -374,17 +313,3 @@ impl RecordedRead {
         }
     }
 }
-
-/// What parts a binary's print from the program a frontier of it is scoped to.
-const SCOPE_MARK: string = "~"
-
-/// THE FRONTIER OF ONE PROGRAM OF A BINARY is known by the binary's print and a hash of the program,
-/// so many programs share one store each with their own frontier, and the store keeps or evicts each
-/// as its binary's.
-export fn scoped_print(print: string, program: string) -> string {
-    let h = content_hash("${print}\n${program}".bytes())
-    "${print}${SCOPE_MARK}${h.high_word}_${h.low_word}"
-}
-
-/// The binary a frontier's print names, the program it's scoped to aside.
-export fn binary_of(print: string) -> string { print.split(SCOPE_MARK)[0] }

@@ -71,7 +71,7 @@ use @std.relation.db.{Db, Durable, durable_db, transient}
 use @std.relation.rows.{Rows, bool_key, text_key, SideRows, side_rows}
 use core.{Fingerprint, Exemplar, Ids, fp, fp_list, mix_final, same_type, touch, list_eq, opt_eq}
 use @std.path.{stem_of, dir_of, joined_path, normalized}
-use @std.program.address.{SourceFileAddress, source_file}
+use @std.program.address.{SourceFileAddress}
 use diagnostics.{loc_at, Diag}
 use @std.errors.{Loc}
 use features.{
@@ -451,7 +451,7 @@ fn capture_facts(store: SyntaxArena, stmt: StmtId, kind: DeclKind, root: ExprId?
         span: occupied(store, stmt, kind, root),
         tparams: if readable { store.decl_tparams(stmt) } else { [] },
         bounds: if readable { [p.ty?.name ?? "" for p in store.decl_tbounds(stmt)] } else { [] },
-        seats: if owns { [p.name.text() for p in store.fn_parts(stmt)?.params ?? []] } else { [] },
+        seats: if owns { [p.name.of for p in store.fn_parts(stmt)?.params ?? []] } else { [] },
         host: if readable { extern_host(store, stmt) } else { [] },
         annotated: owns && !store.annotations_of(stmt).is_empty(),
         of: if readable && kind is .Impl { store.impl_parts(stmt)?.of ?? "" } else { "" },
@@ -941,8 +941,8 @@ export fn embed_file(source: SourceFileAddress, rel: string, base: EmbedBase) ->
     EmbedFault,
 > {
     match embed_spot(source.path_in_package, rel, base)? {
-        .Own(path) -> source_file(source.package_name, path),
-        .Package(key, path) -> source_file(key, path),
+        .Own(path) -> SourceFileAddress { package_name: source.package_name, path_in_package: path },
+        .Package(key, path) -> SourceFileAddress { package_name: key, path_in_package: path },
     }
 }
 
@@ -988,6 +988,13 @@ fn no_audit(_r: Bypassed) {}
 /// Whether a scope gathers from every file of the owner's package.
 export fn admits_package(scope: CollectScope) -> bool {
     match scope { .Package -> true, .Self or .Closure or .UnknownScope(_) -> false }
+}
+
+/// Whether a scope's members are declared in OTHER files, so a file holding the collect is
+/// held to the set they form: a package's files, or an import closure's. A `self` collect
+/// gathers its own file, which its text already keys.
+export fn gathers_across_files(scope: CollectScope) -> bool {
+    match scope { .Package or .Closure -> true, .Self or .UnknownScope(_) -> false }
 }
 
 // LICENSED fns.dead_parameter: a fn VALUE filling the const-ensure seat — its parameters are the seat's contract, and the no-op needs none of them
@@ -1830,13 +1837,13 @@ impl Decls {
         self.package_decl("@std.prelude", name)
     }
 
-    /// The prelude's `Entry<K, V>` — what a map of `key`s to `value`s
-    /// hands out per turn; null when the program sees no prelude.
-    fn entry_of(key: TypeId, value: TypeId) -> TypeId? {
+    /// The prelude's `Entry<string, V>` — what a map's walk hands out
+    /// per turn; null when the program sees no prelude.
+    fn entry_of(value: TypeId) -> TypeId? {
         let entry? = self.prelude_named("Entry") else { return null }
         // a record's layout is its declaration's answer
         let _ = self.sig(entry)
-        self.types.intern(Type.App(entry, "Entry", [key, value]))
+        self.types.intern(Type.App(entry, "Entry", [self.types.type(string), value]))
     }
 
     /// Whether a type IS one declaration a package exports, by NAME —
@@ -2026,6 +2033,56 @@ impl Decls {
     fn record_bound_args(d: DeclId, args: List<List<TypeId>>) {
         self.wrote(Signing.Bounds(d, args))
         self.bound_types.set_at(d.index, args)
+    }
+
+    /// The hooks capture the workspace that holds this table — a
+    /// cycle counting never frees. A one-shot workspace disarms them
+    /// once every declaration it will ever ask about is signed; a
+    /// sig asked after that is held or, loudly, absent. `ensure_consumed`
+    /// stays armed, as `ensure_refs` already does: consumption is asked
+    /// at LOWERING, after a one-shot's own disarm, so zeroing this hook
+    /// here would make every seat read unconsumed forever. The query answers stand: an
+    /// answer asked after disarm is the one settled, never a run with its hooks gone, and
+    /// `let_go` closes them.
+    fn disarm() {
+        self.auditing.set(false)
+        self.ensure.set(no_ensure)
+        self.seat_ensure.set(no_ensure)
+        self.ensure_const.set(no_const_ensure)
+        self.ensure_entry.set(no_entry_ensure)
+        self.ensure_methods.set(no_ensure)
+        self.ensure_writes.set(no_answer)
+        self.ensure_cancels.set(no_answer)
+        self.ensure_marks.set(no_marks)
+        self.ensure_store.set(no_store)
+        self.ensure_file.set(no_store)
+        self.ensure_package.set(no_store)
+        self.ensure_failures.set(no_failures_ensure)
+        self.lifter.set(no_lifter)
+        self.namespace_of.set(no_namespace)
+        self.apart_of.set(none_apart)
+        self.composers_of.set(none_apart)
+    }
+
+    /// A TABLE NOTHING ASKS AGAIN, LET GO: every hook, the ones a one-shot
+    /// keeps armed among them, so it holds no closure back to its workspace —
+    /// and its relations closed, since a relation's rows stand in the process
+    /// under their Db until it closes. A read after this is refused with `voice`.
+    fn let_go(voice: string) {
+        self.disarm()
+        self.ensure_consumed.set(no_consumed)
+        self.ensure_refs.set(no_refs_ensure)
+        self.ensure_read.set(no_finding)
+        self.ref_rows_to.set(no_decl_refs)
+        self.ref_rows_from.set(no_file_refs)
+        self.ref_rows_incomplete.set(refs_unknown)
+        self.externs_index.set(no_externs)
+        self.types_index.set(no_modules)
+        self.rows_db.get().answers_forgotten()
+        self.embed_judge.set(embed_unjudged)
+        self.audit_hook.set(no_audit)
+        self.types.disarm_declare()
+        self.rows_db.get().close_saying(voice)
     }
 
     /// The workspace arms the sig hook once.
@@ -3426,7 +3483,7 @@ impl Decls {
     /// member for each one the trait leaves to its impls.
     fn implements_at(recv: TypeId, g: DeclId, args: List<TypeId>) -> bool {
         match self.types.shape_of(recv) {
-            .Var(d, j, _) -> self.bound_name(d, j) == self.decl(g).name && self.bound_args(d, j) == args,
+            .Var(d, j, _) -> self.bound_name(d, j) == self.decl(g).name && same_types(self.bound_args(d, j), args),
             _ -> self.implemented_at(recv, g, [recv].concat(args)),
         }
     }
@@ -3453,7 +3510,7 @@ impl Decls {
         let from = if self.is_static_of(m) { 0 } else { 1 }
         let n = wanted.params.length
         sig.params.length == n &&
-            sig.params.slice(from, n) == wanted.params.slice(from, n) &&
+            same_types(sig.params.slice(from, n), wanted.params.slice(from, n)) &&
             same_type(sig.ret, wanted.ret)
     }
 
@@ -3617,7 +3674,6 @@ fn declared_body(store: SyntaxArena, m: StmtId) -> ExprId? {
 /// compared by FILE AND SPAN rather than by identity, because a
 /// template's refusal carries the template's own place and two walks
 /// of it mint two `Loc` values saying the same thing.
-// LICENSED compiler.trait_family: a voice’s absent help and label read as empty, and its place by `placed`
 fn same_voice(a: Diag, b: Diag) -> bool {
     a.kind == b.kind &&
         a.message == b.message &&
@@ -3626,7 +3682,6 @@ fn same_voice(a: Diag, b: Diag) -> bool {
         same_place(a.primary.loc, b.primary.loc)
 }
 
-// LICENSED compiler.trait_family: two places agree by `placed`, which ignores what a place does not hold
 fn same_place(a: Loc?, b: Loc?) -> bool {
     if a == null || b == null { return a == null && b == null }
     placed(a!, b!)
@@ -3661,6 +3716,11 @@ export fn implements_kind(k: DeclKind) -> bool {
         .Record or .Enum or .CollectEnum or .Named or .Builtin -> true,
         .Fn or .Alias or .Trait or .Syntax or .Method or .Default or .Impl or .Main or .Case or .Const or .Collect or .State -> false,
     }
+}
+
+/// Two type lists naming the same types, place by place.
+fn same_types(a: List<TypeId>, b: List<TypeId>) -> bool {
+    a.length == b.length && [j for j, t in a if !same_type(t, b[j])].is_empty()
 }
 
 /// Whether a declaration of this kind is an impl block.

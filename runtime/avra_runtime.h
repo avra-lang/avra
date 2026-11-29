@@ -25,13 +25,10 @@ extern void (*avra_fd_drained_hook)(int64_t fd);
 // WHAT A TASK CARRIES: a few managed values and its id. The running
 // task's stand behind one pointer; `main`'s are the core's own, so a
 // program that never spawns has them and links no scheduler.
-// A program names the first AVRA_SLOT_KEYS; the LANDED slot is the runtime's own: the bytes the
-// task's last descriptor read landed, until its take.
-enum { AVRA_SLOT_ASKER = 0, AVRA_SLOT_FLOW = 1, AVRA_SLOT_CTX = 2, AVRA_SLOT_HEARD = 3, AVRA_SLOT_KEYS = 4, AVRA_SLOT_LANDED = 4, AVRA_TASK_SLOTS = 5 };
+enum { AVRA_SLOT_ASKER = 0, AVRA_SLOT_FLOW = 1, AVRA_SLOT_CTX = 2, AVRA_TASK_SLOTS = 4 };
 // `clock_asks`: how often the task has read a frozen clock since it
-// last waited; `clock_holds`: the holds on the world it stands in;
-// `landed`: the token of the task's last read, 0 before its first.
-typedef struct { void* slot[AVRA_TASK_SLOTS]; int64_t id; int64_t clock_asks; int64_t clock_holds; int64_t landed; } AvraTaskLocal;
+// last waited; `clock_holds`: the holds on the world it stands in.
+typedef struct { void* slot[AVRA_TASK_SLOTS]; int64_t id; int64_t clock_asks; int64_t clock_holds; } AvraTaskLocal;
 extern AvraTaskLocal avra_main_local __attribute__((visibility("hidden")));
 extern AvraTaskLocal* avra_task_local __attribute__((visibility("hidden")));
 // THE RUNNING TASK'S UNWIND BIT: set where a cancel meets a cancel
@@ -67,15 +64,6 @@ int64_t avra_ctx_enter(void* frame);
 void avra_ctx_frame_pushed(void* box);
 void* avra_ctx_reframed(void* box, int64_t at, void* frame);
 extern void* avra_ctx_now;
-int64_t avra_ctx_entry(int64_t key);
-void avra_ctx_heard(int64_t key, int64_t kind, void* cell);
-void avra_ctx_listen(void);
-void* avra_ctx_listened(void);
-int64_t avra_ctx_holds(void* heard);
-void avra_ctx_heard_drop(void* heard);
-void avra_ctx_reheard(void* heard);
-void* avra_ctx_heard_of(void** slots);
-extern void* avra_ctx_heard_now;
 // The running task's id; 0 for `main`.
 int64_t avra_task_id(void);
 
@@ -142,20 +130,6 @@ void avra_mem_forked(void);
 void avra_mem_settle(void);
 void avra_descriptors_forgotten(void);
 void avra_pool_forked(void);
-// THE MACHINE'S MEMORY POOL as the runtime asks it: the pool's member installs its table when a
-// build links it (`avra_pool_linked` names it), and a process with none answers to its own
-// ceiling alone.
-typedef struct {
-    int64_t (*allowed)(int64_t in_use);
-    int64_t (*let_go)(int64_t in_use);
-    int64_t (*spare_at)(void);
-    int64_t (*held)(void);
-    int64_t (*free_bytes)(void);
-    void (*forked)(void);
-    // The words of a refusal `allowed` answered (a negative code), one format over the MB in use.
-    const char* (*refused)(int64_t code);
-} AvraPool;
-void avra_pool_install(const AvraPool* pool);
 // What tasks abandoned while holding the world held, let go: only that
 // share, never the holds a live task stands in.
 void avra_clock_holds_let_go(int64_t n);

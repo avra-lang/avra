@@ -229,16 +229,13 @@ impl Lowering {
         }
     }
 
-    /// The map `m`'s one probe for the key `k`: its slot, or a negative word.
-    mut fn slot_of(m: Reg, k: Reg) -> Reg { self.call_row(Layout.Word, self.map_row("avra_map_slot", k), [m, k]) }
-
     /// The value the map `subject` holds under `key`, present where the map's probe finds it: the
     /// probe a write of this place under this key lent the read, where it lent one.
     mut fn got(e: ExprId, subject: ExprId, key: ExprId) -> Reg {
         let held? = self.held_of(e) else { return self.unlowered(e) }
         let lent = self.lent_to(e, subject, key)
         let m = if lent != null { lent!.map } else { self.lower(subject) }
-        let probe = if lent != null { lent!.probe } else { self.slot_of(m, self.lower(key)) }
+        let probe = if lent != null { lent!.probe } else { self.call_row(Layout.Word, rt_sig_of("avra_map_slot")!, [m, self.lower(key)]) }
         let l = self.layout_at(e)
         let cell = self.seeded_cell(l, self.absent_of(held.opt, l))
         self
@@ -267,20 +264,19 @@ impl Lowering {
     }
 
     /// The value the map `subject` held under `key`, read where its probe finds it, then the key taken
-    /// out of the map at the slot that probe named, opened for the write in place — one probe, and
-    /// nothing to remove where it missed.
+    /// out of the map, opened for the write in place.
     mut fn removed(e: ExprId, subject: ExprId, key: ExprId) -> Reg {
         let held? = self.held_of(e) else { return self.unlowered(e) }
         let m = self.opened_place(subject)
         let k = self.lower(key)
         let l = self.layout_at(e)
         let cell = self.seeded_cell(l, self.absent_of(held.opt, l))
-        let probe = self.slot_of(m, k)
+        let probe = self.call_row(Layout.Word, rt_sig_of("avra_map_slot")!, [m, k])
         self
             .void_region(self.bin(Layout.Truth, BinOp.Ge, probe, self.const_int(0))) { cx ->
                 cx.stored(cell, cx.lifted(cx.map_value(held.l, m, probe), held.ty, held.opt))
-                cx.run_row(cx.map_row("avra_map_remove_at", k), [m, k, probe])
             }
+        self.run_row(rt_sig_of("avra_map_remove")!, [m, k])
         self.loaded(l, cell)
     }
 
@@ -322,7 +318,7 @@ impl Lowering {
             self.map_written(map, k, self.stored_value(OwnVerb.Put, subject, value))
             return self.nothing()
         }
-        let probe = self.slot_of(map, k)
+        let probe = self.call_row(Layout.Word, rt_sig_of("avra_map_slot")!, [map, k])
         let lent = LentProbe {
             read: read!,
             map: map,
@@ -345,7 +341,7 @@ impl Lowering {
         match self.layout_of(x) {
             .Maybe(carried) -> self
                 .run_row(
-                    self.map_row("avra_map_set_at_maybe", k),
+                    rt_sig_of("avra_map_set_at_maybe")!,
                     [
                         map,
                         k,
@@ -354,7 +350,7 @@ impl Lowering {
                         self.extracted(carried, x, 1),
                     ],
                 ),
-            .Void or .Word or .Truth or .Real or .Boxed(_) or .Bare or .Fields(_) or .Tagged(_) -> self.run_crossed(self.map_row("avra_map_set_at", k), [map, k, probe, x]),
+            .Void or .Word or .Truth or .Real or .Boxed(_) or .Bare or .Fields(_) or .Tagged(_) -> self.run_crossed(rt_sig_of("avra_map_set_at")!, [map, k, probe, x]),
         }
     }
 
@@ -396,7 +392,7 @@ impl Lowering {
     fn place_root_reg(e: ExprId) -> int? {
         let step? = self.store.place_step(e) else { return null }
         match step {
-            .Root(name) -> held_reg(self.bound(name.text())),
+            .Root(name) -> held_reg(self.bound(name.of)),
             .Field(subject, name) -> if self.state_field(subject, name.of) { null } else { self.place_root_reg(subject) },
             .At(_, _) or .Unwrap(_) -> null,
         }
@@ -433,10 +429,10 @@ impl Lowering {
         match self.layout_of(x) {
             .Maybe(carried) -> self
                 .run_row(
-                    self.map_row("avra_map_set_maybe", k),
+                    rt_sig_of("avra_map_set_maybe")!,
                     [map, k, self.extracted(Layout.Truth, x, 0), self.extracted(carried, x, 1)],
                 ),
-            .Void or .Word or .Truth or .Real or .Boxed(_) or .Bare or .Fields(_) or .Tagged(_) -> self.run_crossed(self.map_row("avra_map_set", k), [map, k, x]),
+            .Void or .Word or .Truth or .Real or .Boxed(_) or .Bare or .Fields(_) or .Tagged(_) -> self.run_crossed(rt_sig_of("avra_map_set")!, [map, k, x]),
         }
     }
 
@@ -557,7 +553,7 @@ fn same_key(store: SyntaxArena, a: ExprId, b: ExprId) -> bool {
 fn rooted_name(store: SyntaxArena, e: ExprId) -> string? {
     let step? = store.place_step(e) else { return null }
     match step {
-        .Root(name) -> name.text(),
+        .Root(name) -> name.of,
         .Field(subject, _) or .At(subject, _) or .Unwrap(subject) -> rooted_name(store, subject),
     }
 }
@@ -565,7 +561,7 @@ fn rooted_name(store: SyntaxArena, e: ExprId) -> string? {
 /// The name `e` reads, `self` included; absent where it reads none.
 fn read_name(store: SyntaxArena, e: ExprId) -> string? {
     let step? = store.place_step(e) else { return null }
-    match step { .Root(name) -> name.text(), .Field(_, _) or .At(_, _) or .Unwrap(_) -> null }
+    match step { .Root(name) -> name.of, .Field(_, _) or .At(_, _) or .Unwrap(_) -> null }
 }
 
 /// How many of `under` read the name `name`, `self` included.

@@ -19,11 +19,13 @@ fn fix_store(engine: QueryEngine, file: SourceFileAddress) -> SyntaxArena {
 /// Whether every one of `edits` stands where a proof can speak for it: in an item that holds no `use`
 /// line, which changes what a program reads and never its code.
 export fn edits_provable(engine: QueryEngine, file: SourceFileAddress, edits: List<Edit>) -> bool {
-    let ids = item_ids(engine, file)
+    let count = item_count(engine, file)
+    let starts = [item_start(engine, file, at) for at in 0..count]
     edits
         .all(
             (e) -> {
-                let at? = [i for i in ids if item_start(engine, file, i) <= e.loc.lo].last() else { return false }
+                let at = [i for i in 0..count if starts[i] <= e.loc.lo].last() ?? -1
+                if at < 0 { return false }
                 let item = read_item(engine, file, at)
                 !item.stmts.any((s) -> item.store.use_parts(s) != null)
             },
@@ -57,7 +59,7 @@ export fn file_code(engine: QueryEngine, file: SourceFileAddress) -> FileCode? {
             out = out.concat(renamed_bodies(l))
         }
     }
-    for at in item_ids(engine, file) {
+    for at in 0..item_count(engine, file) {
         let item = read_item(engine, file, at)
         for a in impls_at(engine, file, at) {
             for s in impl_fns(item, a) {
@@ -81,7 +83,6 @@ fn renamed_bodies(l: LoweredFn) -> List<List<Ins>> {
 
 /// Whether two files' code is the same: the same names declared, and body for body; a file that
 /// doesn't lower whole is no code.
-// LICENSED compiler.trait_family: absent code agrees with nothing, and the bodies agree by their instructions
 export fn same_code(a: FileCode?, b: FileCode?) -> bool {
     let x? = a else { return false }
     let y? = b else { return false }
@@ -162,9 +163,7 @@ impl Fixing {
         Application { kind: kind, edits: sg.edits, proved: proved, by_law: by_law }
     }
 
-    /// Each certain suggestion of an error among `diags`, accepted where it clears the error; and of a
-    /// warning whose registry row owes a fix — a spelling on its way out, `annotation.derive_spelled`
-    /// — accepted where it silences that warning and mints no error.
+    /// Each certain suggestion of an error among `diags`, accepted where it clears the error.
     fn repairs(diags: List<Diag>) -> List<Application> {
         let was = errors_spoken(diags)
         flatten(
@@ -173,20 +172,9 @@ impl Fixing {
                 edits: sg.edits,
                 proved: false,
                 by_law: null,
-                repaired: if is_error(d) { self.clears(was, sg.edits) } else { self.silences(was, d, diags, sg.edits) },
-            } for sg in d.suggestions if repairable(self.store, sg)] for d in diags if is_error(d) || fix_owed(d)],
+                repaired: self.clears(was, sg.edits),
+            } for sg in d.suggestions if repairable(self.store, sg)] for d in diags if is_error(d)],
         )
-    }
-
-    /// Whether `edits` leave the file saying the warning `d` fewer times than `diags` do, and no error
-    /// the errors `was` lists don't.
-    fn silences(was: List<string>, d: Diag, diags: List<Diag>, edits: List<Edit>) -> bool {
-        let after? = self.after(edits) else { return false }
-        let now = file_law_diags(after, self.h)
-        (self.restored)()
-        let said = said_as_words(d)
-        now.filter(said_as_words(it) == said).length < diags.filter(said_as_words(it) == said).length &&
-            errors_spoken(now).all((e) -> was.contains(e))
     }
 
     /// Whether `edits` leave the program erring nowhere, or its file with fewer of the errors `was`
@@ -208,12 +196,3 @@ impl Fixing {
         (self.edited)(text)
     }
 }
-
-/// Whether `avra fix --repair` takes the warning `d`: its registry row owes a fix.
-fn fix_owed(d: Diag) -> bool {
-    let row? = avra().rows.codes.find(it.kind == d.kind) else { return false }
-    match row.remedy { .Fix -> true, .Help -> false }
-}
-
-/// A diagnostic as its kind and words.
-fn said_as_words(d: Diag) -> string { d.kind + " " + d.message }

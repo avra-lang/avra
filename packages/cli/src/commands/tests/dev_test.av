@@ -13,7 +13,7 @@ use @std.http.http.{Request, Unrouted, Response, Pulled}
 use @std.http.body.{Body}
 use @std.http.route.{compiled, dispatch}
 use @std.http.fetch.{get}
-use commands.{Page, page_of, toolchain_with, host_lookup}
+use commands.{Page, page_of, toolchain_with, host_lookup, build_reads}
 
 /// A page package in scratch: one text, mounted.
 once fn dev_page() -> string {
@@ -34,7 +34,7 @@ once fn dev_page() -> string {
 /// when it left no code.
 type Left = { code: int, said: string }
 
-fn avra_left(args: List<string>) -> Left {
+fn left(args: List<string>) -> Left {
     match avra_ran(args) {
         .Ok(o) -> Left {
             code: match o.exit { .Clean -> 0, .Code(n) -> n, .Signal(_, _) -> -1 },
@@ -118,14 +118,14 @@ fn reached(host: string) -> Result<string, ProcessError> {
 spec "avra dev — as its help and its flags say" {
     given "the command's help" {
         then "a flag of two words is shown as it is typed, and the argument as what it is" {
-            let l = avra_left(["dev", "--help"])
+            let l = left(["dev", "--help"])
             l.said.contains("[--no-watch]") &&
                 !l.said.contains("no_watch") &&
                 l.said.contains("<path>") &&
                 l.said.contains("a directory to serve as it stands, or a package")
         }
         then "the port and the address it serves at unless told are said" {
-            let l = avra_left(["dev", "--help"])
+            let l = left(["dev", "--help"])
             l.said.contains("(default: 8787)") && l.said.contains("(default: 127.0.0.1)")
         }
     }
@@ -166,30 +166,27 @@ fn ended_by_signal() -> Result<string, ProcessError> {
     "${exit_text(exit)} ${released}"
 }
 
-/// What `ended_by_signal` says, or the reason it could not run, as one text a `then` shows whole.
-fn signal_said() -> string {
-    match ended_by_signal() { .Ok(said) -> said, .Err(e) -> "refused: ${e.describe().message}" }
-}
-
 spec "avra dev — stopped the way a service is" {
     given "a running server sent SIGTERM" {
-        then "it leaves cleanly and its port is free again" { signal_said() == "clean true" }
+        then "it leaves cleanly and its port is free again" {
+            match ended_by_signal() { .Ok(said) -> said == "clean true", .Err(_) -> false }
+        }
     }
 }
 
 spec "avra dev — what it does follows what it is pointed at" {
     given "a file" {
         then "it is refused by what it is, and nothing is served" {
-            let l = avra_left(["dev", "${dev_page()}/src/main.av"])
+            let l = left(["dev", "${dev_page()}/src/main.av"])
             l.code == 2 && l.said.contains("`dev` serves a directory or a package")
         }
     }
     given "a path that is not there" {
-        then "it is refused as every command refuses one" { avra_left(["dev", "${dev_page()}/nowhere"]).said.contains("no such file") }
+        then "it is refused as every command refuses one" { left(["dev", "${dev_page()}/nowhere"]).said.contains("no such file") }
     }
     given "a package with no program" {
         then "it is called a library, and told what a page is" {
-            let l = avra_left(["dev", package_of("dev_lib", "")])
+            let l = left(["dev", package_of("dev_lib", "")])
             l.code == 2 &&
                 l.said.contains("is a library") &&
                 l.said.contains("use @std.ui.web.{mount}")
@@ -197,7 +194,7 @@ spec "avra dev — what it does follows what it is pointed at" {
     }
     given "a package whose program mounts no page" {
         then "it is refused by that, and sent to `avra run`" {
-            let l = avra_left(["dev", package_of("dev_prog", "println(\"hi\")\n")])
+            let l = left(["dev", package_of("dev_prog", "println(\"hi\")\n")])
             l.code == 2 && l.said.contains("mounts no page") && l.said.contains("`avra run`")
         }
     }
@@ -241,7 +238,7 @@ fn serving(source: string) -> Page? {
     }
 }
 
-fn unbuilt_page() -> Page? { serving(page_source("x")) }
+fn unbuilt() -> Page? { serving(page_source("x")) }
 
 /// A request framed from its line and one more field, with the Host a 1.1
 /// request owes.
@@ -261,12 +258,6 @@ fn got(d: Page, target: string) -> Response {
 }
 
 fn body_of(d: Page, target: string) -> string { got(d, target).body.text() ?? "" }
-
-/// What a GET of `target` carrying the one more field `field` is answered.
-fn got_with(d: Page, target: string, field: string) -> Response {
-    let q? = requested("GET ${target} HTTP/1.1", field) else { return Response { status: 0 } }
-    dispatch(compiled(d.routes()), q)
-}
 
 /// The first event a page joining now hears, as its lines.
 fn first_event(d: Page) -> List<string> {
@@ -317,8 +308,6 @@ type Session = {
     wasm_status: int,
     wasm_kind: string,
     wasm_magic: bool,
-    wasm_kept: string,
-    wasm_coded: string,
     script_kind: string,
     first_id: string,
     edited_built: bool,
@@ -349,16 +338,15 @@ once fn session() -> Session? {
     let first = standing(d)
     let idle_built = d.turn()
     let page = body_of(d, "/")
-    let wasm = got(d, "/${first[0]}")
-    let coded = got_with(d, "/${first[0]}", "Accept-Encoding: gzip, br\r\n")
+    let wasm = got(d, "/app.wasm")
     rewritten(d, page_source("two"))
     let edited_built = d.turn()
     let edited = standing(d)
-    let good = got(d, "/${edited[0]}").body
+    let good = got(d, "/app.wasm").body
     rewritten(d, page_source("two") + "fn broken( {\n")
     let broken_built = d.turn()
     let broken = standing(d)
-    let still = got(d, "/${broken[0]}").body
+    let still = got(d, "/app.wasm").body
     rewritten(d, page_source("two"))
     let _ = d.turn()
     let mended = standing(d)
@@ -369,8 +357,6 @@ once fn session() -> Session? {
         wasm_status: wasm.status,
         wasm_kind: wasm.header("content-type") ?? "",
         wasm_magic: is_wasm(wasm.body),
-        wasm_kept: wasm.header("cache-control") ?? "",
-        wasm_coded: "${coded.header("content-encoding") ?? "-"} ${coded.header("vary") ?? "-"} ${coded.body.length < wasm.body.length}",
         script_kind: got(d, "/dev.js").header("content-type") ?? "",
         first_id: first[0],
         edited_built: edited_built,
@@ -391,6 +377,119 @@ fn seen(holds: fn(Session) -> bool) -> bool {
     holds(s)
 }
 
+spec "avra dev — the loop, as the command runs it" {
+    given "a page served with no `--interval`" {
+        then "a save is built, on the host's word" {
+            !equipped() ||
+                match followed([]) {
+                    .Ok(said) -> said.contains("dev: built module 2") && !said.contains("will not watch"),
+                    .Err(_) -> false,
+                }
+        }
+    }
+    given "a page served with `--interval`" {
+        then "a save is built, on the clock" {
+            !equipped() ||
+                match followed(["--interval", "50"]) {
+                    .Ok(said) -> said.contains("dev: built module 2"),
+                    .Err(_) -> false,
+                }
+        }
+    }
+    given "the command's help" {
+        then "`--interval` is said to be instead of watching, and has no default" {
+            let l = left(["dev", "--help"])
+            l.said.contains("instead of watching them") && !l.said.contains("(default: 250)")
+        }
+    }
+}
+
+spec "avra dev — the loop, turned by hand" {
+    given "a page nothing has built" {
+        then "the first turn builds it" { seen((s) -> s.first_built && s.first_id == "1") }
+        then "a turn with nothing moved builds nothing" { seen((s) -> !s.idle_built) }
+    }
+    given "a page that built" {
+        then "the page names the module it is about to load and carries the dev client" {
+            seen(
+                (s) -> s.page.contains("<meta name=\"avra-module\" content=\"${s.first_id}\">") &&
+                    s.page.contains("<script type=\"module\" src=\"./dev.js\"></script>"),
+            )
+        }
+        then "the page is titled by its package and leaves no hole unfilled" {
+            seen((s) -> s.page.contains("<title>dev_loop_") && !s.page.contains("<!--"))
+        }
+        then "the module is served as wasm" {
+            seen((s) -> s.wasm_status == 200 && s.wasm_kind == "application/wasm" && s.wasm_magic)
+        }
+        then "a script is served as a script" { seen((s) -> s.script_kind.starts_with("text/javascript")) }
+    }
+    given "a source edited" {
+        then "the next turn builds, and the module's id moves" {
+            seen((s) -> s.edited_built && s.edited_id != "" && s.edited_id != s.first_id)
+        }
+    }
+    given "a source that no longer parses" {
+        then "the next turn builds and the standing says what the build said, naming the file" {
+            seen((s) -> s.broken_built && failure_of(s.broken).contains("src/main.av"))
+        }
+        then "the module's id stays the last good one" { seen((s) -> s.broken[0] == s.edited_id) }
+        then "the last good module is still what is served" { seen((s) -> s.broken_wasm_same) }
+    }
+    given "the source mended" {
+        then "the failure is gone and the good module stands" {
+            seen((s) -> s.mended_failure == "" && s.mended_id == s.edited_id)
+        }
+    }
+    given "the module's number" {
+        then "moves only when the module does: built, edited, broken, mended" {
+            seen((s) -> s.numbers.join(",") == "1,2,2,2")
+        }
+    }
+}
+
+spec "avra dev — what a page is answered before any build" {
+    given "a server that has built nothing" {
+        then "the module is not served" {
+            match unbuilt() {
+                d? -> got(d, "/app.wasm").status == 503
+                null -> true
+            }
+        }
+        then "a page that joins hears the standing at once: built, module 0" {
+            match unbuilt() {
+                d? -> first_event(d).join("|") == "event: built|data: 0"
+                null -> true
+            }
+        }
+        then "the channel is an event stream" {
+            match unbuilt() {
+                d? -> got(d, "/@dev/events").header("content-type") == "text/event-stream"
+                null -> true
+            }
+        }
+        then "a path nothing serves is not found" {
+            match unbuilt() {
+                d? -> got(d, "/bootstrap.js.map").status == 404 &&
+                    got(d, "/../avra.toml").status != 200
+                null -> true
+            }
+        }
+        then "the page and the module are never kept" {
+            match unbuilt() {
+                d? -> got(d, "/").header("cache-control") == "no-store"
+                null -> true
+            }
+        }
+        then "a glue script is asked for again each time" {
+            match unbuilt() {
+                d? -> "${got(d, "/bootstrap.js").status} ${got(d, "/bootstrap.js").header("cache-control") ?? "-"}" == "200 max-age=0"
+                null -> true
+            }
+        }
+    }
+}
+
 /// A package whose entry embeds a file beside its sources and imports a module of its own; its root.
 fn embedding_package() -> string {
     let root = "${tree_root()}/build/scratch/dev_reads_${stamp()}"
@@ -409,3 +508,15 @@ fn embedding_package() -> string {
     root
 }
 
+spec "avra dev — what a build reads" {
+    given "a package whose entry imports a module and embeds a file" {
+        then "the watch holds its sources, the embedded file and its manifest" {
+            let root = embedding_package()
+            let reads = build_reads(root) catch []
+            reads.contains("${root}/src/main.av") &&
+                reads.contains("${root}/src/lib/a.av") &&
+                reads.contains("${root}/data/note.txt") &&
+                reads.contains("${root}/avra.toml")
+        }
+    }
+}

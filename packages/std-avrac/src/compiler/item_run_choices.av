@@ -22,15 +22,15 @@ type UnmetAt = { at: FindingAt?, target: string, method: string, unmet: List<str
 type ItemUnmet = { rows: List<UnmetAt> }
 
 /// Every such call in the bodies the written item `at` of `file` declares.
-fn item_unmet(engine: QueryEngine, file: SourceFileAddress, at: ItemId) -> ItemUnmet {
-    if !item_held(engine, file, at) { return ItemUnmet { rows: [] } }
+fn item_unmet(engine: QueryEngine, file: SourceFileAddress, at: int) -> ItemUnmet {
+    if !item_held(engine, file, at) { return unmet_made(engine, file, at) }
     unmet_seen(item_view(engine, file, at))
 }
 
 /// What `item_unmet` answers through the item's `view`, made the first time it is asked.
 fn unmet_seen(view: ItemView) -> ItemUnmet {
     let held? = view.unmet.get() else {
-        let made = unmet_made(view)
+        let made = unmet_made(view.engine, view.file, view.at)
         view.unmet.set(made)
         return made
     }
@@ -38,23 +38,20 @@ fn unmet_seen(view: ItemView) -> ItemUnmet {
 }
 
 /// What `item_unmet` answers, made.
-fn unmet_made(view: ItemView) -> ItemUnmet {
-    let engine = view.engine
-    let file = view.file
-    let at = view.at
+fn unmet_made(engine: QueryEngine, file: SourceFileAddress, at: int) -> ItemUnmet {
     if !item_held(engine, file, at) { return ItemUnmet { rows: [] } }
-    let item = view.item
+    let item = read_item(engine, file, at)
     if !item.store.refusals().is_empty() { return ItemUnmet { rows: [] } }
     ItemUnmet {
         rows: flatten(
-            [unmet_in(engine, file, b.signed.item.store, b.typed.types) for b in item_signed_bodies(engine, file, item, impls_seen(view))],
+            [unmet_in(engine, file, b.signed.item.store, b.typed.types) for b in item_signed_bodies(engine, file, at, item)],
         ),
     }
 }
 
 /// Every such call among the statements the entry `file` runs, with the written item it stands in:
 /// the entry typed once, for all of its items.
-@query("laws")
+@query
 fn entry_unmet(engine: QueryEngine, file: SourceFileAddress) -> EntryUnmet {
     let read = entry_read(engine, file)
     let signed? = entry_signed(read) else { return EntryUnmet { rows: [] } }
@@ -67,7 +64,7 @@ fn entry_unmet(engine: QueryEngine, file: SourceFileAddress) -> EntryUnmet {
 /// An entry's call a `dyn` argument chooses a member of, where some type has none, and the written
 /// item it stands in.
 @derive(Saved)
-type EntryUnmetAt = { item: ItemId, row: UnmetAt }
+type EntryUnmetAt = { item: int, row: UnmetAt }
 
 /// Every such call the entry runs.
 @derive(Saved)
@@ -102,7 +99,7 @@ fn unmet_at(
     if members.length < 2 { return null }
     let held? = declared_at(args[k]!) else { return null }
     let taken = [d! for g in members if g.ty.seats.length > k + 1 for d in [declared_at(g.ty.seats[k + 1].ty)] if d != null]
-    let unmet = [h.name for h in heirs_of(engine, TraitAt { file: held.file, name: held.name }) if !taken.any(it.name == h.name && it.file == h.file)]
+    let unmet = [h.name for h in heirs_of(engine, TraitAt { file: held.file, name: held.name }) if !taken.any((d) -> d.name == h.name && same_file(d.file, h.file))]
     if unmet.is_empty() { return null }
     UnmetAt {
         at: kept_at(store.expr_span(e)),
