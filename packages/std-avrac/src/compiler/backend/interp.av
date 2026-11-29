@@ -221,7 +221,7 @@ type Machine = {
     // generator asks the same names again and again
     named_types: List<NamedVal> = [],
     // the array and map handles a static's boxes were built as
-    frozen: Map<string, bool> = {},
+    frozen: Set<string> = {},
     // the boxes a site watches, each at its key with the turn it last logged
     // under (0: not yet, -1: not watched), how many are watched, the turn's
     // stamp, and the keys written under it
@@ -274,7 +274,7 @@ type Machine = {
     // the bodies a settlement entered, each once, in order — what its
     // value is a function of
     ran: List<string>,
-    ran_seen: Map<string, bool>,
+    ran_seen: Set<string>,
     // `type_named`'s door back to the workspace, from where THIS run
     // stands — an ordinary program run carries the one that always
     // answers absent, since it has no workspace to stand in
@@ -286,7 +286,7 @@ type Machine = {
     /// fn it defers under a name, absent where none is made; an ordinary run's answers none.
     late: fn(Lowered, string) -> Lowered?,
     /// Each name whose body's place a fn value took before its body was made.
-    awaited: Map<string, bool>,
+    awaited: Set<string>,
     /// Whether the run may embed, as the reach law reads a body made late.
     embeddable: bool,
     /// Why a body the run called could not be made, or reaches the world: the run stops there.
@@ -988,8 +988,7 @@ impl Machine {
             self.trapped("recursion too deep — ${call_limit} nested calls")
             return false
         }
-        if self.settling && self.ran_seen.get(target.name) == null {
-            self.ran_seen.set(target.name, true)
+        if self.settling && self.ran_seen.add(target.name) {
             self.ran.push(target.name)
         }
         let vals = [self.value(r) for r in args]
@@ -1623,7 +1622,7 @@ impl Machine {
         let j = self.plan.fns.get(sym)
         if j != null { return Val.I(j!) }
         if !self.l.deferred.any(it.wrapper?.symbol == sym) { return self.defect_val("a fn address without a body survived lowering") }
-        self.awaited.set(sym, true)
+        self.awaited.add(sym)
         Val.I(self.placed(self.l.entry with { name: sym, ins: [] }))
     }
 
@@ -2734,7 +2733,7 @@ impl Machine {
     /// it lives as long as the run, so its count is -1 and neither a
     /// retain nor a release moves it.
     fn frozen_val(v: Val) -> Val {
-        self.frozen.set(v.handle(), true)
+        self.frozen.add(v.handle())
         match v {
             .A(id) -> self.counts.set(id, -1),
             .M(id) -> self.map_counts.set(id, -1),
@@ -2747,7 +2746,7 @@ impl Machine {
     /// into the cell. Any other box stands, whoever else holds it.
     fn cell_thawed_val(vals: List<Val>) -> Val {
         let id? = match vals[0] { .C(id) -> id, rest -> null } else { return self.cell_unique_val(vals) }
-        if self.frozen.get(self.cells[id].handle()) == null { return self.cells[id] }
+        if !self.frozen.has(self.cells[id].handle()) { return self.cells[id] }
         self.cell_unique_val(vals)
     }
 
@@ -2770,7 +2769,7 @@ impl Machine {
     /// receiver, a borrowed parameter: opened only when it is a
     /// static's. Any other box stands, whoever else holds it.
     fn box_thawed_val(vals: List<Val>) -> Val {
-        if self.frozen.get(vals[0].handle()) == null {
+        if !self.frozen.has(vals[0].handle()) {
             self.retains(vals[0])
             return vals[0]
         }
@@ -2779,7 +2778,7 @@ impl Machine {
 
     /// A write through `self` or a `mut` seat: the box its caller opened, riding the seat's count.
     fn seat_opened_val(vals: List<Val>) -> Val {
-        if self.frozen.get(vals[0].handle()) == null { return vals[0] }
+        if !self.frozen.has(vals[0].handle()) { return vals[0] }
         self.defect_val("a writing seat was handed the binary's own data, unopened")
     }
 
