@@ -1236,10 +1236,10 @@ flow-gate-accept:
 # `no-threads` holds the scheduler's own `runtime/*.c` free of threads
 # and thread-locals (D7).
 tick-object: $(RUNTIME_LIB)
-	@python3 tools/tick.py object --self-test
+	@./wisp tick object --self-test
 
 no-threads:
-	@python3 tools/tick.py threads --self-test
+	@./wisp tick threads --self-test
 
 # THE KEEPERS, ONE REGISTRY (packages/wisp/src/commands/keepers.av): every
 # keeper is a row naming the CI leg that runs it and whether a pull request's
