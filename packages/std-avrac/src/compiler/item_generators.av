@@ -820,7 +820,7 @@ fn annotation_sites(
     if derive_fn(named) {
         return [derive_site(name, item, t!) with { word: a.name } for e in a.args for t in [trait_named(engine, scope, file, arg_lit(store, e).text)] if t != null]
     }
-    if named.kind != ItemKind.Fn || COMPILER_READ.any((k) -> k.is_in(named.file, named.name)) { return [] }
+    if named.kind != ItemKind.Fn || COMPILER_READ.any(it.is_in(named.file, named.name)) { return [] }
     let made_as? = annotation_kind(engine, named.file, named.name) else { return [] }
     if !made_as.first_seat().takes(kind) { return [] }
     let generator = GeneratorAt { file: named.file, name: named.name, kind: made_as }
@@ -1206,9 +1206,9 @@ fn meta_named(ty: SignedType, name: string) -> bool {
 }
 
 /// What the readers the statement `s` of `file` wears read of the marks written on the declaration
-/// it makes: each fn a trait it derives names in its `@reads`, and whether one of them reads every
-/// rule its members wear (`@reads_rules`). Absent where that can't be known — it wears an annotation
-/// that is no reader.
+/// it makes: each fn a trait it derives names in its `@reads`, each word a trait written in another
+/// file claims by its own `marks`, and whether one of them reads every rule its members wear
+/// (`@reads_rules`). Absent where that can't be known — it wears an annotation that is no reader.
 export fn derive_claims(engine: QueryEngine, file: SourceFileAddress, store: SyntaxArena, s: StmtId) -> Claims? {
     let scope? = written_file_scope(engine, file) else { return null }
     let worn = store.annotations_of(s)
@@ -1227,11 +1227,64 @@ export fn derive_claims(engine: QueryEngine, file: SourceFileAddress, store: Syn
             traits = traits.concat([t! for t in named])
         }
     }
+    let name? = store.declared_name(s) else { return null }
     Claims {
-        words: [d.name for t in traits for d in trait_reads(engine, t).read],
+        words: [d.name for t in traits for d in trait_reads(engine, t).read]
+            .concat(
+                [w for t in traits if t.file != file for w in trait_claims(engine, t, file, name).claims ?? []],
+            ),
         rules: traits.any((t) -> reads_rules(engine, t)),
     }
 }
+
+/// What one trait claims of the marks on a declaration: the names its `marks` answers, or absent
+/// where they can't be known.
+@derive(Saved)
+export type TraitClaims = { claims: List<string>? }
+
+/// The trait `t`'s own `static fn marks` run over the declaration `file` writes as `name`, as its
+/// `derive` is run: the marks it claims; none where it declares no `marks`, absent where it doesn't
+/// run.
+@query("generate")
+export fn trait_claims(engine: QueryEngine, t: TraitAt, file: SourceFileAddress, name: string) -> TraitClaims {
+    let unknown = TraitClaims { claims: null }
+    let body? = trait_static_body(engine, t, CLAIMS) else { return TraitClaims { claims: [] } }
+    let unit = "${t.name}.${CLAIMS}"
+    let root = lowered_signed(engine, t.file, body, unit, null)
+    if !root.whole() { return unknown }
+    let symbol = declared_symbol(t.file, unit)
+    let made = match made_reaching(
+        task_survey(engine),
+        root,
+        symbol,
+        root.params,
+        TaskChecks.Tested,
+        lazy: true,
+        unhashed_absent: true,
+    ) { .Made(l) -> l, .Unmade(_, _) or .Refused(_) -> { return unknown } }
+    mut heap = new_meta_heap()
+    let arg? = meta_handed(engine, DeclSeat.Type, file, name, heap) else { return unknown }
+    match run_lifted(
+        made,
+        symbol,
+        [arg],
+        heap,
+        lifted_budgets(engine, file.package_name),
+        (n: string) -> named_lifted(engine, file, n),
+        null,
+        null,
+        spelled: reader_spelled(file.package_name),
+        late: late_door(task_survey(engine), TaskChecks.Tested),
+    ) {
+        .Ok(ran) -> TraitClaims {
+            claims: [w for v in ran.heap.slots(ran.answer) for w in some_list(match v { .Text(x) -> x, rest -> null })],
+        },
+        .Err(_) -> unknown,
+    }
+}
+
+/// The static fn a trait claims the marks on a declaration through.
+const CLAIMS: string = "marks"
 
 /// What a declaration's readers read of its members' marks: the words of the fns they name, and
 /// whether one reads every rule.
