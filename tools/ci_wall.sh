@@ -20,11 +20,16 @@
 #   wall gate <ms>
 #   wall total <ms>
 #   wall makespan <ms>
+#   wall critical <ms>
+#   wall queued <ms>
 #
 # `total` is the SUM of the jobs' own clocks — the run's work, which no queue between jobs can
 # inflate; `makespan` is the first start to the last end, the wall a run is waited for, and carries
 # the runner's queue too. A job the event skipped has no clock and is left out; the ledger judges
-# what was measured. A RERUN IS ITS OWN ATTEMPT: a job that started before the attempt did ran in an
+# what was measured. `critical` is the run's longest chain of jobs with no runner's queue in it: a job
+# is made when the last job it needs ends, so what it waited on is among the jobs ended by its making,
+# and its chain is its own start to end beside the longest of theirs; `queued` is makespan less
+# critical, the runners' queues' share, told beside it. A RERUN IS ITS OWN ATTEMPT: a job that started before the attempt did ran in an
 # earlier one, whose clock its listing carries over, so it is left out too. Plain shell, curl and jq.
 #
 # `landed` answers one word for the green gate run whose head is <sha>: `unread` when its verdict
@@ -40,16 +45,24 @@ HOST=${WALL_HOST:-ci-wall}
 lines() {
     printf '%s' "$1" | jq -r --argjson now "$2" --argjson since "${3:-0}" --arg host "$HOST" '
         def secs: if . == null then null else fromdateiso8601 end;
-        [ .jobs[] | { name, start: (.started_at | secs), end: (.completed_at | secs) }
+        [ .jobs[] | { name, made: (.created_at | secs), start: (.started_at | secs), end: (.completed_at | secs) }
           | select(.start != null)
           | select(.start >= $since)
           | select(.end == null or .end > .start)
-          | { name, start, end: (.end // $now) } ] as $runs
+          | { name, made: (.made // .start), start, end: (.end // $now) } ] as $runs
         | [ $runs[] | { name, ms: ((.end - .start) * 1000) } ] as $rows
         | "host \($host)",
           ($rows[] | "wall \(.name) \(.ms)"),
           (if ($rows | length) > 0 then "wall total \($rows | map(.ms) | add)" else empty end),
-          (if ($runs | length) > 0 then "wall makespan \((($runs | map(.end) | max) - ($runs | map(.start) | min)) * 1000)" else empty end)'
+          (if ($runs | length) > 0 then
+            (($runs | map(.end) | max) - ($runs | map(.start) | min)) as $span
+            | (reduce ($runs | sort_by(.end))[] as $j ([];
+                . as $done
+                | ([ $done[] | select(.end <= $j.made) | .chain ] | max // 0) as $before
+                | . + [ { end: $j.end, chain: ($before + $j.end - $j.start) } ])
+               | map(.chain) | max) as $critical
+            | "wall makespan \($span * 1000)", "wall critical \($critical * 1000)", "wall queued \(($span - $critical) * 1000)"
+          else empty end)'
 }
 
 # record <runs json> <jobs json of the newest green gate run>: that run's wall record
@@ -95,7 +108,9 @@ wall prepare 60000
 wall gate 90000
 wall running 10000
 wall total 160000
-wall makespan 175000"
+wall makespan 175000
+wall critical 160000
+wall queued 15000"
     [ "$got" = "$want" ] || { echo "ci_wall: SELF-TEST FAILED — read:" >&2; echo "$got" >&2; exit 1; }
     [ "$(lines '{"jobs":[]}' "$now")" = "host ci-wall" ] || { echo "ci_wall: SELF-TEST FAILED — no jobs wrote a total" >&2; exit 1; }
     rerun='{"jobs":[
@@ -106,8 +121,18 @@ wall makespan 175000"
     want="host ci-wall
 wall again 120000
 wall total 120000
-wall makespan 120000"
+wall makespan 120000
+wall critical 120000
+wall queued 0"
     [ "$got" = "$want" ] || { echo "ci_wall: SELF-TEST FAILED — a rerun's wall read an earlier attempt's job:" >&2; echo "$got" >&2; exit 1; }
+    # a seed, two slices made when it ended and queued 100 s and 300 s, and a verdict made when the later ended
+    queued='{"jobs":[
+      {"name":"seed","created_at":"2026-01-01T00:00:00Z","started_at":"2026-01-01T00:00:00Z","completed_at":"2026-01-01T00:10:00Z"},
+      {"name":"a","created_at":"2026-01-01T00:10:00Z","started_at":"2026-01-01T00:11:40Z","completed_at":"2026-01-01T00:16:40Z"},
+      {"name":"b","created_at":"2026-01-01T00:10:00Z","started_at":"2026-01-01T00:15:00Z","completed_at":"2026-01-01T00:17:00Z"},
+      {"name":"verdict","created_at":"2026-01-01T00:17:00Z","started_at":"2026-01-01T00:18:00Z","completed_at":"2026-01-01T00:19:00Z"}]}'
+    got=$(lines "$queued" "$now" | awk '$2 == "makespan" || $2 == "critical" || $2 == "queued"' | tr '\n' ' ')
+    [ "$got" = "wall makespan 1140000 wall critical 960000 wall queued 180000 " ] || { echo "ci_wall: SELF-TEST FAILED — the critical path read a queue: $got" >&2; exit 1; }
     runs='{"workflow_runs":[{"id":7,"name":"gate","conclusion":"failure"},{"id":9,"name":"gate","conclusion":"success"},
       {"id":8,"name":"gate","conclusion":"success"},{"id":12,"name":"checks","conclusion":"success"}]}'
     [ "$(newest "$runs")" = 9 ] || { echo "ci_wall: SELF-TEST FAILED — the newest green gate run is not 9" >&2; exit 1; }
