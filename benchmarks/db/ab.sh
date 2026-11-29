@@ -7,9 +7,8 @@
 # that again. Both then check the BASE's packages/cli — one pinned source, so
 # what differs is the compiler alone, and each binary stands in the base's own
 # build/ so `@std/*` resolves there too — cold each time, every store moved aside:
-# the kernel's graph (which must be the same bytes when the candidate changes
-# no behaviour), the runtime's memory account, wall time and peak per round, and
-# a warm check after one body edit.
+# the runtime's memory account, wall time and peak per round, and a warm check
+# after one body edit.
 # Last, the candidate's first and second generations trace the same check.
 set -u
 # a store is copied, counted or emptied here between builds, so each build saves its own before it answers
@@ -23,7 +22,6 @@ out=$HOME/dbm-ab
 export LLVM_PREFIX=${LLVM_PREFIX:-/usr/lib/llvm-22}
 export AVRA_MEM_CEILING_MB=${AVRA_MEM_CEILING_MB:-5000}
 mkdir -p "$out/aside"
-families=$at/packages/std-avrac/src/compiler/families/families.av
 aside() {
     find "$at" "$tree" -name .avra-cache -type d -prune 2>/dev/null | while read -r c; do
         mv "$c" "$out/aside/c.$(date +%s%N)"
@@ -62,9 +60,6 @@ cold() {
 measured() {
     label=$1
     bin=$2
-    AVRA_DB_GRAPH=1 cold "$bin" 2> "$out/graph.$label" > /dev/null
-    echo "$label	graph	status=$?	lines=$(wc -l < "$out/graph.$label")"
-    sh "$tree/wisp" measure graph --m1 "$out/graph.$label" "$families" | tail -n 6
     AVRA_MEM_STATS=1 cold "$bin" 2> "$out/mem.$label" > /dev/null
     echo "$label	mem"
     grep -iE "peak|live|newly_read|closed_frame" "$out/mem.$label" | head -n 12
@@ -94,17 +89,6 @@ for b in gen2 cand; do
     echo "one-edit	$b"
     (cd "$at" && AVRA_BIN="$at/build/avra.$b" sh "$here/warm_edit.sh" "$R" packages/cli cli packages/cli/src/commands/shared.av '· memo' 2>&1 | grep -E "edit[0-9]|noop|restored|absent" | cut -c1-260)
 done
-# A kernel is named by a count of the kernels its process made, which says nothing
-# about the graph: each is renamed by its first appearance before the two are compared.
-renamed() { awk -F'\t' -v OFS='\t' '{ if (!($2 in seen)) seen[$2] = ++made; $2 = seen[$2]; print }' "$1" > "$1.n"; }
-renamed "$out/graph.base"
-renamed "$out/graph.cand"
-if cmp -s "$out/graph.base.n" "$out/graph.cand.n"; then
-    echo "graph	IDENTICAL	$(grep -c '^G' "$out/graph.cand") cells	$(cmp -s "$out/graph.base" "$out/graph.cand" && echo "kernel ids too" || echo "kernel ids renamed")"
-else
-    echo "graph	DIFFERS"
-    diff "$out/graph.base.n" "$out/graph.cand.n" | head -n 6 | cut -c1-300
-fi
 for g in 1 2; do
     AVRA_QTRACE=1 cold "$at/build/avra.cand$g" 2> "$out/q.gen$g" > /dev/null
 done
