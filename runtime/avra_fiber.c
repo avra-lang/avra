@@ -3926,9 +3926,25 @@ static int64_t over_schedules(const char* what, const char* label, int64_t (*one
     return 1;
 }
 
-int64_t avra_case_verdict(int64_t code, const char* label) {
+int avra_case_shard_skips(void);
+int avra_case_shard_kept(int64_t code);
+void avra_case_shard_verdict(char kind, int64_t passed);
+void avra_case_shard_cases_run(int64_t (*run)(int64_t code, const char* label));
+FILE* avra_case_shard_note(const char* kind);
+
+// A case's body run under its schedules: whether it passed, a failure said under its own line.
+static int64_t case_worked(int64_t code, const char* label) {
     g_case_body = (uint8_t (*)(void))(uintptr_t)code;
-    return over_schedules("", label, case_under);
+    int64_t passed = over_schedules("", label, case_under);
+    if (!passed) printf("    ✗ %s\n", label);
+    return passed;
+}
+
+int64_t avra_case_verdict(int64_t code, const char* label) {
+    if (avra_case_shard_kept(code) || avra_case_shard_skips()) return 1;
+    int64_t passed = case_worked(code, label);
+    avra_case_shard_verdict('c', passed);
+    return passed;
 }
 
 // The runtime's: the capture of what a program prints, and its words.
@@ -4051,10 +4067,13 @@ static int64_t program_under(int64_t schedule, int64_t* choices) {
 }
 
 int64_t avra_program_verdict(int64_t code, const char* label, const char* expected) {
+    if (avra_case_shard_skips()) return 1;
     g_program_body = (int64_t (*)(void))(uintptr_t)code;
     g_program_label = label;
     g_program_expected = expected;
-    return over_schedules("program ", label, program_under);
+    int64_t passed = over_schedules("program ", label, program_under);
+    avra_case_shard_verdict('p', passed);
+    return passed;
 }
 
 int64_t avra_sched_runs_wanted(void) {
@@ -4079,14 +4098,28 @@ int64_t avra_case_clock_virtual(void) {
     return g_case_clock_virtual;
 }
 
+// Where a note said once at a run's end goes: stderr, or the shard's file of that kind.
+static FILE* note_to(const char* kind) {
+    FILE* f = avra_case_shard_note(kind);
+    return f ? f : stderr;
+}
+
+static void note_done(FILE* f) {
+    if (f != stderr) fclose(f);
+}
+
 void avra_case_schedules_said(void) {
-    if (g_any_failed && g_case_clock_virtual) fputs("avra: the cases ran on the virtual clock — " CLOCK_SETTING "=real runs them on the wall's\n", stderr);
-    if (!g_any_chose || g_sched_only >= 0) return;
-    if (g_path_mode != PATH_OFF) {
-        fprintf(stderr, "avra: a case that chose an order walked paths — " SCHED_PATH_SETTING "=all walks every order up to " SCHED_RUNS_SETTING "; orders past %d ready tasks are not all reachable\n", PICK_WINDOW);
-        return;
+    avra_case_shard_cases_run(case_worked);
+    if (g_any_failed && g_case_clock_virtual) {
+        FILE* out = note_to("clock");
+        fputs("avra: the cases ran on the virtual clock — " CLOCK_SETTING "=real runs them on the wall's\n", out);
+        note_done(out);
     }
-    fprintf(stderr, "avra: a case that chose an order ran up to %lld schedule%s — " SCHED_RUNS_SETTING "=8 runs more, as the nightly `orders` run does; orders past %d ready tasks are not all reachable\n", (long long)g_sched_runs, g_sched_runs == 1 ? "" : "s", PICK_WINDOW);
+    if (!g_any_chose || g_sched_only >= 0) return;
+    FILE* out = note_to("orders");
+    if (g_path_mode != PATH_OFF) fprintf(out, "avra: a case that chose an order walked paths — " SCHED_PATH_SETTING "=all walks every order up to " SCHED_RUNS_SETTING "; orders past %d ready tasks are not all reachable\n", PICK_WINDOW);
+    else fprintf(out, "avra: a case that chose an order ran up to %lld schedule%s — " SCHED_RUNS_SETTING "=8 runs more, as the nightly `orders` run does; orders past %d ready tasks are not all reachable\n", (long long)g_sched_runs, g_sched_runs == 1 ? "" : "s", PICK_WINDOW);
+    note_done(out);
 }
 
 int64_t avra_sched_wide_resident(void) {

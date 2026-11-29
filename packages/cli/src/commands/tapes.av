@@ -146,6 +146,7 @@ use @std.avrac.compiler.{
     lock_claimed,
     held_beside,
     in_flight,
+    run_key,
     run_placement,
     staged_litter,
     published,
@@ -231,6 +232,7 @@ use @std.avrac.compiler.{
     LoweredFn,
     resolved_in,
 }
+use @std.relation.{codec, indexed_scope}
 use @std.io.{
     IoError,
     env,
@@ -259,6 +261,7 @@ use @std.process.{
     Command,
     Env,
     Exit,
+    ProcessError,
     Tool,
     cmd,
     exit,
@@ -282,7 +285,7 @@ use @std.program.query_engine.{QueryEngine, decodes_said, key_reader, query_engi
 use @std.program.saved_query.{ListedQuery, definitions_of, query, query_definition}
 use @std.program.answer_record.{Question}
 use @std.program.saved_derive.{Saved}
-use @std.program.worked_ahead.{Apart, answered_apart, cores_online, saved_by_heir}
+use @std.program.worked_ahead.{Apart, answered_apart, cores_online, each_apart, saved_by_heir}
 use @std.meta.{derive, guarded}
 use @std.program.sorted.{sorted_by}
 use @std.program.held_values.{held_spoken}
@@ -305,7 +308,7 @@ impl Runnable for TapesCmd {
         let ledger = if args.has_flag("passes_shown") { if args.has_flag("passes_rows") { LedgerSaid.Rows } else { LedgerSaid.Table } } else { LedgerSaid.Unsaid }
         if avrac_settings().debug.query_times || !(ledger is .Unsaid) { engine.time_queries() }
         if args.option("share") != "" { return share_said(store, engine, disk, args.option("share")) }
-        let code = held(engine, disk, args, argued)
+        let code = held(engine, store, disk, args, argued)
         ledger_said(
             engine,
             ledger,
@@ -889,16 +892,31 @@ fn unsaved_cause(store: LayeredStore, saved: Result<int, IoError>) -> string? {
     "${e.describe().message}${if free == null { "" } else { " (${free!} bytes free there)" }}"
 }
 
-/// How many processes a build lowers its declared bodies across: `AVRA_WORK_AHEAD_CORES`, else at
-/// most four of the machine's cores; one under `AVRA_WORK_AHEAD_OFF`.
+/// How many processes a build lowers its declared bodies across: `AVRA_WORK_AHEAD_CORES`, else every
+/// core of the machine its available memory holds a slot for; one under `AVRA_WORK_AHEAD_OFF`.
 fn ahead_count() -> int {
     if cli_settings().debug.work_ahead_off { return 1 }
-    let told? = cli_settings().debug.work_ahead_cores else { return if cores_online() < MOST_AHEAD { cores_online() } else { MOST_AHEAD } }
+    let told? = cli_settings().debug.work_ahead_cores else { return cores_held(cores_online(), memory_slots()) }
     told
 }
 
-/// The most processes a build lowers ahead across unless told otherwise.
-const MOST_AHEAD: int = 4
+/// `cores`, no more than the `slots` memory holds where it says, and at least one.
+fn cores_held(cores: int, slots: int?) -> int {
+    let most = if slots != null && slots! < cores { slots! } else { cores }
+    if most < 1 { 1 } else { most }
+}
+
+/// How many slots of `AVRA_SLOT_MB` the machine's available memory holds: `/proc/meminfo`'s
+/// `MemAvailable`; absent where the machine says nothing of it.
+fn memory_slots() -> int? {
+    let slot_mb = cli_settings().debug.slot_mb
+    if slot_mb < 1 { return null }
+    // LICENSED input.work_ahead: the memory free decides how many processes work, never an answer
+    let lines = (read_text("/proc/meminfo") catch "").split("\n")
+    let line? = lines.find(it.starts_with("MemAvailable:")) else { return null }
+    let kb? = parse_int([w for w in line.split(" ") if !w.is_empty()].drop(1).first() ?? "") else { return null }
+    kb / 1024 / slot_mb
+}
 
 /// What a build of a program is asked: its entry, the link's leading words and the words its
 /// packages link with, where its objects and binary are kept, the level its objects are emitted at,
@@ -1288,10 +1306,19 @@ fn worked_by_query(engine: QueryEngine) -> string {
 }
 
 /// The receipt `args` names, held over the package on `disk`: its exit code.
-fn held(engine: QueryEngine, disk: Disk, args: CliResult, argued: string) -> int {
+fn held(engine: QueryEngine, store: LayeredStore, disk: Disk, args: CliResult, argued: string) -> int {
     if args.option("first") != "" { return first_asked(engine, disk, args.option("first")) }
     if args.has_flag("core") { return core_held(engine, disk, args.has_flag("left")) }
-    if args.has_flag("program_runs") { return ran_held(engine, disk, argued, args.has_flag("left"), args.has_flag("all_made")) }
+    if args.has_flag("program_runs") {
+        return ran_held(
+            engine,
+            store,
+            disk,
+            argued,
+            args.has_flag("left"),
+            args.has_flag("all_made"),
+        )
+    }
     if args.has_flag("entry_run") { return entry_ran(engine, disk, args.option("args") ?? "") }
     if args.has_flag("link_words") { return link_words_held(engine, disk) }
     if args.has_flag("generators") { return generators_held(engine, disk, args.has_flag("left")) }
@@ -2010,6 +2037,7 @@ fn line_at(lines: List<string>, at: int) -> string { if at < lines.length { "`${
 
 /// What running program tests came to: how many were made, how many printed their `.expected` in
 /// each engine, each failing run, and each test not made yet counted by why.
+@codec
 type RanTally = {
     made: int = 0,
     evaluated: int = 0,
@@ -2023,6 +2051,8 @@ type RanTally = {
     /// How many programs' evaluator legs ran because no agreement of theirs stood, and in how long.
     owed: int = 0,
     owed_ns: int = 0,
+    /// What a listing says of each test as it is taken, in the tests' order.
+    said: List<string> = [],
 }
 
 /// Each program test the suites run under `dir` whose path starts with the receipt's `only`, as `avra
@@ -2031,41 +2061,52 @@ type RanTally = {
 /// clock, each schedule's output held to the test's `.expected`; one not made yet counted by why;
 /// each run as a child counted, not run here. Answers 1 when a made test fails, or when `all_made`
 /// asks and one that prints is not made yet.
-fn ran_held(engine: QueryEngine, disk: Disk, dir: string, shown: bool, all_made: bool) -> int {
+fn ran_held(
+    engine: QueryEngine,
+    store: LayeredStore,
+    disk: Disk,
+    dir: string,
+    shown: bool,
+    all_made: bool,
+) -> int {
     let tests = program_tests(disk.root, dir, disk.only)
     let printing = tests.filter(it.expected != null)
     let roots = distinct([t.root for t in printing])
+    let home = printing.filter(it.root == disk.root)
+    disk.entered()
+    let rooted = ran_in(
+        engine,
+        disk,
+        (path: string) -> disk.spelled(path),
+        home,
+        shown,
+        RanTally {},
+        null,
+        apart: store,
+    )
+    let nested = [r for r in roots if r != disk.root]
+    let disks = [disk_at(r, "") for r in nested]
+    if disks.any(it == null) { return std_unfound() }
+    let worked = (i: int) -> root_ran(disk, disks[i]!, printing.filter(it.root == nested[i]), shown)
+    let kept = (i: int) -> joined_path(
+        disk.root,
+        ".avra-cache/tapes-ran/root-${i}.${run_key()}.tally",
+    )
+    for i in 0..nested.length { let _ = remove(kept(i)) }
+    let ran_apart = each_apart(
+        store,
+        nested.length,
+        ahead_count(),
+        (i: int) -> worked(i).encoded_in(indexed_scope()),
+        kept,
+    )
     mut tally = RanTally {}
     for root in roots {
-        let mine = printing.filter(it.root == root)
-        if root == disk.root {
-            disk.entered()
-            tally = ran_in(
-                engine,
-                disk,
-                (path: string) -> disk.spelled(path),
-                mine,
-                shown,
-                tally,
-                null,
-            )
-            continue
-        }
-        let nested? = disk_at(root, "") else { return std_unfound() }
-        let store = program_store_at(joined_path(root, ".avra-cache/tapes"))
-        let inner = query_engine(store, avra_fact_definitions(), nested.name)
-        tally = ran_in(
-            inner,
-            nested,
-            (path: string) -> disk.spelled(path),
-            mine,
-            shown,
-            tally,
-            null,
-        )
-        inner.frontier_kept()
-        let _ = store.saved()
+        let i = nested.index_of(root)
+        let r = if i < 0 { rooted } else { if ran_apart { tally_kept(kept(i)) } else { null } ?? worked(i) }
+        tally = tallies_joined(tally, r)
     }
+    for l in tally.said { println(l) }
     for f in tally.failing { println("fails: ${f}") }
     if shown {
         for t in tests { println("found: ${disk.spelled(t.path)}") }
@@ -2078,7 +2119,9 @@ fn ran_held(engine: QueryEngine, disk: Disk, dir: string, shown: bool, all_made:
 }
 
 /// The program tests `tests`, all standing in the package on `disk`, made through `engine` and run,
-/// added to `tally`, each named as `spell` names its path.
+/// added to `tally`, each named as `spell` names its path. With a store `apart`, the tests are worked
+/// across the processes a build works ahead across, each test's outcome kept beside it and taken here
+/// in order; a test whose outcome no process kept is worked here.
 fn ran_in(
     engine: QueryEngine,
     disk: Disk,
@@ -2087,131 +2130,244 @@ fn ran_in(
     shown: bool,
     tally: RanTally,
     agreeing: string?,
+    apart: LayeredStore? = null,
 ) -> RanTally {
     let packaged = linking(engine, disk)
     let libraries = linked_libraries(engine, disk)
-    mut asking = engine
-    mut made = tally.made
-    mut evaluated = tally.evaluated
-    mut native = tally.native
-    mut failing = tally.failing
-    mut unmade = tally.unmade
-    mut proved = tally.proved
-    mut left = tally.left
-    mut wrong = tally.wrong
-    mut lines = tally.lines
-    mut owed = tally.owed
-    mut owed_ns = tally.owed_ns
-    for p in tests {
-        let path = p.path.substring(disk.root.length + 1, p.path.length)
-        let label = spell(p.path)
-        let expected = p.expected ?? ""
-        let kept = joined_path(disk.root, ".avra-cache/tapes-ran/${path.replace("/", "_")}")
-        let got: Cell<MadeProgram?> = Cell.new(null)
-        let maker = asking
-        let trapped = guarded(
-            () -> {
-                if !trap_hook().is_empty() && path.ends_with(trap_hook()) { defect("the making of ${path} trapped, as AVRA_RAN_TRAP asks") }
-                got.set(made_program(maker, disk.file_at(path)))
-                true
-            },
+    let asking = Cell.new(engine)
+    let worked = (i: int) -> {
+        let r = ran_test(asking.get(), disk, spell, tests[i], libraries, packaged, agreeing)
+        if r is .Trapped { asking.set(engine_afresh(disk)) }
+        r
+    }
+    for p in tests { let _ = remove(outcome_at(disk, p)) }
+    if apart == null && tests.length > 1 { eprintln(worked_here_unstored(tests.length)) }
+    let ran_apart = apart != null &&
+        each_apart(
+            apart!,
+            tests.length,
+            ahead_count(),
+            (i: int) -> worked(i).encoded_in(indexed_scope()),
+            (i: int) -> outcome_at(disk, tests[i]),
         )
-        if trapped != null {
-            let said = "the compiler trapped making it: ${trapped ?? ""}"
-            failing.push("${label} (making): ${said}")
-            wrong.push("${label}: ${said}")
-            lines.push("${label}: ${said}")
-            asking = query_engine(
-                program_store_at(joined_path(disk.root, ".avra-cache/tapes")),
-                avra_fact_definitions(),
-                disk.name,
-            )
-            continue
-        }
-        let lowered = match got.get()! {
-            .Made(l) -> l,
-            .Unmade(why, at) -> {
-                unmade.set(why, (unmade.get(why) ?? 0) + 1)
-                left.push("${label}: ${why}, at ${at}")
-                lines.push("${label}: ${why}, at ${at} — not made on the program layer yet")
-                if shown { println("left: ${why} in ${label}, at ${at}") }
-                continue
-            },
-            .Refused(_) -> {
-                unmade.set(refused_why(), (unmade.get(refused_why()) ?? 0) + 1)
-                left.push("${label}: ${refused_why()}")
-                lines.push("${label}: ${refused_why()} — not made on the program layer yet")
-                if shown { println("left: ${refused_why()} in ${label}") }
-                continue
-            },
-        }
-        made = made + 1
-        let proof = "${kept}.proof"
-        let reads = agreement(asking, disk, p, agreeing)
-        let agreed = reads != null && text_at(proof) == reads
-        if p.evaluated && !agreed { owed = owed + 1 }
-        // LICENSED input.clock: a timing reads the clock, never an input of what is built
-        let began = now_ns()
-        let heard = if p.evaluated && !agreed {
-            [
-                Ran {
-                    engine: "eval",
-                    differs: evaluated_apart(
-                        lowered with { libraries: libraries },
-                        ProgramCall {
-                            symbol: ENTRY_SYMBOL,
-                            label: label,
-                            expected: expected,
-                            evaluated: true,
-                        },
-                        "${kept}.eval",
-                    ),
-                },
-            ]
-        } else {
-            []
-        }
-        // LICENSED input.clock: a timing reads the clock, never an input of what is built
-        owed_ns = owed_ns + now_ns() - began
-        if p.evaluated && agreed { evaluated = evaluated + 1 }
-        agreement_kept(proof, reads, heard)
-        let legs = heard
-            .concat(
-                [
-                    Ran {
-                        engine: "native",
-                        differs: native_differs(heard_as_case(lowered, label, expected), kept, packaged),
-                    },
-                ],
-            )
-        for r in legs {
-            let differs? = r.differs else {
-                if r.engine == "eval" { evaluated = evaluated + 1 } else { native = native + 1 }
-                continue
-            }
-            failing.push("${label} (${r.engine}): ${differs}")
-            wrong.push(differs)
-            lines.push(differs)
-        }
-        if legs.all(it.differs == null) {
-            proved.push(label)
-            lines
-                .push("${label}: ${if p.evaluated { "eval == native" } else { "native" }} == expected")
-        }
+    mut out = tally
+    for i, p in tests {
+        let kept = if ran_apart { outcome_kept(outcome_at(disk, p)) } else { null }
+        out = ran_folded(out, spell(p.path), kept ?? worked(i), shown)
     }
+    out
+}
+
+/// The program tests `tests` of the package `nested` holds under `disk`, made through an engine over
+/// its own store with its own places entered, and run, each named as `disk` names its path.
+fn root_ran(disk: Disk, nested: Disk, tests: List<ProgramTest>, shown: bool) -> RanTally {
+    nested.entered()
+    let own = program_store_at(joined_path(nested.root, ".avra-cache/tapes"))
+    let inner = query_engine(own, avra_fact_definitions(), nested.name)
+    let tally = ran_in(
+        inner,
+        nested,
+        (path: string) -> disk.spelled(path),
+        tests,
+        shown,
+        RanTally {},
+        null,
+        apart: own,
+    )
+    inner.frontier_kept()
+    let _ = own.saved()
+    tally
+}
+
+/// The tally a process kept at `path`, taken; absent where none was kept whole.
+fn tally_kept(path: string) -> RanTally? {
+    // LICENSED input.work_ahead: what a process this run forked kept of a root it worked, never an input of what is built
+    let octets = match read_bytes(path) { .Ok(b) -> b, .Err(_) -> { return null } }
+    let _ = remove(path)
+    match RanTally.decoded_in(indexed_scope(), octets) { .Ok(r) -> r, .Err(_) -> null }
+}
+
+/// Two tallies as one, `b`'s after `a`'s.
+fn tallies_joined(a: RanTally, b: RanTally) -> RanTally {
+    mut unmade = a.unmade
+    for why, n in b.unmade { unmade.set(why, (unmade.get(why) ?? 0) + n) }
     RanTally {
-        made: made,
-        evaluated: evaluated,
-        native: native,
-        failing: failing,
+        made: a.made + b.made,
+        evaluated: a.evaluated + b.evaluated,
+        native: a.native + b.native,
+        failing: a.failing.concat(b.failing),
         unmade: unmade,
-        proved: proved,
-        left: left,
-        wrong: wrong,
-        lines: lines,
-        owed: owed,
-        owed_ns: owed_ns,
+        proved: a.proved.concat(b.proved),
+        left: a.left.concat(b.left),
+        wrong: a.wrong.concat(b.wrong),
+        lines: a.lines.concat(b.lines),
+        owed: a.owed + b.owed,
+        owed_ns: a.owed_ns + b.owed_ns,
+        said: a.said.concat(b.said),
     }
+}
+
+/// Program tests worked in this process because no store was given to fork over.
+fn worked_here_unstored(count: int) -> string {
+    "avra: ${count} program tests are worked here, one after another — no store was given to work them apart over"
+}
+
+/// How one program test came out: the compiler trapped making it, the layer can't make it yet or a
+/// law refuses a body it reaches, or it was made and run in each leg it owes.
+@codec
+enum TestRan {
+    Trapped(said: string)
+    Unmade(why: string, at: string)
+    Refused
+    Made(owed: bool, owed_ns: int, agreed: bool, legs: List<Ran>)
+}
+
+/// The program test `p` made through `engine` and run in each leg it owes.
+fn ran_test(
+    engine: QueryEngine,
+    disk: Disk,
+    spell: fn(string) -> string,
+    p: ProgramTest,
+    libraries: List<LinkedPackage>,
+    packaged: Linking,
+    agreeing: string?,
+) -> TestRan {
+    let path = p.path.substring(disk.root.length + 1, p.path.length)
+    let label = spell(p.path)
+    let expected = p.expected ?? ""
+    let kept = joined_path(disk.root, ".avra-cache/tapes-ran/${path.replace("/", "_")}")
+    let got: Cell<MadeProgram?> = Cell.new(null)
+    let trapped = guarded(
+        () -> {
+            if !trap_hook().is_empty() && path.ends_with(trap_hook()) { defect("the making of ${path} trapped, as AVRA_RAN_TRAP asks") }
+            got.set(made_program(engine, disk.file_at(path)))
+            true
+        },
+    )
+    if trapped != null { return TestRan.Trapped(trapped ?? "") }
+    let lowered = match got.get()! {
+        .Made(l) -> l,
+        .Unmade(why, at) -> { return TestRan.Unmade(why, "${at}") },
+        .Refused(_) -> { return TestRan.Refused },
+    }
+    let proof = "${kept}.proof"
+    let reads = agreement(engine, disk, p, agreeing)
+    let agreed = reads != null && text_at(proof) == reads
+    // LICENSED input.clock: a timing reads the clock, never an input of what is built
+    let began = now_ns()
+    let heard = if p.evaluated && !agreed {
+        [
+            Ran {
+                engine: "eval",
+                differs: evaluated_apart(
+                    lowered with { libraries: libraries },
+                    ProgramCall {
+                        symbol: ENTRY_SYMBOL,
+                        label: label,
+                        expected: expected,
+                        evaluated: true,
+                    },
+                    "${kept}.eval",
+                ),
+            },
+        ]
+    } else {
+        []
+    }
+    // LICENSED input.clock: a timing reads the clock, never an input of what is built
+    let owed_ns = now_ns() - began
+    agreement_kept(proof, reads, heard)
+    let native = Ran {
+        engine: "native",
+        differs: native_differs(heard_as_case(lowered, label, expected), kept, packaged),
+    }
+    TestRan.Made(p.evaluated && !agreed, owed_ns, p.evaluated && agreed, heard.concat([native]))
+}
+
+/// `tally` with the program test `label`'s outcome `r` added, each line said as the suite says it.
+fn ran_folded(tally: RanTally, label: string, r: TestRan, shown: bool) -> RanTally {
+    match r {
+        .Trapped(trapped) -> {
+            let said = "the compiler trapped making it: ${trapped}"
+            tally with { failing: tally.failing.concat(["${label} (making): ${said}"]), wrong: tally.wrong.concat(["${label}: ${said}"]), lines: tally.lines.concat(["${label}: ${said}"]) }
+        },
+        .Unmade(why, at) -> {
+            let listed = if shown { ["left: ${why} in ${label}, at ${at}"] } else { [] }
+            unmade_folded(
+                tally with { said: tally.said.concat(listed) },
+                why,
+                "${label}: ${why}, at ${at}",
+            )
+        },
+        .Refused -> {
+            let listed = if shown { ["left: ${refused_why()} in ${label}"] } else { [] }
+            unmade_folded(
+                tally with { said: tally.said.concat(listed) },
+                refused_why(),
+                "${label}: ${refused_why()}",
+            )
+        },
+        .Made(owed, owed_ns, agreed, legs) -> made_folded(tally, label, owed, owed_ns, agreed, legs),
+    }
+}
+
+/// `tally` with a program test the layer can't make yet, for `why`, said as `line`.
+fn unmade_folded(tally: RanTally, why: string, line: string) -> RanTally {
+    mut unmade = tally.unmade
+    unmade.set(why, (unmade.get(why) ?? 0) + 1)
+    tally with { unmade: unmade, left: tally.left.concat([line]), lines: tally.lines.concat(["${line} — not made on the program layer yet"]) }
+}
+
+/// `tally` with a made program test `label` added: each leg that agreed counted, each that differs
+/// failing, and the test proved where every leg agreed.
+fn made_folded(
+    tally: RanTally,
+    label: string,
+    owed: bool,
+    owed_ns: int,
+    agreed: bool,
+    legs: List<Ran>,
+) -> RanTally {
+    let differing = [r for r in legs if r.differs != null]
+    let held = legs.filter(it.differs == null)
+    let evaluated = if agreed { 1 } else { 0 } + held.filter(it.engine == "eval").length
+    tally with { made: tally.made + 1, evaluated: tally.evaluated + evaluated, native: tally.native + held.filter(it.engine != "eval").length, failing: tally.failing.concat(["${label} (${r.engine}): ${r.differs!}" for r in differing]), wrong: tally.wrong.concat([r.differs! for r in differing]), lines: tally
+        .lines
+        .concat([r.differs! for r in differing])
+        .concat(
+            if differing.is_empty() {
+                [
+                    "${label}: ${if owed || agreed { "eval == native" } else { "native" }} == expected",
+                ]
+            } else {
+                []
+            },
+        ), proved: tally.proved.concat(if differing.is_empty() { [label] } else { [] }), owed: tally.owed + if owed { 1 } else { 0 }, owed_ns: tally.owed_ns + owed_ns }
+}
+
+/// Where a program test's outcome is kept while its tests are worked apart.
+fn outcome_at(disk: Disk, p: ProgramTest) -> string {
+    joined_path(
+        disk.root,
+        ".avra-cache/tapes-ran/${p.path.substring(disk.root.length + 1, p.path.length).replace("/", "_")}.${run_key()}.ran",
+    )
+}
+
+/// The outcome a process kept at `path`, taken: absent where none was kept whole.
+fn outcome_kept(path: string) -> TestRan? {
+    // LICENSED input.work_ahead: what a process this run forked kept of a test it worked, never an input of what is built
+    let octets = match read_bytes(path) { .Ok(b) -> b, .Err(_) -> { return null } }
+    let _ = remove(path)
+    match TestRan.decoded_in(indexed_scope(), octets) { .Ok(r) -> r, .Err(_) -> null }
+}
+
+/// A fresh engine over the package's store, after a making that trapped.
+fn engine_afresh(disk: Disk) -> QueryEngine {
+    query_engine(
+        program_store_at(joined_path(disk.root, ".avra-cache/tapes")),
+        avra_fact_definitions(),
+        disk.name,
+    )
 }
 
 /// THE AGREEMENT A PROGRAM TEST'S EVALUATOR LEG IS KEPT BY, as the old runner keeps it: what the
@@ -2249,8 +2405,18 @@ export fn program_tested(paths: List<string>, timed: bool = false) -> int {
     mut suites: List<SuiteRead> = []
     for r in roots {
         let disk? = disk_at(r, "") else { return std_unfound() }
-        let store = program_store_at(joined_path(r, ".avra-cache/tapes"))
-        let engine = query_engine(store, avra_fact_definitions(), disk.name)
+        // A SUITE IS MADE AS A BUILD IS: its package parsed, generated and lowered across the cores a
+        // build works ahead across
+        let worked = program_worked(
+            joined_path(r, ".avra-cache/tapes"),
+            disk.name,
+            avra_fact_definitions(),
+            ahead_count(),
+            avrac_settings().debug.query_times,
+            (e: QueryEngine) -> vouched_files(e, disk),
+        )
+        let store = worked.store
+        let engine = worked.engine
         let refused = manifests_door(engine, disk)
         if refused != null { return refused! }
         let specs = [disk.file_at(f) for f in package_sources(engine, disk.name, "src") if in_scope(scope, joined_path(r, f)) && writes_specs(engine, disk.file_at(f))]
@@ -2283,19 +2449,16 @@ export fn program_tested(paths: List<string>, timed: bool = false) -> int {
         println("${counted(children.length, "refusal")} proved")
     }
     let spell = (path: string) -> relative_path(here(), joined_path(dir_of(path), stem_of(path)))
-    mut red = 0
+    mut handed: List<string> = []
     for s in suites {
         let printing = s.tests.filter(it.expected != null)
         if printing.is_empty() && s.specs.is_empty() { continue }
         s.disk.entered()
         let binary = joined_path(s.disk.root, "build/suite")
-        let status = if s.specs.is_empty() {
-            0
-        } else {
-            match suite_ran(s.engine, s.disk, s.specs, binary, timed) {
-                .Ok(status) -> status,
-                .Err(code) -> { return code },
-            }
+        let run = run_placement(binary)
+        if !s.specs.is_empty() {
+            let refused = suite_placed(s.engine, s.disk, s.specs, binary, timed)
+            if refused != null { return refused! }
         }
         let stands = suite_stands(s, printing)
         let tally = ran_in(
@@ -2306,6 +2469,7 @@ export fn program_tested(paths: List<string>, timed: bool = false) -> int {
             false,
             RanTally {},
             compiler_identity(),
+            apart: s.store,
         )
         if !stands { eprintln(proofs_said(tally.owed, printing.length, tally.owed_ns / 1000000)) }
         s.engine.frontier_kept()
@@ -2315,17 +2479,18 @@ export fn program_tested(paths: List<string>, timed: bool = false) -> int {
                 "worked: ${s.engine.worked_count()} answers here; ${worked_by_query(s.engine)}",
             )
         }
-        for l in tally.lines { println(l) }
         if timed { eprintln(decodes_said()) }
-        let green = status == 0 && tally.proved.length == printing.length
-        if green && !printing.is_empty() { println("${counted(tally.proved.length, "program")} proved") }
-        if !green {
-            let code = judged(binary, if status == 0 { 1 } else { status })
-            if !every_suite() { return code }
-            if red == 0 { red = code }
+        let after = SuiteAfter {
+            lines: tally.lines,
+            programs: printing.length,
+            proved: tally.proved.length,
+            binary: binary,
         }
+        let _ = make_dirs(dir_of(run))
+        let _ = write_bytes("${run}.after", after.encoded_in(indexed_scope()))
+        handed.push(run)
     }
-    red
+    if handed.is_empty() { 0 } else { handed_off(handed) }
 }
 
 /// WHETHER A SUITE STANDS as the old runner's kept binary does: every file its package reads and
@@ -2442,15 +2607,15 @@ fn disk_evaluated(disk: Disk, entry: SourceFileAddress, path: string, live: bool
     }
 }
 
-/// The suite of every case `files` write, made on the program layer, built at `binary` and run at
-/// the terminal: the status it left by, or the exit its refusal spoke.
-fn suite_ran(
+/// The suite of every case `files` write, made on the program layer and placed at `binary`; absent
+/// where it was, else the exit its refusal spoke.
+fn suite_placed(
     engine: QueryEngine,
     disk: Disk,
     files: List<SourceFileAddress>,
     binary: string,
     timed: bool,
-) -> Result<int, int> {
+) -> int? {
     let packaged = linking(engine, disk)
     let kept = joined_path(
         disk.root,
@@ -2461,20 +2626,210 @@ fn suite_ran(
     let stood = exists_at(kept) && file_placed(kept, run)
     if !stood {
         let refused = suite_made(engine, disk, files, kept, run, packaged)
-        if refused != null { return .Err(refused!) }
+        if refused != null { return refused! }
     }
     if timed { eprintln(hit_line(stood)) }
     if !file_placed(run, binary) {
         let _ = remove(run)
         eprintln("avra: the suite couldn't be placed: ${binary}")
-        return .Err(1)
+        return 1
     }
-    let ran = run_binary(run)
+    null
+}
+
+/// What a suite's run owes after its binary has run, kept beside the run's placement by the phase
+/// that made it: the lines its program tests said, how many it ran and how many proved, and the name
+/// its binary is published under.
+@codec
+type SuiteAfter = { lines: List<string>, programs: int, proved: int, binary: string }
+
+/// How a suite's run came out: its status and the name its binary is published under.
+export type SuiteHeard = { status: int, binary: string }
+
+/// The suite placed at `run` run, as the light phase runs it: its cases (none where nothing was
+/// placed), then the lines its program tests said, and the closing word where every one proved; its
+/// status, a red one where a program test failed under green cases. The placement, and all its run
+/// kept beside it, is gone once it has run.
+export fn suite_heard(run: string) -> Result<SuiteHeard, int> {
+    let status = if exists_at(run) {
+        match binary_ran(run) { .Ok(s) -> s, .Err(code) -> { return .Err(code) } }
+    } else {
+        0
+    }
     let _ = remove(run)
+    let after = suite_after_kept("${run}.after")
+    for l in after.lines { println(l) }
+    let proved = after.proved == after.programs
+    if status == 0 && proved && after.programs > 0 { println("${counted(after.programs, "program")} proved") }
+    .Ok(
+        SuiteHeard { status: if status == 0 && !proved { 1 } else { status }, binary: after.binary },
+    )
+}
+
+/// What the heavy phase kept at `path`, taken; nothing owed where none was kept whole.
+fn suite_after_kept(path: string) -> SuiteAfter {
+    // LICENSED input.staged_output: what this run's heavy phase kept for its light phase, never an input of what is built
+    let octets = match read_bytes(path) { .Ok(b) -> b, .Err(_) -> { return nothing_owed() } }
+    let _ = remove(path)
+    match SuiteAfter.decoded_in(indexed_scope(), octets) { .Ok(a) -> a, .Err(_) -> nothing_owed() }
+}
+
+/// A suite that owes nothing after its cases.
+fn nothing_owed() -> SuiteAfter { SuiteAfter { lines: [], programs: 0, proved: 0, binary: "" } }
+
+/// The suite placed at `run`, run: as shards across the processes a build works ahead across, its
+/// items' words then said in their order as one run of it says them, else whole; its verdict. The
+/// shards keep their items beside the placement, and those are gone once said.
+fn binary_ran(run: string) -> Result<int, int> {
+    let shards = ahead_count()
+    let dir = "${run}.shards"
+    let costs = joined_path(dir_of(dir_of(run)), UNIT_COSTS_KEPT)
+    let _ = make_dirs(dir)
+    let _ = write_text(joined_path(dir, "order"), longest_first(text_at(costs) ?? ""))
+    let ran = shards > 1 &&
+        each_apart(
+            null,
+            shards,
+            shards,
+            (k: int) -> ShardRan { status: shard_status(run, k, shards, dir) }
+                .encoded_in(indexed_scope()),
+            (k: int) -> joined_path(dir, "status.${k}"),
+        )
+    if !ran {
+        shards_gone(dir)
+        return whole_status(run_binary(run))
+    }
+    let said = shards_said(dir, [shard_kept(joined_path(dir, "status.${k}")) for k in 0..shards])
+    let _ = text_published(costs, unit_costs(dir))
+    shards_gone(dir)
+    .Ok(said)
+}
+
+/// A run's shards' directory gone, and everything they kept in it.
+fn shards_gone(dir: string) {
+    for name in names_at(dir) ?? [] { let _ = remove(joined_path(dir, name)) }
+    let _ = remove(dir)
+}
+
+/// Where a suite's last run keeps how long each of its units took, under its package's root: what
+/// the next run's shards start the longest of first.
+const UNIT_COSTS_KEPT: string = ".avra-cache/tapes-build/unit-costs"
+
+/// The units `costs` names — a unit and its nanoseconds a line — longest first, one a line: the order
+/// a suite's shards take them in.
+fn longest_first(costs: string) -> string {
+    let timed = [unit_timed(l)! for l in costs.split("\n") if unit_timed(l) != null]
+    ["${u.unit}\n" for u in sorted_by(timed, (a, b) -> a.ns > b.ns)].join("")
+}
+
+/// One unit of a suite and how long it took.
+type UnitTimed = { unit: int, ns: int }
+
+/// A line of `<unit> <nanoseconds>`; absent where it reads as none.
+fn unit_timed(line: string) -> UnitTimed? {
+    let w = line.split(" ")
+    if w.length != 2 { return null }
+    let unit? = parse_int(w[0]) else { return null }
+    let ns? = parse_int(w[1]) else { return null }
+    UnitTimed { unit: unit, ns: ns }
+}
+
+/// How long each unit the shards under `dir` worked took, summed over its items: a unit and its
+/// nanoseconds a line, in the units' order.
+fn unit_costs(dir: string) -> string {
+    mut by_unit: Map<string, int> = {}
+    for n in names_at(dir) ?? [] {
+        if !n.ends_with(".v") { continue }
+        let lines = (text_at(joined_path(dir, n)) ?? "").split("\n")
+        if lines.length < 4 { continue }
+        let ns? = parse_int(lines[1]) else { continue }
+        by_unit.set(lines[3], (by_unit.get(lines[3]) ?? 0) + ns)
+    }
+    let timed = [UnitTimed { unit: parse_int(u) ?? 0, ns: ns } for u, ns in by_unit]
+    ["${t.unit} ${t.ns}\n" for t in sorted_by(timed, (a, b) -> a.unit < b.unit)].join("")
+}
+
+/// How one shard of a suite came out: its process's status.
+@codec
+type ShardRan = { status: int }
+
+/// The status of shard `k` of `n` of `binary`, its items kept under `dir`.
+fn shard_status(binary: string, k: int, n: int, dir: string) -> int {
+    match whole_status(run_binary_with(binary, "AVRA_CASE_SHARD", "${k}/${n}:${dir}")) {
+        .Ok(s) -> s,
+        .Err(code) -> code,
+    }
+}
+
+/// A run's exit as a suite's status: a death is 2.
+fn whole_status(ran: Result<Exit, ProcessError>) -> Result<int, int> {
     match ran {
         .Ok(exit) -> .Ok(match exit { .Clean -> 0, .Code(n) -> n, .Signal(_, _) -> 2 }),
         .Err(e) -> .Err(refused_by_host(e)),
     }
+}
+
+/// The status a shard kept at `path`; a death where it kept none.
+fn shard_kept(path: string) -> int {
+    // LICENSED input.work_ahead: what a shard this run forked kept of its own run, never an input of what is built
+    let octets = match read_bytes(path) { .Ok(b) -> b, .Err(_) -> { return 2 } }
+    match ShardRan.decoded_in(indexed_scope(), octets) { .Ok(r) -> r.status, .Err(_) -> 2 }
+}
+
+/// One item of a suite as its shard kept it: whether it is a program, whether it passed, its words.
+type ShardItem = { program: bool, passed: bool, words: string }
+
+/// The suite's items its shards kept under `dir` said in their order, as one run says them: each
+/// case's words, the tally, the notes said once, each program's words, then the closing word on the
+/// green side; the verdict of all of `statuses` — a death first, then any failure. Where a shard
+/// died, its run's words end with the items', as a run that died says no tally.
+fn shards_said(dir: string, statuses: List<int>) -> int {
+    let items = shard_items(dir)
+    let cases = items.filter(!it.program)
+    let programs = items.filter(it.program)
+    let died = statuses.find(it != 0 && it != 1)
+    for c in cases { said_words(c.words) }
+    if died != null {
+        for p in programs { said_words(p.words) }
+        return died!
+    }
+    if !cases.is_empty() { println("${cases.filter(it.passed).length}/${cases.length} tests passed") }
+    for kind in ["clock", "orders"] { said_note(dir, kind, statuses.length) }
+    for p in programs { said_words(p.words) }
+    let green = statuses.all(it == 0) && items.all(it.passed)
+    if green && !programs.is_empty() { println("${counted(programs.length, "program")} proved") }
+    if green { 0 } else { 1 }
+}
+
+/// Every item a shard kept under `dir`, in the suite's order: each verdict `<i>.v` with its words.
+fn shard_items(dir: string) -> List<ShardItem> {
+    let numbered = [parse_int(stem_of(n)) for n in names_at(dir) ?? [] if n.ends_with(".v")]
+    let last = numbered.fold(-1, (most, n) -> if n != null && n! > most { n! } else { most })
+    [item! for i in 0..last + 1 for item in [shard_item(dir, i)] if item != null]
+}
+
+/// The item `i` its shard kept under `dir`; absent where its shard never worked it.
+fn shard_item(dir: string, i: int) -> ShardItem? {
+    let kept? = text_at(joined_path(dir, "${i}.v")) else { return null }
+    let verdict = kept.split("\n").first() ?? ""
+    ShardItem {
+        program: verdict.starts_with("p"),
+        passed: verdict.ends_with("1"),
+        words: text_at(joined_path(dir, "${i}.out")) ?? "",
+    }
+}
+
+/// What an item printed, said as it printed it.
+fn said_words(words: string) {
+    if words.is_empty() { return }
+    println(if words.ends_with("\n") { words.substring(0, words.length - 1) } else { words })
+}
+
+/// The note of `kind` the first of `shards` shards to say it kept under `dir`, said on stderr once.
+fn said_note(dir: string, kind: string, shards: int) {
+    let notes = [n! for k in 0..shards for n in [text_at(joined_path(dir, "${kind}.${k}"))] if n != null]
+    let text? = notes.first() else { return }
+    eprintln(if text.ends_with("\n") { text.substring(0, text.length - 1) } else { text })
 }
 
 /// The files the cases `files` write reach, each once: themselves, then what each uses, in the order
@@ -2710,6 +3065,7 @@ fn exit_spelled(e: Exit) -> string {
 
 /// One engine's run of a program test: how it differs from what the test expects, absent when it
 /// printed exactly that under every schedule the case runner ran.
+@codec
 type Ran = { engine: string, differs: string? }
 
 /// The symbol a made program's top level is known by.

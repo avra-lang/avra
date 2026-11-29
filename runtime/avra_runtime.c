@@ -1909,15 +1909,11 @@ const char* avra_guard_words(void) { return str_owned(g_guard_text, strlen(g_gua
 // every case after it — this is how the wreck names which one it
 // was running when it died. Every process a case starts is told it
 // too (`AVRA_CASE`), so what a child leaves is filed under its case.
-static const char* g_case = NULL;
+const char* avra_case_label = NULL;
 
-void avra_case_begin(const char* label) {
-    g_case = label;
-    if (label) setenv("AVRA_CASE", label, 1);
-}
 
 const char* avra_case_now(void) {
-    return g_case;
+    return avra_case_label;
 }
 
 // A TRAP IS A WRECK, not a verdict: status 2 keeps it distinct from
@@ -1943,9 +1939,9 @@ static void trap_traced(void) {
 void avra_trap(const char* msg) {
     msg = guard_caught(msg);
     fflush(stdout);
-    if (g_case) {
+    if (avra_case_label) {
         fputs("avra: while running ", stderr);
-        fputs(g_case, stderr);
+        fputs(avra_case_label, stderr);
         if (avra_case_schedule >= 0) {
             if (avra_case_path[0]) fprintf(stderr, " under path %s — " AVRA_SET_SCHED_PATH "=%s replays it", avra_case_path, avra_case_path);
             else fprintf(stderr, " under schedule %lld — " AVRA_SET_SCHED_SEED "=%lld replays it", (long long)avra_case_schedule, (long long)avra_case_schedule);
