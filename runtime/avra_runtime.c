@@ -594,7 +594,7 @@ static void report_types(int limit) {
     qsort(rows, (size_t)merged, sizeof(Site), by_made);
     int64_t total = 0;
     for (int64_t i = 0; i < merged; i++) total += rows[i].made;
-    avra_say("type: %lld boxes answered by owning rows (a _reusing row may answer the box it was handed), %lld labels\n",
+    avra_say("type: %lld boxes minted by owning rows, %lld labels\n",
             (long long)total, (long long)merged);
     for (int64_t i = 0; i < merged && i < limit; i++) {
         // a share in tenths of a percent, rounded
@@ -839,11 +839,19 @@ static void acc_settled(void) {
 
 static inline int accounting(void) { return g_acc_on; }
 
-// A box a runtime row just minted, named by `label`: counted by a census
-// build, nothing in a shipping one. The calls exist only in a program
-// the backend built with AVRA_CENSUS_TYPES set.
+#ifdef AVRA_CENSUS
+// The boxes made when the runtime row the backend called last began: a row
+// that answers a box it did not mint (a side of a concat, the shared empty
+// list) has minted nothing since.
+static int64_t g_row_began = 0;
+#endif
+
+// A runtime row the body is about to call, named by `label`: counted by a
+// census build, nothing in a shipping one. The calls exist only in a
+// program the backend built with AVRA_CENSUS_TYPES set.
 void avra_census_row(const char* label) {
 #ifdef AVRA_CENSUS
+    g_row_began = g_boxes_made;
     if (!g_sites_census) return;
     Site* at = site_in(g_row_sites, &g_row_slots, __builtin_return_address(0));
     if (at) { at->made++; at->sample = (void*)(uintptr_t)label; }
@@ -852,8 +860,11 @@ void avra_census_row(const char* label) {
 #endif
 }
 
+// The box the row called last answered, named by `label`, counted only when
+// that row minted one.
 void avra_census_box(const char* label) {
 #ifdef AVRA_CENSUS
+    if (g_boxes_made == g_row_began) return;
     Site* s = site_in(g_type_sites, &g_type_slots, (void*)(uintptr_t)label);
     if (s) { s->made++; s->count += g_last_box_bytes; }
     if (g_sites_census) {
