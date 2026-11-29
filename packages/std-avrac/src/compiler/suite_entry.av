@@ -8,10 +8,11 @@ use core.{Ins, Reg, TypeId, TypeRegistry, BinOp, Level, RtKind, RtSig, extern_ro
 use compiler.lower.{Body}
 use @std.relation.{codec}
 
-/// One case as the entry needs it: the symbol that runs it and the
-/// line its verdict prints.
+/// One case as the entry needs it: the symbol that runs it, the
+/// line its verdict prints, and whether it opens its file's cases —
+/// the cases of a file run in one process, in their order.
 @codec
-export type CaseCall = { symbol: string, label: string }
+export type CaseCall = { symbol: string, label: string, opens: bool = false }
 
 /// The host fns the test binary declares: the status it leaves by, the
 /// marker naming the case in flight — a suite runs in ONE process, so a
@@ -84,14 +85,20 @@ export fn staged_binaries(words: List<string>) -> List<string>? {
 export fn suite_entry(types: TypeRegistry, cases: List<CaseCall>, programs: List<ProgramCall>) -> ProgramMain {
     mut e = new_entry(types)
     let tally = e.counter()
-    for c in cases { one_case(e, c, tally) }
+    for c in cases {
+        if c.opens { e.unit_begun() }
+        one_case(e, c, tally)
+    }
     if !cases.is_empty() {
-        e.report_begun()
+        e.unit_begun()
         e.tally(cases.length, e.failures(tally))
         e.give(Ins.CallRtVoid("avra_case_schedules_said", []))
     }
-    for pr in programs { one_program(e, pr, tally) }
-    e.report_begun()
+    for pr in programs {
+        e.unit_begun()
+        one_program(e, pr, tally)
+    }
+    e.unit_begun()
     e
         .leaves_by_verdict(
             e.failures(tally),
@@ -248,9 +255,9 @@ impl EntryBuild {
     /// The suite's closing line.
     fn tally(total: int, failed: Reg) { tally_line(self, total, failed) }
 
-    /// No item in flight: what follows is the report's own words, which a shard leaves to the runner
-    /// that dealt it.
-    fn report_begun() { self.give(Ins.CallRtVoid("avra_case_begin", [self.text("")])) }
+    /// A unit of the suite begins, no item in flight: a file's cases, a program, or the report's own
+    /// words. A shard works whole units, and leaves the report's words to the runner that dealt it.
+    fn unit_begun() { self.give(Ins.CallRtVoid("avra_case_begin", [self.text("")])) }
 
     /// A cell counting failures, seeded at zero.
     fn counter() -> Reg {
