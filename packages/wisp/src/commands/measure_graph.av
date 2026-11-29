@@ -304,30 +304,28 @@ fn lost_one(mut s: Fold, f: int) {
     bump(s.lost, f, 1)
 }
 
-/// The durable reads beneath one local cell, memoized. A cell on the walk's path adds nothing, and a
-/// local cell first met while walking another's reads is folded for itself and NOT joined into the
-/// reader that met it — as the old tool's stack walk did.
+/// The durable reads beneath one local cell, memoized: its own durable reads and, folded in, every local
+/// cell's it reads. A cell on the walk's path adds nothing.
 fn folded_into(mut s: Fold, k: KernelGraph, durable: Map<int, bool>, root: int) -> List<int> {
     s.open.set(root, true)
     mut acc: List<int> = []
     mut seen: Map<int, bool> = {}
     for d in k.deps.get(root) ?? [] {
-        if durable.get(family_of(d)) ?? false {
-            if !seen.has(d) {
-                seen.set(d, true)
-                acc.push(d)
+        let beneath = when {
+            durable.get(family_of(d)) ?? false -> [d]
+            s.folded.has(d) -> s.folded.get(d)!
+            !k.deps.has(d) -> {
+                lost_one(s, family_of(d))
+                []
             }
-        } else if s.folded.has(d) {
-            for x in s.folded.get(d)! {
-                if !seen.has(x) {
-                    seen.set(x, true)
-                    acc.push(x)
-                }
+            s.open.has(d) -> []
+            _ -> folded_into(s, k, durable, d)
+        }
+        for x in beneath {
+            if !seen.has(x) {
+                seen.set(x, true)
+                acc.push(x)
             }
-        } else if !k.deps.has(d) {
-            lost_one(s, family_of(d))
-        } else if !s.open.has(d) {
-            let _ = folded_into(s, k, durable, d)
         }
     }
     s.open.remove(root)
