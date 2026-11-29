@@ -55,7 +55,7 @@ use compiler.{
 }
 use compiler.backend.{Kept, render_ir, run_kept, run_program}
 use compiler.lower.{Lowered}
-use compiler.host.{Manifest, read_manifest}
+use compiler.host.{Manifest, read_manifest, std_root}
 use core.{CalledFn, StmtId, distinct, flatten, sorted_texts, Span}
 use features.{RuleFile}
 use @std.io.{env, is_dir, list_dir, make_dirs, read_text, write_text}
@@ -97,6 +97,9 @@ export type Held = {
     language: string = HELD_LANGUAGE,
     /// The files it lists that hold no text, each by what a read of its octets finds.
     unread: Map<string, FileOctets> = {},
+    /// The toolchain's std on the machine's disk (`std_root`, the CLI's own), which a std package
+    /// it lays no file of is read from; none where its files lay the whole toolchain themselves.
+    toolchain: string? = null,
     /// The environment its manifests' `[link]` holes are filled from.
     env: Map<string, string> = {},
 }
@@ -119,7 +122,7 @@ impl Held {
         let path = self.standing(file.package_name, file.path_in_package)
         self.asked.put(path, (self.asked.get().get(path) ?? 0) + 1)
         if self.unread.has(path) { return null }
-        self.files.get(path)
+        toolchain_text(self.files, self.std, self.toolchain, path)
     }
 
     /// How many times the text of the file standing at `path` was asked for.
@@ -145,6 +148,8 @@ impl Held {
     /// The names directly in a directory; absent when nothing it holds lies under it.
     fn listed(dir: DirectoryAddress) -> List<string>? {
         let at = self.standing(dir.package_name, dir.path_in_package)
+        let on_disk = toolchain_at(self.files, self.std, self.toolchain, at)
+        if on_disk != null { return disk_names(on_disk!) }
         let under = [path.substring(at.length + 1, path.length) for path in self.files.keys().concat(self.unread.keys()) if path.starts_with("${at}/")]
         if under.is_empty() { return null }
         distinct(
@@ -160,7 +165,9 @@ impl Held {
     /// The manifest of a package it holds; an empty one where it holds none.
     fn manifest_of(package: string) -> Manifest {
         let path = self.standing(package, "avra.toml")
-        read_manifest(new_source_file(path, self.files.get(path) ?? ""))
+        read_manifest(
+            new_source_file(path, toolchain_text(self.files, self.std, self.toolchain, path) ?? ""),
+        )
     }
 
     /// A file as a diagnostic names it.
@@ -384,7 +391,7 @@ impl Held {
     /// The manifest of the package `package`, as source.
     fn manifest_source(package: string) -> SourceFile {
         let path = self.standing(package, "avra.toml")
-        new_source_file(path, self.files.get(path) ?? "")
+        new_source_file(path, toolchain_text(self.files, self.std, self.toolchain, path) ?? "")
     }
 
     /// Each refusal of the files a build of `entry` fails on, then each warning of the files it reads.
@@ -422,60 +429,35 @@ impl Held {
 
 }
 
-/// The toolchain's prelude, every file of it, where a toolchain's std root holds it.
-// LICENSED input.compile_embed: the package's own files, read when the compiler is built
-const PRELUDE_FILES: Map<string, string> = {
-    // LICENSED input.compile_embed: the std prelude, embedded when the harness is compiled
-    "/std/std-prelude/avra.toml": embed("@std/prelude/avra.toml"),
-    // LICENSED input.compile_embed: the std prelude, embedded when the harness is compiled
-    "/std/std-prelude/src/prelude.av": embed("@std/prelude/src/prelude.av"),
-    // LICENSED input.compile_embed: the std prelude, embedded when the harness is compiled
-    "/std/std-prelude/verbs/Bytes.av": embed("@std/prelude/verbs/Bytes.av"),
-    // LICENSED input.compile_embed: the std prelude, embedded when the harness is compiled
-    "/std/std-prelude/verbs/Cell.av": embed("@std/prelude/verbs/Cell.av"),
-    // LICENSED input.compile_embed: the std prelude, embedded when the harness is compiled
-    "/std/std-prelude/verbs/List.av": embed("@std/prelude/verbs/List.av"),
-    // LICENSED input.compile_embed: the std prelude, embedded when the harness is compiled
-    "/std/std-prelude/verbs/Map.av": embed("@std/prelude/verbs/Map.av"),
-    // LICENSED input.compile_embed: the std prelude, embedded when the harness is compiled
-    "/std/std-prelude/verbs/Range.av": embed("@std/prelude/verbs/Range.av"),
-    // LICENSED input.compile_embed: the std prelude, embedded when the harness is compiled
-    "/std/std-prelude/verbs/Task.av": embed("@std/prelude/verbs/Task.av"),
-    // LICENSED input.compile_embed: the std prelude, embedded when the harness is compiled
-    "/std/std-prelude/verbs/Tasks.av": embed("@std/prelude/verbs/Tasks.av"),
-    // LICENSED input.compile_embed: the std prelude, embedded when the harness is compiled
-    "/std/std-prelude/verbs/float.av": embed("@std/prelude/verbs/float.av"),
-    // LICENSED input.compile_embed: the std prelude, embedded when the harness is compiled
-    "/std/std-prelude/verbs/int.av": embed("@std/prelude/verbs/int.av"),
-    // LICENSED input.compile_embed: the std prelude, embedded when the harness is compiled
-    "/std/std-prelude/verbs/props/Bytes.av": embed("@std/prelude/verbs/props/Bytes.av"),
-    // LICENSED input.compile_embed: the std prelude, embedded when the harness is compiled
-    "/std/std-prelude/verbs/props/List.av": embed("@std/prelude/verbs/props/List.av"),
-    // LICENSED input.compile_embed: the std prelude, embedded when the harness is compiled
-    "/std/std-prelude/verbs/props/Map.av": embed("@std/prelude/verbs/props/Map.av"),
-    // LICENSED input.compile_embed: the std prelude, embedded when the harness is compiled
-    "/std/std-prelude/verbs/props/Task.av": embed("@std/prelude/verbs/props/Task.av"),
-    // LICENSED input.compile_embed: the std prelude, embedded when the harness is compiled
-    "/std/std-prelude/verbs/props/string.av": embed("@std/prelude/verbs/props/string.av"),
-    // LICENSED input.compile_embed: the std prelude, embedded when the harness is compiled
-    "/std/std-prelude/verbs/statics/Cell.av": embed("@std/prelude/verbs/statics/Cell.av"),
-    // LICENSED input.compile_embed: the std prelude, embedded when the harness is compiled
-    "/std/std-prelude/verbs/statics/Tasks.av": embed("@std/prelude/verbs/statics/Tasks.av"),
-    // LICENSED input.compile_embed: the std prelude, embedded when the harness is compiled
-    "/std/std-prelude/verbs/string.av": embed("@std/prelude/verbs/string.av"),
+/// The text at `path` among `files`, or, where `path` falls in a std package `files` lays no file
+/// of, the toolchain's own on disk — every program reads its toolchain so, held or not.
+fn toolchain_text(files: Map<string, string>, std: string, toolchain: string?, path: string) -> string? {
+    let on? = toolchain_at(files, std, toolchain, path) else { return files.get(path) }
+    disk_text(on)
+}
+
+/// Where `path` stands in the toolchain on disk: absent outside the std root, under a std package
+/// `files` lays a file of, and where no toolchain stands beside the held program.
+fn toolchain_at(files: Map<string, string>, std: string, toolchain: string?, path: string) -> string? {
+    let real? = toolchain else { return null }
+    let prefix = "${std}/"
+    if !path.starts_with(prefix) { return null }
+    let rest = path.substring(prefix.length, path.length)
+    let package = if rest.contains("/") { rest.substring(0, rest.index_of("/")) } else { rest }
+    if files.keys().any(it.starts_with("${prefix}${package}/")) { return null }
+    "${real}/${rest}"
 }
 
 /// One source standing in no package: a package of that file alone, said as `<source>`, the
 /// toolchain's prelude beside it as every program reads it.
 export fn held_alone(source: string) -> Held {
-    mut files = PRELUDE_FILES
-    files.set("/alone/src/main.av", source)
     Held {
-        files: files,
+        files: {"/alone/src/main.av": source},
         root: "/alone",
         name: "alone",
         spoken: {"/alone/src/main.av": "<source>"},
         asked: no_reads(),
+        toolchain: std_root(),
     }
 }
 
@@ -484,16 +466,14 @@ export fn held_alone(source: string) -> Held {
 /// std root wherever `files` lays none of its own there; under another `std` root, `files` lay
 /// the whole toolchain themselves.
 export fn held_at(files: Map<string, string>, root: string, std: string = STD_ROOT) -> Held {
-    mut all: Map<string, string> = if std == STD_ROOT { PRELUDE_FILES } else { {} }
-    for path, text in files { all.set(path, text) }
-    graphed(all, root, std) with { floored: files.keys().any(it.starts_with("${std}/")) }
+    graphed(files, root, std, if std == STD_ROOT { std_root() } else { null }) with { floored: files.keys().any(it.starts_with("${std}/")) }
 }
 
 /// The package at `root` among `files`, its rows admitted as every reading of a package graph
 /// admits them, its toolchain under `std`.
-fn graphed(files: Map<string, string>, root: string, std: string) -> Held {
+fn graphed(files: Map<string, string>, root: string, std: string, toolchain: string?) -> Held {
     let graph = GraphHeld {
-        text_at: (path) -> files.get(path),
+        text_at: (path) -> toolchain_text(files, std, toolchain, path),
         absolute: (path) -> normalized(path),
     }
     let home = GraphRoot { name: graph.package_named(root, file_name(root)), dir: root }
@@ -508,6 +488,7 @@ fn graphed(files: Map<string, string>, root: string, std: string) -> Held {
         deps: deps,
         admitted: admitted,
         asked: no_reads(),
+        toolchain: toolchain,
     }
 }
 
@@ -519,18 +500,11 @@ export fn another_compiler(named: string) -> List<QueryDefinition> {
 /// A store with nothing saved, for the processes of one case to share.
 export fn empty_store() -> StoreInMemory { store_in_memory() }
 
-/// The package at `root` as it stands on the machine's disk, the toolchain's prelude written
-/// beside it under `root/.std`: every file read through its stamp, as a build reads it.
+/// The package at `root` as it stands on the machine's disk, on the toolchain beside the running
+/// binary (`std_root`, the CLI's own): every file read through its stamp, as a build reads it.
 export fn held_on_disk(root: string) -> Held {
-    let std = "${root}/.std"
-    for path, text in PRELUDE_FILES {
-        let at = std + path.substring(STD_ROOT.length, path.length)
-        if disk_text(at) == null {
-            let _ = make_dirs(dir_of(at))
-            let _ = write_text(at, text)
-        }
-    }
-    graphed(disk_files(root), root, std) with { on_disk: true }
+    let std = std_root() ?? "${root}/.std"
+    graphed(disk_files(root), root, std, std) with { on_disk: true }
 }
 
 /// A file's text on the machine's disk; absent where it can't be read.
