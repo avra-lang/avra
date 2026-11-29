@@ -11,7 +11,6 @@ use core.{
     void_ref,
     Means,
     no_door,
-    found_at,
     Expr,
     Stmt,
     ExprId,
@@ -45,16 +44,24 @@ use grammar.{Token}
 export type Builder = { store: SyntaxArena, args: List<Captured<Token, LangNode>>, span: Span?, text: string = "", words: BlockWords = BlockWords {}, payloads: Payloads = Payloads {}, anchor: int? = null }
 
 /// What a build reads its arguments by, prepared once per builder: the payloads the model
-/// declares in argument order, their names, and the ones a facet marks.
-export type Payloads = { fields: List<Field> = [], names: List<string> = [], facets: List<Field> = [] }
+/// declares in argument order, the position each name stands at, and the ones a facet marks.
+export type Payloads = { fields: List<Field> = [], positions: Map<string, int> = {}, facets: List<Field> = [] }
 
 /// `fields` prepared for builds to read.
 export fn payloads_of(fields: List<Field>) -> Payloads {
     Payloads {
         fields: fields,
-        names: [f.name for f in fields],
+        positions: positions_of(fields),
         facets: [f for f in fields if facet_table(f) != null],
     }
+}
+
+/// The position each field's name stands at among `fields`, its first where two share one: a read
+/// by name is one probe, never a walk of the names.
+fn positions_of(fields: List<Field>) -> Map<string, int> {
+    mut at: Map<string, int> = {}
+    for position, f in fields { if !at.has(f.name) { at.set(f.name, position) } }
+    at
 }
 
 /// A sublanguage the file imports: its block word, its grammar
@@ -279,9 +286,10 @@ impl Builder {
 
     /// THE SLOT A PAYLOAD NAME OCCUPIES — declaration order, which is
     /// the order arguments arrive in. Asking by NAME is what keeps two
-    /// same-typed payloads from being swapped silently.
+    /// same-typed payloads from being swapped silently; the name is one
+    /// probe of the positions its row prepared.
     fn slot_of(n: string) -> Result<int, string> {
-        let at? = found_at(self.payloads.names, n) else { return .Err(unknown_payload(self.payloads.fields, n)) }
+        let at? = self.payloads.positions.get(n) else { return .Err(unknown_payload(self.payloads.fields, n)) }
         .Ok(at)
     }
 
