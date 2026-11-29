@@ -4,12 +4,15 @@
 //!                                              last `time:` line; its words go to the log
 //!     wisp measure store-diff <a> <b>          two stores written over one source: which keys stand on
 //!                                              one side only, and which common keys differ
+//!     wisp measure graph [--m1 | --qtrace] [--top <n>] <file> <families.av>
+//!                                              the kernel's graph counted, the saved-answer rule tried
+//!                                              on it, or AVRA_QTRACE's asks per family (measure_graph.av)
 //!
 //! Exit 0 measured, 1 refused, 2 usage.
-use @std.cli.{CliResult, Runnable, arg, command}
+use @std.cli.{CliResult, Runnable, arg, command, flag, option}
 use @std.io.{is_dir, list_dir, read_bytes, read_text}
 use @std.process.{cmd, children_spent, inherited, status_of, tool}
-use @std.text.{codepoints, from_codepoints, pad_left, pad_right}
+use @std.text.{codepoints, from_codepoints, pad_left, pad_right, parse_int}
 use commands.host_events.{sorted_texts}
 
 type MeasureCmd = {}
@@ -20,26 +23,35 @@ impl Runnable for MeasureCmd {
         match args.arg("verb") {
             "spent" -> if rest.length >= 2 { spent(rest[0], rest.drop(1)) } else { usage() },
             "store-diff" -> if rest.length == 2 { store_diff(rest[0], rest[1]) } else { usage() },
+            "graph" -> if rest.length == 2 { graphed(args, rest[0], rest[1]) } else { usage() },
             _ -> usage(),
         }
     }
 }
 
 export command measure {
-    description: "The database benchmarks' instruments: `spent <log> -- <command…>`, `store-diff <a> <b>`"
+    description: "The database benchmarks' instruments: `spent <log> -- <command…>`, `store-diff <a> <b>`, `graph <file> <families.av>`"
     arg verb {
-        description: "`spent` or `store-diff`"
+        description: "`spent`, `store-diff` or `graph`"
         required: true
     }
     arg rest {
-        description: "for `spent`, the log and the command; for `store-diff`, the two stores"
+        description: "for `spent`, the log and the command; for `store-diff`, the two stores; for `graph`, the file and families.av"
         variadic: true
+    }
+    flag m1 { description: "graph: M1's table alone" }
+    flag qtrace { description: "graph: the file is AVRA_QTRACE's, read as asks per family" }
+    option top {
+        description: "graph: how many lost reads to name"
+        default: "12"
     }
     run: MeasureCmd {}
 }
 
 fn usage() -> int {
-    eprintln("usage: wisp measure spent <log> -- <command…> | store-diff <a> <b>")
+    eprintln(
+        "usage: wisp measure spent <log> -- <command…> | store-diff <a> <b> | graph [--m1 | --qtrace] [--top <n>] <file> <families.av>",
+    )
     2
 }
 
@@ -303,4 +315,23 @@ fn cut(s: string, n: int) -> string {
 fn every_line(s: string) -> List<string> {
     let parts = s.split("\n")
     if s.is_empty() || s.ends_with("\n") { parts.concat([""]) } else { parts }
+}
+
+fn graphed(args: CliResult, file: string, families: string) -> int {
+    let mode = when {
+        args.has_flag("qtrace") -> GraphMode.Trace
+        args.has_flag("m1") -> GraphMode.M1
+        _ -> GraphMode.Both
+    }
+    let top = parse_int(args.option("top")) ?? 12
+    match graph_said(mode, file, families, top) {
+        .Ok(lines) -> {
+            for l in lines { println(l) }
+            0
+        },
+        .Err(why) -> {
+            eprintln("measure: ${why}")
+            1
+        },
+    }
 }

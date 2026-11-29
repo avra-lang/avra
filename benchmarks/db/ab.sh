@@ -64,7 +64,7 @@ measured() {
     bin=$2
     AVRA_DB_GRAPH=1 cold "$bin" 2> "$out/graph.$label" > /dev/null
     echo "$label	graph	status=$?	lines=$(wc -l < "$out/graph.$label")"
-    python3 "$here/graph.py" --m1 "$out/graph.$label" "$families" | tail -n 6
+    sh "$tree/wisp" measure graph --m1 "$out/graph.$label" "$families" | tail -n 6
     AVRA_MEM_STATS=1 cold "$bin" 2> "$out/mem.$label" > /dev/null
     echo "$label	mem"
     grep -iE "peak|live|newly_read|closed_frame" "$out/mem.$label" | head -n 12
