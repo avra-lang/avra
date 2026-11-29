@@ -503,6 +503,8 @@ tested() {
     # unproved-words where tools/gate/<package>.unproved stands) and says the row's verdicts
     ./wisp test --judge="$out/$name.log" --status="$ran" --out="$out" --name="$name" \
         $(if [ -n "${EMPTY_SCOPE_PASSES:-}" ]; then echo --empty_passes=1; fi) "$@" >"$out/$name.judged" 2>&1
+    # its words in the job's own log: each pinned failure with its debt, each case that does not hold
+    grep -v '^verdict\|^empty$' "$out/$name.judged" | sed "s|^|gate: $name: |"
     sed "s|^|fact unproved $pkg |" "$out/$name.unproved" >>"$out/rows" 2>/dev/null
     if [ -f "tools/gate/$pkg.unproved" ]; then
         # the suite's seconds are the row's below, never this judgement's
