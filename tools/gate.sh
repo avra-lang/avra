@@ -629,10 +629,10 @@ idioms_on() {
 
 # THE FINDINGS OF A PACKAGE RIDE ITS CHECK: `tapes --findings` of the package root `$1`, with no refusal,
 # over the store the root's check just left — the two read one program's files through one store, so
-# what the check worked out is read, never worked again. A root nested in another package is no
-# program of its own here.
+# what the check worked out is read, never worked again. Only a top-level package under `packages/`
+# has its findings held here, as the findings slices held them.
 findings_of() {
-    case $1 in packages/*/*) return 0 ;; esac
+    case $1 in packages/*/*) return 0 ;; packages/*) ;; *) return 0 ;; esac
     p=${1#packages/}
     row "findings-$p" build/avra tapes "$root/$1" --findings
     judged "refusals-$p" "$(grep -c '^error\[' "$out/findings-$p.log")"
