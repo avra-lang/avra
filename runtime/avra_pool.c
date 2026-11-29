@@ -70,21 +70,21 @@ static char g_key[PATH_BYTES];
 static int g_child = 0;
 // Whether this process has forked a group of cores.
 static int64_t g_cores = 0;
-// A fork's resident bytes as it began: what it shares of its parent, which its own peak never
+// What a fork owned as it began: what it shares of its parent, which its own peak never
 // counts as its own.
 static int64_t g_forked_at = 0;
 
 // AN ADMITTED COMPILE'S TREE, shared by the compile and every fork of it: what the group forked
 // last has grown past its forks, each fork adding its own growth as it ends. A group's peak is the
-// compile's resident bytes as it forked the group beside its forks' growth, and the tree's is the
+// compile's own bytes as it forked the group beside its forks' growth, and the tree's is the
 // heaviest group's — never one process's peak beside another's from another moment.
 typedef struct {
     _Atomic int64_t group_grown;
 } Tree;
 static Tree* g_tree = NULL;
-// The compile's resident bytes as it forked the group now standing; -1 before any group.
+// What the compile owned as it forked the group now standing; -1 before any group.
 static int64_t g_group_at = -1;
-// The heaviest group this compile has forked, its resident bytes then beside its forks' growth.
+// The heaviest group this compile has forked: what it owned then beside its forks' growth.
 static int64_t g_groups_peak = 0;
 // Whether this process is inside an admitted compile — forked from it, or started by a compile
 // holding its slot: its memory is among that compile's, held by it, so it asks the pool nothing.
@@ -106,24 +106,35 @@ static int64_t machine_bytes(void) {
 // numbers are still the slots'.
 static int64_t peak_of(int who);
 
-// This process's resident bytes now; 0 where they can't be read.
-static int64_t resident_now(void) {
+// The bytes this process owns now — its anonymous memory, never the clean file pages it maps,
+// which the system takes back at will; 0 where they can't be read.
+static int64_t owned_now(void) {
 #if defined(__APPLE__)
-    mach_task_basic_info_data_t info;
-    mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
-    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&info, &count) != KERN_SUCCESS) return 0;
-    return (int64_t)info.resident_size;
+    task_vm_info_data_t info;
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count) != KERN_SUCCESS) return 0;
+    return (int64_t)info.phys_footprint;
 #else
     int fd = open("/proc/self/statm", O_RDONLY | O_CLOEXEC);
     if (fd < 0) return 0;
-    char text[64] = {0};
+    char text[96] = {0};
     ssize_t got = read(fd, text, sizeof text - 1);
     close(fd);
     if (got <= 0) return 0;
-    long long pages = 0, resident = 0;
-    if (sscanf(text, "%lld %lld", &pages, &resident) != 2) return 0;
-    return (int64_t)resident * sysconf(_SC_PAGESIZE);
+    long long pages = 0, resident = 0, shared = 0;
+    if (sscanf(text, "%lld %lld %lld", &pages, &resident, &shared) != 3 || resident < shared) return 0;
+    return (int64_t)(resident - shared) * sysconf(_SC_PAGESIZE);
 #endif
+}
+
+// The most this process has owned at any moment it was asked.
+static int64_t g_owned_peak = 0;
+
+// What this process owns now, kept as its peak where it is the most yet.
+static int64_t owned_sampled(void) {
+    int64_t now = owned_now();
+    if (now > g_owned_peak) g_owned_peak = now;
+    return now;
 }
 
 static void pool_forked(void) {
@@ -135,7 +146,8 @@ static void pool_forked(void) {
     g_cores = 0;
     g_group_at = -1;
     g_groups_peak = 0;
-    g_forked_at = resident_now();
+    g_owned_peak = 0;
+    g_forked_at = owned_now();
 }
 
 // The pool's size and directory, settled on first use. No pool when it's turned off, sized to
@@ -274,6 +286,7 @@ static void napped(int64_t ms) {
 // ends a deadlock. With no pool, everything.
 int64_t avra_pool_allowed(int64_t in_use) {
     pool_settled();
+    owned_sampled();
     if (g_slot_count <= 0 || g_inside) return INT64_MAX;
     if (in_use < g_floor) in_use = g_floor;
     int64_t covered = FREE_BYTES + (int64_t)g_held_count * SLOT_BYTES;
@@ -320,6 +333,7 @@ int64_t avra_pool_spare_at(void) {
 // may use before it asks again.
 int64_t avra_pool_let_go(int64_t in_use) {
     pool_settled();
+    owned_sampled();
     if (g_slot_count <= 0 || g_inside) return INT64_MAX;
     if (in_use < g_floor) in_use = g_floor;
     while (in_use <= avra_pool_spare_at()) close(g_held[--g_held_count]);
@@ -332,12 +346,12 @@ int64_t avra_pool_held(void) { return g_held_count; }
 // What a process may use before it first asks the pool.
 int64_t avra_pool_free_bytes(void) { return FREE_BYTES; }
 
-// ── The compile's measured peak ──
 // A compile is admitted by the peak it was measured at, held before it starts: what its allocator
-// counts as it grows misses LLVM's memory and every fork's, and the peak a process reaches (its
-// resident high-water mark) holds both. Each compile's peak is a file under the pool's directory,
-// named by its key's hash: its tree's heaviest moment, as its heaviest group measured it. A file
-// keeps the heaviest it was measured at, so a warm run never shrinks what a cold one needs.
+// counts as it grows misses every fork's memory, and what each process owns — its anonymous
+// memory, never a clean file page it maps — holds it. Each compile's peak is a file under the
+// pool's directory, named by its key's hash: its tree's heaviest moment, as its heaviest group
+// measured it. A file keeps the heaviest it was measured at, so a warm run never shrinks what a
+// cold one needs.
 
 // The FNV-1a hash of `key`, as the file name its peaks stand under.
 static void peak_name(char* out, size_t room, const char* key, const char* suffix) {
@@ -383,7 +397,7 @@ static int64_t peak_of(int who) {
 #endif
 }
 
-// The group standing, if any, folded into the heaviest: the compile's resident bytes as it forked
+// The group standing, if any, folded into the heaviest: what the compile owned as it forked
 // the group beside every fork's growth, which each fork added as it ended.
 static void group_folded(void) {
     if (!g_tree || g_group_at < 0) return;
@@ -393,20 +407,22 @@ static void group_folded(void) {
 }
 
 // The peak this process reached, kept under its compile's key: a fork's growth past what it shared
-// of its parent added to its group's, a compile's as its tree — its own high-water mark or its
+// of its parent added to its group's, a compile's as its tree — the most it owned when asked or its
 // heaviest group, whichever is heavier, and where it forked no group, its own beside the largest
 // tool it ran.
 static void peak_recorded(void) {
     if (!g_key[0]) return;
     if (g_child) {
-        int64_t grown = peak_of(RUSAGE_SELF) - g_forked_at;
+        owned_sampled();
+        int64_t grown = g_owned_peak - g_forked_at;
         if (g_tree && grown > 0) atomic_fetch_add(&g_tree->group_grown, grown);
         return;
     }
     group_folded();
     char path[PATH_BYTES + 64];
     peak_name(path, sizeof path, g_key, "");
-    int64_t own = peak_of(RUSAGE_SELF);
+    owned_sampled();
+    int64_t own = g_owned_peak;
     int64_t tree = own > g_groups_peak ? own : g_groups_peak;
     int64_t tools = g_cores > 0 ? 0 : own + peak_of(RUSAGE_CHILDREN);
     peak_kept(path, tree > tools ? tree : tools);
@@ -454,13 +470,13 @@ static int64_t pool_admitted(const char* where) {
 }
 
 // A group of `n` cores about to be forked. In the compile itself the group before it is folded
-// into the heaviest and this one stands from the compile's resident bytes now; a fork's own groups
+// into the heaviest and this one stands from what the compile owns now; a fork's own groups
 // grow its group.
 static void pool_cores(int64_t n) {
     if (n > g_cores) g_cores = n;
     if (g_child) return;
     group_folded();
-    g_group_at = resident_now();
+    g_group_at = owned_sampled();
 }
 
 static const char* pool_refused(int64_t code) {
