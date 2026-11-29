@@ -53,7 +53,7 @@ avrac-g    test packages/std-avrac — the other half of src/compiler/tests, and
 avrac-f    test packages/std-avrac — src/features' own files, and every dir of src/ but compiler and features
 idioms-avrac  check --baseline tools/idioms.baseline on std-avrac, as tools/gate_changed.sh checks a lane's
 idioms-cli    the same on cli
-store-fuzz the store fuzzer's model self-test, then seeds 1-8 of 12 edits each over build/avra: warm == cold byte for byte, the store clean (`cache check`), the walk held, a fresh copy over the same machine store as the tree, nothing worked where nothing moved
+store-fuzz the store fuzzer's model self-test, then seeds 1-8 of 12 edits each over build/avra: warm == cold byte for byte, the store clean (`cache check`), the walk held, a fresh copy over the same machine store as the tree, nothing worked where nothing moved, and every regression patch still lays on the tree
 fmt        fmt --check on every .av the diff from <base> changes (`avra fmt --check --base`, the hook's own check); <base> is the program landed last, never a batch's own base
 sound      AVRA_SOUND_CHECK=1 check packages/cli, the memory pass's proof run over the program, 0 defects; AVRA_VERIFY_LLVM=1 build packages/cli, every emitted fn verified
 cost-reads make cost, COST_PART=reads: the longest read list each query of the cli's cold check stands on, as keyed rows (reads)
@@ -755,10 +755,12 @@ fmt_on() {
 
 # THE STORE FUZZED BY A MODEL, on a bounded budget: a failing seed is shrunk and said as a line that
 # replays it. Each store bug it exists for is found by it with its fix taken back
-# (`make store-fuzz-regressions`, a compiler built a bug, too long for a slice).
+# (`make store-fuzz-regressions`, a compiler built a bug, too long for a slice) — and every such
+# patch still lays on the tree, or the regression it holds examines nothing.
 slice_store_fuzz() {
     row store-fuzz-model build/avra test packages/wisp/src/store_fuzz/tests/model_test.av
     row store-fuzz ./wisp store_fuzz --compiler build/avra --seeds 1-8 --steps 12
+    row store-fuzz-laid sh tools/store_fuzz_regressions.sh --laid
 }
 
 slice_sound() {
