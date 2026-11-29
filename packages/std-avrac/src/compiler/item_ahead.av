@@ -76,34 +76,45 @@ export fn program_worked(
         deal: deal,
     }
     wave_gathers(GATHERED)
+    match first_look(at, vouched) {
+        .Alone(w) -> w,
+        .Ahead(stands) -> worked_ahead_of(at, package, stands, work),
+    }
+}
+
+/// WHAT THE FIRST LOOK DECIDES: the program worked in this process alone, or the files the last
+/// verdict vouches for, the engine that looked let go before any wave forks.
+enum FirstLook {
+    Alone(worked: Worked)
+    Ahead(stands: List<string>)
+}
+
+/// The program worked alone where fewer than two processes or at most `FEW_MOVED` moved inputs
+/// make forking worth nothing; else the files `vouched` names, the store saved.
+fn first_look(at: AheadAt, vouched: fn(QueryEngine) -> List<string>) -> FirstLook {
     let alone = ahead(at, (_engine: QueryEngine) -> [], file_words_is_known, file_parsed)
-    if process_count < 2 || few_moved(alone.engine) { return alone }
+    if at.process_count < 2 || few_moved(alone.engine) { return FirstLook.Alone(alone) }
     let stands = vouched(alone.engine)
     let _ = alone.store.saved()
+    FirstLook.Ahead(stands)
+}
+
+/// The program rooted at `package` worked ahead wave by wave, each wave's engine let go before the
+/// next is made, the files `stands` names standing on their verdict.
+fn worked_ahead_of(at: AheadAt, package: string, stands: List<string>, work: FileWork) -> Worked {
     let clock = query_times()
-    clock.opened("files parsed", TimedSide.Outside, Pass.Tape)
-    let parsed = files_parsed(at, package)
-    clock.closed()
-    clock.opened("generators run", TimedSide.Outside, Pass.Generate)
-    let _ = parsed.worked.store.saved()
-    let generated = ahead(
-        at,
-        (_engine: QueryEngine) -> parsed.reached,
-        file_generated_is_known,
-        generators_run,
-    )
-    clock.closed()
+    let generated = generated_over(at, package, clock)
     clock.opened("impls filed", TimedSide.Outside, Pass.Summary)
-    let filed = impls_filed_for(generated.engine, package)
-    let _ = generated.store.saved()
+    let filed = impls_filed_for(generated.worked.engine, package)
+    let _ = generated.worked.store.saved()
     clock.closed()
     clock.opened("bodies lowered", TimedSide.Outside, Pass.Lower)
     let lowered = worked_within<SourceFileAddress, int>(
         at.directory,
         at.definitions,
-        generated,
+        generated.worked,
         WorkAhead {
-            items: (_engine: QueryEngine) -> parsed.program,
+            items: (_engine: QueryEngine) -> generated.program,
             is_known: (e, f) -> file_work_is_known(e, f, work, stands.contains(spelled_file(f))),
             ask: (e, f) -> file_work_done(e, f, work, stands.contains(spelled_file(f))),
             process_count: at.process_count,
@@ -116,6 +127,27 @@ export fn program_worked(
     clock.closed()
     if at.timed { eprintln(phases_said(clock, filed)) }
     lowered
+}
+
+/// A program's generators run over every file it reaches: what the bodies wave goes on from, and the
+/// files the program reads, the widest first.
+type Generated = { worked: Worked, program: List<SourceFileAddress> }
+
+/// Every file the program rooted at `package` reaches parsed, then its generators run, `clock`
+/// timing each.
+fn generated_over(at: AheadAt, package: string, clock: QueryTimes) -> Generated {
+    clock.opened("files parsed", TimedSide.Outside, Pass.Tape)
+    let parsed = files_parsed(at, package)
+    clock.closed()
+    clock.opened("generators run", TimedSide.Outside, Pass.Generate)
+    let generated = ahead(
+        at,
+        (_engine: QueryEngine) -> parsed.reached,
+        file_generated_is_known,
+        generators_run,
+    )
+    clock.closed()
+    Generated { worked: generated, program: parsed.program }
 }
 
 /// EVERY BODY A PROGRAM'S WALK MET, PLACED ACROSS PROCESSES before the program's shape asks for any:
@@ -233,56 +265,84 @@ fn ahead<T>(
     )
 }
 
-/// What parsing a program's files leaves for the waves after it: the store and engine it ended
-/// with, every source file of each package the program reaches, and the files the program reads,
-/// the longest first. The engine that worked the listings out names them once; an engine opened
-/// after would prove each standing again, read by read.
-type FilesParsed = { worked: Worked, reached: List<SourceFileAddress>, program: List<SourceFileAddress> }
+/// What parsing a program's files leaves for the waves after it, the store saved: every source file
+/// of each package the program reaches, and the files the program reads, the longest first. The
+/// engine that worked the listings out names them once; an engine opened after would prove each
+/// standing again, read by read.
+type FilesParsed = { reached: List<SourceFileAddress>, program: List<SourceFileAddress> }
+
+/// What one wave of parsing leaves: the files its imports reach that no wave has read, or, where it
+/// reaches none, the program's listings and the files of the packages it reaches no import names.
+enum Wave {
+    Onward(fresh: List<SourceFileAddress>)
+    Read(
+        reached: List<SourceFileAddress>,
+        program: List<SourceFileAddress>,
+        unread: List<SourceFileAddress>,
+    )
+}
 
 /// The store `at` names with every file a program rooted at `package` reads parsed: the
 /// package's own sources first, then each wave of files the last one's imports reach.
 fn files_parsed(at: AheadAt, package: string) -> FilesParsed {
-    mut worked = ahead(
-        at,
-        (engine: QueryEngine) -> own_sources(engine, package),
-        file_words_is_known,
-        file_parsed,
-    )
-    mut wave = own_sources(worked.engine, package)
     mut seen: Map<string, bool> = {}
-    for f in wave { seen.set(spelled_file(f), true) }
-    while true {
-        let reached = worked.engine
-        mut fresh: List<SourceFileAddress> = []
-        for f in wave {
-            for g in imports_of(reached, f) {
-                if !seen.has(spelled_file(g)) {
-                    seen.set(spelled_file(g), true)
-                    fresh.push(g)
-                }
-            }
-        }
-        if fresh.is_empty() { return every_file_parsed(at, package, worked, seen) }
-        let _ = worked.store.saved()
-        let next = fresh
-        worked = ahead(at, (_engine: QueryEngine) -> next, file_words_is_known, file_parsed)
-        wave = next
-    }
-    every_file_parsed(at, package, worked, seen)
+    waves_parsed(at, package, (engine: QueryEngine) -> own_sources(engine, package), seen)
 }
 
-/// The store `at` names with every file of each package a program rooted at `package` reaches
-/// parsed, beyond the `seen` files its imports reach: a package's impls are filed from all of them.
-fn every_file_parsed(at: AheadAt, package: string, worked: Worked, seen: Map<string, bool>) -> FilesParsed {
-    let reached = reached_files(worked.engine, package)
-    let program = widest_first(worked.engine, program_files(worked.engine, package))
-    let rest = reached.filter((f) -> !seen.has(spelled_file(f)))
-    let _ = worked.store.saved()
-    FilesParsed {
-        worked: ahead(at, (_engine: QueryEngine) -> rest, file_words_is_known, file_parsed),
-        reached: reached,
-        program: program,
+/// The waves from the one `items` names parsed, `seen` the files every wave before read, each
+/// wave's engine let go before the next is made; then the rest of each package it reaches, whose
+/// impls are filed from all of them.
+fn waves_parsed(
+    at: AheadAt,
+    package: string,
+    items: fn(QueryEngine) -> List<SourceFileAddress>,
+    mut seen: Map<string, bool>,
+) -> FilesParsed {
+    match wave_parsed(at, package, items, seen) {
+        .Onward(fresh) -> waves_parsed(at, package, (_engine: QueryEngine) -> fresh, seen),
+        .Read(reached, program, unread) -> {
+            let worked = ahead(
+                at,
+                (_engine: QueryEngine) -> unread,
+                file_words_is_known,
+                file_parsed,
+            )
+            let _ = worked.store.saved()
+            FilesParsed { reached: reached, program: program }
+        },
     }
+}
+
+/// The files `items` names parsed and the store saved, each marked `seen`: the files their imports
+/// reach that none before read, each then `seen` too, or the listings where they reach none.
+fn wave_parsed(
+    at: AheadAt,
+    package: string,
+    items: fn(QueryEngine) -> List<SourceFileAddress>,
+    mut seen: Map<string, bool>,
+) -> Wave {
+    let worked = ahead(at, items, file_words_is_known, file_parsed)
+    let read = worked.engine
+    let wave = items(read)
+    for f in wave { seen.set(spelled_file(f), true) }
+    mut fresh: List<SourceFileAddress> = []
+    for f in wave {
+        for g in imports_of(read, f) {
+            if !seen.has(spelled_file(g)) {
+                seen.set(spelled_file(g), true)
+                fresh.push(g)
+            }
+        }
+    }
+    let _ = worked.store.saved()
+    if !fresh.is_empty() { return Wave.Onward(fresh) }
+    let reached = reached_files(read, package)
+    Wave
+        .Read(
+            reached,
+            widest_first(read, program_files(read, package)),
+            reached.filter((f) -> !seen.has(spelled_file(f))),
+        )
 }
 
 /// Every source file of each package a program rooted at `package` reaches.
