@@ -1911,10 +1911,12 @@ const char* avra_guard_words(void) { return str_owned(g_guard_text, strlen(g_gua
 // too (`AVRA_CASE`), so what a child leaves is filed under its case.
 static const char* g_case = NULL;
 
-// A SHARD OF A SUITE (AVRA_CASE_SHARD=<k>/<n>:<dir>): a run works every n-th unit from the k-th — a
-// unit is what an empty label begins: a file's cases, a program, or the report's own words — each of
-// its items' words kept at <dir>/<i>.out and its verdict at <dir>/<i>.v, and every other unit's words
-// go nowhere; the runner that dealt the shards puts them back in the items' order and says the report.
+// A SHARD OF A SUITE (AVRA_CASE_SHARD=<k>/<n>:<dir>): each of n runs walks every unit — what an empty
+// label begins: a file's cases, a program, or the report's own words — and works the ones it claims
+// first (<dir>/unit-<u>.claim, made by one run alone), so a run held by a long unit claims nothing
+// while the others take the rest. Each item a run works keeps its words at <dir>/<i>.out and its
+// verdict at <dir>/<i>.v, and every other unit's words go nowhere; the runner that dealt the shards
+// puts them back in the items' order and says the report.
 #include <fcntl.h>
 static int g_shard_n = 0;
 static int g_shard_k = 0;
@@ -1931,6 +1933,21 @@ __attribute__((constructor)) static void shard_settled(void) {
     snprintf(g_shard_dir, sizeof g_shard_dir, "%s", s + at);
     g_shard_k = k;
     g_shard_n = n;
+#endif
+}
+
+// Whether this run is the first to claim unit `u`.
+static int shard_claimed(long long u) {
+#ifndef __wasm__
+    char path[1100];
+    snprintf(path, sizeof path, "%s/unit-%lld.claim", g_shard_dir, u);
+    int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0644);
+    if (fd < 0) return 0;
+    close(fd);
+    return 1;
+#else
+    (void)u;
+    return 1;
 #endif
 }
 
@@ -1955,7 +1972,7 @@ void avra_case_begin(const char* label) {
     if (!g_shard_n) return;
     if (!label) {
         g_shard_unit++;
-        g_shard_mine = g_shard_unit % g_shard_n == g_shard_k;
+        g_shard_mine = shard_claimed(g_shard_unit);
         shard_words_to(NULL);
         return;
     }
