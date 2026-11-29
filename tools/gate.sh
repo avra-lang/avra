@@ -68,6 +68,10 @@ cost-ledger-cold-a make cost, COST_PART=ledger-cold-a: the pass ledger of cold-a
 cost-ledger-cold-b make cost, COST_PART=ledger-cold-b: the same of cold-b's runs
 cost-ledger-warm make cost, COST_PART=ledger-warm: the pass ledger of the cli's cold check and every warm edit, made again uncounted beside cost-warm; asks per moved item
 cost-matrix-check-bare cost.sh --uncounted, COST_PART=matrix-check-bare: the warm-edit matrix — every kind of edit and its taking back, met by a warm check of the cli, no std answers laid; each pass's asks per cell a row, each wall said; run by generation 2, which prints them as the census does (cost-rows-agree)
+cost-warm  make cost, COST_PART=warm: the cli's cold check, then every warm edit in turn, each over the store the one before left, the noop first
+cost-matrix-build-bare cost.sh --uncounted, COST_PART=matrix-build-bare: the warm-edit matrix met by a warm build, the cold build once, then every edit and its taking back in turn
+cost-matrix-check-laid cost.sh --uncounted, COST_PART=matrix-check-laid: the warm-edit matrix met by a warm check, generation 2's std answers (cost-answers-gen2) laid beside it, the cold check once, then every edit in turn
+cost-matrix-build-laid cost.sh --uncounted, COST_PART=matrix-build-laid: the same met by a warm build, generation 2's std answers laid, the cold build once, then every edit in turn
 doors-a    test std-json std-task std-validate std-text std-sql std-queue std-time
 doors-b    test std-ui std-http; make ui-host-test and ui-host, std-ui's program tests built and run
 ui-browser the UI board: its wasm claims over the page glue (tools/ui_board.sh), its native binary's symbols and bytes (tools/ui_board_native.sh), then its claims in headless Firefox (tools/ui_board_browser.sh)
@@ -117,10 +121,6 @@ needs|6|witness_program_needs over every package and refusal witness, dealt in t
 witness-b|5|the witnesses and attacks of witness_b_rows, dealt in turn
 idioms|4|check --baseline tools/idioms.baseline on every package root the manifests name but std-avrac and cli, dealt in turn; a root tools/gate/checks.owed names is judged by its line
 pkgs|2|test every package's suite no slice above names, of the packages the diff from <base> reaches (tools/affected_packages.sh; every one where there is no <base>), dealt by their measured seconds; an owed one (tools/gate/suites.owed) judged by its line
-cost-warm|7|make cost, COST_PART=warm: the cli's cold check, then the warm edits (COST_EDITS) dealt in turn, the noop in every part
-cost-matrix-build-bare|4|cost.sh --uncounted, COST_PART=matrix-build-bare: the warm-edit matrix met by a warm build, each part the cold build and a share of the edits (COST_EDITS) dealt in turn
-cost-matrix-check-laid|2|cost.sh --uncounted, COST_PART=matrix-check-laid: the warm-edit matrix met by a warm check, generation 2's std answers (cost-answers-gen2) laid beside it, each part the cold check and a share of the edits (COST_EDITS) dealt in turn
-cost-matrix-build-laid|4|cost.sh --uncounted, COST_PART=matrix-build-laid: the same, generation 2's std answers laid
 keepers-b|3|every keeper of KEEPERS_B no other slice runs, a row each, dealt in turn, the browser's libraries beside it
 keepers-tw|4|tool-witnesses, a share of its witnesses each (TOOL_WITNESS_SHARD), every witness its seconds
 keepers-alone|2|KEEPERS_ALONE, held to a clock and alone on its runner: runtime-tests, and runtime-mutations' part (MUTATION_SHARD)
@@ -267,7 +267,7 @@ sha8=$(git rev-parse --short=8 HEAD)
 # A whole- or layered-mode edit part makes three cli builds, two of them cold, one alone in a process:
 # 640-780 s on the fastest runner, past 900 s on a slower one with nothing failing, so its budget is
 # its own.
-case $slice in edit-f-* | edit-g-* | keepers-heavy-1) slice_budget=1500 ;; *) slice_budget=900 ;; esac
+case $slice in edit-f-* | edit-g-* | keepers-heavy-1 | cost-warm | cost-matrix-build-*) slice_budget=1500 ;; *) slice_budget=900 ;; esac
 SLICE_SECS=${GATE_SLICE_SECS:-$slice_budget}
 if [ -z "${GATE_IN_BUDGET:-}" ] && [ "$slice" != pack ]; then
     started=$(date +%s)
@@ -1000,8 +1000,6 @@ part_of() {
         refusal) row refusal-witness sh tools/witness_program_refusal.sh build/avra $(sh tools/witness_program_refusal.sh --cases | dealt "$(($2 - 1))" "$3") ;;
         needs) row needs-witness sh tools/witness_program_needs.sh build/avra $(sh tools/witness_program_needs.sh --cases | dealt "$(($2 - 1))" "$3") ;;
         witness-b) rows_dealt witness_b_rows "$2" "$3" ;;
-        cost-warm) slice_cost warm "$2/$3" ;;
-        cost-matrix-build-bare | cost-matrix-build-laid | cost-matrix-check-laid) slice_uncounted "${1#cost-}" "$2/$3" ;;
         keepers-b)
             planted_enough KEEPERS_B "$3" || return
             names=$(keepers_of KEEPERS_B | grep -vx tool-witnesses | planted_first | dealt "$(($2 - 1))" "$3")
@@ -1171,7 +1169,8 @@ if compiler; then
         cost-ledger-cold-a) slice_cost ledger-cold-a ;;
         cost-ledger-cold-b) slice_cost ledger-cold-b ;;
         cost-ledger-warm) slice_cost ledger-warm ;;
-        cost-matrix-check-bare) slice_uncounted "${slice#cost-}" ;;
+        cost-matrix-check-bare | cost-matrix-build-bare | cost-matrix-build-laid | cost-matrix-check-laid) slice_uncounted "${slice#cost-}" ;;
+        cost-warm) slice_cost warm ;;
         *) part_of "${slice%-*}" "${slice##*-}" "$(splits | awk -F'|' -v f="${slice%-*}" '$1 == f { print $2 }')" "${1:-}" ;;
     esac
 fi
