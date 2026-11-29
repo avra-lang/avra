@@ -20,7 +20,7 @@
 #     everywhere.
 #
 # stdout is the raw measurement the judge reads (`host <key>`,
-# `warm first-edit <ms>`, `warm unchanged <ms>`, `warm edit <ms>`); every word of its own goes to
+# `warm first_edit <ms>`, `warm unchanged <ms>`, `warm edit <ms>`); every word of its own goes to
 # stderr. THE STORE MEASURED IS THE COMPILER'S OWN (the tree's is set aside and
 # put back) and a run that cannot judge is a
 # FAILURE, never a silent pass: a named reason and status 1, with the
@@ -171,7 +171,7 @@ counted() { # <scenario>: `counts <scenario> <counter> <n>` rows from one check,
 edit "first"
 set -- $(wall)
 [ "${2:-1}" = 0 ] || { echo "warm_edit_bench: the first edit's check exited ${2:-1} — not measured" >&2; exit 1; }
-printf 'warm first-edit %s\n' "${1:-0}" >> "$raw"
+printf 'warm first_edit %s\n' "${1:-0}" >> "$raw"
 cp "$orig" "$file"
 scratch_dir first
 aside "$first/timed"
