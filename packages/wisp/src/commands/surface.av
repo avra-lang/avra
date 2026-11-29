@@ -2,7 +2,9 @@
 //! workload (a matrix part's edits its sections), every measure a line. A count is a number the
 //! census compiler counts the same on every machine; a told count is printed and judged by nothing,
 //! its ticket beside it; a share is a count held per million of the program; a clock is a time, held
-//! within a band of its accepted value and under its target, never to an exact value.
+//! within a band of its accepted value and under its target, never to an exact value. AN INVARIANT IS
+//! A LAW, NOT A COST: a count whose value no change may move, judged exactly both ways, and laid by
+//! no accept whatever its cause says.
 //!
 //! The files ARE the ledger: `wisp cost show` renders them, and every other reader projects them to
 //! the rows `wisp cost` judges (`surface_rows`), so one record has one reading.
@@ -20,6 +22,7 @@ export enum CostKind {
     Told
     Share
     Clock
+    Invariant
 }
 
 /// One measure of a workload: its kind, its counter, its value, and what a clock or a told count
@@ -95,7 +98,13 @@ fn measure_line(line: string) -> CostMeasure? {
 }
 
 fn kind_word(k: CostKind) -> string {
-    match k { .Count -> "count", .Told -> "told", .Share -> "share", .Clock -> "clock" }
+    match k {
+        .Count -> "count",
+        .Told -> "told",
+        .Share -> "share",
+        .Clock -> "clock",
+        .Invariant -> "invariant",
+    }
 }
 
 fn kind_named(word: string) -> CostKind? {
@@ -104,6 +113,7 @@ fn kind_named(word: string) -> CostKind? {
         "told" -> CostKind.Told,
         "share" -> CostKind.Share,
         "clock" -> CostKind.Clock,
+        "invariant" -> CostKind.Invariant,
         _ -> null,
     }
 }
@@ -176,7 +186,12 @@ fn row_workload(path: string, workload: string, kind: CostKind) -> string? {
 }
 
 fn work_kind(kind: CostKind) -> string {
-    match kind { .Count -> "work", .Told -> "told", .Share -> "share", .Clock -> "work" }
+    match kind {
+        .Count or .Invariant -> "work",
+        .Told -> "told",
+        .Share -> "share",
+        .Clock -> "work",
+    }
 }
 
 /// The key a keyed family's file names: its file name without `.cost`.
@@ -320,10 +335,12 @@ fn cell(s: CostSection, counter: string) -> string {
     "${m.value}${mark(m)}"
 }
 
-/// A told count `~`; a clock above its target `!` where an over line lets it stand, `!!` where none does.
+/// A told count `~`; an invariant `=`; a clock above its target `!` where an over line lets it stand,
+/// `!!` where none does.
 fn mark(m: CostMeasure) -> string {
     match m.kind {
         .Told -> "~",
+        .Invariant -> "=",
         .Clock -> when {
             !above_target(m) -> ""
             m.extra.contains("over") -> "!"
@@ -371,7 +388,24 @@ export fn record_faults(files: List<CostFile>, rows: Map<string, int>) -> List<s
     let families = [unknown_family_said(f.path) for f in files if row_workload(f.path, "", CostKind.Count) == null]
     let lines = [unread_said(f.path, l) for f in files for l in f.unread]
     let kinds = [unknown_kind_said(k) for k, _n in rows if placed(k.split(" ").first() ?? "") == null]
-    families.concat(lines).concat(kinds)
+    let laws = invariant_rows(files)
+    let moved = [invariant_moved_said(k, laws.get(k)!, n) for k, n in rows if laws.has(k) && laws.get(k) != n]
+    families.concat(lines).concat(kinds).concat(moved)
+}
+
+/// Every invariant the record holds, by its row, with the value no change may move.
+export fn invariant_rows(files: List<CostFile>) -> Map<string, int> {
+    mut laws: Map<string, int> = {}
+    for f in files {
+        for s in f.sections {
+            for m in s.measures {
+                if !(m.kind is .Invariant) { continue }
+                let k? = row_key(f.path, s.workload, m) else { continue }
+                laws.set(k, m.value)
+            }
+        }
+    }
+    laws
 }
 
 // THE RECORD AS THE LEDGER
@@ -504,6 +538,8 @@ export fn same_rows(a: Map<string, int>, b: Map<string, int>) -> bool { a.length
 
 fn unknown_family_said(path: string) -> string { "cost: cost/${path} stands under no family the record holds — census, ledger, matrix, speed, warm, wall, footprint, grows, gate, proofs, reads or work" }
 
-fn unread_said(path: string, line: string) -> string { "cost: cost/${path} holds `${line}`, which reads as no measure — `<count|told|share|clock> <counter> <value>`" }
+fn unread_said(path: string, line: string) -> string { "cost: cost/${path} holds `${line}`, which reads as no measure — `<count|told|share|clock|invariant> <counter> <value>`" }
+
+fn invariant_moved_said(row: string, law: int, n: int) -> string { "cost: `${row}` is an invariant — it holds ${law} on every run, and this one measured ${n}; no accept moves it, whatever its cause" }
 
 fn unknown_kind_said(row: string) -> string { "cost: the row `${row}` names a kind no family holds — a new kind is declared in RECORD_KINDS and given its family's arm in `keyed`" }

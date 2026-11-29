@@ -3265,6 +3265,28 @@ queries and moves 118: 482 call sites go through a box the lowering notes no typ
 lambdas are taken into boxes typed by the generic seat rather than the instantiated type. Noting the
 instantiated type at those sites brings an editor's rebuild down to the true dependents.
 
+### Three warm-answer fixes the store fuzzer cannot yet hold (measured 2026-11-29)
+
+Clause 2 of docs/2026_11_28_WARM_COLD.md wants every known warm-answer fix taken back as a patch the
+differential catches. Three were taken back by the replay-wrong-answers lane and are held elsewhere, or
+wait on a shape the fuzzer does not build; each names what would catch it. Owner of all three:
+replay-wrong-answers.
+- **494f8b5c40, an answer held for one process judged kept.** Taken back, an unchanged second check
+  of the cli works out 7 queries where it works out 0 (measured on 32e40a10). The fuzzer misses it by
+  construction: its checks run within two seconds of their writes, so no input wears a stamp and every
+  input is read afresh, its held bytes answering the question the bug leaves unkept. Held today by the
+  cost record's INVARIANT `noop-check queries_computed 0`. It joins `tools/store-fuzz/` once the
+  fuzzer waits out the stamp window (warm-cold's 7777c17a2d), with its seeds found then.
+- **03adf3c092, an answer held unread placed by its kept record.** Taken back, no seed 1-16 of either
+  fixture fails. The answer it places is one a build's core holds without reading it, lent from the
+  build's table or handed over from another engine; the fuzzer's model builds no workers over a shared
+  machine store, so it never makes one. Its catcher is a fuzz op that builds with workers over the
+  machine store a fresh copy then reads.
+- **bda06bcf16, a held item read stands only while its meaning's inputs do.** Taken back by one line
+  (`meaning_stands` answers `true`). Its edit is a provider's quote changing under a component's
+  reader, which the fuzzer's plain-fn model never makes; the cost harness's component edit does, so
+  it joins `warm_cold --patches` once warm-cold lands.
+
 ### A stop's grace is kept in host time, and its witness is owed (measured 2026-11-28)
 
 A deadline that bounds a child reads `@std/time`'s `host_ms`, the host's monotonic clock, never the
