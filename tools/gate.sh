@@ -1074,13 +1074,10 @@ edit_part() {
 differs_at() {
     n=$(cmp -l "$1" "$2" 2>/dev/null | wc -l | tr -d ' ')
     first=$(cmp "$1" "$2" 2>/dev/null | awk '{ sub(/,$/, "", $5); print $5 - 1 }')
-    sect=$(readelf -S -W "$2" 2>/dev/null | python3 -c '
-import re, sys
-at = int(sys.argv[1])
-for line in sys.stdin:
-    m = re.match(r"\s*\[\s*\d+\]\s+(\S+)\s+\S+\s+[0-9a-f]+\s+([0-9a-f]+)\s+([0-9a-f]+)", line)
-    if m and int(m.group(2), 16) <= at < int(m.group(2), 16) + int(m.group(3), 16):
-        print(m.group(1)); break' "${first:-0}")
+    sect=$(readelf -S -W "$2" 2>/dev/null | awk -v at="${first:-0}" '
+        function hex(s,   i, n) { n = 0; for (i = 1; i <= length(s); i++) n = n * 16 + index("0123456789abcdef", substr(s, i, 1)) - 1; return n }
+        # a section row: `[ n] name type address offset size …`, the bracket stripped first
+        sub(/^[ \t]*\[[ \t]*[0-9]+\][ \t]+/, "") && NF >= 5 { lo = hex($4); if (lo <= at && at < lo + hex($5)) { print $1; exit } }')
     echo "$n first=${first:-?} in ${sect:-?}"
 }
 
