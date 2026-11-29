@@ -13,7 +13,14 @@ Report to the lead in `<to_controller>` blocks; gate-speed is session_01QBqJukUx
 | cost-invariants | 7459dfe04c | `invariant <counter> <value>` cost rows no accept moves; noop-check queries_computed 0; wisp defects WAITING filter deleted; ROADMAP entry for 3 parked fixes |
 | regress-renew | 23d2ba3ab3 | regress-3 patch renewed + `store-fuzz-laid` gate row (was in 69 — confirm landed) |
 
-## IN PROGRESS — P1 (new tasks-db ticket, id not given to me): a later `let g` misreads the call to fn `g`
+## IN PROGRESS — P1 ticket .264: a later `let g` misreads the call to fn `g`
+
+CONFIRMED SITE (lowering-quality's exact repro, from the lead): in `packages/std-avrac/src/features/fns/lowers.av`,
+`impl Lowers for Call`'s `fn lowered` calls the file's fn `crossed` (line ~43, `return crossed(cx, self, e) ?? …`); a later
+`let crossed = handles_crossed(cx, handed, args)` in the same body made `make try`'s program-traps gate fail two bodies,
+`core/nodes.av` `Expr.lowered` and `Expr.lowered_dropped`: "a method that may write its receiver: `self` handed to
+`crossed`, whose seats aren't read". Reproduce on lowering-quality's 29bd476c4 by renaming the local `seated` back to
+`crossed`. It is the item_writes survey site below — the same voice the witness here speaks.
 Branch: lane/replay-wrong-answers/later-let-callee (off c8506bb5) — pushed as handoff/20261129-1807/replay-wrong-answers with this file only; no source edits yet.
 
 Found and reproduced (on a `make try` compiler built from c8506bb5), one real instance of the ask-a-binding law:
