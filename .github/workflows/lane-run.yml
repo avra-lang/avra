@@ -78,6 +78,35 @@ jobs:
             echo "full=$full"
           } >> "$GITHUB_OUTPUT"
           echo "lane-run: $lane, bound ${minutes} min, compiler avrac-$key$([ "$full" = 1 ] || echo ' (builder)'): $(printf '%s' "$cmd" | head -n 1 | cut -c1-200)"
+      # A PACK OF THIS COMPILER SOURCE, WHOEVER MADE IT: a gate's seed keeps one under the source's own
+      # hash (`gate-pack-<hash>`), and a run of that source takes it rather than building the compiler
+      # again. `unpack` holds it to the tree by the hash its stamp names, so a pack of another source is
+      # refused and the compiler is built as before. A run that names its builder takes the builder.
+      - name: keyed pack
+        id: keyed
+        if: steps.order.outputs.full == '1'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          key=$(sh tools/work built-from . | cut -d' ' -f1)
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+          run=$(curl -fsS --retry 3 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts?name=gate-pack-$key&per_page=10" |
+            jq -r '[.artifacts[] | select(.expired == false)] | first | .workflow_run.id // empty') || run=
+          [ -n "$run" ] && echo "pack: run $run kept a pack of compiler source $(printf '%.12s' "$key")" || echo "pack: no run kept a pack of compiler source $(printf '%.12s' "$key") — the compiler is built"
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+      - if: steps.keyed.outputs.run != ''
+        uses: actions/download-artifact@v4
+        with: { name: "gate-pack-${{ steps.keyed.outputs.key }}", path: keyed-pack, run-id: "${{ steps.keyed.outputs.run }}", github-token: "${{ secrets.GITHUB_TOKEN }}" }
+      - if: steps.keyed.outputs.run != ''
+        name: the keyed pack
+        id: unpacked
+        run: |
+          mkdir -p build/gate
+          pack="build/gate/compiler-$(git rev-parse --short=8 HEAD).tar.gz"
+          for p in keyed-pack/compiler-*.tar.gz; do mv "$p" "$pack"; done
+          find keyed-pack -delete
+          if sh tools/gate.sh unpack "$pack"; then echo "packed=1" >> "$GITHUB_OUTPUT"; else echo "pack: refused — the compiler is built"; fi
       # A TREE BUILT ON PROGRAM IS BUILT FROM PROGRAM'S COMPILER, as gate.yml builds it: main's would climb
       # program's rungs from a compiler that refuses program's own source. A tree is program's where its
       # merge-base with program holds a commit main lacks; it then lays down the gate-builder release,
@@ -85,6 +114,7 @@ jobs:
       # and 2 from it where it is not. Any other tree takes its compiler as before.
       - id: program
         name: program's compiler
+        if: steps.unpacked.outputs.packed != '1'
         timeout-minutes: 56
         env:
           LLVM_PREFIX: /usr/lib/llvm-22
@@ -138,7 +168,7 @@ jobs:
           build/avra --version
       # THE LANE'S OWN SAVE FIRST, then main's for this key, then the lane's newest, then main's newest.
       - id: compiler
-        if: steps.program.outputs.program != '1'
+        if: steps.program.outputs.program != '1' && steps.unpacked.outputs.packed != '1'
         uses: ./.github/actions/compiler
         timeout-minutes: 56
         with:
