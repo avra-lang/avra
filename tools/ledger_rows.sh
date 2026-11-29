@@ -51,7 +51,7 @@ else
         $1 == "counts" && NF == 4 && $4 ~ /^[0-9]+$/ {
             kind = "work"
             if (index(told, " " $3 " ") > 0) kind = "told"
-            else if ($2 == "edit" && $3 ~ /_ppm$/) kind = "share"
+            else if (($2 == "edit" || $2 == "first-edit") && $3 ~ /_ppm$/) kind = "share"
             print kind ":-:warm-" $2 " " $3 " " $4
         }' "$stream" > "$out/rows"
 fi
