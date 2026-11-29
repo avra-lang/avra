@@ -86,8 +86,9 @@ export fn program_worked(
     let stands = vouched(parsed.worked.engine)
     clock.opened("generators run", TimedSide.Outside, Pass.Generate)
     let _ = parsed.worked.store.saved()
-    let generated = ahead(
+    let generated = ahead_from(
         at,
+        parsed.worked,
         (_engine: QueryEngine) -> parsed.reached,
         file_generated_is_known,
         generators_run,
@@ -102,15 +103,12 @@ export fn program_worked(
         at.directory,
         at.definitions,
         generated,
-        WorkAhead {
-            items: (_engine: QueryEngine) -> parsed.program,
-            is_known: (e, f) -> file_work_is_known(e, f, work, stands.contains(spelled_file(f))),
-            ask: (e, f) -> file_work_done(e, f, work, stands.contains(spelled_file(f))),
-            process_count: at.process_count,
-            timed: at.timed,
-            counted: at.counted,
-            deal: at.deal,
-        },
+        work_of(
+            at,
+            (_engine: QueryEngine) -> parsed.program,
+            (e, f) -> file_work_is_known(e, f, work, stands.contains(spelled_file(f))),
+            (e, f) -> file_work_done(e, f, work, stands.contains(spelled_file(f))),
+        ),
         at.program,
     )
     clock.closed()
@@ -220,17 +218,45 @@ fn ahead<T>(
     engine_worked_ahead<T, int>(
         at.directory,
         at.definitions,
-        WorkAhead {
-            items: items,
-            is_known: is_known,
-            ask: ask,
-            process_count: at.process_count,
-            timed: at.timed,
-            counted: at.counted,
-            deal: at.deal,
-        },
+        work_of(at, items, is_known, ask),
         at.program,
     )
+}
+
+/// `from` with every item `items` answers that it knows nothing of asked across its processes, the
+/// engine that takes their answers going on from everything `from`'s settled.
+fn ahead_from<T>(
+    at: AheadAt,
+    from: Worked,
+    items: fn(QueryEngine) -> List<T>,
+    is_known: fn(QueryEngine, T) -> bool,
+    ask: fn(QueryEngine, T) -> int,
+) -> Worked {
+    worked_within<T, int>(
+        at.directory,
+        at.definitions,
+        from,
+        work_of(at, items, is_known, ask),
+        at.program,
+    )
+}
+
+/// The work `items` names, asked across the processes `at` says, as `ask` answers each.
+fn work_of<T>(
+    at: AheadAt,
+    items: fn(QueryEngine) -> List<T>,
+    is_known: fn(QueryEngine, T) -> bool,
+    ask: fn(QueryEngine, T) -> int,
+) -> WorkAhead<T, int> {
+    WorkAhead {
+        items: items,
+        is_known: is_known,
+        ask: ask,
+        process_count: at.process_count,
+        timed: at.timed,
+        counted: at.counted,
+        deal: at.deal,
+    }
 }
 
 /// What parsing a program's files leaves for the waves after it: the store and engine it ended
@@ -265,7 +291,13 @@ fn files_parsed(at: AheadAt, package: string) -> FilesParsed {
         if fresh.is_empty() { return every_file_parsed(at, package, worked, seen) }
         let _ = worked.store.saved()
         let next = fresh
-        worked = ahead(at, (_engine: QueryEngine) -> next, file_words_is_known, file_parsed)
+        worked = ahead_from(
+            at,
+            worked,
+            (_engine: QueryEngine) -> next,
+            file_words_is_known,
+            file_parsed,
+        )
         wave = next
     }
     every_file_parsed(at, package, worked, seen)
@@ -279,7 +311,7 @@ fn every_file_parsed(at: AheadAt, package: string, worked: Worked, seen: Map<str
     let rest = reached.filter((f) -> !seen.has(spelled_file(f)))
     let _ = worked.store.saved()
     FilesParsed {
-        worked: ahead(at, (_engine: QueryEngine) -> rest, file_words_is_known, file_parsed),
+        worked: ahead_from(at, worked, (_engine: QueryEngine) -> rest, file_words_is_known, file_parsed),
         reached: reached,
         program: program,
     }
