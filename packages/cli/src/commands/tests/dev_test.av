@@ -5,7 +5,7 @@
 //! request — the compiler run as the loop runs it. `avra_ran`,
 //! `avra_bin`, `scratch_dir` and `hang_bound` are the neighbouring tests'
 //! own.
-use @std.io.{make_dirs, write_text}
+use @std.io.{make_dirs, write_text, read_text}
 use @std.process.{tool, cmd, inherited, exit_text, Ready, Exit, ProcessError}
 use @std.time.{ms, stamp}
 use @std.http.frame.{framed, limits}
@@ -174,9 +174,45 @@ fn signal_said() -> string {
     match ended_by_signal() { .Ok(said) -> said, .Err(e) -> "refused: ${e.describe().message}" }
 }
 
+/// `dev` started and stopped `n` times, each TERM sent the instant its ready line is read: how many left
+/// cleanly, and of the first that did not, its exit, what it said and the signals it held blocked and
+/// ignored when it said it was ready (Linux's `SigBlk` and `SigIgn`, where the host reports them).
+fn stopped_at_ready(n: int) -> Result<string, ProcessError> {
+    let root = plain_dir()
+    mut clean = 0
+    mut first = ""
+    for _k in 0..n {
+        let asked = cmd(tool(avra_bin())?, ["dev", "--port", "0", root]) with { env: inherited(), timeout: hang_bound() }
+        mut child = asked.start(Ready.Line(" at http://127.0.0.1:"), ms(120000))?
+        let held = held_signals(child.pid())
+        let exit = child.stop()
+        if exit is .Clean {
+            clean = clean + 1
+        } else if first == "" {
+            first = " — first unclean: ${exit_text(exit)} (${held}) — dev said: ${child.err}"
+        }
+    }
+    "${clean}/${n} clean${first}"
+}
+
+/// The signals process `pid` holds blocked and ignored, as its `/proc` status says them.
+fn held_signals(pid: int) -> string {
+    let status = read_text("/proc/${pid}/status") catch ""
+    [l.trim() for l in status.split("\n") if l.starts_with("SigBlk") || l.starts_with("SigIgn")]
+        .join(", ")
+}
+
+/// What `stopped_at_ready` says, or the reason it could not run.
+fn ready_stops_said(n: int) -> string {
+    match stopped_at_ready(n) { .Ok(said) -> said, .Err(e) -> "refused: ${e.describe().message}" }
+}
+
 spec "avra dev — stopped the way a service is" {
     given "a running server sent SIGTERM" {
         then "it leaves cleanly and its port is free again" { signal_said() == "clean true" }
+    }
+    given "a TERM sent the instant its ready line is read" {
+        then "fifty of them stop it cleanly fifty times" { ready_stops_said(50) == "50/50 clean" }
     }
 }
 
