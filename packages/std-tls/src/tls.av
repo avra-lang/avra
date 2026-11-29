@@ -143,15 +143,17 @@ export fn client_config() -> Result<Config, TlsError> {
         .Ok(b) -> b,
         .Err(e) -> { fail TlsError.Unanchored(e.describe().message) },
     }
-    let c = configured(Side.Client)?
-    c.trusting(pem)?
-    c
+    trusted_with(pem)
 }
 
 /// A client config trusting the authorities in `pem` and no other —
 /// a private CA, or a test's.
-export fn anchored(pem: Bytes) -> Result<Config, TlsError> {
+export fn anchored(pem: Bytes) -> Result<Config, TlsError> { trusted_with(pem) }
+
+/// A client config trusting `pem`'s authorities; freed again when the bundle is refused.
+fn trusted_with(pem: Bytes) -> Result<Config, TlsError> {
     let c = configured(Side.Client)?
+    errdefer { let _ = c.free() }
     c.trusting(pem)?
     c
 }
@@ -527,11 +529,14 @@ impl TlsConn {
     }
 
     /// What the engine still owes offered to the peer without waiting,
-    /// then the engine and the socket let go — the socket only while
-    /// the engine was still this connection's.
+    /// then the engine and the socket let go. The socket closes whatever
+    /// the engine answers: a socket guards its own descriptor, and an
+    /// engine's handle names its own session alone.
     fn abandoned() -> Result<int, TlsError> {
         let _ = self.conn.try_write(self.session.outgoing() catch "".bytes(), 0)
-        self.session.end()?
-        wired(self.conn.close())
+        let ended = self.session.end()
+        let closed = wired(self.conn.close())
+        ended?
+        closed
     }
 }

@@ -1,0 +1,41 @@
+// What a close path lets go when one of its steps fails: the socket under an engine already let
+// go, and the config a refused trust bundle was being read into.
+use @std.tls.{TlsError, Config, dial, anchored, server_config, wired}
+use @std.tls.testing.{trusting_localhost}
+use @std.time.{secs}
+
+/// A connection whose engine was let go before it closed: the close still closes its socket.
+fn socket_closed_after_engine_gone() -> Result<bool, TlsError> {
+    let l = bound()?
+    let server = spawn served_words(l)
+    let c = dial("localhost", l.port, secs(5), trusting_localhost()?)?
+    let _ = c.session.end()
+    let refused = c.close() is .Err
+    let _ = server.await
+    refused && c.conn.live("probe") is .Err
+}
+
+/// The slot a config's handle names.
+fn slot_of(c: Config) -> int { c.handle & 65535 }
+
+/// A trust bundle refused for holding no certificate: the config it was read into is freed, so the
+/// next config takes the slot it held.
+fn refused_bundle_frees_its_config() -> Result<bool, TlsError> {
+    let first = server_config()?
+    let slot = slot_of(first)
+    first.free()?
+    let refused = anchored("no certificate here".bytes()) is .Err
+    let next = server_config()?
+    let reused = slot_of(next) == slot
+    next.free()?
+    refused && reused
+}
+
+spec "std.tls — what a failing close path lets go" {
+    given "a connection whose engine was let go before its close" {
+        then "the close still closes its socket" { socket_closed_after_engine_gone() catch false }
+    }
+    given "a trust bundle that holds no certificate" {
+        then "the config it was read into is freed" { refused_bundle_frees_its_config() catch false }
+    }
+}
