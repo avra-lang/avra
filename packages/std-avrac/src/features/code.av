@@ -9,6 +9,7 @@
 //! global, never another file's.
 use core.{
     mark_at,
+    MethodParts,
     Annotation,
     PatId,
     BindSite,
@@ -1059,11 +1060,41 @@ impl Code {
     /// expansion, never parsed here.
     fn reachable_by_hole() -> bool {
         let store = self.of.view.store
-        let range = match self.of.facts {
+        self.own_scope().any((e: ExprId) -> hole_name(store.ident_name(e) ?? "") != null)
+    }
+
+    /// The expressions a local's uses stand among: its enclosing declaration's on the analysed
+    /// layer, the file's where only the program layer is held.
+    fn own_scope() -> List<ExprId> {
+        match self.of.facts {
             .Analysed(_) -> self.local_range(),
-            .Typed(_) -> store.expr_ids(),
+            .Typed(_) -> self.of.view.store.expr_ids(),
         }
-        range.any((e: ExprId) -> hole_name(store.ident_name(e) ?? "") != null)
+    }
+
+    /// Whether this is a `mut` LOCAL written as `Map<K, bool>` that is a set: every use a key
+    /// verb, and every write `set(k, true)`, so no value it holds is ever read.
+    fn is_bool_set() -> bool {
+        match self.at {
+            .Stmt(id) -> match self.of.view.store.stmt(id) {
+                .MutLet(_, _, _) -> !self.of.view.store.is_module_state(id) &&
+                    valued_bool_map(self.decl_type()) &&
+                    empty_seed(self.of.view.store, id) &&
+                    self.uses_known() &&
+                    !self.reachable_by_hole() &&
+                    self.reads().concat(self.writes()).all((u: Code) -> self.keyed_use(u)),
+                rest -> false,
+            },
+            .Expr(_) or .Pat(_) or .Field(_, _) or .Param(_, _) -> false,
+        }
+    }
+
+    /// Whether `u`, a use of a bool map, reads a key and never a value: `has`, `remove`, `keys`,
+    /// `is_empty`, `length`, or `set(k, true)`.
+    fn keyed_use(u: Code) -> bool {
+        let at? = expr_at(u.at) else { return false }
+        let store = self.of.view.store
+        self.own_scope().any((e: ExprId) -> keyed_at(store, e, at))
     }
 }
 
@@ -1534,4 +1565,46 @@ export const SEAT_FN_MARKS: List<Known> = [
 fn declared_read(b: Binding?) -> bool {
     let bound? = b else { return true }
     bound is .Decl
+}
+
+/// The expression a seat is, absent for every other seat.
+fn expr_at(at: At) -> ExprId? {
+    match at { .Expr(e) -> e, .Stmt(_) or .Pat(_) or .Field(_, _) or .Param(_, _) -> null }
+}
+
+/// Whether a written type is a map whose values are `bool`.
+fn valued_bool_map(t: TypeRef?) -> bool {
+    let held? = t else { return false }
+    held.name == "Map" &&
+        held.applied.length == 2 &&
+        held.applied[1].name == "bool" &&
+        !held.optional
+}
+
+/// Whether a binding starts as the empty map, `{}`.
+fn empty_seed(store: SyntaxArena, s: StmtId) -> bool {
+    let v? = store.stmt_value(s) else { return false }
+    let entries? = store.expr(v).entries_of() else { return false }
+    entries.is_empty()
+}
+
+/// Whether `e` reads only a key of `subject`: a key verb on it, or its `length`.
+fn keyed_at(store: SyntaxArena, e: ExprId, subject: ExprId) -> bool {
+    let m? = store.method_parts(e) else { return measured(store, e, subject) }
+    same_expr(m.subject, subject) && keyed_verb(store, m)
+}
+
+/// Whether `e` is `subject.length`.
+fn measured(store: SyntaxArena, e: ExprId, subject: ExprId) -> bool {
+    let p? = store.prop_parts(e) else { return false }
+    same_expr(p.subject, subject) && p.name == "length"
+}
+
+/// Whether a method call on a bool map reads a key alone: `set` writes `true`.
+fn keyed_verb(store: SyntaxArena, m: MethodParts) -> bool {
+    match m.name {
+        "has" or "remove" or "keys" or "is_empty" -> true,
+        "set" -> m.args.length == 2 && store.expr(m.args[1]).bool_of() == true,
+        _ -> false,
+    }
 }
