@@ -826,9 +826,11 @@ carry() {
 }
 
 # THE DEFAULT BACKEND: a GitHub runner (.github/workflows/lane-run.yml). The worktree as it stands,
-# uncommitted files included, is one commit on `run/<lane>` whose message is the order; the push
+# uncommitted files included, is one commit on `run/<lane>-<run>` whose message is the order; the push
 # starts the run, and this follows it to the command's status (the log's `lane-run: status <n>`).
-# The ref is deleted after; its caches stay, keyed by the lane, so the next run is warm.
+# EACH RUN HAS A REF OF ITS OWN, and so a concurrency group of its own: a lane runs as many at once as
+# it asks, its independent proofs never queued behind each other. The ref is deleted after; its
+# caches stay, keyed by the lane, so the next run is warm.
 run_github() {
     minutes=15
     builder=""
@@ -845,15 +847,12 @@ run_github() {
     cmd=$(assemble "$@")
     tree=$(git rev-parse --show-toplevel)
     lane=$(basename "$tree" | sed 's/^avra-//')
-    ref=run/$lane
+    ref=run/$lane-$(date +%s)-$$
     wf=lane-run.yml
     t0=$(date +%s)
     gh_calls="$(scratch_under "$work_tmp")/calls"; : > "$gh_calls"
     gh_left=$(gh_counted api rate_limit -q .resources.core.remaining 2>/dev/null) || gh_left=
     case $gh_left in ("" | *[!0-9]*) gh_left= ;; esac
-    live=$(gh_counted run list --workflow "$wf" --branch "$ref" --json databaseId,status \
-        -q '[.[] | select(.status != "completed")][0].databaseId // empty' 2>/dev/null) || live=
-    [ -z "$live" ] || { echo "work: BUSY — run $live is live on $ref; \`gh run cancel $live\` ends it" >&2; exit 76; }
     bk=
     if pb=$(program_base "$tree"); then
         program_said "$pb" "$builder" || exit 74
