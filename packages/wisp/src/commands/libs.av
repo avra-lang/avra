@@ -14,17 +14,24 @@
 //!
 //! THE RUNTIME IS LEFT UNDEFINED ON PURPOSE, bound to the host at load. Mach-O permits that only symbol by
 //! symbol, so a build there names each `avra_*` the objects leave open that the host exports (`-U`) and
-//! every other open symbol is the linker's refusal; ELF permits all of them, and tools/stems.sh, reading
-//! `--undefined`, is the keeper there. An archive is linked whole, and the link is an argv, never a shell
+//! every other open symbol is the linker's refusal; ELF permits all of them, and `wisp stems`, reading
+//! the same open symbols, is the keeper there. An archive is linked whole, and the link is an argv, never a shell
 //! line. Exit 0 done, 1 refused, 2 usage.
 use @std.cli.{CliResult, Runnable, arg, command, flag}
 use @std.io.{exists, env, list_dir}
-use @std.process.{cmd, inherited, tool, tool_at}
+use @std.process.{Command, Outcome, cmd, inherited, pooled, tool, tool_at}
 use commands.symbols.{nm}
 
 /// One package's library: its stem, where it is written, the objects in it (tree-relative) and the words
-/// it links, and the package it is of.
-export type Library = { name: string, output: string, objects: List<string>, words: List<string>, package: string }
+/// it links, and the package it is of, by its name and its directory.
+export type Library = {
+    name: string,
+    output: string,
+    objects: List<string>,
+    words: List<string>,
+    package: string,
+    dir: string = "",
+}
 
 /// What `avra explain --libs` said of one package: its name, and its library when it links objects.
 export type Explained = { package: string, library: string?, objects: List<string>, words: List<string> }
@@ -45,18 +52,24 @@ impl Runnable for LibsCmd {
                 eprintln(usage())
                 return 2
             }
-            return match roster() { .Ok(rows) -> built(rows, name), .Err(why) -> refused(why) }
+            return match library_roster() {
+                .Ok(rows) -> built(rows, name),
+                .Err(why) -> refused(why),
+            }
         }
         if verb != "" {
             eprintln(usage())
             return 2
         }
-        let rows = match roster() { .Ok(rows) -> rows, .Err(why) -> { return refused(why) } }
+        let rows = match library_roster() {
+            .Ok(rows) -> rows,
+            .Err(why) -> { return refused(why) },
+        }
         let lines = when {
             args.has_flag("names") -> [rows.map(it.name).join(" ")]
             args.has_flag("outputs") -> [rows.map(it.output).join(" ")]
             args.has_flag("data") -> rows.map(data_line(it))
-            args.has_flag("undefined") -> ["${r.name}\t${undefined(r.output).join(" ")}" for r in rows if exists(r.output)]
+            args.has_flag("undefined") -> ["${r.name}\t${left_open(r.output).join(" ")}" for r in rows if exists(r.output)]
             _ -> null
         }
         let said? = lines else {
@@ -93,12 +106,17 @@ export fn data_line(r: Library) -> string {
 
 /// Every library to build: each package's `explain --libs` answer, those with no objects, unbuilt
 /// objects or a place in the image left out, and a split or a stem two packages share refused.
-fn roster() -> Result<List<Library>, string> {
-    let host = host_symbols()?
+export fn library_roster() -> Result<List<Library>, string> {
+    let host = host_carried()?
     let p = platform()
+    let dirs = package_dirs()
+    let asked = match pooled(dirs.map(explain_cmd(it))) {
+        .Ok(os) -> os,
+        .Err(e) -> { return .Err(not_explained("packages", e.describe().message)) },
+    }
     mut rows: List<Library> = []
-    for dir in package_dirs() {
-        let e = explained(dir)?
+    for i, dir in dirs {
+        let e = explained_by(dir, asked[i])?
         let lib? = e.library else { continue }
         if e.objects.any(!exists(it)) { continue }
         let seen = in_the_image(e.objects, host)
@@ -114,6 +132,7 @@ fn roster() -> Result<List<Library>, string> {
                         objects: e.objects,
                         words: e.words,
                         package: e.package,
+                        dir: dir,
                     },
                 )
             continue
@@ -134,14 +153,21 @@ fn package_dirs() -> List<string> {
     ["packages/${n}" for n in sorted_texts(list_dir("packages") catch []) if exists("packages/${n}/avra.toml")]
 }
 
-/// What the compiler says a package's library is made of: `build/avra`, the image the roster is held
-/// to, asked directly — a manifest read, no package-scale run.
+/// How the compiler is asked what a package's library is made of: `build/avra`, the image the roster
+/// is held to, asked directly — a manifest read, no package-scale run.
+fn explain_cmd(dir: string) -> Command { cmd(tool_at("avra", "build/avra"), ["explain", "--libs", dir]) with { env: inherited() } }
+
+/// What the compiler says a package's library is made of, asked alone.
 fn explained(dir: string) -> Result<Explained, string> {
-    match (cmd(tool_at("avra", "build/avra"), ["explain", "--libs", dir]) with { env: inherited() })
-        .outcome() {
-        .Ok(o) -> if o.exit is .Clean { .Ok(explained_from(o.out.stdout, tree_root())) } else { .Err(not_explained(dir, o.out.stderr)) },
+    match explain_cmd(dir).outcome() {
+        .Ok(o) -> explained_by(dir, o),
         .Err(_) -> .Err(not_explained(dir, "it did not start")),
     }
+}
+
+/// What the compiler said a package's library is made of.
+fn explained_by(dir: string, o: Outcome) -> Result<Explained, string> {
+    if o.exit is .Clean { .Ok(explained_from(o.out.stdout, tree_root())) } else { .Err(not_explained(dir, o.out.stderr)) }
 }
 
 /// An `explain --libs` answer read: each object made relative to the tree it stands in.
@@ -164,7 +190,7 @@ fn relative_to(path: string, root: string) -> string {
 
 /// What `build/avra` defines. An absent compiler is a refusal and never an empty set, which would give
 /// every package a library, the ones the host carries among them.
-fn host_symbols() -> Result<List<string>, string> {
+export fn host_carried() -> Result<List<string>, string> {
     if !exists("build/avra") { return .Err(no_compiler()) }
     .Ok(defined_names(nm(["build/avra"])))
 }
@@ -195,7 +221,7 @@ fn in_the_image(objects: List<string>, host: List<string>) -> string {
 }
 
 /// The symbols an object or a library (each archive member) leaves open.
-fn undefined(path: string) -> List<string> {
+export fn left_open(path: string) -> List<string> {
     sorted_texts(
         distinct_names(
             [unprefixed(words_of(l).last() ?? "") for l in nm(["-u", path]).split("\n") if l.trim() != "" && !l.ends_with(":")],
@@ -220,6 +246,9 @@ fn platform() -> Platform {
         Platform { darwin: false, suffix: ".so", mode: ["-shared", "-fPIC"] }
     }
 }
+
+/// Whether this machine links Mach-O.
+export fn darwin_here() -> bool { platform().darwin }
 
 fn uname() -> string {
     let t? = match tool("uname") { .Ok(x) -> x, .Err(_) -> null } else { return "" }
@@ -249,11 +278,11 @@ fn built(rows: List<Library>, name: string) -> int {
     let missing = r.objects.filter(!exists(it))
     if !missing.is_empty() { return refused(unbuilt(r.package, missing)) }
     let p = platform()
-    let host = host_symbols() catch []
+    let host = host_carried() catch []
     let band = if p.darwin {
         sorted_texts(
             distinct_names(
-                [s for o in r.objects for s in undefined(o) if s.starts_with("avra_") && host.contains(s)],
+                [s for o in r.objects for s in left_open(o) if s.starts_with("avra_") && host.contains(s)],
             ),
         )
     } else {
