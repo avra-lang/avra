@@ -64,6 +64,7 @@ impl Runnable for TestCmd {
             at.empty_passes,
             row_pin_texts(pkg),
             exists,
+            row_programs_owed(pkg, scope),
         )
         if at.out != "" { row_files(at.out, at.name, row) }
         for line in row_said(row) { println(line) }
@@ -138,7 +139,8 @@ const TRAPPED: string = "avra: while running "
 /// A pinned failure and the debt's owner and ticket.
 export type PinnedCase = { name: string, owner: string, ticket: string }
 
-/// A row judged: the cases it failed and ended, the programs it proved and left, what each pin file says
+/// A row judged: the cases it failed and ended, the programs it proved and left and those on disk it said
+/// nothing of (`unsaid`, each one counted in the row's verdict), what each pin file says
 /// of them, and the three verdicts the gate counts — the row's, its unproved programs' (null with no
 /// `.unproved` file) and its pins'.
 export type SuiteRow = {
@@ -156,6 +158,7 @@ export type SuiteRow = {
     unproved_words: List<string>,
     pin_words: List<string>,
     told: List<string> = [],
+    unsaid: List<string> = [],
     empty: bool,
     verdict: int,
 }
@@ -165,7 +168,8 @@ impl SuiteRow {
     fn holds() -> bool { self.verdict == 0 && self.unproved_words.is_empty() && self.pin_words.is_empty() }
 }
 
-/// THE ROW'S JUDGEMENT, of the log a suite run over `scope` printed and the status it exited with.
+/// THE ROW'S JUDGEMENT, of the log a suite run over `scope` printed and the status it exited with, held
+/// to the printing programs `owed` that `scope` holds on disk.
 export fn suite_judged(
     pkg: string,
     log: string,
@@ -174,6 +178,7 @@ export fn suite_judged(
     empty_passes: bool,
     pins: PinTexts,
     present: fn(string) -> bool,
+    owed: List<string> = [],
 ) -> SuiteRow {
     let lines = log.split("\n")
     let failed = row_distinct_sorted(
@@ -191,6 +196,8 @@ export fn suite_judged(
         [row_program_of(pkg, l) for l in lines if row_program_of(pkg, l) != "" && l.ends_with(" == expected")],
     )
     let unproved = [p for p in programs if !proved.contains(p)]
+    // a program on disk the log says nothing of, proved or not: its record was lost, or it never ran
+    let unsaid = [p for p in owed if !programs.contains(p)]
     let pinned_programs = if pins.unproved == null { null } else { row_distinct_sorted(row_first_words(pins.unproved!)) }
     let flaky = row_flaky_programs(pins.unproved)
     let flaky_names = flaky.map(it[0])
@@ -235,7 +242,8 @@ export fn suite_judged(
         empty: false,
         verdict: 0,
     }
-    row_verdict(row, status, empty_passes, lines)
+    let judged = row_verdict(row with { unsaid: unsaid }, status, empty_passes, lines)
+    judged with { verdict: judged.verdict + unsaid.length }
 }
 
 /// The row's own verdict: an unlisted trap fails it by its count; a scope that holds no test is no proof
@@ -416,6 +424,7 @@ export fn row_said(row: SuiteRow) -> List<string> {
     [row_said_pinned(p) for p in row.pinned]
         .concat([row_unpinned_failure(f) for f in row.unpinned])
         .concat([row_unlisted_trap(t) for t in row.untrapped])
+        .concat([row_program_unsaid(p) for p in row.unsaid])
         .concat(row.unproved_words)
         .concat(row.told)
         .concat(row.pin_words)
@@ -456,3 +465,18 @@ fn row_flake_closed(pin: string, owner: string, ticket: string, name: string) ->
 }
 
 fn row_test_no_package() -> string { "wisp test: name a path under packages/, or `--package=<name>`" }
+
+fn row_program_unsaid(p: string) -> string { "a program test the run said nothing of — its record was lost, or it never ran: ${p}" }
+
+/// THE PRINTING PROGRAM TESTS `scope` HOLDS ON DISK, as a row's log names them: each `.expected` beside
+/// its `.av`, by its path under the package's `src/`, extension dropped. A run that says nothing of
+/// one has not proved it, however it exited.
+fn row_programs_owed(pkg: string, scope: List<string>) -> List<string> {
+    let head = "packages/${pkg}/src/"
+    row_distinct_sorted(
+        [stem.substring(head.length, stem.length) for p in scope for f in files_of(p) if f.ends_with(EXPECTED) for stem in [f.substring(0, f.length - EXPECTED.length)] if stem.starts_with(head) && exists("${stem}.av")],
+    )
+}
+
+/// What a printing program test's proof is named by, beside its source.
+const EXPECTED: string = ".expected"
