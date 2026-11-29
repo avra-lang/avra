@@ -2325,13 +2325,16 @@ impl Checking {
     /// Notes `e`, at a seat that joins it to no sibling.
     fn joined_by_nothing(e: ExprId) { self.unjoined.set_at(e.index, true) }
 
+    /// Whether `e`'s seat joins it to no sibling.
+    fn stands_alone(e: ExprId) -> bool { self.unjoined.get()[e.index] }
+
     /// Whether nothing past `expected` pins what `e` leaves unpinned: a seat known whole, a value
     /// dropped, or a free one no sibling joins — never one a call still infers, nor a block's value
     /// an `if` or a `??` joins.
     fn pins_nothing_later(e: ExprId, expected: Expected) -> bool {
         match expected {
             .Exactly(_) or .Dropped -> true,
-            .Free -> self.unjoined.get()[e.index],
+            .Free -> self.stands_alone(e),
             .Unknown or .Partly(_) -> false,
         }
     }
@@ -4320,21 +4323,22 @@ impl Checking {
                 ) { return null }
         let answer? = f.answer else { return null }
         if answer.fills_all(found) { return answer.filled(found) }
-        if static_callee != null && (expected is .Free || expected is .Dropped) { self.static_unpinned(static_callee!, f, found) }
+        if static_callee != null && (expected is .Free || expected is .Dropped) { self.static_unpinned(static_callee!, f, found, expected) }
         null
     }
 
-    /// Whether `e` is the whole value a statement binds or hands on: nothing around it can say more of
-    /// its type.
-    fn stands_alone(e: ExprId) -> bool { self.store.stmt_ids().any((s) -> self.store.stmt_value(s)?.index == e.index) }
-
-    /// A call of the static `callee`, of type `f`, that `found` fills, the whole value of a
-    /// statement nothing wants a type of, refused at its first type parameter the answer names and
-    /// no seat does: nothing it's handed can fill that parameter.
-    mut fn static_unpinned(callee: string, f: SignedType, found: Map<string, SignedType>) {
+    /// A call of the static `callee`, of type `f`, that `found` fills, under `expected` where
+    /// nothing pins it later, refused at its first type parameter the answer names and no seat does:
+    /// nothing it's handed can fill that parameter.
+    mut fn static_unpinned(
+        callee: string,
+        f: SignedType,
+        found: Map<string, SignedType>,
+        expected: Expected,
+    ) {
         if self.meanings { return }
         let at? = self.site_node() else { return }
-        if !self.stands_alone(at) { return }
+        if !self.pins_nothing_later(at, expected) { return }
         let seated = flatten([s.ty.parameters() for s in f.seats])
         let open? = (f.answer?.parameter_types() ?? []).find(left_open(it, found, seated)) else { return }
         let name = match open.head { .Parameter(_, n) -> n, rest -> "" }
