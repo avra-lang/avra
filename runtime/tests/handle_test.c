@@ -12,7 +12,8 @@
 
 #include "../avra_runtime.h"
 
-void* avra_handle_made(int64_t raw, void (*close)(int64_t), const char* resource, const char* closer);
+void* avra_handle_made(int64_t raw, int64_t closer_at, const char* resource, const char* closer);
+void avra_closer_set(int64_t at, void (*call)(void* ctx, int64_t raw), void* ctx);
 int64_t avra_handle_raw(void* h);
 void avra_handle_close(void* h);
 int64_t avra_handles_open(const char* resource);
@@ -23,10 +24,17 @@ static int g_checks = 0, g_fails = 0;
 static int64_t g_closed = 0;
 static int64_t g_closed_raw_sum = 0;
 
-static void counting_close(int64_t raw) {
+static void counting_close(void* ctx, int64_t raw) {
     g_closed++;
     g_closed_raw_sum += raw;
+    (*(int64_t*)ctx)++;
 }
+
+// What the counting closer's table entry counts through its own `ctx`.
+static int64_t g_through_ctx = 0;
+
+// The closer table's entry for every resource here.
+#define COUNTING 3
 
 // The run a child makes: `what` ends it, and its status says how.
 static int child_status(void (*what)(void)) {
@@ -43,16 +51,21 @@ static int child_status(void (*what)(void)) {
 }
 
 static void read_after_close(void) {
-    void* h = avra_handle_made(7, counting_close, "Probe", "probe_close");
+    void* h = avra_handle_made(7, COUNTING, "Probe", "probe_close");
     avra_handle_close(h);
     (void)avra_handle_raw(h);
+}
+
+static void unslotted(void) {
+    void* h = avra_handle_made(1, 77, "Orphan", "orphan_close");
+    avra_rc_release(h);
 }
 
 // The guarded leg, run in a process of its own because the guard is read at start.
 static int guarded(void) {
     g_closed = 0;
     for (int64_t i = 0; i < 10; i++) {
-        void* h = avra_handle_made(i, counting_close, "Guarded", "guarded_close");
+        void* h = avra_handle_made(i, COUNTING, "Guarded", "guarded_close");
         avra_rc_retain(h);
         avra_rc_release(h);
         avra_rc_release(h);
@@ -63,10 +76,11 @@ static int guarded(void) {
 }
 
 int main(int argc, char** argv) {
+    avra_closer_set(COUNTING, counting_close, &g_through_ctx);
     if (argc > 1 && strcmp(argv[1], "guarded") == 0) return guarded();
 
     for (int64_t i = 1; i <= 50; i++) {
-        void* h = avra_handle_made(i, counting_close, "Probe", "probe_close");
+        void* h = avra_handle_made(i, COUNTING, "Probe", "probe_close");
         avra_rc_retain(h);
         CHECK(avra_handle_raw(h) == i, "a handle answers what its resource answered");
         avra_rc_release(h);
@@ -76,9 +90,10 @@ int main(int argc, char** argv) {
     CHECK(g_closed == 50, "fifty handles dropped run their closer fifty times");
     CHECK(g_closed_raw_sum == 50 * 51 / 2, "each closer is handed its own handle's raw value");
     CHECK(avra_handles_open("Probe") == 0, "fifty handles dropped leave none open");
+    CHECK(g_through_ctx == 50, "each close is called through its table entry's own context");
 
     g_closed = 0;
-    void* early = avra_handle_made(99, counting_close, "Probe", "probe_close");
+    void* early = avra_handle_made(99, COUNTING, "Probe", "probe_close");
     avra_handle_close(early);
     CHECK(g_closed == 1, "an early close runs the closer now");
     avra_handle_close(early);
@@ -86,13 +101,14 @@ int main(int argc, char** argv) {
     avra_rc_release(early);
     CHECK(g_closed == 1, "the last release of a closed handle closes nothing");
 
-    void* kept = avra_handle_made(5, counting_close, "Kept", "kept_close");
+    void* kept = avra_handle_made(5, COUNTING, "Kept", "kept_close");
     CHECK(avra_handles_open("Kept") == 1, "a held handle counts as open under its resource");
     CHECK(avra_handles_open("") == 1, "the empty name counts every resource");
     avra_rc_release(kept);
     CHECK(avra_handles_open("") == 0, "released, it counts no more");
 
     CHECK(child_status(read_after_close) == 2, "a read after a close traps");
+    CHECK(child_status(unslotted) == 2, "a handle whose closer has no table entry traps at its close, naming its resource");
 
     const char* guard_env = getenv("AVRA_RC_GUARD");
     if (guard_env == NULL) {
