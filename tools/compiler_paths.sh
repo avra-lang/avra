@@ -15,14 +15,18 @@ set -eu
 key=0
 [ "${1:-}" != --key ] || { key=1; shift; }
 cd "${1:-.}"
-# the text of every `.av` source under `$1` git tracks, so nothing a build or a run leaves there adds a
-# package; outside a git tree, every `.av` there
+# NO PATHSPEC MAGIC: a worktree of a fresh clone answers `git ls-files` with no file at all under an
+# exclude pathspec (git 2.43), so the walk read no `use` and the key named a part of the tree. Every
+# listing here is plain, and tests/ are dropped from its output
+untested() { grep -Ev '(^|/)tests/' || :; }
+# the text of every `.av` source under `$1` the walk reads: git's tracked ones (`walk=git`, inside a git
+# tree), so nothing a build or a run leaves there adds a package; the files on disk (`walk=disk`)
 sources() {
-    if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    if [ "$walk" = git ]; then
         # one `cat` for the whole list: a file git tracks and the tree no longer holds says nothing
-        git ls-files -z -- "$1/*.av" ':(exclude,glob)**/tests/**' | xargs -0 cat 2>/dev/null || :
+        git ls-files -- "$1/*.av" | untested | tr '\n' '\0' | xargs -0 cat 2>/dev/null || :
     else
-        find "$1" -name '*.av' -type f -exec cat {} +
+        find "$1" -name '*.av' -type f ! -path '*/tests/*' -exec cat {} +
     fi
 }
 paths() {
@@ -43,10 +47,19 @@ paths() {
         printf '%s\n' Makefile backend runtime bootstrap packages/std-prelude
     } | sort -u
 }
+walk=disk
+git rev-parse --is-inside-work-tree >/dev/null 2>&1 && walk=git
 if [ "$key" = 1 ]; then
+    listed=$(paths)
+    # THE WALK PROVES ITSELF: a package the files on disk reach and git tracks, missing from the walk
+    # over git's listing, is a listing that lost files — refuse, never key a part of the tree
+    missing=$(walk=disk paths | while read -r p; do
+        printf '%s\n' "$listed" | grep -qx "$p" || [ -z "$(git ls-files -- "$p" | head -1)" ] || echo "$p"
+    done)
+    [ -z "$missing" ] || { echo "compiler_paths: git's listing walked past $(echo $missing) though git tracks them — no key from a part of the tree" >&2; exit 1; }
     # A listing that failed or came back empty names no tree: refuse, never
     # hash nothing into a key every tree would share.
-    files=$(git ls-files -s -- $(paths) ':(exclude,glob)**/tests/**')
+    files=$(git ls-files -s -- $listed | awk -F'\t' '$2 !~ /(^|\/)tests\//')
     [ -n "$files" ] || { echo "compiler_paths: git lists no compiler source here" >&2; exit 1; }
     printf '%s\n' "$files" | git hash-object --stdin
 else
