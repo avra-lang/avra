@@ -6,9 +6,7 @@
 # diagnostics, and in the formatter's receipt. For the package: every store
 # removed, one cold `check`, two no-op checks, then per scenario `rounds` warm
 # checks, each after ONE string literal in ONE body moved to text no earlier
-# round wrote (a repeated text is a store hit and measures nothing). Then the
-# same edit twice more, once under AVRA_QTRACE and once under AVRA_DB_GRAPH,
-# counted per family by `wisp measure graph` when this tree's compiler carries the flag.
+# round wrote (a repeated text is a store hit and measures nothing).
 # The file is restored after its scenario. Each timed line: label, wall ms,
 # exit status, the compiler's own `--time` line.
 set -u
@@ -17,7 +15,6 @@ export AVRA_STORE_KEPT_HERE=1
 A=${AVRA_BIN:-build/avra}
 R=${1:-3}
 here=$(cd "$(dirname "$0")" && pwd)
-families=packages/std-avrac/src/compiler/families/families.av
 export AVRA_MEM_CEILING_MB=${AVRA_MEM_CEILING_MB:-5000}
 out=${TMPDIR:-/tmp}/dbm_warm.$$
 now() { date +%s%N; }
@@ -36,19 +33,6 @@ text = open(orig, encoding="utf-8").read()
 open(dest, "w", encoding="utf-8").write(text.replace(lit, lit + " " + word, 1))
 PY
 }
-# The same run again under each of the kernel's two traces, counted per family.
-traced() {
-    [ -f "$families" ] || return 0
-    edited "$2" "$3" "$1-q"
-    AVRA_QTRACE=1 "$A" check "$pkg" 2> "$out.q" > /dev/null
-    echo "$1.qtrace"
-    sh "$here/../../wisp" measure graph --qtrace "$out.q" "$families"
-    edited "$2" "$3" "$1-g"
-    AVRA_DB_GRAPH=1 "$A" check "$pkg" 2> "$out.g" > /dev/null
-    echo "$1.graph"
-    sh "$here/../../wisp" measure graph --m1 "$out.g" "$families"
-    rm -f "$out.q" "$out.g"
-}
 scenario() {
     label=$1
     f=$2
@@ -61,7 +45,6 @@ scenario() {
         checked "$label.edit$i"
         i=$((i + 1))
     done
-    traced "$label" "$f" "$lit"
     cp "$out.orig" "$f"
     rm -f "$out.orig"
     checked "$label.restored"
