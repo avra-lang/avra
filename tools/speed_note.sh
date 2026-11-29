@@ -107,7 +107,7 @@ compare() {
         med=$(printf '%s\n' "$ratios" | median)
         medpct=$(awk -v m="$med" 'BEGIN { printf "%.0f", (m - 1) * 100 }')
     fi
-    # THE RUNNER'S OWN MEASURE: tools/calib.py ran a fixed workload in this job, and its growth over main's is how
+    # THE RUNNER'S OWN MEASURE: `wisp cost calib` ran a fixed workload in this job, and its growth over main's is how
     # much slower the machine itself was. It stands in for the median in a job with too few CPU rows, and
     # lifts it when it is the larger: a row gates only beyond twice what the runner explains.
     cal=$(awk '$1 ~ /^speed\.calib-ms/ { print $1; exit }' "$cur" 2>/dev/null)
