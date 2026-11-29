@@ -1,0 +1,45 @@
+//! `avra fmt` ANSWERS OVER A LARGE FILE INSIDE A BOUND: the routes benchmark's 4,400 lines, with
+//! `asked`'s two one-body arms merged as `avra fix --only compiler.one_body_arms` writes them, are
+//! checked inside the package the file stands in — a real child under an external deadline, so a
+//! formatter that never returns fails this case and never hangs the suite.
+use @std.io.{make_dirs, read_text, write_text}
+use @std.process.{tool, cmd}
+use @std.time.{ms, stamp}
+
+/// The two arms the merge joins, as the benchmark's source spells them.
+const BOUND_ARMS: string = "    match framed(raw, 0, 0, limits()) {\n        .Complete(head) -> Request { raw: raw, head: head, body: Body.Empty, peer: \"b\", params: Unrouted {} },\n        .Partial -> asked(line),\n        .Refused(_) -> asked(line),\n    }\n"
+
+/// The one line `avra fix` splices in their place.
+const BOUND_MERGED: string = "    match framed(raw, 0, 0, limits()) { .Complete(head) -> Request { raw: raw, head: head, body: Body.Empty, peer: \"b\", params: Unrouted {} }, .Partial or .Refused(_) -> asked(line) }\n"
+
+/// The routes benchmark as a package of its own under the tree's scratch directory, its arms merged;
+/// the path of its main file, or null where the source no longer holds the arms the merge joins.
+fn bound_merged_routes() -> string? {
+    let tree = tree_root()
+    let text = read_text("${tree}/benchmarks/http/routes/src/main.av") catch { return null }
+    if !text.contains(BOUND_ARMS) { return null }
+    let root = "${scratch_dir()}/fmt-bound-${stamp()}"
+    let _ = make_dirs("${root}/src")
+    let manifest = "[package]\nname = \"routes-bench\"\nversion = \"0.0.1\"\n\n[dependencies]\n\"@std/http\" = { path = \"${tree}/packages/std-http\" }\n\"@std/time\" = { path = \"${tree}/packages/std-time\" }\n"
+    let _ = write_text("${root}/avra.toml", manifest)
+    let _ = write_text("${root}/src/main.av", text.replace(BOUND_ARMS, BOUND_MERGED))
+    "${root}/src/main.av"
+}
+
+/// Whether `fmt --check` over `path` answered any verdict inside twenty seconds.
+fn bound_checked(path: string) -> bool {
+    let t = tool(avra_bin()) catch { return false }
+    match (cmd(t, ["fmt", "--check", path]) with { timeout: ms(20000) }).outcome() {
+        .Ok(_) -> true,
+        .Err(e) -> !(e is .TimedOut),
+    }
+}
+
+spec "avra fmt — a large file answers inside a bound" {
+    given "the routes benchmark with two one-body arms merged onto one line" {
+        then "`fmt --check` over it answers inside twenty seconds" {
+            let path? = bound_merged_routes() else { return false }
+            bound_checked(path)
+        }
+    }
+}
