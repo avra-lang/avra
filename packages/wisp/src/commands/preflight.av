@@ -80,7 +80,7 @@ type Change = { base: string, paths: List<string>, compiler_paths: List<string>,
 type TestUnit = { home: string, package: string, tests: List<string>, program: bool }
 
 /// A unit the change reaches, and the key its result is kept under.
-type Kept = { unit: TestUnit, key: string }
+type Kept = { unit: TestUnit, key: string, ui: bool }
 
 /// A unit the change reaches and its closure, null where the closure is unknown.
 type Reached = { unit: TestUnit, closure: List<string>?, unknown: string }
@@ -111,9 +111,10 @@ fn asked(base: string) -> int {
     }
     println("preflight: compiler ${compiler.said}")
     let avra = "AVRA_BIN=${compiler.bin} ./avra"
-    ran = ran.concat([step(u) for u in quick_units(change, avra)])
-    ran = ran.concat([step(u) for u in sorted_by(keeper_units(change), cheaper)])
     let ix = tree_index(lines(stdout_of("git ls-files -co --exclude-standard")))
+    ran = ran
+        .concat([kept_step(q.work, q.inputs, compiler.print) for q in quick_units(change, avra, ix)])
+    ran = ran.concat([step(u) for u in sorted_by(keeper_units(change), cheaper)])
     let reached = reached_units(change, ix)
     let keys = units_keyed(reached, ix, compiler.print)
     let fresh = [a for a in [unkept(k) for k in keys] if !a.unit.tests.is_empty()]
@@ -124,22 +125,116 @@ fn asked(base: string) -> int {
     )
     if !fresh.is_empty() { ran.push(step(Work { name: "libs", secs: 0, line: "make -s -o avra libs" })) }
     let _ = make_dirs(RESULTS)
+    let pages = !fresh.any(it.ui) ||
+        step(Work { name: "wasm runtime", secs: 0, line: "make -s -o avra wasm-runtime" }).held
+    if !pages {
+        println(
+            "preflight: this container builds no wasm runtime — a page's cases are not runnable here, and the gate's",
+        )
+    }
     for group in grouped(fresh) {
-        let w = suite_work(avra, group)
-        let r = step(w)
-        ran.push(r)
-        let words = text_or_empty("build/preflight/${log_name(w.name)}.run")
-        // a red run keeps its files that no failure names only where it reached its own count: one cut
-        // short by a trap or a bound said nothing of the files it never ran
-        let whole = words.contains(" tests passed")
-        let failing = failing_files(words)
-        for a in group {
-            for t in a.unit.tests {
-                if r.held || whole && !a.unit.program && !failing.any((f) -> f.ends_with("/${t}")) { let _ = write_text(result_of(a.key, t), "pass\n") }
-            }
+        let shards = sharded(group, cores())
+        let first = shard_said(shard_run([shards[0]], avra, "${group[0].unit.package}"), pages)
+        ran.push(first.ran)
+        let peak = first.peak_kb
+        let room = if peak > 0 { available_kb() * 4 / 5 / peak } else { 1 }
+        for batch in batches(shards.drop(1), if room < 1 { 1 } else { room }) {
+            let said = shard_run(batch, avra, "${group[0].unit.package}")
+            ran.push(shard_said(said, pages).ran)
         }
     }
     ended(ran, began, [])
+}
+
+/// One test path to ask: its unit's key, the path, its package, whether it is a program test, and whether
+/// its closure reaches a page (`@std/ui`), which only a container that builds the wasm runtime runs.
+type AskedPath = { key: string, test: string, package: string, program: bool, ui: bool }
+
+/// A unit's paths to ask, each its own.
+fn asked_of(k: Kept) -> List<AskedPath> {
+    [AskedPath { key: k.key, test: t, package: k.unit.package, program: k.unit.program, ui: k.ui } for t in k.unit.tests]
+}
+
+/// The cores this container has.
+fn cores() -> int { parse_int(stdout_of("nproc")) ?? 1 }
+
+/// The memory this container has free now, in KB.
+fn available_kb() -> int { parse_int(stdout_of("awk '/^MemAvailable:/ { print \$2 }' /proc/meminfo")) ?? 0 }
+
+/// A group's paths dealt into as many shards as the cores, a shard at least four paths.
+fn sharded(group: List<Kept>, n: int) -> List<List<AskedPath>> {
+    let all = flatten_asked([asked_of(k) for k in group])
+    let want = (all.length + 3) / 4
+    let count = if want < 1 { 1 } else if want < n { want } else { n }
+    [[a for j, a in all if j % count == i] for i in 0..count]
+}
+
+fn flatten_asked(xss: List<List<AskedPath>>) -> List<AskedPath> { xss.fold([], (acc, xs) -> acc.concat(xs)) }
+
+/// `xs` in runs of at most `n`.
+fn batches(xs: List<List<AskedPath>>, n: int) -> List<List<List<AskedPath>>> {
+    [[x for j, x in xs if j / n == i] for i in 0..(xs.length + n - 1) / n]
+}
+
+/// A batch of shards run at once, each judged as the gate's row judges it — the lane's own `wisp test
+/// --judge`, its paths the scope its pins are read for — its words, verdict and peak in files of its own.
+type ShardRun = { ran: Ran, shards: List<List<AskedPath>>, runs: List<string> }
+
+fn shard_run(batch: List<List<AskedPath>>, avra: string, package: string) -> ShardRun {
+    let runs = ["build/preflight/tests-${log_name(package)}-${i}-${blake3_hex(paths_of(s).join(" ").bytes()).substring(0, 8)}.run" for i, s in batch]
+    let lines = [shard_line(avra, package, paths_of(s), runs[i]) for i, s in batch]
+    let name = "tests packages/${package} (${batch.length} shard(s), ${batch.fold(0, (n, s) -> n + s.length)} path(s))"
+    ShardRun {
+        ran: step(Work { name: name, secs: 0, line: "${lines.join(" & ")}; wait" }),
+        shards: batch,
+        runs: runs,
+    }
+}
+
+fn paths_of(s: List<AskedPath>) -> List<string> { [a.test for a in s] }
+
+/// One shard: its paths' suite run, then the gate's judgement of it over those paths.
+fn shard_line(avra: string, package: string, paths: List<string>, run: string) -> string {
+    "( /usr/bin/time -f '%M' -o ${run}.peak env AVRA_SUITE_ALL=1 ${avra} test ${paths.join(" ")} > ${run} 2>&1; st=\$?; ./wisp test --judge=${run} --status=\$st --package=packages/${package} ${paths.join(" ")} > ${run}.judged 2>&1; echo \$? > ${run}.verdict )"
+}
+
+/// What a batch's shards said: each shard's judgement, a red one's words, what each keeps; a shard whose
+/// only failures are a page's where no page runs is said not runnable here, and keeps nothing of them.
+type ShardSaid = { ran: Ran, peak_kb: int }
+
+fn shard_said(r: ShardRun, pages: bool) -> ShardSaid {
+    mut peak = 0
+    mut held = true
+    for i, s in r.shards {
+        let run = r.runs[i]
+        let words = text_or_empty(run)
+        let failing = failing_files(words)
+        let verdict = text_or_empty("${run}.verdict").trim() == "0"
+        let whole = words.contains(" tests passed")
+        let unrunnable = !pages &&
+            !failing.is_empty() &&
+            failing.all((f) -> s.any((a) -> a.ui && f.ends_with("/${a.test}")))
+        let p = parse_int(text_or_empty("${run}.peak").trim()) ?? 0
+        if p > peak { peak = p }
+        if !verdict {
+            if unrunnable {
+                println(
+                    "preflight: not runnable here — ${failing.length} page case(s) in ${run}: the gate runs them",
+                )
+            } else {
+                held = false
+                println(stdout_of("grep -v '^verdict\\|^empty\$' ${run}.judged | tail -12"))
+            }
+        }
+        for a in s {
+            let named = failing.any((f) -> f.ends_with("/${a.test}"))
+            if verdict && !named || whole && !a.program && !named { let _ = write_text(result_of(a.key, a.test), "pass\n") }
+        }
+    }
+    println(
+        "preflight: ${if held { "held" } else { "REFUSED" }} ${r.ran.name}, judged by the gate's pins, peak ${peak / 1024} MB",
+    )
+    ShardSaid { ran: Ran { name: r.ran.name, held: held, secs: r.ran.secs }, peak_kb: peak }
 }
 
 /// A unit's key with only its test paths no result is kept for.
@@ -152,6 +247,7 @@ fn unkept(k: Kept) -> Kept {
             program: k.unit.program,
         },
         key: k.key,
+        ui: k.ui,
     }
 }
 
@@ -244,13 +340,38 @@ fn marks_program(f: string) -> bool {
 /// of every file its closure holds, read by one `git hash-object`.
 fn units_keyed(reached: List<Reached>, ix: TreeIndex, print: string) -> List<Kept> {
     let closures = [r.closure ?? ix.paths.keys() for r in reached]
-    let all = sorted_by(set_of([f for c in closures for f in c]).keys(), text_before)
+    let blob = blobs_of(sorted_by(set_of([f for c in closures for f in c]).keys(), text_before))
+    [Kept {
+        unit: r.unit,
+        key: blake3_hex(key_text(print, r.unit.home, closures[i], blob).bytes()),
+        ui: closures[i].any(it.starts_with("packages/std-ui/")),
+    } for i, r in reached]
+}
+
+/// Each path's bytes' hash, by one `git hash-object`.
+fn blobs_of(all: List<string>) -> Map<string, string> {
     let _ = make_dirs("build/preflight")
     let _ = write_text("build/preflight/closure.paths", all.join("\n") + "\n")
     let hashes = lines(stdout_of("git hash-object --stdin-paths < build/preflight/closure.paths"))
     mut blob: Map<string, string> = {}
     for i, f in all { blob.set(f, if i < hashes.length { hashes[i] } else { "" }) }
-    [Kept { unit: r.unit, key: blake3_hex(key_text(print, r.unit.home, closures[i], blob).bytes()) } for i, r in reached]
+    blob
+}
+
+/// A fixed step kept as a test path is: a pass under the compiler's print, its line and its inputs' bytes
+/// is not run again.
+fn kept_step(u: Work, inputs: List<string>, print: string) -> Ran {
+    let at = "${RESULTS}/step-${blake3_hex(key_text(print, u.line, inputs, blobs_of(sorted_by(inputs, text_before))).bytes())}"
+    if exists(at) {
+        println("preflight: kept ${u.name} — passed before over these bytes")
+        return Ran { name: u.name, held: true, secs: 0 }
+    }
+    let r = step(u)
+    if r.held {
+        let _ = make_dirs(RESULTS)
+        let _ = write_text(at, "pass\n")
+    }
+    r
 }
 
 /// What a unit's key is the digest of: the compiler's print, the unit, and each closure file with its bytes'
@@ -361,22 +482,43 @@ fn generation(record: string) -> int { parse_int(word_at(record, 2)) ?? 1 }
 
 // THE STEPS
 
-/// fmt over the changed `.av`, each touched package's warm check against the idiom baseline, and voices
-/// where compiler source changed: the quick ones, first.
-fn quick_units(change: Change, avra: string) -> List<Work> {
+/// A fixed step and the files its answer is a function of, beside the compiler.
+type Quick = { work: Work, inputs: List<string> }
+
+/// fmt over the changed `.av`, each touched package's check against the idiom baseline, and voices where
+/// compiler source changed: the quick ones, first, each kept by what it reads — a check reads every
+/// package it reaches, so its inputs are every package's sources and manifests.
+fn quick_units(change: Change, avra: string, ix: TreeIndex) -> List<Quick> {
     let avs = [p for p in change.paths if p.ends_with(".av") && exists(p)]
-    let fmt = if avs.is_empty() { [] } else { [Work { name: "fmt", secs: 1, line: "${avra} fmt --check ${avs.join(" ")}" }] }
-    let idioms = [Work {
-        name: "idioms ${p}",
-        secs: 10,
-        line: "${avra} check ${p} --baseline tools/idioms.baseline",
+    let fmt = if avs.is_empty() {
+        []
+    } else {
+        [
+            Quick {
+                work: Work { name: "fmt", secs: 1, line: "${avra} fmt --check ${avs.join(" ")}" },
+                inputs: avs,
+            },
+        ]
+    }
+    let sources = [f for f in ix.paths.keys() if f.starts_with("packages/") && (f.ends_with(".av") || f.ends_with("/avra.toml"))]
+        .concat(["tools/idioms.baseline"])
+    let idioms = [Quick {
+        work: Work {
+            name: "idioms ${p}",
+            secs: 10,
+            line: "${avra} check ${p} --baseline tools/idioms.baseline",
+        },
+        inputs: sources,
     } for p in change.touched if exists("${p}/src")]
     let voices = if change.compiler {
         [
-            Work {
-                name: "voices",
-                secs: 30,
-                line: "${avra} voices --baseline tools/voices.baseline",
+            Quick {
+                work: Work {
+                    name: "voices",
+                    secs: 30,
+                    line: "${avra} voices --baseline tools/voices.baseline",
+                },
+                inputs: ["tools/voices.baseline"],
             },
         ]
     } else {
