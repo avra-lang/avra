@@ -249,6 +249,12 @@ if [ "$slice" = seconds ]; then
     echo "gate: $(grep -vc '^#' "$kept") path(s) in tools/gate/path.seconds"
     exit 0
 fi
+# A TREE'S KEY: what every verdict but cost's is a function of — HEAD's tree with the cost record left out,
+# so a cost-only commit, an amend and an empty commit on top all answer the key their tree was gated under
+if [ "$slice" = tree-key ]; then
+    git -C "$root" ls-tree -r HEAD | awk -F'\t' '$2 !~ /^cost\// && $2 != "tools/cost.candidates"' | sha256sum | cut -d' ' -f1
+    exit 0
+fi
 if [ "$slice" = unpack ]; then unpacked "$@"; fi
 # the seed keeps the rungs it climbs where `--ladder-cache <dir>` says, and takes up what is kept there
 ladder_cache=

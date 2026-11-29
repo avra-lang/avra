@@ -47,31 +47,44 @@ jobs:
       frees_laid: ${{ steps.slices.outputs.frees_laid }}
       sha8: ${{ steps.slices.outputs.sha8 }}
       reuse: ${{ steps.reuse.outputs.run }}
+      whole: ${{ steps.reuse.outputs.whole }}
+      key: ${{ steps.reuse.outputs.key }}
+      tree: ${{ steps.reuse.outputs.tree }}
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 2 }
       - name: safe directory
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
-      # A COST-ONLY COMMIT REUSES THE SLICES: where HEAD's diff from an ancestor touches only cost/ and
-      # tools/cost.candidates, and a gate run at that ancestor passed its seed and every slice, those verdicts
-      # stand for this tree too — only the cost slices and the verdict run again (tools/ci_wall.sh green). Its
-      # compiler is this tree's as well, so its pack and its census compiler are taken, never built again
+      # A TREE IS GATED ONCE: verdicts are a function of the tree, never of a commit or its message. A run
+      # whose verdict passed this very tree is kept as `gate-passed-<tree>`, and a seed of that tree takes
+      # every verdict from it and runs nothing. A run that passed every slice but cost is kept under the
+      # tree's key, its cost record left out (`gate.sh tree-key`), and a seed of that key takes its slice
+      # verdicts, its pack and its census compiler, so only the cost slices and the verdict run again —
+      # an amend, an empty commit on top and a cost-only commit alike
       - name: reuse
         id: reuse
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          git fetch -q --deepen=30 origin "$GITHUB_REF" 2> /dev/null || :
-          for a in $(git rev-list --first-parent -n 12 HEAD~1 2> /dev/null); do
-            git diff --quiet "$a" HEAD -- . ':(exclude)cost' ':(exclude)tools/cost.candidates' || break
-            run=$(sh tools/ci_wall.sh green "$a") || { echo "gate: whether $(printf '%.8s' "$a") passed every slice did not answer — every slice runs"; break; }
-            if [ -n "$run" ]; then
-              echo "gate: HEAD differs from $(printf '%.8s' "$a") in cost/ alone, and run $run passed every slice there — its slice verdicts stand, only the cost slices run"
-              echo "run=$run" >> "$GITHUB_OUTPUT"
-              echo "head8=$(printf '%.8s' "$a")" >> "$GITHUB_OUTPUT"
-              break
-            fi
-          done
+          key=$(sh tools/gate.sh tree-key)
+          tree=$(git rev-parse 'HEAD^{tree}')
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+          echo "tree=$tree" >> "$GITHUB_OUTPUT"
+          kept() {
+            curl -fsS --retry 3 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts?name=$1&per_page=10" |
+              jq -r '[.artifacts[] | select(.expired == false)] | first | .workflow_run.id // empty'
+          }
+          if whole=$(kept "gate-passed-$tree") && [ -n "$whole" ]; then
+            echo "gate: run $whole passed this very tree ($(printf '%.12s' "$tree")) — every verdict stands, nothing runs again"
+            echo "run=$whole" >> "$GITHUB_OUTPUT"
+            echo "whole=1" >> "$GITHUB_OUTPUT"
+          elif run=$(kept "gate-verdicts-$key") && [ -n "$run" ]; then
+            echo "gate: run $run passed every slice but cost over this tree's key ($(printf '%.12s' "$key")) — its slice verdicts stand, only the cost slices run"
+            echo "run=$run" >> "$GITHUB_OUTPUT"
+          else
+            echo "gate: no run passed this tree's key ($(printf '%.12s' "$key")) — every slice runs"
+          fi
       - if: steps.reuse.outputs.run != ''
         uses: actions/download-artifact@v4
         with: { name: gate-pack, path: reused-pack, run-id: "${{ steps.reuse.outputs.run }}", github-token: "${{ secrets.GITHUB_TOKEN }}" }
@@ -79,7 +92,7 @@ jobs:
         name: the reused run's pack
         run: |
           mkdir -p build/gate
-          mv "reused-pack/compiler-${{ steps.reuse.outputs.head8 }}.tar.gz" "build/gate/compiler-$(git rev-parse --short=8 HEAD).tar.gz"
+          for p in reused-pack/compiler-*.tar.gz; do mv "$p" "build/gate/compiler-$(git rev-parse --short=8 HEAD).tar.gz"; done
           sh tools/gate.sh unpack "build/gate/compiler-$(git rev-parse --short=8 HEAD).tar.gz"
       # THE BUILDER IS ONE DEFINITION: the release `gate-builder`'s compiler, which landing replaces
       # with the gated compiler of the run that landed. A cache never carries it: a gate/<x> branch
@@ -197,6 +210,8 @@ jobs:
   # the seed every slice waited for it; jobs dealt by seconds leave the cost jobs a runner when it ends
   census:
     needs: [seed]
+    # a tree already passed whole runs no cost slice again, and every job that needs this one skips with it
+    if: needs.seed.outputs.whole == ''
     runs-on: ubuntu-latest
     container: *gate-image
     timeout-minutes: 20
@@ -519,6 +534,8 @@ jobs:
   # THE MATRIX, UNCOUNTED: after the seed alone, beside the census (cost.sh --uncounted)
   cost-free:
     needs: [seed]
+    # a tree already passed whole runs no cost slice again, and every job that needs this one skips with it
+    if: needs.seed.outputs.whole == ''
     runs-on: ubuntu-latest
     container: *gate-image
     timeout-minutes: 20
@@ -530,6 +547,8 @@ jobs:
 
   answers-gen2:
     needs: [seed]
+    # a tree already passed whole runs no cost slice again, and every job that needs this one skips with it
+    if: needs.seed.outputs.whole == ''
     runs-on: ubuntu-latest
     container: *gate-image
     timeout-minutes: 20
@@ -597,9 +616,11 @@ jobs:
           printf '%-14s %-5s %s\n' slice verdict seconds
           failed=0
           reuse='${{ needs.seed.outputs.reuse }}'
-          [ -z "$reuse" ] || echo "gate: the slices' verdicts are run $reuse's — this commit differs from its head in cost/ alone"
+          whole='${{ needs.seed.outputs.whole }}'
+          if [ -n "$whole" ]; then echo "gate: every verdict is run $reuse's — it passed this very tree"
+          elif [ -n "$reuse" ]; then echo "gate: the slices' verdicts are run $reuse's — it passed this tree's key, its cost record aside"; fi
           for s in $(echo '${{ needs.seed.outputs.slices }}' | tr -d '[]",' ); do
-            case $s in cost-*) ;; *) [ -z "$reuse" ] || [ -f "verdicts/$s" ] || cp "reused/$s" "verdicts/$s" 2> /dev/null || : ;; esac
+            case $s in cost-*) [ -z "$whole" ] ;; *) [ -z "$reuse" ] ;; esac || [ -f "verdicts/$s" ] || cp "reused/$s" "verdicts/$s" 2> /dev/null || :
             line=$(cat "verdicts/$s" 2>/dev/null || echo "GATE $s - FAIL rows=0 failed=0 0s (no verdict)")
             verdict=$(echo "$line" | awk '{ print $4 }')
             secs=$(echo "$line" | awk '{ print $7 }')
@@ -615,6 +636,22 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: gate-verdicts
+          path: verdicts
+          retention-days: 7
+          if-no-files-found: ignore
+      # THE TREE'S KEYS, which a later seed looks up by name: every slice but cost passed under the key, and
+      # every slice passed under the tree itself
+      - if: always() && needs.seed.result == 'success' && steps.table.outputs.others == '0'
+        uses: actions/upload-artifact@v4
+        with:
+          name: gate-verdicts-${{ needs.seed.outputs.key }}
+          path: verdicts
+          retention-days: 7
+          if-no-files-found: ignore
+      - if: always() && needs.seed.result == 'success' && steps.table.outputs.failed == '0'
+        uses: actions/upload-artifact@v4
+        with:
+          name: gate-passed-${{ needs.seed.outputs.tree }}
           path: verdicts
           retention-days: 7
           if-no-files-found: ignore
@@ -666,7 +703,14 @@ jobs:
           git fetch -q --unshallow origin 2> /dev/null || :
           git fetch -q origin program:refs/remotes/origin/program
           base=$(git merge-base origin/program HEAD)
-          named=$(git log --format='%(trailers:key=Cost,valueonly)' "$base..HEAD" | sed '/^$/d' | tr '\n' ';' | sed 's/;$//; s/;/; /g')
+          # the train's own commits, and the newest lane commits wearing this very tree — an empty commit a
+          # lane put on top after the gate began carries its cause there
+          tree=$(git rev-parse 'HEAD^{tree}')
+          git fetch -q origin '+refs/heads/lane/*:refs/remotes/origin/lane/*' 2> /dev/null || :
+          same=$(git for-each-ref --format='%(objectname)' refs/remotes/origin/lane |
+            while read -r tip; do git log --first-parent -n 12 --format='%H %T' "$tip"; done | awk -v t="$tree" '$2 == t { print $1 }' | LC_ALL=C sort -u)
+          named=$({ git log --format='%(trailers:key=Cost,valueonly)' "$base..HEAD"; [ -z "$same" ] || git log --no-walk --format='%(trailers:key=Cost,valueonly)' $same; } |
+            sed '/^$/d' | awk '!seen[$0]++' | tr '\n' ';' | sed 's/;$//; s/;/; /g')
           if [ -n "$named" ]; then
             why=$named
           elif git diff --quiet "$base" HEAD -- $(sh tools/compiler_paths.sh); then
@@ -699,6 +743,7 @@ jobs:
           git commit -q -m "cost: accept — $cause" -m "Written by gate run $GITHUB_RUN_ID over ${{ needs.seed.outputs.sha8 }}; every cost slice's kept run judges clean against it."
           git push -q origin "HEAD:refs/heads/accept/$train"
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
           echo "accept: $(git rev-parse --short=8 HEAD) pushed as accept/$train — the landing takes it"
           { echo "#### cost accept"; echo "\`accept/$train\` $(git rev-parse --short=8 HEAD): $cause"; } >> "$GITHUB_STEP_SUMMARY"
       - if: always() && needs.seed.result == 'success' && steps.table.outputs.others == '0'
@@ -706,6 +751,15 @@ jobs:
         with:
           name: gate-accept
           path: accept
+          retention-days: 7
+          if-no-files-found: ignore
+      # THE ACCEPTED TREE PASSED TOO: its cost rows are the record every kept run judged clean against, so a
+      # gate of the accept commit takes every verdict from this run
+      - if: always() && steps.accept.outputs.tree != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: gate-passed-${{ steps.accept.outputs.tree }}
+          path: verdicts
           retention-days: 7
           if-no-files-found: ignore
       # THE GATE'S WALL IS JUDGED: its makespan against the record's target for its class, a train whose
