@@ -2,9 +2,17 @@
 //! descriptor behind — the table reaches no higher than it did
 use @std.net.{NetError, listen, connect, resolve, resolver_for}
 use @std.time.{secs, ms, sleep}
+use @std.io.{list_dir}
+use @std.text.{parse_int}
 
 /// How many lookup threads are still resolving.
 extern fn avra_net_lookups_running() -> int
+
+/// The port a descriptor's peer holds, or -errno with no peer.
+extern fn avra_net_peer_port(fd: int) -> int
+
+/// The port a descriptor is bound to, or -errno for no socket.
+extern fn avra_net_local_port(fd: int) -> int
 
 /// The highest of sixteen descriptors taken at once, each returned:
 /// the kernel hands out the lowest free, so one left behind anywhere
@@ -55,8 +63,24 @@ fn kept(before: int, tries: int, seen: string = "") -> Result<string, NetError> 
     settled(200)
     let r = reach()?
     if r < before + 4 { return .Ok("true") }
-    if tries < 2 { return .Ok("false (from ${before}:${seen} ${r})") }
+    if tries < 2 { return .Ok("false (from ${before}:${seen} ${r}; held${held()})") }
     kept(before, tries - 1, "${seen} ${r}")
+}
+
+/// Each descriptor open past the standard three, as `held_as` names it —
+/// read from the process's own listing, nothing where the platform has none.
+fn held() -> string {
+    let names = list_dir("/proc/self/fd") catch _ -> []
+    [" ${held_as(fd)}" for n in names for fd in [parse_int(n) ?? -1] if fd > 2].join("")
+}
+
+/// What descriptor `fd` is: a connection `fd:local>peer`, a socket with
+/// no peer `fd:local`, or `fd:-` for no socket at all.
+fn held_as(fd: int) -> string {
+    let local = avra_net_local_port(fd)
+    let peer = avra_net_peer_port(fd)
+    if peer >= 0 { return "${fd}:${local}>${peer}" }
+    if local >= 0 { "${fd}:${local}" } else { "${fd}:-" }
 }
 
 fn run() -> Result<string, NetError> {
