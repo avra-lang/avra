@@ -99,9 +99,15 @@ d=$(stamped_repo current)
 hook_in "$d"
 { [ "$status" = 1 ] && printf '%s' "$err" | grep -q "1 compiler commit(s) older than this tree"; } ||
     fail "a compiler built before the branch's own compiler commit gave $status: $err"
+# A LANDING'S NEW COMMIT OF THE SAME SOURCE: commits past the stamp, and HEAD's compiler source the stamp's
+d=$(stamped_repo old)
+printf '%s\n' '[ "$1" = compiler-hash ] && echo hash000' > "$d/tools/work"
+hook_in "$d"
+{ [ "$status" = 0 ] && printf '%s' "$err" | grep -q "formatting with"; } ||
+    fail "a compiler of HEAD's very source, commits behind it, gave $status: $err"
 for kind in current edited; do
     hook_in "$(stamped_repo $kind)"
     { [ "$status" = 0 ] && printf '%s' "$err" | grep -q "formatting with"; } ||
         fail "a $kind compiler gave $status: $err"
 done
-echo "hooks_pre_commit_check: refusal and accept witnessed — 9 fixtures"
+echo "hooks_pre_commit_check: refusal and accept witnessed — 10 fixtures"

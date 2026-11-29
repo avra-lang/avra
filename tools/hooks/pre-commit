@@ -18,6 +18,15 @@ if [ -z "$base" ] || git merge-base --is-ancestor "$base" origin/main 2>/dev/nul
 # commit HEAD holds compiler-source commits past is stale — the branch's own among them, so a verb the tree's
 # hook asks of its compiler is never asked of one built before it. `age` says so in $why (empty: usable).
 stamp=build/.avra-built-from
+# head_compiler_hash: the compiler-source hash of HEAD's own tree (`work compiler-hash`), empty where none answers
+head_compiler_hash() {
+    [ -f tools/work ] || return 0
+    hc=$(mktemp -d) || return 0
+    held=$(for p in $(sh tools/compiler_paths.sh . 2>/dev/null) tools; do git cat-file -e "HEAD:$p" 2>/dev/null && echo "$p"; done)
+    [ -z "$held" ] || git archive HEAD -- $held 2>/dev/null | tar -x -C "$hc" 2>/dev/null &&
+        sh tools/work compiler-hash "$hc" 2>/dev/null
+    find "$hc" -delete 2>/dev/null
+}
 age() {
     why=
     built_hash=
@@ -32,6 +41,9 @@ age() {
     if git cat-file -e "$built_at^{commit}" 2>/dev/null; then
         behind=$(git rev-list --count "$built_at..HEAD" -- $(sh tools/compiler_paths.sh . 2>/dev/null) ':(exclude,glob)**/tests/**' 2>/dev/null || echo 0)
     fi
+    # A COMMIT IS NOT A SOURCE: a landing commits the gated tree anew, so commits past the stamp can hold
+    # the very compiler source it was built from, and then it is current
+    [ "$behind" = 0 ] || [ "$(head_compiler_hash)" != "$built_hash" ] || behind=0
     [ "$behind" = 0 ] || why="build/avra was built at $(printf '%.8s' "$built_at"), $behind compiler commit(s) older than this tree — its fmt may disagree with the tree's"
 }
 # A STALE COMPILER IS REPLACED, NEVER WORKED AROUND: the one the depot or a worktree holds (`work compiler`),
