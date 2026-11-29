@@ -1,0 +1,117 @@
+// A HANDLE'S LAST RELEASE RUNS ITS CLOSER, ONCE: every copy is a counted
+// reference to one box, an early close leaves the last release nothing to
+// do, a read after a close traps naming the closer, a handle is never
+// cloned, and the count of open handles by resource says what a run left
+// open. Under AVRA_RC_GUARD, where a dead box is kept, the closer still
+// runs once.
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include "../avra_runtime.h"
+
+void* avra_handle_made(int64_t raw, void (*close)(int64_t), const char* resource, const char* closer);
+int64_t avra_handle_raw(void* h);
+void avra_handle_close(void* h);
+int64_t avra_handles_open(const char* resource);
+
+static int g_checks = 0, g_fails = 0;
+#define CHECK(cond, what) do { g_checks++; if (!(cond)) { g_fails++; fprintf(stderr, "handle_test: FAILED %s (%s:%d)\n", what, __FILE__, __LINE__); } } while (0)
+
+static int64_t g_closed = 0;
+static int64_t g_closed_raw_sum = 0;
+
+static void counting_close(int64_t raw) {
+    g_closed++;
+    g_closed_raw_sum += raw;
+}
+
+// The run a child makes: `what` ends it, and its status says how.
+static int child_status(void (*what)(void)) {
+    fflush(stdout);
+    fflush(stderr);
+    pid_t pid = fork();
+    if (pid == 0) {
+        what();
+        _exit(0);
+    }
+    int st = 0;
+    waitpid(pid, &st, 0);
+    return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+}
+
+static void read_after_close(void) {
+    void* h = avra_handle_made(7, counting_close, "Probe", "probe_close");
+    avra_handle_close(h);
+    (void)avra_handle_raw(h);
+}
+
+// The guarded leg, run in a process of its own because the guard is read at start.
+static int guarded(void) {
+    g_closed = 0;
+    for (int64_t i = 0; i < 10; i++) {
+        void* h = avra_handle_made(i, counting_close, "Guarded", "guarded_close");
+        avra_rc_retain(h);
+        avra_rc_release(h);
+        avra_rc_release(h);
+    }
+    CHECK(g_closed == 10, "under the guard, each handle's closer still runs exactly once");
+    CHECK(avra_handles_open("Guarded") == 0, "under the guard, no handle is left open");
+    return g_fails == 0 ? 0 : 1;
+}
+
+int main(int argc, char** argv) {
+    if (argc > 1 && strcmp(argv[1], "guarded") == 0) return guarded();
+
+    for (int64_t i = 1; i <= 50; i++) {
+        void* h = avra_handle_made(i, counting_close, "Probe", "probe_close");
+        avra_rc_retain(h);
+        CHECK(avra_handle_raw(h) == i, "a handle answers what its resource answered");
+        avra_rc_release(h);
+        CHECK(avra_handles_open("Probe") == 1, "a handle with a reference left stays open");
+        avra_rc_release(h);
+    }
+    CHECK(g_closed == 50, "fifty handles dropped run their closer fifty times");
+    CHECK(g_closed_raw_sum == 50 * 51 / 2, "each closer is handed its own handle's raw value");
+    CHECK(avra_handles_open("Probe") == 0, "fifty handles dropped leave none open");
+
+    g_closed = 0;
+    void* early = avra_handle_made(99, counting_close, "Probe", "probe_close");
+    avra_handle_close(early);
+    CHECK(g_closed == 1, "an early close runs the closer now");
+    avra_handle_close(early);
+    CHECK(g_closed == 1, "a second close is no second release");
+    avra_rc_release(early);
+    CHECK(g_closed == 1, "the last release of a closed handle closes nothing");
+
+    void* kept = avra_handle_made(5, counting_close, "Kept", "kept_close");
+    CHECK(avra_handles_open("Kept") == 1, "a held handle counts as open under its resource");
+    CHECK(avra_handles_open("") == 1, "the empty name counts every resource");
+    avra_rc_release(kept);
+    CHECK(avra_handles_open("") == 0, "released, it counts no more");
+
+    CHECK(child_status(read_after_close) == 2, "a read after a close traps");
+
+    const char* guard_env = getenv("AVRA_RC_GUARD");
+    if (guard_env == NULL) {
+        fflush(stderr);
+        pid_t pid = fork();
+        if (pid == 0) {
+            setenv("AVRA_RC_GUARD", "1", 1);
+            execl(argv[0], argv[0], "guarded", (char*)NULL);
+            _exit(127);
+        }
+        int st = 0;
+        waitpid(pid, &st, 0);
+        CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "the guarded leg closes each handle once");
+    }
+
+    if (g_fails) {
+        fprintf(stderr, "handle_test: %d of %d checks failed\n", g_fails, g_checks);
+        return 1;
+    }
+    printf("handle_test: %d checks passed\n", g_checks);
+    return 0;
+}

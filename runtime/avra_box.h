@@ -12,10 +12,25 @@
 #include <stdint.h>
 
 // A box's KIND decides how it reclaims and clones: 0 a plain
-// allocation, 1 an array, 2 a map, 3 a string, 4 octets. Below zero it is not
-// counted: STATIC is immortal, DEAD is the guard's mark on a
+// allocation, 1 an array, 2 a map, 3 a string, 4 octets, 5 a handle. Below
+// zero it is not counted: STATIC is immortal, DEAD is the guard's mark on a
 // reclaimed box.
-enum { KIND_DEAD = -2, KIND_STATIC = -1, KIND_PLAIN = 0, KIND_ARRAY = 1, KIND_MAP = 2, KIND_STR = 3, KIND_BYTES = 4 };
+enum { KIND_DEAD = -2, KIND_STATIC = -1, KIND_PLAIN = 0, KIND_ARRAY = 1, KIND_MAP = 2, KIND_STR = 3, KIND_BYTES = 4, KIND_HANDLE = 5 };
+
+// A HANDLE IS A BOX WHOSE LAST RELEASE RUNS ITS CLOSER. `raw` is what the
+// resource's C answered (a pointer or a table index, carried as a word),
+// `close` the closer called with it, `resource` and `closer` their names
+// for the trap and the witness, and `open` whether the closer is still
+// owed — cleared by an early close, so the last release closes nothing.
+// Every copy of a handle is a counted reference to this one box, so no
+// copy can outlive the resource.
+typedef struct {
+    int64_t raw;
+    void (*close)(int64_t raw);
+    const char* resource;
+    const char* closer;
+    int64_t open;
+} AvraHandle;
 
 // AN IMMORTAL BOX KEEPS ITS SHAPE. A `once` answer and a static
 // aggregate live for the process, so retain and release must no-op
@@ -45,7 +60,7 @@ typedef struct {
 } Header;
 
 // THE KIND WORD holds three fields in its four bytes, low byte first: the
-// kind (-8..4, signed), the flags, and a 16-bit STAMP. Every reader asks for
+// kind (-9..5, signed), the flags, and a 16-bit STAMP. Every reader asks for
 // exactly its field. A box a site has read is OBSERVED (flag bit 0): the
 // first write to it in a turn stamps it with the turn's number and logs it
 // once, and later writes that turn only compare. A static box carries
