@@ -6,7 +6,7 @@
 //! `avra_bin`, `scratch_dir` and `hang_bound` are the neighbouring tests'
 //! own.
 use @std.io.{make_dirs, write_text}
-use @std.process.{tool, cmd, inherited, exit_text, Ready, Exit, ProcessError}
+use @std.process.{tool, cmd, inherited, exit_text, Ready, Exit, Outcome, ProcessError}
 use @std.time.{ms, secs, stamp}
 use @std.net.{connect}
 use @std.text.{parse_int}
@@ -157,6 +157,7 @@ fn ended_by_signal() -> Result<string, ProcessError> {
     mut child = asked.start(Ready.Line(" at http://127.0.0.1:"), ms(120000))?
     let port = (child.out.split(" at http://127.0.0.1:").last() ?? "").split("/").first() ?? ""
     let exit = child.stop()
+    let ended = child.ended
     let again = cmd(tool(avra_bin())?, ["dev", "--port", port, root]) with { env: inherited(), timeout: hang_bound() }
     let released = match again.start(Ready.Line(" at http://127.0.0.1:"), ms(30000)) {
         .Ok(next) -> {
@@ -165,7 +166,7 @@ fn ended_by_signal() -> Result<string, ProcessError> {
         },
         .Err(_) -> false,
     }
-    "${exit_text(exit)} ${released}${unclean_words(exit, child.err)}"
+    "${exit_text(exit)} ${released}${unclean_words(exit, ended)}"
 }
 
 /// A running `dev` sent SIGTERM while a client holds one connection open, idle after its answer, as
@@ -188,11 +189,16 @@ fn ended_holding_a_connection() -> Result<string, ProcessError> {
     let _ = held.read(4096)
     let exit = child.stop()
     let _ = held.close()
-    "${exit_text(exit)}${unclean_words(exit, child.err)}"
+    "${exit_text(exit)}${unclean_words(exit, child.ended)}"
 }
 
-/// What `dev` said of its stopping, when it did not stop cleanly.
-fn unclean_words(exit: Exit, said: string) -> string { if exit is .Clean { "" } else { " — dev said: ${said}" } }
+/// What `dev` said, and how long its stop took, when it did not stop cleanly: the words its ending
+/// kept, since a stopped child hands what it said to its outcome.
+fn unclean_words(exit: Exit, ended: Outcome?) -> string {
+    if exit is .Clean { return "" }
+    let o? = ended else { return " — no ending kept" }
+    " — after ${o.took_ms} ms dev said: ${o.out.stdout}${o.out.stderr}"
+}
 
 /// What `ended_by_signal` says, or the reason it could not run, as one text a `then` shows whole.
 fn signal_said() -> string {
