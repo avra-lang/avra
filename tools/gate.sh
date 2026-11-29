@@ -98,11 +98,51 @@ EOF
 
 # WHAT THE COST RECORD MEASURES: the compiler's source, the record itself and the tools that run and judge it.
 # A tree that moved none of them since program measures what program's record already holds, so its gate
-# runs no cost slice; with no program to diff from, every one runs
+# runs no cost slice; with no program to diff from, every one runs. A package's tests/ are never the
+# compiler's source (tools/compiler_paths.sh), so a change there moves no count and no judge
 cost_moved() {
     base=$(git -C "$root" merge-base origin/program HEAD 2>/dev/null) || return 0
     ! git -C "$root" diff --quiet "$base" HEAD -- $(sh "$root/tools/compiler_paths.sh" "$root") cost tools/cost.sh tools/cost.candidates \
-        tools/census_compiler.sh tools/gate.sh packages/wisp
+        tools/census_compiler.sh tools/gate.sh packages/wisp ':(exclude,glob)**/tests/**'
+}
+
+# A COST PART'S MEASURING KEY: what its counts are a function of — the census compiler's source, the
+# snapshot every workload runs over, the tools that measure (wisp holds the edit table), and the part and
+# its share of the edits. The record and the candidates are left out: they judge a count and move none
+measure_key() {
+    {
+        sh "$root/tools/compiler_paths.sh" --key "$root"
+        cat "$root/cost/SNAPSHOT"
+        git -C "$root" ls-files -s -- tools/cost.sh tools/std_answers.sh tools/memcap.sh tools/census_compiler.sh tools/gate.sh packages/wisp
+        echo "part $1 edits ${2:-}"
+    } | sha256sum | cut -d' ' -f1
+}
+
+# kept_run <key>: the slice's run the last landing measured under <key> laid at build/cost (gate.yml lays
+# the release's runs at build/gate/cost-kept), said; fails where none was measured under it
+kept_run() {
+    kept_t="$root/build/gate/cost-kept/$slice.tar.gz"
+    [ -f "$kept_t" ] || return 1
+    tar -tzf "$kept_t" | awk '$0 !~ /^cost(\/|$)/ || $0 ~ /(^|\/)\.\.(\/|$)/ { bad = 1 } END { exit bad }' || return 1
+    [ "$(tar -xzOf "$kept_t" cost/measure.key 2>/dev/null)" = "$1" ] || return 1
+    rm -rf "$root/build/cost" && tar -xzf "$kept_t" -C "$root/build" || return 1
+    echo "fact cost-kept $slice measured at landing under key $(printf '%.12s' "$1") — judged, not run" >>"$out/rows"
+}
+
+# a cost part `$1` (with its edits' share `$2`) measured by `$3…`, or the landing's run under the same key
+# judged in its place; a measured run carries its key, so a landing publishes what it was measured under
+measured_or_kept() {
+    mk_part=$1 mk_share=$2
+    shift 2
+    mk_key=$(measure_key "$mk_part" "$mk_share")
+    if kept_run "$mk_key"; then
+        row "cost-$mk_part" sh "$root/wisp" cost judge build/cost
+        return
+    fi
+    "$@"
+    st=$?
+    [ ! -f build/cost/snapshot ] || echo "$mk_key" > build/cost/measure.key
+    return $st
 }
 
 # THE SLICES THIS TREE'S GATE RUNS: every slice, the cost slices only where what they measure moved
@@ -756,6 +796,9 @@ slice_sound() {
 # a cost part `$1` (with its edits' share `$2`), counted by the census compiler this slice builds from
 # the seed's compiler of generation 2 (tools/cost.sh refuses one less), or the one it already holds
 slice_cost() {
+    measured_or_kept "$1" "${2:-}" slice_cost_measured "$1" "${2:-}"
+}
+slice_cost_measured() {
     census_stands || census_made || return 1
     row "cost-$1" env COST_PART="$1" COST_EDITS="${2:-}" COST_COMPILER=build/avra.census make -s -o avra cost
     st=$?
@@ -767,6 +810,9 @@ slice_cost() {
 # a matrix part `$1` (with its edits' share `$2`), run uncounted by this tree's compiler of generation 2:
 # its rows are pass rows, which every compiler prints alike (cost-rows-agree)
 slice_uncounted() {
+    measured_or_kept "$1" "${2:-}" slice_uncounted_measured "$1" "${2:-}"
+}
+slice_uncounted_measured() {
     gen2_made
     row "cost-$1" env COST_PART="$1" COST_EDITS="${2:-}" sh tools/cost.sh judge --uncounted
 }
