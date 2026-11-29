@@ -10,7 +10,11 @@
 //!     own, built over the same machine store, exit and print as the warm build;
 //!   - NOTHING MOVED, NOTHING WORKED: the main package checked twice, the second check working out
 //!     no answer (`queries_computed=0`); for a save beside the sources, its neighbour is checked on
-//!     its own between the two.
+//!     its own between the two;
+//!   - WORK IS WHAT MOVED: in a copy of the tree checked alone — no machine store, one process — a
+//!     warm check works out exactly the questions whose record a cold check of the same tree keeps
+//!     otherwise than the step before kept it, and keeps the cold check's frontier
+//!     (docs/2026_11_28_WARM_COLD.md). `--held work` holds this one alone.
 //!
 //! TWO FIXTURES. `packages` is the model program of `store_fuzz/` over two packages, `app` and
 //! `lib`. `board` is tools/ui-board, its hydrate main its main, as a dev loop edits it. A failing
@@ -42,6 +46,7 @@ use @std.path.{joined_path}
 use @std.process.{tool_at, cmd, Env, EnvPair, Exit, ProcessError}
 use @std.text.{parse_int}
 use @std.time.{secs}
+use commands.{frontier_faults, reached, worked_faults}
 
 type StoreFuzzCmd = {}
 
@@ -51,9 +56,16 @@ impl Runnable for StoreFuzzCmd {
             eprintln("store_fuzz: no fixture `${args.option("fixture")}` — packages or board")
             return 2
         }
+        let held? = held_named(args.option("held")) else {
+            eprintln(
+                "store_fuzz: --held is `all` (the default) or `work`, not `${args.option("held")}`",
+            )
+            return 2
+        }
         let f = Fuzz {
             compiler: absolute(or_given(args.option("compiler"), "build/avra")),
             fixture: fixture,
+            held: held,
             serial: Cell.new(0),
         }
         let replay = args.option("replay")
@@ -74,8 +86,20 @@ export command store_fuzz {
     option steps { description: "ops a seed draws (default 10)" }
     option replay { description: "one said line, `seed=<n> ops=<kind>:<seed>,…`, run and kept" }
     option fixture { description: "packages (default) or board" }
+    option held { description: "`all` the invariants (the default), or `work`: WORK IS WHAT MOVED alone" }
     flag no_shrink { description: "say a failing sequence whole, unshrunk" }
     run: StoreFuzzCmd {}
+}
+
+/// Which invariants a step is held to: every one, or WORK IS WHAT MOVED alone.
+enum Held {
+    All
+    Work
+}
+
+/// The invariants `word` holds a step to; absent where it names none.
+fn held_named(word: string) -> Held? {
+    match word { "" or "all" -> Held.All, "work" -> Held.Work, _ -> null }
 }
 
 // ── the fixtures ────────────────────────────────────────────────
@@ -191,9 +215,9 @@ fn kept_as(path: string, text: string) -> Result<string, IoError> {
 
 // ── one sequence's run ──────────────────────────────────────────
 
-/// The fuzzer: the compiler under test, the fixture, and the serial each run's directory is named
-/// by.
-type Fuzz = { compiler: string, fixture: Fixture, serial: Cell<int> }
+/// The fuzzer: the compiler under test, the fixture, the invariants a step is held to, and the
+/// serial each run's directory is named by.
+type Fuzz = { compiler: string, fixture: Fixture, held: Held, serial: Cell<int> }
 
 /// What a sequence came to: it held, a step broke an invariant, or the harness could not hold it.
 enum Verdict {
@@ -287,13 +311,14 @@ impl Fuzz {
         (self.fixture.write)(start, where)?
         let first = run.built(self.fixture.main)?
         if first.exit != 0 { return Verdict.Broke("the first cold build failed: ${tail_of(first.words, 400)}") }
+        mut before = run.work_began(start)?
         for step in replayed(start, ops, self.fixture.apply) {
             (self.fixture.write)(step.model, where)?
-            let warm = run.built(self.fixture.main)?
-            let cold = run.cold()?
-            let failed = step_failure(warm, cold) ?? run.tripped() ?? run.store_fault()? ?? run
-                .fresh_failure(warm)? ?? run.work_failure(step.word == "beside")?
+            let failed = if self.held is .All { run.store_failure(step.word)? } else { null }
             if failed != null { return Verdict.Fails(step.index, "${step.word}: ${failed!}") }
+            let moved = run.work_moved(step.model, before)?
+            if moved.failed != null { return Verdict.Fails(step.index, "${step.word}: ${moved.failed!}") }
+            before = moved.frontier
         }
         Verdict.Holds
     }
@@ -354,8 +379,8 @@ impl Run {
         [
             EnvPair { name: "AVRA_CACHE_DIR", value: self.machine() },
             EnvPair { name: "AVRA_PROGRAM", value: "1" },
-            EnvPair { name: "AVRA_STORE_KEPT_HERE", value: "1" },
-            EnvPair { name: "AVRA_PROGRAM_NET", value: "0" },
+            KEPT_HERE,
+            NO_NET,
             EnvPair { name: "AVRA_FRONTIER_WALK_CHECK", value: self.trips },
             EnvPair { name: "AVRA_PROGRAM_MODE", value: "link=whole" },
         ]
@@ -377,21 +402,22 @@ impl Run {
 
     /// The same tree built cold, in the same place, every store set aside and put back after.
     fn cold() -> Result<Built, string> {
-        let aside = joined_path(self.where, "aside")
-        removed_tree(aside)?
-        io(make_dirs(aside))?
-        for i, s in self.stores() {
-            if exists(s) { io(renamed(s, joined_path(aside, "${i}")))? }
-        }
-        io(make_dirs(self.machine()))?
-        let got = (self with { trips: joined_path(self.where, "cold-trips") })
-            .built(self.fixture.main)
-        for i, s in self.stores() {
-            removed_tree(s)?
-            if exists(joined_path(aside, "${i}")) { io(renamed(joined_path(aside, "${i}"), s))? }
-        }
-        removed_tree(aside)?
-        got
+        let cold = self with { trips: joined_path(self.where, "cold-trips") }
+        set_aside(
+            self.stores(),
+            joined_path(self.where, "aside"),
+            self.machine(),
+            () -> cold.built(self.fixture.main),
+        )
+    }
+
+    /// The step's tree held to every invariant but WORK IS WHAT MOVED: the first broken, said;
+    /// absent where all hold.
+    fn store_failure(word: string) -> Result<string?, string> {
+        let warm = self.built(self.fixture.main)?
+        let cold = self.cold()?
+        step_failure(warm, cold) ?? self.tripped() ?? self.store_fault()? ?? self
+            .fresh_failure(warm)? ?? self.work_failure(word == "beside")?
     }
 
     /// The walk's trip, where one was written.
@@ -471,6 +497,139 @@ impl Run {
         let counts = [parse_int(w.substring(COMPUTED.length, w.length)) for l in (done.out + done.err).split("\n") for w in l.split(" ") if w.starts_with(COMPUTED)]
         counts.last() ?? null
     }
+}
+
+/// Every answer a check or build keeps, kept beside its package.
+const KEPT_HERE: EnvPair = EnvPair { name: "AVRA_STORE_KEPT_HERE", value: "1" }
+
+/// No answer asked of the program layer's net.
+const NO_NET: EnvPair = EnvPair { name: "AVRA_PROGRAM_NET", value: "0" }
+
+/// What a step's warm check came to: the frontier it kept, and how it worked out other than what
+/// the step reached, where it did.
+type Moved = { frontier: List<string>, failed: string? }
+
+// WORK IS WHAT MOVED: a copy of the tree, checked alone.
+impl Run {
+    /// Where the copy the warm checks are held over stands.
+    fn checked_at() -> string { joined_path(self.where, "checked") }
+
+    /// The copy's own machine store, which no check reads.
+    fn checked_machine() -> string { joined_path(self.checked_at(), "machine") }
+
+    /// Every store a check of the copy leaves.
+    fn checked_stores() -> List<string> {
+        [joined_path(self.checked_at(), "${p}/.avra-cache") for p in self.fixture.stored]
+            .concat([self.checked_machine()])
+    }
+
+    /// The copy's environment: no machine store, every answer kept beside its package, no net,
+    /// one process.
+    fn checked_env() -> List<EnvPair> {
+        [
+            EnvPair { name: "AVRA_CACHE_DIR", value: self.checked_machine() },
+            EnvPair { name: "AVRA_MACHINE_STORE", value: "0" },
+            KEPT_HERE,
+            NO_NET,
+            EnvPair { name: "AVRA_WORK_AHEAD_OFF", value: "1" },
+        ]
+    }
+
+    /// The copy's main package checked, the questions it worked out written to `worked` where one
+    /// is named.
+    fn copy_checked(worked: string) -> Result<Said, string> {
+        let words = if worked.is_empty() { [] } else { ["--worked", worked] }
+        let done = spawned(
+            self.compiler,
+            ["check"].concat(words).concat([joined_path(self.checked_at(), self.fixture.main)]),
+            self.checked_env(),
+            900,
+        )?
+        if done.code != 0 && done.code != 1 { fail "a check of the copy ended ${done.code}: ${tail_of(done.err, 300)}" }
+        done
+    }
+
+    /// The frontiers the copy's stores keep, a record's digest a line.
+    fn copy_frontier() -> Result<List<string>, string> {
+        mut lines: List<string> = []
+        for d in [d for s in self.checked_stores() for d in frontier_dirs(s)] {
+            let done = spawned(
+                self.compiler,
+                ["cache", "frontier", "--digests", d],
+                self.checked_env(),
+                300,
+            )?
+            if done.code != 0 { fail "`avra cache frontier --digests` isn't this compiler's: ${head_of(done.err, 200)}" }
+            lines = lines.concat(done.out.split("\n").filter(!it.trim().is_empty()))
+        }
+        lines
+    }
+
+    /// The copy laid as `m` and checked cold: the frontier the step after is held against.
+    fn work_began(m: Model) -> Result<List<string>, string> {
+        (self.fixture.write)(m, self.checked_at())?
+        let _ = self.copy_checked("")?
+        self.copy_frontier()
+    }
+
+    /// The copy laid as `m` and checked warm over what the step before kept, its frontier then, and
+    /// the same tree checked cold beside it, every store set aside: how the warm check's work is not
+    /// what the step reached from `before`, where it is not.
+    fn work_moved(m: Model, before: List<string>) -> Result<Moved, string> {
+        (self.fixture.write)(m, self.checked_at())?
+        let list = joined_path(self.where, "worked")
+        let _ = self.copy_checked(list)?
+        let worked = (io(read_text(list))?).split("\n").filter(!it.trim().is_empty())
+        let warm = self.copy_frontier()?
+        let cold = set_aside(
+            self.checked_stores(),
+            joined_path(self.where, "checked-aside"),
+            self.checked_machine(),
+            () -> self.cold_frontier(),
+        )?
+        self.lines_left("before", before)?
+        self.lines_left("warm", warm)?
+        self.lines_left("cold", cold)?
+        let faults = worked_faults(worked, reached(before, cold))
+            .concat(frontier_faults(warm, cold))
+        Moved { frontier: warm, failed: if faults.is_empty() { null } else { work_unheld(faults) } }
+    }
+
+    /// `lines` left beside the run as the file `name`, so a kept replay can be read whole.
+    fn lines_left(name: string, lines: List<string>) -> Result<string, string> {
+        io(write_text(joined_path(self.where, name), lines.map("${it}\n").join("")))
+    }
+
+    /// The copy checked with no store standing, and the frontier it kept.
+    fn cold_frontier() -> Result<List<string>, string> {
+        let _ = self.copy_checked("")?
+        self.copy_frontier()
+    }
+}
+
+/// What `f` answers with every one of `stores` set aside under `aside`, `machine` standing empty,
+/// and each put back after, whatever `f` kept in its place removed.
+fn set_aside<T>(stores: List<string>, aside: string, machine: string, f: fn() -> Result<T, string>) -> Result<
+    T,
+    string,
+> {
+    removed_tree(aside)?
+    io(make_dirs(aside))?
+    for i, s in stores {
+        if exists(s) { io(renamed(s, joined_path(aside, "${i}")))? }
+    }
+    io(make_dirs(machine))?
+    let got = f()
+    for i, s in stores {
+        removed_tree(s)?
+        if exists(joined_path(aside, "${i}")) { io(renamed(joined_path(aside, "${i}"), s))? }
+    }
+    removed_tree(aside)?
+    got
+}
+
+fn work_unheld(faults: List<string>) -> string {
+    "a warm check worked out other than what the step reached: ${faults.take(6).join("; ")}"
 }
 
 /// The word a check's count of worked answers is said under.
