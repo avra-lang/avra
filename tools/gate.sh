@@ -6,7 +6,7 @@
 # stores a cold row reads, bounds every command, keeps each row's words under build/gate/<slice>/, and
 # ends with ONE line:
 #   GATE <slice> <sha8> PASS|FAIL|OVER rows=<n> failed=<n> <seconds>s
-# exiting 0 on PASS, 1 on FAIL or OVER. A SLICE HAS A WALL BUDGET (GATE_SLICE_SECS, 900 s; 1500 s for an edit-f or edit-g part), its
+# exiting 0 on PASS, 1 on FAIL or OVER. A SLICE HAS A WALL BUDGET (GATE_SLICE_SECS, 900 s; 1500 s for keepers-heavy-1), its
 # compiler build included: one past it is stopped, its rows say `row <slice> OVER`, its verdict OVER.
 #
 #   sh tools/gate.sh list               each slice, one a line, with what it holds
@@ -79,8 +79,7 @@ findings-d the last third
 warnings-a witness_program_warnings — the cli built cold and again with no change
 warnings-b witness_program_warnings — the cases under tools/program-warnings/, against their frozen warnings
 warnings-c witness_program_warnings — the cli edited, built warm on the program layer
-edit-a     witness_program_edit, WITNESS_ONLY="embed infer composed gathered check lawed derived", the frontier walk checked
-edit-e     witness_program_edit, WITNESS_ONLY=rename, the frontier walk checked
+edit       witness_program_edit whole — the packages of their own, the fixture's numbered edits, its rename and its modes — the frontier walk checked
 keepers-a1 every keeper of KEEPERS_A1 no other slice runs, a row each
 keepers-a2 the same of KEEPERS_A2
 keepers-wasm the same of KEEPERS_WASM, the browser's libraries beside it
@@ -107,9 +106,6 @@ avrac-b|3|test packages/std-avrac — src/features/[a-e]*, its dirs dealt in tur
 avrac-d|2|test packages/std-avrac — src/features/[n-r]*, its dirs dealt in turn
 avrac-c|2|test packages/std-avrac — src/features/[f-m]*, its dirs dealt in turn
 avrac-e|2|test packages/std-avrac — src/features/[s-z]*, its dirs dealt in turn
-edit-n|13|witness_program_edit's numbered edits, each alone over its own cold product, the frontier walk checked; the witness's edit count held to the parts
-edit-f|2|witness_program_edit's whole-mode cases (modes-whole), each alone over its own cold product, the frontier walk checked
-edit-g|2|witness_program_edit's layered-mode cases (modes-layered), each alone over its own cold product, the frontier walk checked
 cli|7|test packages/cli, a row a test, dealt by their measured seconds (tools/gate/path.seconds), failing names held to tools/gate/cli.names
 program|6|the rows of program_rows — std-program, std-relation, rt-header, rt-ns and each runtime test (runtime/tests/*.c) — dealt in turn
 refusal|8|witness_program_refusal over its cases, dealt in turn
@@ -267,7 +263,7 @@ sha8=$(git rev-parse --short=8 HEAD)
 # A whole- or layered-mode edit part makes three cli builds, two of them cold, one alone in a process:
 # 640-780 s on the fastest runner, past 900 s on a slower one with nothing failing, so its budget is
 # its own.
-case $slice in edit-f-* | edit-g-* | keepers-heavy-1) slice_budget=1500 ;; *) slice_budget=900 ;; esac
+case $slice in keepers-heavy-1) slice_budget=1500 ;; *) slice_budget=900 ;; esac
 SLICE_SECS=${GATE_SLICE_SECS:-$slice_budget}
 if [ -z "${GATE_IN_BUDGET:-}" ] && [ "$slice" != pack ]; then
     started=$(date +%s)
@@ -983,14 +979,6 @@ part_of() {
         avrac-c) avrac $(features '[f-m]*' | dealt "$(($2 - 1))" "$3") ;;
         avrac-d) avrac $(features '[n-r]*' | dealt "$(($2 - 1))" "$3") ;;
         avrac-e) avrac $(features '[s-z]*' | dealt "$(($2 - 1))" "$3") ;;
-        edit-n)
-            # every numbered edit a part: a witness that holds another count than the parts runs none
-            have=$(sed -n "/^edits='/,/'\$/p" tools/witness_program_edit.sh | wc -l | tr -d ' ')
-            [ "$have" = "$3" ] || { echo "fact edit-n: witness_program_edit holds $have numbered edits, the gate deals $3" >>"$out/rows"; judged edit-n-count 1; return; }
-            edit_part "$2"
-            ;;
-        edit-f) edit_part "modes-whole-$2" ;;
-        edit-g) edit_part "modes-layered-$2" ;;
         pkgs) pkgs_part "$2" "$3" "${4:-}" ;;
         cli) slice_cli $(find packages/cli/src/tests packages/cli/src/commands/tests -mindepth 1 -maxdepth 1 ! -name '.*' | sort | dealt_by_seconds "$(($2 - 1))" "$3") ;;
         program)
@@ -1011,7 +999,7 @@ part_of() {
             ;;
         keepers-tw)
             export TOOL_WITNESS_SHARD="$(($2 - 1))/$3"
-            # the witnesses this gate runs by rows of its own (the edit witness's every part: edit-a, -e, -f, -g, -n)
+            # the witnesses this gate runs by rows of its own (the edit witness: edit)
             export TOOL_WITNESS_ELSEWHERE="witness_compiler_key.sh witness_program_differential.sh witness_program_doors.sh witness_program_fixes.sh witness_program_ledger.sh witness_program_needs.sh witness_program_refusal.sh witness_program_runs.sh witness_program_suites.sh witness_program_waits.sh witness_program_warnings.sh witness_program_edit.sh witness_place_kill.sh witness_machine_store.sh"
             keeper_share=$TOOL_WITNESS_SHARD keepers_run tool-witnesses
             planted_row tool-witnesses
@@ -1134,8 +1122,7 @@ if compiler; then
         warnings-a) warnings_part cold ;;
         warnings-b) warnings_part cases ;;
         warnings-c) warnings_part edit ;;
-        edit-a) edit_part "embed infer composed gathered check lawed derived" ;;
-        edit-e) edit_part rename ;;
+        edit) edit_part "" ;;
         keepers-a1) keepers_list KEEPERS_A1; planted_row fmt-lossless ;;
         keepers-a2) keepers_list KEEPERS_A2; planted_row traps ;;
         keepers-wasm) keepers_list KEEPERS_WASM; planted_row wasm-refuses ;;

@@ -1,23 +1,21 @@
 #!/bin/sh
-# A WARM EDIT BUILDS WHAT A COLD BUILD OF THE EDIT BUILDS, on the program layer.
-# A no-op build over a cold store first builds the cold product. Then for each
-# edit: the store the cold build left, the edit, a warm build with every fold
-# held to its body (AVRA_FOLD_CHECK) — then the same edited tree built cold; the
-# two unsigned products must be one file (a layered product compares as
-# `unsigned_at` below says). Then the edit taken back, built warm
-# over the edited tree's cold store, must be the first cold product. The edits:
-# a literal, a literal in a file of queries, two that change how many task tests
-# a body holds (the change a placement keyed by test position trapped on), one in
-# the cli and one in another package, an enum given a variant and a record given
-# a field, and a method given a seat: one with a default its caller in another
-# file leaves out, one that caller is changed to fill, and one with a default
-# the impls of a gathered trait in other files leave out; then a defaulted seat
-# added and renamed twice, each built over the store the one before left; a line added to the
-# cli's manifest, which re-judges that manifest alone; a call added to a body the program already
-# reaches, a body's only call of another dropped, so that one leaves the program, and two bodies
-# calling each other called anew, so taken back, the pair is cut loose of everything reaching it
-# and must leave the program though each still calls the other. Empties every
-# `.avra-cache` under packages/ and its own machine store.
+# A WARM EDIT BUILDS WHAT A COLD BUILD OF THE EDIT BUILDS, on the program layer, over the fixture
+# below: a program over a library, each file carrying the shape one edit guards, so every cold
+# reference is a build of seconds. A no-op build over a cold store first builds the cold product.
+# Then for each edit: the store the cold build left, the edit, a warm build with every fold held to
+# its body (AVRA_FOLD_CHECK) — then the same edited tree built cold; the two unsigned products must
+# be one file (a layered product compares as `unsigned_at` below says). Then the edit taken back,
+# built warm over the edited tree's cold store, must be the first cold product. The edits: a literal,
+# a literal in a library file a derive generates beside, two that change how many task tests a body
+# holds (the change a placement keyed by test position trapped on), one in the program and one in
+# the library, an enum given a variant and a record given a field, and a method given a seat: one
+# with a default its caller in another file leaves out, one that caller is changed to fill, and one
+# with a default trait impls in other files leave out; then a defaulted seat added and renamed
+# twice, each built over the store the one before left; a line added to the program's manifest,
+# which re-judges that manifest alone; a call added to a body the program already reaches, a body's
+# only call of another dropped, so that one leaves the program, and two bodies calling each other
+# called anew, so taken back, the pair is cut loose of everything reaching it and must leave the
+# program though each still calls the other. Then each mode built over a store the other mode left.
 # Then AN INFERRED ERROR FOLLOWS ITS REACH: in a package of its own, a fn a `?` reaches gains a
 # `fail` of a new type; the warm build must be the cold one, and taken back, the first cold product.
 # Then A LAW FOLLOWS ITS ITEM: in a package of its own, an impl's method renamed to a name an earlier
@@ -33,7 +31,7 @@
 #   twice; WITNESS_ONLY=infer the inferred error's alone; WITNESS_ONLY=check the instance check's edits;
 #   WITNESS_ONLY=derived one of three derived records' alone; WITNESS_ONLY=gathered a member appended to
 #   a collect gathered in closure, which a const folds.
-#   WITNESS_ONLY=lawed a law's edit alone; WITNESS_ONLY=modes the cli built in each mode over a store
+#   WITNESS_ONLY=lawed a law's edit alone; WITNESS_ONLY=modes the fixture built in each mode over a store
 #   the other left, working ahead and alone (modes-whole, modes-layered: one mode's).
 . "$(dirname "$0")/lib/scratch.sh"
 set -eu
@@ -54,21 +52,196 @@ export AVRA_PROGRAM=1
 export AVRA_STORE_KEPT_HERE=1
 mkdir -p "$AVRA_CACHE_DIR"
 
+# THE FIXTURE every numbered edit, the rename and the modes are made in: a program `app` over a
+# library `lib`, each file carrying the shape one edit guards — a literal in a body of the program,
+# a literal in a library file a derive generates beside, a call added in each package to a body whose
+# calls reach a cancel point (so each holds and keeps one task test more), an enum given a variant
+# and a record a defaulted field, a method given a seat its caller in another file leaves out or
+# fills, a seat with a default trait impls in other files leave out, a line of the program's
+# manifest, a call added to a body the program reaches, a body's only call of another dropped, and
+# two bodies calling each other called anew. Every cold reference is a build of seconds.
+fx="$tmp/fx"
+fixture_written() {
+    mkdir -p "$fx/lib/src" "$fx/app/src"
+    printf '[package]\nname = "@w/lib"\nversion = "0.0.1"\n' >"$fx/lib/avra.toml"
+    cat >"$fx/lib/src/time.av" <<'EOF'
+use @std.time.{ms, sleep}
+
+export fn parked(n: int) -> int { n + 1 }
+
+export fn pause(n: int) -> int {
+    sleep(ms(0))
+    parked(n)
+}
+EOF
+    cat >"$fx/lib/src/count.av" <<'EOF'
+use @std.meta.{Type, Directive}
+
+export trait Count {
+    static fn derive(t: Type) -> List<Directive> {
+        [Directive { twin: "", name: t.name, at: t.at, source: quote { impl ${t} { static fn count() -> int { ${t.fields.length} } } } }]
+    }
+}
+EOF
+    cat >"$fx/lib/src/queries.av" <<'EOF'
+use @std.meta.{derive}
+use count.{Count}
+
+@derive(Count)
+export type Asked = { a: int, b: int }
+
+export fn runs_nothing() -> string { "a file that runs no statement" }
+EOF
+    cat >"$fx/app/avra.toml" <<'EOF'
+[package]
+name = "app"
+version = "0.0.1"
+description = "The edit witness's program"
+
+[dependencies]
+"@w/lib" = { path = "../lib" }
+EOF
+    cat >"$fx/app/src/cache.av" <<'EOF'
+use @w.lib.time.{pause}
+
+type Pack = { print: string, octets: int }
+
+fn packs_listed(dir: string) -> List<Pack> {
+    let _ = pause(0)
+    [Pack { print: dir, octets: 3 }, Pack { print: "b", octets: 4 }]
+}
+
+fn cache_dir() -> string { "kept" }
+
+fn octets_of(packs: List<Pack>) -> int { packs.fold(0, (sum, p) -> sum + p.octets) }
+
+export fn cache_log() -> string {
+    println("avra cache log: no pack")
+    "logged"
+}
+
+export fn cache_clean(dir: string) -> string {
+    let before = packs_listed(dir)
+    let after = [p for p in before if p.octets > 3]
+    "packs ${before.length} → ${after.length} · bytes ${octets_of(before)} → ${octets_of(after)} · kept"
+}
+
+export fn cache_shared() -> int {
+    let shared = cache_dir()
+    shared.length
+}
+EOF
+    cat >"$fx/app/src/fmt.av" <<'EOF'
+enum Walk { Check, Write }
+
+type Tally = { examined: int, differing: int, refused: int, diffs: List<string> }
+
+export fn walked(check: bool) -> string {
+    let w = if check { Walk.Check } else { Walk.Write }
+    let t = Tally { examined: 1, differing: 0, refused: 0, diffs: [] }
+    "${w == Walk.Check} ${t.examined}"
+}
+EOF
+    cat >"$fx/app/src/baseline.av" <<'EOF'
+export type Finding = { file: string, line: int }
+
+export type Baseline = { sites: List<string> }
+
+impl Baseline {
+    fn news(findings: List<Finding>) -> List<Finding> {
+        [f for f in findings if !self.sites.contains(f.file)]
+    }
+}
+
+export fn loaded_baseline(path: string) -> Baseline { Baseline { sites: [path] } }
+EOF
+    cat >"$fx/app/src/check.av" <<'EOF'
+use baseline.{Finding, loaded_baseline}
+
+export fn checked(baseline: string) -> int {
+    let sites = [Finding { file: "a", line: 1 }, Finding { file: "b", line: 2 }]
+    let bad = loaded_baseline(baseline).news([s for s in sites])
+    bad.length
+}
+EOF
+    cat >"$fx/app/src/checking.av" <<'EOF'
+export type Cx = { names: Cell<List<string>> }
+
+impl Cx {
+    fn bind(
+        name: string,
+        narrowable: bool = false,
+        binder: int? = null,
+    ) {
+        self.names.set(self.names.get().concat([name]))
+    }
+}
+EOF
+    cat >"$fx/app/src/meaning.av" <<'EOF'
+use checking.{Cx}
+
+export trait Meaning {
+    fn typed(cx: Cx) -> int
+}
+EOF
+    cat >"$fx/app/src/lit.av" <<'EOF'
+use checking.{Cx}
+use meaning.{Meaning}
+
+export type Lit = { n: int }
+
+impl Meaning for Lit {
+    fn typed(cx: Cx) -> int {
+        cx.bind("lit")
+        self.n
+    }
+}
+EOF
+    cat >"$fx/app/src/name.av" <<'EOF'
+use checking.{Cx}
+use meaning.{Meaning}
+
+export type Name = { s: string }
+
+impl Meaning for Name {
+    fn typed(cx: Cx) -> int {
+        cx.bind(self.s, narrowable: true)
+        self.s.length
+    }
+}
+EOF
+    cat >"$fx/app/src/main.av" <<'EOF'
+use @w.lib.queries.{Asked, runs_nothing}
+use cache.{cache_log, cache_clean, cache_shared}
+use fmt.{walked}
+use check.{checked}
+use checking.{Cx}
+use meaning.{Meaning}
+use lit.{Lit}
+use name.{Name}
+
+let cx = Cx { names: Cell.new([]) }
+let parts: List<dyn Meaning> = [Lit { n: 1 }, Name { s: "x" }]
+let typed = [p.typed(cx) for p in parts].fold(0, (a, b) -> a + b)
+println("${cache_log()} ${cache_clean("d")} ${cache_shared()} ${walked(true)} ${checked("a")} ${typed} ${cx.names.get().length} ${Asked.count()} ${runs_nothing()}")
+EOF
+}
+
 # file|a line of it|what the line becomes, `\n` between lines; an edit of several
-# files joins its parts with ` ;; `
-edits='packages/cli/src/commands/cache.av|        println("avra cache log: no pack")|        println("avra cache log: no packs")
-packages/std-avrac/src/compiler/item_program.av|fn runs_nothing() -> string { "a file that runs no statement" }|fn runs_nothing() -> string { "a file that runs no statements" }
-packages/cli/src/commands/cache.av|    let before = packs_listed(dir)|    let before = packs_listed(dir)\n    let _ = packs_listed(dir).length
-packages/std-time/src/time.av|    match clock { .Task -> avra_fiber_sleep(d.ms()), .Host -> avra_fiber_sleep_host(d.ms()) }|    match clock { .Task -> avra_fiber_sleep(d.ms()), .Host -> avra_fiber_sleep_host(d.ms()) }\n    parked_until(avra_now_ns())
-packages/cli/src/commands/fmt.av|enum Walk { Check, Write }|enum Walk { Check, Write, Listed }
-packages/cli/src/commands/fmt.av|type Tally = { examined: int, differing: int, refused: int, diffs: List<string> }|type Tally = { examined: int, differing: int, refused: int, diffs: List<string>, skipped: int = 0 }
-packages/cli/src/commands/idiom_baseline.av|    fn news(findings: List<Finding>) -> List<Finding> {|    fn news(findings: List<Finding>, most: int = 0) -> List<Finding> {
-packages/cli/src/commands/idiom_baseline.av|    fn news(findings: List<Finding>) -> List<Finding> {|    fn news(findings: List<Finding>, most: int) -> List<Finding> { ;; packages/cli/src/commands/check_program.av|        let bad = loaded_baseline(baseline).news([s.finding for s in sites])|        let bad = loaded_baseline(baseline).news([s.finding for s in sites], 0)
-packages/std-avrac/src/core/checking.av|        binder: BindSite? = null,|        binder: BindSite? = null,\n        kept: bool = false,
-packages/cli/avra.toml|description = "The avra command"|description = "The avra command"\n# a note no law reads
-packages/cli/src/commands/cache.av|    let shared? = machine_layer() else { return 0 }|    let shared? = machine_layer() else { return 0 }\n    let _ = cache_dir().length
-packages/cli/src/commands/cache.av|            "packs ${before.length} → ${after.length} · bytes ${octets_of(before)} → ${octets_of(after)} · ${distinct([p.print for p in after]).length} compiler(s) kept"|            "packs ${before.length} → ${after.length} · ${distinct([p.print for p in after]).length} compiler(s) kept"
-packages/cli/src/commands/cache.av|fn octets_of(packs: List<PackListed>) -> int { packs.fold(0, (sum, p) -> sum + p.octets) }|fn cycle_a(n: int) -> int { if n > 0 { cycle_b(n - 1) } else { 0 } }\n\nfn cycle_b(n: int) -> int { if n > 0 { cycle_a(n - 1) } else { 0 } }\n\nfn octets_of(packs: List<PackListed>) -> int { packs.fold(cycle_a(2), (sum, p) -> sum + p.octets) }'
+# files joins its parts with ` ;; `; each file is the fixture's
+edits='app/src/cache.av|    println("avra cache log: no pack")|    println("avra cache log: no packs")
+lib/src/queries.av|export fn runs_nothing() -> string { "a file that runs no statement" }|export fn runs_nothing() -> string { "a file that runs no statements" }
+app/src/cache.av|    let before = packs_listed(dir)|    let before = packs_listed(dir)\n    let _ = packs_listed(dir).length
+lib/src/time.av|    sleep(ms(0))|    sleep(ms(0))\n    let _ = parked(n)
+app/src/fmt.av|enum Walk { Check, Write }|enum Walk { Check, Write, Listed }
+app/src/fmt.av|type Tally = { examined: int, differing: int, refused: int, diffs: List<string> }|type Tally = { examined: int, differing: int, refused: int, diffs: List<string>, skipped: int = 0 }
+app/src/baseline.av|    fn news(findings: List<Finding>) -> List<Finding> {|    fn news(findings: List<Finding>, most: int = 0) -> List<Finding> {
+app/src/baseline.av|    fn news(findings: List<Finding>) -> List<Finding> {|    fn news(findings: List<Finding>, most: int) -> List<Finding> { ;; app/src/check.av|    let bad = loaded_baseline(baseline).news([s for s in sites])|    let bad = loaded_baseline(baseline).news([s for s in sites], 0)
+app/src/checking.av|        binder: int? = null,|        binder: int? = null,\n        kept: bool = false,
+app/avra.toml|description = "The edit witness'"'"'s program"|description = "The edit witness'"'"'s program"\n# a note no law reads
+app/src/cache.av|    let shared = cache_dir()|    let shared = cache_dir()\n    let _ = cache_dir().length
+app/src/cache.av|    "packs ${before.length} → ${after.length} · bytes ${octets_of(before)} → ${octets_of(after)} · kept"|    "packs ${before.length} → ${after.length} · kept"
+app/src/cache.av|fn octets_of(packs: List<Pack>) -> int { packs.fold(0, (sum, p) -> sum + p.octets) }|fn cycle_a(n: int) -> int { if n > 0 { cycle_b(n - 1) } else { 0 } }\n\nfn cycle_b(n: int) -> int { if n > 0 { cycle_a(n - 1) } else { 0 } }\n\nfn octets_of(packs: List<Pack>) -> int { packs.fold(cycle_a(2), (sum, p) -> sum + p.octets) }'
 
 mkdir -p "$tmp/orig"
 
@@ -340,14 +513,16 @@ if [ -z "${WITNESS_ONLY:-}" ] || printf ' %s ' "$WITNESS_ONLY" | grep -q " gathe
     [ "${WITNESS_ONLY:-}" = gathered ] && exit 0
 fi
 
-stores() { find packages -name .avra-cache -type d -prune; }
-cold() { for d in $(stores); do find "$d" -mindepth 1 -delete; done; find "$AVRA_CACHE_DIR" -mindepth 1 -delete; }
+fixture_written
+# each store the fixture's builds leave, by its path under the fixture
+stores() { (cd "$fx" && find . -name .avra-cache -type d -prune); }
+cold() { for d in $(stores); do find "$fx/$d" -mindepth 1 -delete; done; find "$AVRA_CACHE_DIR" -mindepth 1 -delete; }
 build() {
-    if ! "$@" "$avra" build packages/cli >"$tmp/log" 2>&1; then
+    if ! "$@" "$avra" build "$fx/app" >"$tmp/log" 2>&1; then
         echo "witness_program_edit: the build failed:" >&2; tail -5 "$tmp/log" >&2; exit 1
     fi
 }
-unsigned() { unsigned_at packages/cli/src/main "$1" "--help" "check packages/std-time/src/time.av"; }
+unsigned() { unsigned_at "$fx/app/src/main" "$1" ""; }
 
 # The cold product and its store, which every edit starts from; a run of the modes alone needs neither.
 if [ -z "${WITNESS_ONLY:-}" ] || printf '%s\n' $WITNESS_ONLY | grep -qvE '^modes(-whole|-layered)?$'; then
@@ -355,7 +530,7 @@ if [ -z "${WITNESS_ONLY:-}" ] || printf '%s\n' $WITNESS_ONLY | grep -qvE '^modes
     build env
     unsigned "$tmp/base"
     mkdir -p "$tmp/snap"
-    for d in $(stores); do mkdir -p "$tmp/snap/$d"; cp -R "$d/." "$tmp/snap/$d/"; done
+    for d in $(stores); do mkdir -p "$tmp/snap/$d"; cp -R "$fx/$d/." "$tmp/snap/$d/"; done
     mkdir -p "$tmp/snap-machine"
     cp -R "$AVRA_CACHE_DIR/." "$tmp/snap-machine/"
     build env
@@ -370,9 +545,9 @@ applied() {
     k=0
     while IFS='|' read -r part line becomes; do
         k=$((k + 1))
-        [ "$(grep -cxF "$line" "$part")" = 1 ] || { echo "witness_program_edit: \`$line\` is not one line of $part" >&2; exit 1; }
-        cp "$part" "$tmp/orig/$2.$k.av"; printf '%s' "$part" > "$tmp/orig/$2.$k.path"
-        awk -v a="$line" -v b="$becomes" '$0 == a { print b; next } { print }' "$tmp/orig/$2.$k.av" > "$part"
+        [ "$(grep -cxF "$line" "$fx/$part")" = 1 ] || { echo "witness_program_edit: \`$line\` is not one line of $part" >&2; exit 1; }
+        cp "$fx/$part" "$tmp/orig/$2.$k.av"; printf '%s' "$fx/$part" > "$tmp/orig/$2.$k.path"
+        awk -v a="$line" -v b="$becomes" '$0 == a { print b; next } { print }' "$tmp/orig/$2.$k.av" > "$fx/$part"
     done < "$tmp/parts"
 }
 # Each part of the edit numbered `$1` taken back.
@@ -384,7 +559,7 @@ printf '%s\n' "$edits" | while read -r edit; do
     if [ -n "${WITNESS_ONLY:-}" ] && ! printf ' %s ' "$WITNESS_ONLY" | grep -q " $n "; then continue; fi
     file=${edit%%|*}
     cold
-    cp -R "$tmp/snap/." .
+    cp -R "$tmp/snap/." "$fx/"
     cp -R "$tmp/snap-machine/." "$AVRA_CACHE_DIR/"
     applied "$edit" "$n"
     build env AVRA_FOLD_CHECK=1
@@ -410,12 +585,12 @@ done
 # before it left: a body renamed with its code unmoved is a body its bucket must make again, so each
 # build links, and the last warm product is the cold one of the same tree.
 if [ -z "${WITNESS_ONLY:-}" ] || printf ' %s ' "$WITNESS_ONLY" | grep -q " rename "; then
-    f=packages/cli/src/commands/idiom_baseline.av
+    f="$fx/app/src/baseline.av"
     line='    fn news(findings: List<Finding>) -> List<Finding> {'
     [ "$(grep -cxF "$line" "$f")" = 1 ] || { echo "witness_program_edit: \`$line\` is not one line of $f" >&2; exit 1; }
     cp "$f" "$tmp/orig/rename.1.av"; printf '%s' "$f" > "$tmp/orig/rename.1.path"
     cold
-    cp -R "$tmp/snap/." .
+    cp -R "$tmp/snap/." "$fx/"
     cp -R "$tmp/snap-machine/." "$AVRA_CACHE_DIR/"
     for seat in most_a most_b most_c; do
         awk -v a="$line" -v b="    fn news(findings: List<Finding>, $seat: int = 0) -> List<Finding> {" '$0 == a { print b; next } { print }' "$tmp/orig/rename.1.av" > "$f"
@@ -430,7 +605,7 @@ if [ -z "${WITNESS_ONLY:-}" ] || printf ' %s ' "$WITNESS_ONLY" | grep -q " renam
     echo "witness_program_edit: a method's defaulted seat added, then renamed twice — each build links, warm == cold"
 fi
 
-# A STORE IS ONE STORE WHICHEVER BUILD FILLED IT: the cli built cold in one mode, the product that
+# A STORE IS ONE STORE WHICHEVER BUILD FILLED IT: the fixture built cold in one mode, the product that
 # mode must make; then that mode built over the store a build of the other mode left, that build
 # working ahead on the cores or in one process alone (`AVRA_WORK_AHEAD_OFF`), and the second build
 # the other way about. Each product must be the cold one: an answer one mode's build saved is the
@@ -438,13 +613,13 @@ fi
 # `modes` both; `modes-whole-1` (or -2, and the same of layered) runs that mode's first (or second)
 # case alone, over its own cold product, so a gate deals the cases to runners of their own.
 asked_mode=${AVRA_PROGRAM_MODE-}
-# The cli built as `$1` (whole or layered), alone in one process where `$2` is `alone`.
+# The fixture built as `$1` (whole or layered), alone in one process where `$2` is `alone`.
 built_as() {
     case $1 in whole) AVRA_PROGRAM_MODE=release ;; layered) AVRA_PROGRAM_MODE=dev ;; esac
     export AVRA_PROGRAM_MODE
     if [ "$2" = alone ]; then build env AVRA_WORK_AHEAD_OFF=1; else build env; fi
 }
-# The cli's product as `$1` builds it, into `$2`.
+# The fixture's product as `$1` builds it, into `$2`.
 product_as() { case $1 in whole) AVRA_PROGRAM_MODE=release ;; layered) AVRA_PROGRAM_MODE=dev ;; esac; export AVRA_PROGRAM_MODE; unsigned "$2"; }
 for m in whole layered; do
     if [ -n "${WITNESS_ONLY:-}" ] && ! printf ' %s ' "$WITNESS_ONLY" | grep -qE " (modes|modes-$m|modes-$m-[12]) "; then continue; fi
