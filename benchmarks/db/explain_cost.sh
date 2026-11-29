@@ -28,7 +28,7 @@ peak = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
 print("status %d, wall %.1f s, peak %d MB" % (status, time.time() - began, peak // 1024), file=sys.stderr)
 ' build/avra "$@" >"$out/$name.out" 2>"$out/$name.err"
     echo "== $name: $(tail -1 "$out/$name.err"), $(wc -l <"$out/$name.out") lines out =="
-    python3 tools/memsites.py build/avra "$out/$name.err" | grep -E "mem: peak|list boxes|list buffers|strings|site " | head -18
+    sh wisp memsites build/avra "$out/$name.err" | grep -E "mem: peak|list boxes|list buffers|strings|site " | head -18
 }
 one check_empty_store check packages/cli
 one check_full_store check packages/cli

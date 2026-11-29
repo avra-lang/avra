@@ -1,0 +1,54 @@
+//! A binary's symbols as `nm` lists them: each one's address, its type letter and its name, read in
+//! one place for every verb that weighs or names code by its symbols.
+use @std.process.{cmd, inherited, tool}
+use @std.program.sorted.{sorted_by}
+use @std.text.{text_before}
+
+/// One symbol `nm` listed with an address: where it starts, its type letter, and its name.
+export type Symbol = { at: int, kind: string, name: string }
+
+/// What `nm` says over `args`, or "" when it does not run.
+export fn nm(args: List<string>) -> string {
+    let t? = match tool("nm") { .Ok(x) -> x, .Err(_) -> null } else { return "" }
+    match (cmd(t, args) with { env: inherited() }).outcome() {
+        .Ok(o) -> o.out.stdout,
+        .Err(_) -> "",
+    }
+}
+
+/// Every listed line of the form `<address> <type> <name>`, whose type is one of `kinds`.
+export fn symbols_of(nm_text: string, kinds: List<string>) -> List<Symbol> {
+    [Symbol { at: hex_value(p[0]), kind: p[1], name: p[2] } for l in nm_text.split("\n") for p in [l.split(" ").filter(it != "")] if p.length == 3 && kinds.contains(p[1])]
+}
+
+/// Symbols in address order, a tie in name order.
+export fn by_address(xs: List<Symbol>) -> List<Symbol> {
+    sorted_by(xs, (a, b) -> a.at < b.at || a.at == b.at && text_before(a.name, b.name))
+}
+
+/// The last symbol of an address-ordered list that starts at or before `at`: the code that holds it.
+/// Before the first, the last, as a list read from its end.
+export fn holder(xs: List<Symbol>, at: int) -> Symbol {
+    mut lo = 0
+    mut hi = xs.length
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if xs[mid].at <= at { lo = mid + 1 } else { hi = mid }
+    }
+    xs[if lo == 0 { xs.length - 1 } else { lo - 1 }]
+}
+
+/// A hexadecimal word's value, a `0x` prefix allowed; a character that is no digit reads as 0.
+export fn hex_value(s: string) -> int {
+    let digits = if s.starts_with("0x") { s.substring(2, s.length) } else { s }
+    (0..digits.length).fold(0, (acc, i) -> acc * 16 + nibble(digits.char_code(i)))
+}
+
+fn nibble(c: int) -> int {
+    when {
+        c >= 48 && c <= 57 -> c - 48
+        c >= 97 && c <= 102 -> c - 87
+        c >= 65 && c <= 70 -> c - 55
+        _ -> 0
+    }
+}
