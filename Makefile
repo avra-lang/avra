@@ -800,7 +800,7 @@ compile-slots: $(COMPILER_OBJS) $(PACKAGE_OBJS)
 # THE STATIC LLVM LINK'S LIBRARY LIST holds to `llvm-config --link-static`: a lagging
 # list is an undefined symbol at the link, far from its cause.
 llvm-libs:
-	@python3 tools/llvm_link.py --check
+	@./wisp libs llvm-check
 
 # THE EDIT CORPUS: one scripted edit at a time, the warm answers held to a cold copy's.
 db-corpus: $(COMPILER_OBJS) $(PACKAGE_OBJS)
@@ -989,9 +989,9 @@ rule-examples:
 layers:
 	@python3 tools/layers.py
 
-# THE LLVM LINK'S TWIN (tools/llvm_link.py); the library roster's own cases are wisp's suite.
+# THE LLVM LINK'S TWIN (`wisp libs llvm-twin`); the library roster's own cases are wisp's suite.
 libs-self-test:
-	@python3 tools/llvm_link.py --twin
+	@./wisp libs llvm-twin
 
 # THE PRE-COMMIT HOOK REFUSES WITHOUT A COMPILER: its fixtures (tools/hooks_pre_commit_check.sh).
 pre-commit-hook:
