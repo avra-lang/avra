@@ -1,0 +1,79 @@
+//! `avra tapes <package> --parsed` — EVERY FILE'S ITEMS, EACH PARSED ALONE, ARE THE FILE PARSED
+//! WHOLE. Each file is read off its items' tapes under its file's words and held, statement for
+//! statement and refusal for refusal, to one parse of the whole text under the same words; then how
+//! long each took, and how many items this process parsed rather than read from the store.
+use @std.avrac.compiler.{
+    avra,
+    context_words,
+    parse_program,
+    read_back,
+    refusal_difference,
+    statement_difference,
+}
+use @std.avrac.core.{StmtId, SyntaxArena}
+use @std.avrac.diagnostics.{new_source_file}
+use @std.program.address.{SourceFileAddress}
+use @std.program.query_engine.{QueryEngine}
+use @std.program.source_facts.{file_context, file_tapes, source_text}
+use @std.time.{now_ns}
+
+/// One file held: its statements and items, how the two sides differ, and the time each took.
+type FileParsed = { statements: int, items: int, differing: List<string>, whole_ns: int, tapes_ns: int }
+
+/// Every file in `files` held to its whole parse: 0 when every one agrees, else 1, each that
+/// differs said.
+fn parsed_said(engine: QueryEngine, files: List<SourceFileAddress>) -> int {
+    let held = [file_parsed(engine, f) for f in files]
+    let differing = [d for h in held for d in h.differing]
+    for d in differing { println("differs: ${d}") }
+    println(
+        "parsed: ${files.length} files, ${total(held.map(it.items))} items, ${total(held.map(it.statements))} statements, ${differing.length} differing; whole ${total(held.map(it.whole_ns)) / 1000000} ms, from tapes ${total(held.map(it.tapes_ns)) / 1000000} ms, ${engine.computed_queries().filter(it == "item_tape").length} items parsed here",
+    )
+    if differing.is_empty() { 0 } else { 1 }
+}
+
+fn total(xs: List<int>) -> int { xs.fold(0, (a, b) -> a + b) }
+
+/// The file `f` read off its tapes and parsed whole, held one to the other.
+fn file_parsed(engine: QueryEngine, f: SourceFileAddress) -> FileParsed {
+    let name = "${f.package_name}:${f.path_in_package}"
+    // LICENSED input.clock: a receipt's duration is timing, never an input of what is built
+    let t0 = now_ns()
+    let tapes = file_tapes(engine, f)
+    let back = read_back(f.path_in_package, tapes)
+    // LICENSED input.clock: a receipt's duration is timing, never an input of what is built
+    let t1 = now_ns()
+    let words = context_words(file_context(engine, f))
+    let text = source_text(engine, f) ?? ""
+    // LICENSED input.clock: a receipt's duration is timing, never an input of what is built
+    let t2 = now_ns()
+    let whole = parse_program(avra(), new_source_file(f.path_in_package, text), words)
+    // LICENSED input.clock: a receipt's duration is timing, never an input of what is built
+    let t3 = now_ns()
+    let whole_stmts = [s for s in whole.stmts if !whole.store.is_hoisted(s)]
+        .concat(whole.store.hoisted_decls())
+    FileParsed {
+        statements: whole_stmts.length,
+        items: tapes.length,
+        differing: ["${name} ${d}" for d in statements_apart(back.store, back.stmts, whole.store, whole_stmts)
+            .concat(difference_lines(refusal_difference(back.store, whole.store)))],
+        whole_ns: t3 - t2,
+        tapes_ns: t1 - t0,
+    }
+}
+
+/// How the statements read back differ from those parsed whole, one line per statement apart.
+fn statements_apart(left: SyntaxArena, read: List<StmtId>, right: SyntaxArena, whole: List<StmtId>) -> List<
+    string,
+> {
+    if read.length != whole.length { return [statement_count_apart(read.length, whole.length)] }
+    ["statement ${at}: ${d}" for at, s in read for d in difference_lines(statement_difference(left, s, right, whole[at]))]
+}
+
+/// A difference as the lines it says: one, or none when there is none.
+fn difference_lines(difference: string?) -> List<string> {
+    let d? = difference else { return [] }
+    [d]
+}
+
+fn statement_count_apart(read: int, whole: int) -> string { "reads back ${read} statements, parsed whole ${whole}" }
