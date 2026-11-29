@@ -5,8 +5,9 @@
 //! says who reads it too. `--stats` counts the answers per query, `--why`
 //! says why the last build was worked out again, `--sites @name` says
 //! what each call of a fn's body was resolved to, and `--cost @name` where
-//! a representation technique declined in it, and why; `--libs` says what a
-//! package's own library is made of. Every form but `--sites`
+//! a representation technique declined in it, and why; `--marks @name` what
+//! each mark on a type's members binds, and the readers it binds through;
+//! `--libs` says what a package's own library is made of. Every form but `--sites`
 //! reads the store and keeps nothing, so a second asking answers what the
 //! first did. This file is wiring and text alone.
 use @std.cli.{CliResult, Runnable, command, arg, flag}
@@ -18,11 +19,14 @@ use @std.avrac.compiler.{
     file_declares,
     link_filled,
     lowered_fn,
+    mark_bindings,
+    MarkBinding,
     manifest_library,
 }
 use @std.avrac.core.{CalledFn, CostRemark, distinct, flatten, hex_word}
 use @std.io.{read_text, env}
 use @std.path.{is_absolute, joined_path, normalized, relative_path}
+use @std.program.address.{SourceFileAddress}
 use @std.program.answer_record.{ContentHash, KeptRecord, Question, content_hash}
 use @std.program.disk_store.{DiskStore, disk_store_at, pack_questions, packs_listed}
 use @std.program.layered_store.{program_store_at}
@@ -34,7 +38,7 @@ type ExplainCmd = {}
 
 /// What `avra explain` was asked: about what, in which form, and the
 /// directory a relative target is read from.
-type Asked = { target: string, from: string, stats: bool = false, why: bool = false, sites: bool = false, cost: bool = false, libs: bool = false }
+type Asked = { target: string, from: string, stats: bool = false, why: bool = false, sites: bool = false, cost: bool = false, marks: bool = false, libs: bool = false }
 
 /// What an answer or a refusal prints, line by line.
 alias Lines = Result<List<string>, List<string>>
@@ -62,6 +66,7 @@ impl Runnable for ExplainCmd {
                     why: args.has_flag("why"),
                     sites: args.has_flag("sites"),
                     cost: args.has_flag("cost"),
+                    marks: args.has_flag("marks"),
                     libs: args.has_flag("libs"),
                 },
             ),
@@ -90,7 +95,8 @@ fn explain_answer(a: Asked) -> Lines {
     if a.stats && a.why { return .Err([stats_or_why()]) }
     if a.sites && (a.stats || a.why) { return .Err([sites_alone()]) }
     if a.cost && (a.stats || a.why || a.sites) { return .Err([cost_alone()]) }
-    if a.libs && (a.stats || a.why || a.sites || a.cost) { return .Err([libs_alone()]) }
+    if a.marks && (a.stats || a.why || a.sites || a.cost) { return .Err([marks_alone()]) }
+    if a.libs && (a.stats || a.why || a.sites || a.cost || a.marks) { return .Err([libs_alone()]) }
     let subject = match placed(a.target, aim.subject) {
         .Ok(subject) -> subject,
         .Err(why) -> { return .Err([why]) },
@@ -99,6 +105,7 @@ fn explain_answer(a: Asked) -> Lines {
     if a.why { return why_answer(aim.root) }
     if a.sites { return sites_answer(a, aim.root, subject) }
     if a.cost { return cost_answer(a, aim.root, subject) }
+    if a.marks { return marks_answer(a, aim.root, subject) }
     match subject {
         .Package -> if a.stats { stats_answer(kept_at(aim.root)) } else { .Err([needs_target()]) },
         .File(at) -> if a.stats { .Err([stats_wants_package(a.target)]) } else { file_answer(kept_at(aim.root), aim.root, at) },
@@ -420,6 +427,42 @@ fn cost_answer(a: Asked, root: string, subject: Subject) -> Lines {
     )
 }
 
+// ── `--marks`: what each mark on a type's members binds ──
+
+/// Each mark a type's members wear (`mark_bindings`), a line each: the member, the word, the `Marker`
+/// fn it binds and the readers naming that fn in `@reads`. The type is looked up in each source of
+/// the package; the first that declares it answers.
+fn marks_answer(a: Asked, root: string, subject: Subject) -> Lines {
+    let name = match subject {
+        .Decl(name) -> name,
+        .Package or .File(_) or .Query(_) -> { return .Err([marks_wants_decl(a.target)]) },
+    }
+    let disk? = disk_at(root, "") else { return .Err([no_std()]) }
+    let store = program_store_at(joined_path(root, ".avra-cache/tapes"))
+    let engine = query_engine(store, avra_fact_definitions(), disk.name)
+    let bindings? = [disk.file_at(p) for p in disk.held(engine)]
+        .find_map((f) -> mark_bindings(engine, f, name)) else { return .Err([no_such_type_marks(name)]) }
+    store_kept(engine, store)
+    if bindings.is_empty() { return .Ok(["${name}: its members wear no mark"]) }
+    .Ok(
+        ["${name}: ${bindings.length} mark(s)"]
+            .concat(["  ${b.member} @${b.word} — ${bound_as(b)}" for b in bindings]),
+    )
+}
+
+/// What a mark binds, in a line.
+fn bound_as(b: MarkBinding) -> string {
+    match b.bound {
+        .Read(d) -> "binds ${decl_at(d.name, d.file)}, read by ${[decl_at(t.name, t.file) for t in b.through].join(", ")}",
+        .Twice(read, _) -> "binds two — ${[decl_at(d.name, d.file) for d in read].join(" and ")} — which the declaration's own law refuses",
+        .Written(d) -> "binds ${decl_at(d.name, d.file)}, named where it is written; no reader of the declaration names it in `@reads`",
+        .Unbound -> "binds nothing: no reader of the declaration names `${b.word}` in `@reads`, and nothing of that name stands where it is written",
+    }
+}
+
+/// A declaration `name` and the file that declares it.
+fn decl_at(name: string, file: SourceFileAddress) -> string { "`${name}` of ${file.package_name}/${file.path_in_package}" }
+
 /// A remark's technique and reason, as one line.
 fn reason_line(r: CostRemark) -> string { "${r.declined.technique()} — ${r.declined.words()}" }
 
@@ -451,6 +494,7 @@ export command explain {
     flag why { description: "why the last build of the package was worked out again: the way from the input that moved to the build" }
     flag sites { description: "for a fn `@name`, what each call of its body was resolved to: a declared fn, a method, a generic instance, an extern row; hosted, gathering" }
     flag libs { description: "what the package's own shared library is made of: its name, its path, the objects in it and the words it links — none for a package that links no objects" }
+    flag marks { description: "for a record or enum `@name`, each mark its members wear: the `Marker` fn it binds and the readers naming it in `@reads`" }
     flag cost { description: "for a fn `@name`, each site of its body where a representation technique declined, and why, grouped by reason and counted" }
     run: ExplainCmd {}
 }
@@ -476,7 +520,7 @@ fn libs_answer(root: string) -> Lines {
 
 // ── voices ──
 
-fn libs_alone() -> string { "avra: `explain --libs` is a form of its own — it goes with none of `--stats`, `--why`, `--sites` or `--cost`" }
+fn libs_alone() -> string { "avra: `explain --libs` is a form of its own — it goes with none of `--stats`, `--why`, `--sites`, `--cost` or `--marks`" }
 
 fn libs_wants_package(target: string) -> string { "avra: `explain --libs` reads a package's manifest — `${target}` is no package's directory" }
 
@@ -485,6 +529,12 @@ fn needs_target() -> string { "avra: `explain` needs a file, `@name` or `query(s
 fn stats_or_why() -> string { "avra: `explain` takes `--stats` or `--why`, never both — one counts answers, the other says what moved" }
 
 fn no_std() -> string { "avra: no std stands beside this compiler" }
+
+fn marks_alone() -> string { "avra: `explain --marks` is a form of its own — it goes with none of `--stats`, `--why`, `--sites` or `--cost`" }
+
+fn marks_wants_decl(target: string) -> string { "avra: `explain --marks` reads one type's members — `${target}` is not a `@name`" }
+
+fn no_such_type_marks(name: string) -> string { "avra: `explain --marks`: no source of this package declares a record or an enum `${name}`" }
 
 fn cost_alone() -> string { "avra: `explain --cost` is a form of its own — it goes with none of `--stats`, `--why` or `--sites`" }
 

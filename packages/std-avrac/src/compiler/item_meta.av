@@ -801,11 +801,29 @@ fn mark_meta(
     }
 }
 
-/// The identity of the one `Marker` fn the mark word `word` binds among `traits`'; empty where it
-/// binds none, or two, which the declaration's own law refuses.
-fn mark_key(engine: QueryEngine, traits: List<TraitAt>, word: string) -> string {
-    let bound = trait_markers(engine, traits, word)
-    if bound.length == 1 { key_of(bound[0]) } else { "" }
+/// What a member's mark binds: the one `Marker` fn a reader of its declaration names; two, which
+/// the declaration's own law refuses, beside what the word names where it is written; with no reader
+/// naming it, what the word names where it is written; or nothing.
+export enum MarkBound {
+    Read(d: DeclaredName)
+    Twice(read: List<DeclaredName>, written: DeclaredName?)
+    Written(d: DeclaredName)
+    Unbound
+}
+
+/// What a member's mark `word`, written in `file` on a member whose declaration's readers are
+/// `traits`, binds.
+export fn mark_bound(
+    engine: QueryEngine,
+    file: SourceFileAddress,
+    traits: List<TraitAt>,
+    word: string,
+) -> MarkBound {
+    let read = trait_markers(engine, traits, word)
+    if read.length == 1 { return .Read(read[0]) }
+    if read.length > 1 { return .Twice(read, named_decl(engine, file, word)) }
+    let d? = named_decl(engine, file, word) else { return .Unbound }
+    .Written(d)
 }
 
 /// The identity of the fn a member's mark `word`, written in `file`, binds: the one a reader of its
@@ -816,8 +834,11 @@ fn member_mark_key(
     traits: List<TraitAt>,
     word: string,
 ) -> string {
-    let bound = mark_key(engine, traits, word)
-    if bound.is_empty() { key_of(named_decl(engine, file, word)) } else { bound }
+    match mark_bound(engine, file, traits, word) {
+        .Read(d) or .Written(d) -> key_of(d),
+        .Twice(_, written) -> key_of(written),
+        .Unbound -> "",
+    }
 }
 
 /// Whether the written mark `mark`, worn in `file` on a member whose declaration's readers are
@@ -829,10 +850,10 @@ fn mark_binds(
     mark: Mark,
     known: Known,
 ) -> bool {
-    let bound = trait_markers(engine, traits, mark.name)
-    if bound.length > 1 { return false }
-    let d? = bound.first() ?? named_decl(engine, file, mark.name) else { return false }
-    known.is_in(d.file, d.name)
+    match mark_bound(engine, file, traits, mark.name) {
+        .Read(d) or .Written(d) -> known.is_in(d.file, d.name),
+        .Twice(_, _) or .Unbound -> false,
+    }
 }
 
 /// The traits a declaration's members' marks bind among.

@@ -22,6 +22,23 @@ fn probe(name: string) -> string {
     root
 }
 
+/// A package whose types' members wear marks: one read by the reader its declaration derives, one
+/// a reader names twice over, one named only where it is written, and one nothing names.
+fn marked_probe(name: string) -> string {
+    let root = "${scratch_dir()}/explain_${name}_${stamp()}"
+    let _ = make_dirs("${root}/src/lib")
+    let _ = make_dirs("${root}/src/other")
+    let _ = write_text("${root}/avra.toml", "[package]\nname = \"probe\"\nversion = \"0.1.0\"\n")
+    let reader = "use @std.meta.{Named, Marker, Type, Directive, reads}\n\nexport fn flag(_d: Named) -> Marker { Marker {} }\n\n@reads(flag)\nexport trait READER {\n    static fn derive(t: Type) -> List<Directive> { [] }\n}\n"
+    let _ = write_text("${root}/src/lib/a.av", reader.replace("READER", "Flagged"))
+    let _ = write_text("${root}/src/other/b.av", reader.replace("READER", "Other"))
+    let _ = write_text(
+        "${root}/src/main.av",
+        "use lib.{flag, Flagged}\nuse other.{Other}\n\n@Flagged\ntype Row = { @flag id: int, name: int }\n\n@Flagged\n@Other\ntype Pair = { @flag id: int, @odd name: int }\n\nenum Leaf {\n    Bare\n    Held(@flag at: int)\n}\n\ntype Plain = { n: int }\n\nprintln(\"x\")\n",
+    )
+    root
+}
+
 /// The probe, checked: its store holds a check's answers.
 fn checked(name: string) -> string {
     let root = probe(name)
@@ -168,6 +185,41 @@ spec "avra explain — what the store keeps" {
         then "a name no source declares as a fn is refused" {
             (refusal(checked("sites_none"), ["--sites", "@nothing_here"]) ?? "")
                 .contains("no source of this package declares a fn `nothing_here`")
+        }
+    }
+    given "`--marks`" {
+        then "a mark a reader names binds that reader's fn, through it" {
+            said(marked_probe("marks_read"), ["--marks", "@Row"]) == "Row: 1 mark(s)\n  id @flag — binds `flag` of probe/src/lib/a.av, read by `Flagged` of probe/src/lib/a.av\n"
+        }
+        then "a payload's mark no reader names binds what its word names where it is written" {
+            (said(marked_probe("marks_written"), ["--marks", "@Leaf"]) ?? "")
+                .contains(
+                    "  .Held.at @flag — binds `flag` of probe/src/lib/a.av, named where it is written",
+                )
+        }
+        then "a word two readers name binds two, and a word nothing names binds nothing" {
+            let page = lines_of(said(marked_probe("marks_twice"), ["--marks", "@Pair"]))
+            page.length == 3 &&
+                page[1]
+                    .starts_with(
+                        "  id @flag — binds two — `flag` of probe/src/lib/a.av and `flag` of probe/src/other/b.av",
+                    ) &&
+                page[2].starts_with("  name @odd — binds nothing")
+        }
+        then "a type whose members wear no mark says so" {
+            said(marked_probe("marks_none"), ["--marks", "@Plain"]) == "Plain: its members wear no mark\n"
+        }
+        then "a name no source declares as a record or an enum is refused" {
+            (refusal(marked_probe("marks_absent"), ["--marks", "@nothing_here"]) ?? "")
+                .contains("no source of this package declares a record or an enum `nothing_here`")
+        }
+        then "a target that is no `@name` is refused" {
+            (refusal(marked_probe("marks_file"), ["--marks", "src/main.av"]) ?? "")
+                .contains("`src/main.av` is not a `@name`")
+        }
+        then "it goes with no other form" {
+            (refusal(marked_probe("marks_alone"), ["--marks", "--cost", "@Row"]) ?? "")
+                .contains("`explain --marks` is a form of its own")
         }
     }
     given "`--why`" {

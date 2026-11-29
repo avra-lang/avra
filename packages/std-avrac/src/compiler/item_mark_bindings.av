@@ -1,0 +1,56 @@
+//! WHAT A DECLARATION'S MARKS BIND, made visible (P7): each mark written on a record's fields or an
+//! enum's variants and their payloads, the `Marker` fn it binds (`mark_bound`, the one resolution a
+//! mark's identity is made by) and the readers of the declaration that name that fn in `@reads`.
+use core.{Mark, StmtId, flatten}
+use @std.program.address.{SourceFileAddress}
+use @std.program.query_engine.{QueryEngine}
+
+/// One mark a member wears: the member it stands on (`id`, `.Leaf`, `.Leaf.at`), the word it is
+/// written as, what it binds, and the readers naming the fn it binds through their `@reads`.
+export type MarkBinding = { member: string, word: string, bound: MarkBound, through: List<TraitAt> }
+
+/// Each mark the members of the declaration `file` writes as `name` wear, in written order; absent
+/// where `file` declares no record or enum of that name.
+export fn mark_bindings(engine: QueryEngine, file: SourceFileAddress, name: string) -> List<
+    MarkBinding,
+>? {
+    let d? = file_declares_named(engine, file, name).names.find(it.name == name) else { return null }
+    let item = read_item(engine, d.file, d.item)
+    let s? = item.stmts.find((x) -> item.store.declared_name(x) == name) else { return null }
+    if item.store.struct_parts(s) == null && item.store.enum_parts(s) == null { return null }
+    let traits = declaration_traits(engine, d.file, item, s)
+    [binding(engine, d.file, traits, w.member, w.mark) for w in worn_marks(item, s)]
+}
+
+/// A mark and the member that wears it.
+type WornMark = { member: string, mark: Mark }
+
+/// Each mark the members of `s` wear: a record's fields, then an enum's variants, each before its
+/// payloads.
+fn worn_marks(item: ReadItem, s: StmtId) -> List<WornMark> {
+    let fields = [WornMark { member: p.name.text(), mark: m } for p in item.store.declared_fields(s) for m in p.marks]
+    let variants = flatten(
+        [[WornMark { member: ".${v.name.of}", mark: m } for m in v.marks]
+            .concat(
+                [WornMark { member: ".${v.name.of}.${q.name.text()}", mark: m } for q in v.payloads for m in q.marks],
+            ) for v in item.store.declared_variants(s)],
+    )
+    fields.concat(variants)
+}
+
+/// The mark `m` on `member`, written in `file` under the readers `traits`, as what it binds and
+/// through which of them.
+fn binding(
+    engine: QueryEngine,
+    file: SourceFileAddress,
+    traits: List<TraitAt>,
+    member: string,
+    m: Mark,
+) -> MarkBinding {
+    let bound = mark_bound(engine, file, traits, m.name)
+    let through = match bound {
+        .Read(d) -> [t for t in traits if trait_reads(engine, t).read.any(it.file == d.file && it.name == d.name)],
+        .Twice(_, _) or .Written(_) or .Unbound -> [],
+    }
+    MarkBinding { member: member, word: m.name, bound: bound, through: through }
+}
