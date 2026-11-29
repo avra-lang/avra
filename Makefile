@@ -89,7 +89,7 @@ vpath %.c $(sort $(dir $(TREE_C)))
 # it: it fails on a symbol that does exist in the tree, in a file
 # nothing ever compiled. Make expands a rule's prerequisites as it
 # READS them, so a clash refuses every target, `clean` included —
-# nothing but renaming a file fixes it anyway. tools/stems.sh drives
+# nothing but renaming a file fixes it anyway. `wisp stems` drives
 # these lines with synthetic sources; there is no second copy.
 #
 # AND THE COMPARISON FOLDS CASE, because `build/` is a DIRECTORY and
@@ -874,7 +874,7 @@ census:
 # with synthetic sources, both the clashes it must refuse and the
 # distinct sets it must accept.
 stems: $(COMPILER_OBJS) $(PACKAGE_OBJS)
-	@sh tools/stems.sh
+	@./wisp stems
 
 clean:
 	@mkdir -p build
@@ -938,7 +938,7 @@ build-native: $(COMPILER_OBJS)
 # THE PACKAGE LIBRARIES the evaluator opens, one per package that
 # owns native code and is not already inside `build/avra`.
 # `avra explain --libs` says what each is made of and `wisp libs` builds
-# them (packages/wisp/src/commands/libs.av) — `tools/stems.sh` consumes
+# them (packages/wisp/src/commands/libs.av) — `wisp stems` consumes
 # that answer rather than re-deriving it; the manifests it reads beside it
 # are the DECLARATION the answer is held to. The roster needs the compiler built first and says so.
 # THE LIBRARY SCOPE, KEPT — a package's library is reached by its
