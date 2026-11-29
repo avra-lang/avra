@@ -1377,7 +1377,8 @@ suite_wants() {
         dev) dev_built ;;
     esac
 }
-# each keeper named, a row, under the words `keeper_via` names before its `wisp keepers` run; an owed one (tools/gate/keepers.owed) is judged by its line, not its run
+# each keeper named, a row, under the words `keeper_via` names before its `wisp keepers` run; an owed one (tools/gate/keepers.owed) is judged by its line: owed only where it fails for the reason its line says
+. "$root/tools/gate/owed.sh"
 keepers_run() {
     for k in "$@"; do
         keeper_wants "$k" || { judged "keeper-$k-wants" 1; continue; }
@@ -1422,7 +1423,15 @@ keepers_run() {
             failures="$failures keeper-$k"
             echo "row keeper-$k FAIL $(( $(date +%s) - t0 ))s (passes, and tools/gate/keepers.owed still owes it — strike its line)" >>"$out/rows"
         else
-            echo "row keeper-$k OWED $(( $(date +%s) - t0 ))s ($owed: $(awk -v k="$k" '$1 == k { $1 = ""; $2 = ""; sub(/^  /, ""); print; exit }' "$root/tools/gate/keepers.owed"))" >>"$out/rows"
+            line=$(awk -v k="$k" '$1 == k { $1 = ""; $2 = ""; sub(/^  /, ""); print; exit }' "$root/tools/gate/keepers.owed")
+            defect=$(owed_defect "$out/keeper-$k.log" "$line")
+            if [ -n "$defect" ]; then
+                failed=$((failed + 1))
+                failures="$failures keeper-$k"
+                echo "row keeper-$k FAIL $(( $(date +%s) - t0 ))s ($defect)" >>"$out/rows"
+            else
+                echo "row keeper-$k OWED $(( $(date +%s) - t0 ))s ($owed: $line)" >>"$out/rows"
+            fi
         fi
     done
 }
