@@ -26,7 +26,7 @@ use core.{
 use features.{Wanted}
 use @std.relation.{query, lasting}
 use @std.path.{joined_path, relative_path, dir_of, file_name}
-use @std.io.{read_bytes, make_dirs, remove}
+use @std.io.{read_bytes, read_text, make_dirs, remove, write_text}
 use @std.text.{parse_int, from_codepoint}
 use @std.time.{now_ns}
 use compiler.backend.{
@@ -222,17 +222,25 @@ fn next_serial() -> int {
 /// executable.
 export fn staged_beside(binary: string) -> string { "${binary}.${unique_word()}.staged" }
 
-/// A name's call-unique part, at one width: the clock's nanoseconds, then this process's serial, so the
-/// length of a name never follows the machine's uptime, and neither does what a build reads that lists or
-/// reads the name
+/// A name's call-unique part, at one width: this process's id, the clock's nanoseconds, then this
+/// process's serial, so the length of a name never follows the machine's uptime, and neither does what
+/// a build reads that lists or reads the name; the id says whose it is (`in_flight`).
 fn unique_word() -> string {
     // LICENSED input.scratch_name: a call-unique scratch name, never an input of what is built
-    "${wide(now_ns())}-${next_serial()}"
+    "${wide(avra_own_pid())}-${wide(now_ns())}-${next_serial()}"
 }
 
 /// A non-negative int in twenty-one digits whatever its value — one spelling per value, its length
 /// never the value's, and no text between of the value's own length
 export fn wide(n: int) -> string { "${n / 1000000000 + 10000000000}${n % 1000000000 + 1000000000}" }
+
+/// The int `wide` spelled as `w`; absent for a word it never spells.
+fn unwide(w: string) -> int? {
+    if w.length != 21 { return null }
+    let high? = parse_int(w.substring(0, 11)) else { return null }
+    let low? = parse_int(w.substring(11, 21)) else { return null }
+    (high - 10000000000) * 1000000000 + low - 1000000000
+}
 
 /// A path in `dir` that no other process names, for a file bound for `target`: staged there, never
 /// beside the target, so one a stopped build leaves behind lies in a cache and never among the
@@ -241,6 +249,97 @@ export fn wide(n: int) -> string { "${n / 1000000000 + 10000000000}${n % 1000000
 export fn staged_within(dir: string, target: string) -> string {
     let _ = make_dirs(dir)
     joined_path(dir, "${file_name(target)}.${unique_word()}.staged")
+}
+
+/// The file `kept` names, held for this run under a link no other run writes and every sweep spares
+/// (`in_flight`): what a run reads after another may have swept `kept` away.
+export fn held_beside(kept: string) -> string { "${kept}.held.${run_key()}.staged" }
+
+/// THIS RUN'S KEY: a call-unique word, minted once, so every path the run alone writes carries the
+/// same one — its placement of a suite (`run_placement`) and every hold it makes.
+export once fn run_key() -> string { unique_word() }
+
+/// Where this run places the binary it runs, beside `binary`: no other run writes it.
+export fn run_placement(binary: string) -> string { "${binary}.${run_key()}.staged" }
+
+/// THE ONE HOLDER A LOCK FILE HAS: `lock` made for this process, naming it, by a link that refuses a
+/// name already standing, so one process alone makes it and none sees it empty. A lock whose holder
+/// has ended is taken over. Absent when this process holds it, else the process that does.
+export fn lock_claimed(lock: string) -> int? {
+    if linked_as(lock) { return null }
+    let holder = holder_of(lock)
+    if holder != null && alive(holder!) { return holder }
+    let _ = remove(lock)
+    if linked_as(lock) { null } else { holder_of(lock) ?? -1 }
+}
+
+/// Whether `lock` was made by this process, naming it.
+fn linked_as(lock: string) -> bool {
+    let staged = staged_within(dir_of(lock), lock)
+    // LICENSED input.scratch_name: the lock names its holder, which decides a claim and never an input of what is built
+    let written = match write_text(staged, "${avra_own_pid()}") { .Ok(_) -> true, .Err(_) -> false }
+    let made = written && quietly("ln", [staged, lock])
+    let _ = remove(staged)
+    made
+}
+
+/// The process a lock names; absent where it names none.
+fn holder_of(lock: string) -> int? {
+    // LICENSED input.scratch_name: a lock's holder, read to decide a claim, never an input of what is built
+    let text? = match read_text(lock) { .Ok(t) -> t, .Err(_) -> null } else { return null }
+    parse_int(text)
+}
+
+/// Whether the process `pid` stands.
+fn alive(pid: int) -> bool { quietly("kill", ["-0", "${pid}"]) }
+
+/// Whether `prog` over `args` ran clean, what it says on stderr unheard; each word stays a word.
+fn quietly(prog: string, args: List<string>) -> bool {
+    // LICENSED input.live_process: a tool a claim or a sweep runs, and no compile answer reads it
+    avra_spawn_status("sh", ["-c", "\"\$@\" 2>/dev/null", "sh", prog].concat(args)) == 0
+}
+
+/// `text` written at `path` as `published` places a file: staged under a name no other run writes,
+/// then renamed on, so a reader meets the old text or the new, whole; whether it was.
+export fn text_published(path: string, text: string) -> bool {
+    let staged = staged_within(dir_of(path), path)
+    match write_text(staged, text) {
+        .Ok(_) -> published(staged, path),
+        .Err(_) -> {
+            let _ = remove(staged)
+            false
+        },
+    }
+}
+
+/// Whether `name` is a file a run that still stands writes or is about to read — one it stages beside
+/// what it writes (`staged_beside`, `staged_within`, `held_beside`), an object the backend writes
+/// before renaming it on, or a placing's link — which a sweep of the directory leaves alone. One a run
+/// that has ended named is litter, and a sweep takes it.
+export fn in_flight(name: string) -> bool {
+    let pid? = named_by(name) else { return false }
+    // LICENSED input.scratch_name: whose a staged name is decides a sweep, never an input of what is built
+    pid == avra_own_pid() || alive(pid)
+}
+
+/// Whether `name` is a run's own and that run has ended: litter a sweep takes.
+export fn staged_litter(name: string) -> bool { named_by(name) != null && !in_flight(name) }
+
+/// The process a run's own name carries; absent for a name no run stages.
+fn named_by(name: string) -> int? {
+    for marker in [".placing.", ".tmp."] {
+        if name.contains(marker) { return parse_int(name.split(marker).last() ?? "") }
+    }
+    let stem? = staged_stem(name) else { return null }
+    let word? = stem.split(".").last() else { return null }
+    unwide(word.split("-").first() ?? "")
+}
+
+/// `name` without the suffix a staged file wears; absent where it wears none.
+fn staged_stem(name: string) -> string? {
+    if name.ends_with(".staged.o") { return name.substring(0, name.length - 9) }
+    if name.ends_with(".staged") { return name.substring(0, name.length - 7) }
+    null
 }
 
 /// `staged` renamed onto `to` in one step: what stands at `to` is the old

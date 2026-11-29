@@ -143,8 +143,14 @@ use @std.avrac.compiler.{
     unnamed_print,
     written_across,
     opt_level,
+    lock_claimed,
+    held_beside,
+    in_flight,
+    run_placement,
+    staged_litter,
     published,
     staged_beside,
+    text_published,
     staged_within,
     avra_source_world,
     declared_symbol,
@@ -544,7 +550,7 @@ fn disk_built(
     let warned = phased(engine, "the warnings", Pass.Laws, () -> program_warned(engine, disk.name))
     let built = phased(engine, "the program built", Pass.Link, () -> standing_binary(engine, asked))
     let stood = build_stood(engine, asked)
-    let _ = write_text(joined_path(asked.dir, REBUILT), rebuilt_said(engine, asked))
+    let _ = text_published(joined_path(asked.dir, REBUILT), rebuilt_said(engine, asked))
     let reasons = rc_reasons_said()
     if reasons != null { eprintln(reasons!) }
     let refused = binary_refused(disk, built, disk.on_disk(disk.name, bin))
@@ -1171,7 +1177,7 @@ fn standing_binary(engine: QueryEngine, asked: BinaryAsked) -> BuiltBinary {
     match answer {
         .Linked(kept, stood) -> {
             let at = joined_path(asked.dir, kept)
-            if exists_at(at) { BuiltBinary.Linked(at, stood) } else { binary_made(engine, asked) }
+            if exists_at(at) && file_placed(at, held_beside(at)) { BuiltBinary.Linked(at, stood) } else { binary_made(engine, asked) }
         },
         .Unmade(_why, _at) -> answer,
         .Unlinked(_why) -> binary_made(engine, asked),
@@ -2227,7 +2233,7 @@ fn agreement(engine: QueryEngine, disk: Disk, p: ProgramTest, agreeing: string?)
 fn agreement_kept(proof: string, reads: string?, heard: List<Ran>) {
     let kept? = reads else { return }
     if heard.is_empty() || heard.any(it.differs != null) { return }
-    let _ = write_text(proof, kept)
+    let _ = text_published(proof, kept)
 }
 
 /// `avra test` of `paths`, all of one package, on the program layer: every program test the suites
@@ -2334,7 +2340,7 @@ fn suite_stands(s: SuiteRead, printing: List<ProgramTest>) -> bool {
     )
     if text_at(at) == print { return true }
     let _ = make_dirs(dir_of(at))
-    let _ = write_text(at, print)
+    let _ = text_published(at, print)
     false
 }
 
@@ -2362,10 +2368,13 @@ fn children_wrong(engine: QueryEngine, disk: Disk, children: List<RefusesCall>) 
             .Unmade(why, at) -> { return "${call.path}: not made on the program layer yet — ${why}, at ${at}" },
             .Refused(_) -> { return "${call.path}: ${refused_why()}" },
         }
-        let stem = joined_path(disk.root, ".avra-cache/tapes-ran/${path.replace("/", "_")}.child")
+        let stem = staged_beside(
+            joined_path(disk.root, ".avra-cache/tapes-ran/${path.replace("/", "_")}.child"),
+        )
         let refused = unbuilt(lowered, stem, packaged)
+        let native = if refused == null { leg_or_host(stem, [], tested_env(), "native", call) } else { null }
+        for f in [stem, "${stem}.o"] { let _ = remove(f) }
         if refused != null { return "${call.path}: native build failed — ${refused!}" }
-        let native = leg_or_host(stem, [], tested_env(), "native", call)
         if native != null { return "${call.path}: ${native!}" }
         let self_binary? = own_binary() else { return "avra: could not find this compiler's own binary to run the evaluator leg" }
         let by_eval = leg_or_host(
@@ -2447,28 +2456,27 @@ fn suite_ran(
         disk.root,
         "${SUITE_KEPT}/suite-${suite_key(engine, disk, files, packaged)}.bin",
     )
-    let stood = exists_at(kept)
+    let _ = make_dirs(dir_of(binary))
+    let run = run_placement(binary)
+    let stood = exists_at(kept) && file_placed(kept, run)
     if !stood {
-        let refused = suite_made(engine, disk, files, kept, packaged)
+        let refused = suite_made(engine, disk, files, kept, run, packaged)
         if refused != null { return .Err(refused!) }
     }
     if timed { eprintln(hit_line(stood)) }
-    let _ = make_dirs(dir_of(binary))
-    if !file_placed(kept, binary) {
+    if !file_placed(run, binary) {
+        let _ = remove(run)
         eprintln("avra: the suite couldn't be placed: ${binary}")
         return .Err(1)
     }
-    match run_binary(binary) {
+    let ran = run_binary(run)
+    let _ = remove(run)
+    match ran {
         .Ok(exit) -> .Ok(match exit { .Clean -> 0, .Code(n) -> n, .Signal(_, _) -> 2 }),
         .Err(e) -> .Err(refused_by_host(e)),
     }
 }
 
-/// The suite of every case `files` write, made on the program layer and linked at `kept`, the one
-/// suite binary its directory keeps; absent when it was, else the exit its refusal spoke. A file the
-/// cases reach that a law refuses — a file of cases, or one they use — is refused first, in the law's
-/// words, as a run of them says them: a case is judged before it is made, and a refusal the laws
-/// found is never said as a body the layer can't make yet.
 /// The files the cases `files` write reach, each once: themselves, then what each uses, in the order
 /// the cases are read.
 fn suite_reach(engine: QueryEngine, files: List<SourceFileAddress>) -> List<SourceFileAddress> {
@@ -2477,11 +2485,17 @@ fn suite_reach(engine: QueryEngine, files: List<SourceFileAddress>) -> List<Sour
     [f for j, f in all if spelled.index_of(spelled[j]) == j]
 }
 
+/// The suite of every case `files` write, made on the program layer and placed at `run`, which this run
+/// alone holds, and kept at `kept`, the suite binary its directory keeps; absent when it was, else the exit its refusal spoke. A file the
+/// cases reach that a law refuses — a file of cases, or one they use — is refused first, in the law's
+/// words, as a run of them says them: a case is judged before it is made, and a refusal the laws
+/// found is never said as a body the layer can't make yet.
 fn suite_made(
     engine: QueryEngine,
     disk: Disk,
     files: List<SourceFileAddress>,
     kept: string,
+    run: string,
     packaged: Linking,
 ) -> int? {
     let reached = suite_reach(engine, files)
@@ -2517,13 +2531,13 @@ fn suite_made(
         eprintln("avra: the suite did not build: ${refused!}")
         return 1
     }
-    if !file_placed(staged, kept) {
+    let placed = file_placed(staged, run) && file_placed(staged, kept)
+    for f in [staged, "${staged}.o"] { let _ = remove(f) }
+    if !placed {
         eprintln("avra: the suite couldn't be kept: ${kept}")
         return 1
     }
-    for name in names_at(dir_of(kept)) ?? [] {
-        if joined_path(dir_of(kept), name) != kept { let _ = remove(joined_path(dir_of(kept), name)) }
-    }
+    kept_bounded(dir_of(kept), [kept], (name) -> name.ends_with(".bin"))
     null
 }
 
@@ -2705,12 +2719,11 @@ const ENTRY_SYMBOL: string = "main"
 /// as `packaged` links it, and run: absent when it printed what it must under every schedule, else what
 /// the runner said or why it didn't run. The binary is gone once it has run: each run links it anew.
 fn native_differs(l: Lowered, stem: string, packaged: Linking) -> string? {
-    let why? = unbuilt(l, stem, packaged) else {
-        let differs = ran_natively(stem)
-        let _ = remove(stem)
-        return differs
-    }
-    "didn't run: ${why}"
+    let own = staged_beside(stem)
+    let why = unbuilt(l, own, packaged)
+    let differs = if why == null { ran_natively(own) } else { "didn't run: ${why!}" }
+    for f in [own, "${own}.o"] { let _ = remove(f) }
+    differs
 }
 
 /// Why the program didn't build at `stem`, absent when it did: emitted as an object, then linked
@@ -2744,7 +2757,7 @@ fn bucket_kept(
         .concat(if asked.layered { [LAYERED] } else { [] })
         .concat(if asked.fallback { [FALLBACK] } else { [] })
     let kept = joined_path(asked.dir, "${digest_of(linking.join("\n"))}.bin")
-    if exists_at(kept) { return BuiltBinary.Linked(kept, shape.unlowered()) }
+    if exists_at(kept) && file_placed(kept, held_beside(kept)) { return BuiltBinary.Linked(kept, shape.unlowered()) }
     let owed = [o for o in made if !exists_at(o.obj)]
     objects_counted().set([owed.length, made.length])
     if traced() {
@@ -2800,29 +2813,35 @@ fn bucket_kept(
         Shrunk { path: null, said: "" }
     }
     if twin.said != "" { eprintln(twin.said) }
-    let unkept = kept_published(ready, kept)
+    let unkept = kept_published(ready, kept, asked.layered)
     if unkept != null { return BuiltBinary.Unlinked(unkept!) }
-    objects_bounded(joined_path(asked.dir, "obj"), [o.obj for o in made])
+    kept_bounded(joined_path(asked.dir, "obj"), [o.obj for o in made], (name) -> true)
     let made_twin? = twin.path else { return BuiltBinary.Linked(kept, shape.unlowered()) }
     if !published(made_twin, fallback_kept(kept)) { return BuiltBinary.Unlinked("the built fallback couldn't be kept: ${fallback_kept(kept)}") }
     BuiltBinary.Linked(kept, shape.unlowered())
 }
 
-/// The objects kept in `dir` past the ceiling (`objects_ceiling`) let go, oldest first, but those of
-/// `linked`, the build's own: a session of edits keeps a bounded store, and an object let go is
-/// made again where a build owes it.
-fn objects_bounded(dir: string, linked: List<string>) {
+/// THE FILES A DIRECTORY KEEPS, BOUNDED: what a run that has ended left in `dir` let go, then the kept
+/// files `kept` takes past the ceiling (`objects_ceiling`), oldest first, but those of `standing`, the
+/// run's own, and every file a run that stands is writing or about to read (`in_flight`). Parallel runs
+/// keep each other's files, so a run of another selection is a hit the next time, and an object or a
+/// binary let go is made again where a run owes it.
+fn kept_bounded(dir: string, standing: List<string>, kept: fn(string) -> bool) {
+    let names = names_at(dir) ?? []
+    for name in names {
+        if staged_litter(name) { let _ = remove(joined_path(dir, name)) }
+    }
     let limit = objects_ceiling()
-    mut standing: Map<string, bool> = {}
-    for path in linked { standing.set(path, true) }
-    let kept = sorted_by(
-        [o! for name in names_at(dir) ?? [] for o in [object_kept(joined_path(dir, name))] if o != null],
+    mut held_by: Map<string, bool> = {}
+    for path in standing { held_by.set(path, true) }
+    let found = sorted_by(
+        [o! for name in names if kept(name) && !in_flight(name) && !staged_litter(name) for o in [object_kept(joined_path(dir, name))] if o != null],
         (a: ObjectKept, b: ObjectKept) -> a.at < b.at,
     )
-    mut held = kept.fold(0, (sum, o) -> sum + o.bytes)
-    for o in kept {
+    mut held = found.fold(0, (sum, o) -> sum + o.bytes)
+    for o in found {
         if held <= limit { break }
-        if standing.has(o.path) { continue }
+        if held_by.has(o.path) { continue }
         let _ = remove(o.path)
         held = held - o.bytes
     }
@@ -2922,11 +2941,19 @@ fn bucket_weights(shape: ShapeAt, owed: List<Made>) -> List<int> {
     [(homed.get("${bucket_of(o)}") ?? 0) + 1 for o in owed]
 }
 
-/// The binary linked at `staged` kept at `kept`, the only one kept beside it; absent when it was, else
-/// why not.
-fn kept_published(staged: string, kept: string) -> string? {
-    for name in names_at(dir_of(kept)) ?? [] {
-        if name.ends_with(".bin") && joined_path(dir_of(kept), name) != kept { let _ = remove(joined_path(dir_of(kept), name)) }
+/// The binary linked at `staged` kept at `kept`; absent when it was, else why not. A layered binary
+/// loads the one overlay and the one world its package's layers hold now, so it is the only binary kept
+/// beside it — another runs only while the layers it was linked over stand. Every other is kept as the
+/// ceiling bounds them, each standing alone.
+fn kept_published(staged: string, kept: string, layered: bool) -> string? {
+    if !file_placed(staged, held_beside(kept)) { return "the built binary couldn't be held: ${kept}" }
+    if layered {
+        for name in names_at(dir_of(kept)) ?? [] {
+            let at = joined_path(dir_of(kept), name)
+            if name.ends_with(".bin") && !in_flight(name) && at != kept { let _ = remove(at) }
+        }
+    } else {
+        kept_bounded(dir_of(kept), [kept], (name) -> name.ends_with(".bin"))
     }
     if published(staged, kept) { null } else { "the built binary couldn't be kept: ${kept}" }
 }
@@ -2936,17 +2963,26 @@ fn kept_published(staged: string, kept: string) -> string? {
 /// as it stands: one whose stamp is the one it wore when it was last found holding it, or one found
 /// holding it now, whose stamp — worn before and after that look — is then noted (`@std/io` `stamp`).
 fn binary_placed(kept: string, stem: string) -> string? {
+    let held = held_beside(kept)
+    let from = if exists_at(held) { held } else { kept }
+    let said = placed_from(from, kept, stem)
+    let _ = remove(held)
+    said
+}
+
+/// `binary_placed`, its bytes read from `from`, the hold of `kept` or `kept` itself.
+fn placed_from(from: string, kept: string, stem: string) -> string? {
     let note = joined_path(dir_of(kept), PLACED)
     // LICENSED input.staged_output: the build's own output, written and read back by the build
     let worn = stamp(stem)
     if worn != null && text_at(note) == placed_note(kept, worn!) { return null }
-    if !holds_binary(stem, kept) && !file_placed(kept, stem) {
+    if !holds_binary(stem, from) && !file_placed(from, stem) {
         let staged = staged_within(dir_of(kept), stem)
-        if !copied(kept, staged) { return "the kept binary couldn't be placed: ${stem}" }
+        if !copied(from, staged) { return "the kept binary couldn't be placed: ${stem}" }
         if !published(staged, stem) { return "the kept binary couldn't be moved into place: ${stem}" }
     }
     // LICENSED input.staged_output: the build's own output, written and read back by the build
-    let _ = write_text(note, placed_note(kept, if stamp(stem) == worn { worn ?? 0 } else { 0 }))
+    let _ = text_published(note, placed_note(kept, if stamp(stem) == worn { worn ?? 0 } else { 0 }))
     null
 }
 
@@ -3094,6 +3130,19 @@ const LAYERED: string = "link=layered"
 fn layered_refused(asked: BinaryAsked, made: List<Made>, stem: string) -> string? {
     let layers = joined_path(asked.dir, "layers")
     let _ = make_dirs(layers)
+    let lock = joined_path(layers, LAYERS_HELD)
+    let holder = lock_claimed(lock)
+    if holder != null { return layered_twice(holder!) }
+    let said = layers_built(asked, made, stem, layers)
+    let _ = remove(lock)
+    said
+}
+
+/// The file a layered build holds its package's layers by, for as long as it builds them.
+const LAYERS_HELD: string = "held.lock"
+
+/// `layered_refused`, the package's layers held by this build at `layers`.
+fn layers_built(asked: BinaryAsked, made: List<Made>, stem: string, layers: string) -> string? {
     let held = standing_world(layers)
     let world = if held.is_empty() { made } else { [o for o in made if held.contains(o.key)] }
     let in_world = [o.key for o in world]
@@ -3104,15 +3153,24 @@ fn layered_refused(asked: BinaryAsked, made: List<Made>, stem: string) -> string
     let world_lib = joined_path(world_dir, words.lib("avra_world"))
     if !exists_at(world_lib) {
         let _ = make_dirs(world_dir)
+        let staged = staged_within(world_dir, world_lib)
         let refused = shared_refused(
             asked.head,
             [o.obj for o in world],
-            world_lib,
+            staged,
             words.whole(asked.words.concat([asked.runtime])),
             world_before,
+            file_name(world_lib),
         )
-        if refused != null { return refused }
-        let _ = write_text(joined_path(world_dir, LAYER_KEYS), [o.key for o in world].join("\n"))
+        if refused != null {
+            let _ = remove(staged)
+            return refused
+        }
+        if !published(staged, world_lib) { return "the world couldn't be placed: ${world_lib}" }
+        let _ = text_published(
+            joined_path(world_dir, LAYER_KEYS),
+            [o.key for o in world].join("\n"),
+        )
     }
     let overlay_dir = joined_path(layers, OVERLAY)
     let _ = make_dirs(overlay_dir)
@@ -3123,18 +3181,23 @@ fn layered_refused(asked: BinaryAsked, made: List<Made>, stem: string) -> string
     if overlay_moved {
         let refused = overlay_refused(asked.head, [o.obj for o in overlay], overlay_lib)
         if refused != null { return refused }
-        let _ = write_text(joined_path(overlay_dir, LAYER_KEYS), overlay_keys)
+        let _ = text_published(joined_path(overlay_dir, LAYER_KEYS), overlay_keys)
     }
     let exe = joined_path(world_dir, LAYERED_EXE)
     if overlay_moved || !exists_at(exe) {
+        let staged = staged_within(world_dir, exe)
         let refused = layers_linked(
             asked.head,
             [overlay_dir, world_dir],
-            exe,
+            staged,
             [normalized(joined_path(asked.dir, asked.placed)), asked.dir, world_dir],
             words.shared_libraries(asked.words),
         )
-        if refused != null { return refused }
+        if refused != null {
+            let _ = remove(staged)
+            return refused
+        }
+        if !published(staged, exe) { return "the layered binary couldn't be kept: ${exe}" }
     }
     layers_pruned(layers, [overlay_dir, world_dir])
     if file_placed(exe, stem) { null } else { "the layered binary couldn't be placed: ${stem}" }
@@ -3294,7 +3357,7 @@ fn layers_linked(
 fn layers_pruned(layers: string, kept: List<string>) {
     for name in names_at(layers) ?? [] {
         let at = joined_path(layers, name)
-        if !kept.contains(at) {
+        if !kept.contains(at) && name != LAYERS_HELD && !in_flight(name) {
             for f in names_at(at) ?? [] { let _ = remove(joined_path(at, f)) }
             let _ = remove(at)
         }
@@ -3502,6 +3565,11 @@ fn stand_ins(stood: List<Missed>) -> string { "avra: built on the program layer;
 /// A word `AVRA_PROGRAM_MODE` doesn't know.
 fn unknown_mode_word(word: string) -> string {
     "AVRA_PROGRAM_MODE has no word `${word}` — it takes `release` or `dev`, then `opt=-O0|-O1|-O2|-O3|-Oz`, `llvm=shared|static`, `link=layered|whole` and `instruments=on|off`"
+}
+
+/// A layered build of a package whose layers another build holds, `holder` the process that does.
+fn layered_twice(holder: int) -> string {
+    "a package's layers are one overlay, built by one layered build at a time, and process ${holder} is building them — build again once it ends, or link the program whole (`AVRA_PROGRAM_MODE=link=whole`)"
 }
 
 /// A link with too little disk to write its output.
