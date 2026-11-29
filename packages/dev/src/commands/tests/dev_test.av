@@ -15,7 +15,8 @@ use @std.http.http.{Request, Unrouted, Response, Pulled}
 use @std.http.body.{Body}
 use @std.http.route.{compiled, dispatch}
 use @std.http.fetch.{get}
-use commands.{Page, page_of, toolchain_with, host_lookup}
+use commands.{Page, page_of}
+use @avra.cli.commands.{toolchain_with, host_lookup}
 
 /// A page package in scratch: one text, mounted.
 once fn dev_page() -> string {
@@ -149,11 +150,11 @@ spec "avra dev — as its help and its flags say" {
     }
 }
 
-/// A running `dev` sent SIGTERM: whether it left cleanly, and whether the
-/// port it held is free to be served on again.
-fn ended_by_signal() -> Result<string, ProcessError> {
+/// A running `dev`, started by `binary`, sent SIGTERM at its own pid alone: whether it left cleanly,
+/// and whether the port it held is free to be served on again.
+fn ended_by_signal(binary: string) -> Result<string, ProcessError> {
     let root = plain_dir()
-    let asked = cmd(tool(avra_bin())?, ["dev", "--port", "0", root]) with { env: inherited(), timeout: hang_bound() }
+    let asked = cmd(tool(binary)?, ["dev", "--port", "0", root]) with { env: inherited(), timeout: hang_bound(), own_group: false }
     mut child = asked.start(Ready.Line(" at http://127.0.0.1:"), ms(120000))?
     let port = (child.out.split(" at http://127.0.0.1:").last() ?? "").split("/").first() ?? ""
     let exit = child.stop()
@@ -201,13 +202,22 @@ fn unclean_words(exit: Exit, ended: Outcome?) -> string {
 }
 
 /// What `ended_by_signal` says, or the reason it could not run, as one text a `then` shows whole.
-fn signal_said() -> string {
-    match ended_by_signal() { .Ok(said) -> said, .Err(e) -> "refused: ${e.describe().message}" }
+fn signal_said(binary: string) -> string {
+    match ended_by_signal(binary) {
+        .Ok(said) -> said,
+        .Err(e) -> "refused: ${e.describe().message}",
+    }
 }
+
+/// The compiler's own binary, which hands `dev` to the server beside it.
+fn compiler_bin() -> string { "${tree_root()}/build/avra" }
 
 spec "avra dev — stopped the way a service is" {
     given "a running server sent SIGTERM" {
-        then "it leaves cleanly and its port is free again" { signal_said() == "clean true" }
+        then "it leaves cleanly and its port is free again" { signal_said(avra_bin()) == "clean true" }
+    }
+    given "the compiler's own binary handing `dev` to the server, sent SIGTERM at its pid alone" {
+        then "the server hears it, both leave cleanly and the port is free again" { signal_said(compiler_bin()) == "clean true" }
     }
     given "a running server sent SIGTERM while a client holds a connection open" {
         then "it leaves cleanly, the idle connection ended with it" {
