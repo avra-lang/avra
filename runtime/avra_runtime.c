@@ -1911,15 +1911,16 @@ const char* avra_guard_words(void) { return str_owned(g_guard_text, strlen(g_gua
 // too (`AVRA_CASE`), so what a child leaves is filed under its case.
 static const char* g_case = NULL;
 
-// A SHARD OF A SUITE (AVRA_CASE_SHARD=<k>/<n>:<dir>): a run works every n-th item from the k-th, each
-// one's words kept at <dir>/<i>.out and its verdict at <dir>/<i>.v, and every other item's words go
-// nowhere; the runner that dealt the shards puts them back in the items' order. An empty label begins
-// no item: what follows is the report's own words, which the runner says itself.
+// A SHARD OF A SUITE (AVRA_CASE_SHARD=<k>/<n>:<dir>): a run works every n-th unit from the k-th — a
+// unit is what an empty label begins: a file's cases, a program, or the report's own words — each of
+// its items' words kept at <dir>/<i>.out and its verdict at <dir>/<i>.v, and every other unit's words
+// go nowhere; the runner that dealt the shards puts them back in the items' order and says the report.
 #include <fcntl.h>
 static int g_shard_n = 0;
 static int g_shard_k = 0;
 static char g_shard_dir[1024];
 static long long g_shard_item = -1;
+static long long g_shard_unit = -1;
 static int g_shard_mine = 1;
 
 __attribute__((constructor)) static void shard_settled(void) {
@@ -1953,11 +1954,12 @@ void avra_case_begin(const char* label) {
     else unsetenv("AVRA_CASE");
     if (!g_shard_n) return;
     if (!label) {
+        g_shard_unit++;
+        g_shard_mine = g_shard_unit % g_shard_n == g_shard_k;
         shard_words_to(NULL);
         return;
     }
     g_shard_item++;
-    g_shard_mine = g_shard_item % g_shard_n == g_shard_k;
     if (!g_shard_mine) {
         shard_words_to(NULL);
         return;
