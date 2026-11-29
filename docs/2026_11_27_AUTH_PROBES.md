@@ -1,6 +1,6 @@
 # Identity and permissions — probe sources
 
-The sources behind docs/2026_11_27_AUTH.md §4 and §6, each run as a `[bin]` package by the `gate-builder` compiler built from `program` at b2d72c7. The trait was first probed as `Guarded`; every source here was re-run as `Policy`, with the same answers.
+The sources behind docs/2026_11_27_AUTH.md, each run as a `[bin]` package by the `gate-builder` compiler built from `program` at b2d72c7. Earlier sections use names since retired (`Guarded`, `Principal`, `Seat`); the `Guarded` and `Principal` sources were re-run under `Policy` and `Actor`, with the same answers.
 
 ## `doc_example.av`
 
@@ -339,11 +339,11 @@ use @std.time.{now_ns}
 use @std.sqlite.open.{Db}
 
 fn run(db: Db) -> string {
-    let _ = db.exec("CREATE TABLE session (id INTEGER PRIMARY KEY, principal INTEGER, idle_until INTEGER)")
+    let _ = db.exec("CREATE TABLE session (id INTEGER PRIMARY KEY, actor INTEGER, idle_until INTEGER)")
     let _ = db.exec("CREATE TABLE member (share INTEGER, who INTEGER, role INTEGER, PRIMARY KEY (share, who))")
     let _ = db.exec("WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 100000) INSERT INTO session SELECT i, i % 5000, 9999999999 FROM c")
     let _ = db.exec("WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 100000) INSERT INTO member SELECT i % 1000, i, i % 4 FROM c")
-    let s? = match db.prepare("SELECT principal FROM session WHERE id = ? AND idle_until > ?") { .Ok(s) -> s, .Err(_) -> null } else { return "prepare failed" }
+    let s? = match db.prepare("SELECT actor FROM session WHERE id = ? AND idle_until > ?") { .Ok(s) -> s, .Err(_) -> null } else { return "prepare failed" }
     let m? = match db.prepare("SELECT role FROM member WHERE share = ? AND who = ?") { .Ok(m) -> m, .Err(_) -> null } else { return "prepare failed" }
     let n = 100000
     let t0 = now_ns()
@@ -373,11 +373,11 @@ match Db.memory() {
 }
 ```
 
-## `principals.av`
+## `actors.av`
 
 ```avra
-export enum PrincipalKind { User, Service, Agent, Anonymous }
-export type Principal = { id: int, kind: PrincipalKind }
+export enum ActorKind { User, Service, Agent, Anonymous }
+export type Actor = { id: int, kind: ActorKind }
 enum BoardRole { Owner, Editor, Commenter, Viewer }
 type Seat<R> = { who: int, role: R }
 type BoardMember = { share: int, who: int, role: BoardRole }
@@ -392,14 +392,14 @@ impl Card {
     }
 }
 
-fn seat(rows: List<BoardMember>, p: Principal, share: int) -> Seat<BoardRole>? {
+fn seat(rows: List<BoardMember>, p: Actor, share: int) -> Seat<BoardRole>? {
     let row? = rows.find(it.share == share && it.who == p.id) else { return null }
     Seat { who: p.id, role: row.role }
 }
 
-let alice = Principal { id: 1, kind: .User }
-let ingest = Principal { id: 2, kind: .Service }
-let triage = Principal { id: 3, kind: .Agent }
+let alice = Actor { id: 1, kind: .User }
+let ingest = Actor { id: 2, kind: .Service }
+let triage = Actor { id: 3, kind: .Agent }
 mut rows = [BoardMember { share: 9, who: 1, role: .Owner }]
 let before = seat(rows, ingest, 9) == null
 rows.push(BoardMember { share: 9, who: 2, role: .Editor })
@@ -436,7 +436,7 @@ println("${Card { author: 1 }.writes(Seat { who: 2, role: BoardRole.Viewer })}")
 ```avra
 enum BoardRole { Owner, Editor, Commenter, Viewer }
 
-/// What a cell grants: every row, no row, or the rows the seat's principal owns.
+/// What a cell grants: every row, no row, or the rows the seat's actor owns.
 enum Allow { Yes, No, Own }
 
 type Permit<R> = { role: R, reads: Allow, creates: Allow, writes: Allow, removes: Allow }
@@ -480,7 +480,7 @@ println("rows: ${card_policy.length}")
 ```avra
 enum BoardRole { Owner, Editor, Commenter, Viewer }
 
-/// What a cell grants: every row, no row, or the rows the seat's principal owns.
+/// What a cell grants: every row, no row, or the rows the seat's actor owns.
 enum Allow { Yes, No, Own }
 
 type Permit<R> = { role: R, reads: Allow, creates: Allow, writes: Allow, removes: Allow }
@@ -526,7 +526,7 @@ println("rows: ${card_policy.length}")
 ```avra
 enum BoardRole { Owner, Editor, Commenter, Viewer }
 
-/// What a cell grants: every row, no row, or the rows the seat's principal owns.
+/// What a cell grants: every row, no row, or the rows the seat's actor owns.
 enum Allow { Yes, No, Own }
 
 type Permit<R> = { role: R, reads: Allow, creates: Allow, writes: Allow, removes: Allow }
@@ -1137,7 +1137,7 @@ const no: Allow = Allow.No
 const own: Allow = Allow.Own
 
 impl Allow {
-    /// `own` never matches principal 0: an unnamed visitor owns nothing.
+    /// `own` never matches actor 0: an unnamed visitor owns nothing.
     fn allows(owner: int, who: int) -> bool {
         match self {
             .Yes -> true
@@ -1217,7 +1217,7 @@ const no: Allow = Allow.No
 const own: Allow = Allow.Own
 
 impl Allow {
-    /// `own` never matches principal 0: an unnamed visitor owns nothing.
+    /// `own` never matches actor 0: an unnamed visitor owns nothing.
     fn allows(owner: int, who: int) -> bool {
         match self {
             .Yes -> true
@@ -1292,7 +1292,7 @@ println("editor demotes owner to viewer: ${may_change(.Editor, .Owner, .Viewer)}
 
 ```avra
 enum Kind { User, Service, Agent, Anonymous }
-type Principal = { id: int, kind: Kind }
+type Actor = { id: int, kind: Kind }
 
 /// What a provider proves, or why not.
 enum AuthError { Unauthenticated, SessionExpired, NotFound, Forbidden(verb: string), Gone, Conflict }
@@ -1302,11 +1302,11 @@ type Presented = { header: string?, cookie: string?, form: Map<string, string> }
 
 trait IdentityProvider {
     fn name() -> string
-    fn proven(p: Presented) -> Result<Principal, AuthError>
+    fn proven(p: Presented) -> Result<Actor, AuthError>
 }
 
 trait SessionStore {
-    fn opened(id: string, now: int) -> Principal?
+    fn opened(id: string, now: int) -> Actor?
     fn ended(id: string) -> bool
 }
 
@@ -1317,10 +1317,10 @@ trait MembershipSource {
 type Password = { users: Map<string, int> }
 impl IdentityProvider for Password {
     fn name() -> string { "password" }
-    fn proven(p: Presented) -> Result<Principal, AuthError> {
+    fn proven(p: Presented) -> Result<Actor, AuthError> {
         let user? = p.form.get("user") else { return .Err(.Unauthenticated) }
         let id? = self.users.get(user) else { return .Err(.Unauthenticated) }
-        .Ok(Principal { id: id, kind: .User })
+        .Ok(Actor { id: id, kind: .User })
     }
 }
 
@@ -1328,17 +1328,17 @@ impl IdentityProvider for Password {
 type Gateway = { header: string }
 impl IdentityProvider for Gateway {
     fn name() -> string { "gateway" }
-    fn proven(p: Presented) -> Result<Principal, AuthError> {
+    fn proven(p: Presented) -> Result<Actor, AuthError> {
         let h? = p.header else { return .Err(.Unauthenticated) }
-        .Ok(Principal { id: h.length, kind: .User })
+        .Ok(Actor { id: h.length, kind: .User })
     }
 }
 
 type MemorySessions = { rows: Map<string, int> }
 impl SessionStore for MemorySessions {
-    fn opened(id: string, now: int) -> Principal? {
+    fn opened(id: string, now: int) -> Actor? {
         let who? = self.rows.get(id) else { return null }
-        Principal { id: who, kind: .User }
+        Actor { id: who, kind: .User }
     }
     fn ended(id: string) -> bool { self.rows.has(id) }
 }
@@ -1627,7 +1627,7 @@ match Db.memory() {
 
 ```avra
 enum Kind { User, Service, Agent, Anonymous }
-type Principal = { id: int, kind: Kind }
+type Actor = { id: int, kind: Kind }
 type Presented = { header: string? }
 export enum Allow { Yes, No, Own }
 export const yes: Allow = Allow.Yes
@@ -1635,7 +1635,7 @@ export const no: Allow = Allow.No
 export const own: Allow = Allow.Own
 
 impl Allow {
-    /// `own` never matches principal 0.
+    /// `own` never matches actor 0.
     fn allows(owner: int, who: int) -> bool {
         match self { .Yes -> true, .No -> false, .Own -> who != 0 && owner == who }
     }
@@ -1655,11 +1655,247 @@ export trait Policy<R> {
     fn delete(m: Membership<R>) -> bool { m.permit.delete.allows(self.owner(), m.who) }
 }
 
-export trait IdentityProvider { fn proven(p: Presented) -> Result<Principal, AuthError> }
+export trait IdentityProvider { fn proven(p: Presented) -> Result<Actor, AuthError> }
 export trait SessionStore {
-    fn opened(id: string, now: int) -> Principal?
+    fn opened(id: string, now: int) -> Actor?
     fn ended(id: string) -> bool
 }
 export trait MembershipSource { fn role_of(share: int, who: int) -> int? }
 println("${Allow.Own.allows(0, 0)} ${Allow.Own.allows(7, 7)}")
+```
+
+## v2 (Actor; the policy spelling pending): the commit kernel
+
+### `kernel.av`
+
+```avra
+enum Verb { Read, Create, Update, Delete }
+enum Kind { User, Service, Agent, Anonymous }
+enum AuthError { Unauthenticated, SessionExpired, NotFound, Forbidden(v: Verb), Gone, Conflict(v: Verb) }
+
+/// Who acts. Id 0 is reserved: no actor row ever holds it.
+type Actor = { id: int, kind: Kind }
+
+/// `Author` is DERIVED from `@owner`, never assigned.
+enum BoardRole { Owner, Editor, Viewer, Author }
+type Member = { actor: int, share: int, role: BoardRole }
+
+/// `@in board`, `@owner author`, `@server import_key`.
+type Card = { id: int = 0, board: int, author: int, title: string, import_key: string = "" }
+
+// PLACEHOLDER policy: verb -> allowed roles, whatever the ruled spelling.
+fn allowed(v: Verb) -> List<BoardRole> {
+    match v {
+        .Read -> [.Owner, .Editor, .Viewer]
+        .Create -> [.Owner, .Editor]
+        .Update -> [.Owner, .Editor, .Author]
+        .Delete -> [.Owner, .Author]
+    }
+}
+
+/// An actor's roles on one row: its member role in the row's share, plus `Author` when it owns the row.
+fn roles_on(a: Actor, ms: List<Member>, row: Card) -> List<BoardRole> {
+    let held = [m.role for m in ms if m.actor == a.id && m.share == row.board]
+    if a.id != 0 && row.author == a.id { held.concat([BoardRole.Author]) } else { held }
+}
+
+fn permits(v: Verb, roles: List<BoardRole>) -> bool { allowed(v).any((r) -> roles.contains(r)) }
+
+fn readable(a: Actor, ms: List<Member>, row: Card) -> bool { permits(.Read, roles_on(a, ms, row)) }
+
+/// Create: the server stamps `@owner`, whatever the client sent.
+fn commit_create(a: Actor, ms: List<Member>, sent: Card) -> Result<Card, AuthError> {
+    let row = sent with { author: a.id }
+    if !readable(a, ms, row) { return .Err(.NotFound) }
+    if !permits(.Create, roles_on(a, ms, row)) { return .Err(.Forbidden(.Create)) }
+    .Ok(row)
+}
+
+/// Update: `@owner` and `@in` never change here; a move is its own action.
+fn commit_update(a: Actor, ms: List<Member>, now: Card, next: Card) -> Result<Card, AuthError> {
+    if !readable(a, ms, now) { return .Err(.NotFound) }
+    if next.author != now.author || next.board != now.board { return .Err(.Forbidden(.Update)) }
+    if !permits(.Update, roles_on(a, ms, now)) { return .Err(.Forbidden(.Update)) }
+    .Ok(next)
+}
+
+/// On-behalf-of: the service AND the user must each pass, for the same row.
+fn commit_update_for(service: Actor, user: Actor, ms: List<Member>, now: Card, next: Card) -> Result<Card, AuthError> {
+    let _ = commit_update(service, ms, now, next)?
+    commit_update(user, ms, now, next)
+}
+
+/// A sync frame: rows the recipient reads, `@server` fields stripped, then re-checked.
+fn frame(a: Actor, ms: List<Member>, rows: List<Card>) -> List<Card> {
+    [r with { import_key: "" } for r in rows if readable(a, ms, r)]
+}
+
+fn frame_rechecked(a: Actor, ms: List<Member>, out: List<Card>) -> bool {
+    out.all((r) -> readable(a, ms, r) && r.import_key == "")
+}
+
+fn said(r: Result<Card, AuthError>) -> string {
+    match r {
+        .Ok(c) -> "ok(author ${c.author})"
+        .Err(e) -> match e {
+            .NotFound -> "NotFound"
+            .Forbidden(_) -> "Forbidden"
+            .Unauthenticated or .SessionExpired or .Gone or .Conflict(_) -> "other"
+        }
+    }
+}
+
+let ada = Actor { id: 7, kind: .User }
+let bob = Actor { id: 8, kind: .User }
+let importer = Actor { id: 9, kind: .Service }
+let visitor = Actor { id: 0, kind: .Anonymous }
+let ms = [
+    Member { actor: 7, share: 1, role: .Editor },
+    Member { actor: 8, share: 1, role: .Viewer },
+    Member { actor: 9, share: 1, role: .Editor },
+]
+let forged = Card { board: 1, author: 8, title: "x", import_key: "sk_live" }
+let made = commit_create(ada, ms, forged)
+println("1 forged author: ${said(made)}")
+let card = made catch forged
+println("2 move by update: ${said(commit_update(ada, ms, card, card with { board: 2 }))}, steal authorship: ${said(commit_update(ada, ms, card, card with { author: 7 + 1 }))}")
+println("4 visitor (id 0) on an author-0 row: ${readable(visitor, ms, card with { author: 0 })}, updates it: ${said(commit_update(visitor, ms, card with { author: 0 }, card with { author: 0, title: "y" }))}")
+println("5 secret in frame: ${frame(bob, ms, [card])[0].import_key == ""}, frame re-check: ${frame_rechecked(bob, ms, frame(bob, ms, [card]))}, unstripped re-check: ${frame_rechecked(bob, ms, [card])}")
+println("deputy: importer for ada: ${said(commit_update_for(importer, ada, ms, card, card with { title: "z" }))}, importer for bob: ${said(commit_update_for(importer, bob, ms, card, card with { title: "z" }))}")
+println("outsider reads share 1: ${readable(Actor { id: 42, kind: .User }, ms, card)}, updates: ${said(commit_update(Actor { id: 42, kind: .User }, ms, card, card))}")
+```
+
+### `members.av`
+
+```avra
+enum Verb { Read, Create, Update, Delete }
+enum Kind { User, Service, Agent, Anonymous }
+enum AuthError { Unauthenticated, SessionExpired, NotFound, Forbidden(v: Verb), Gone, Conflict(v: Verb) }
+
+/// Who acts. Id 0 is reserved: no actor row ever holds it.
+type Actor = { id: int, kind: Kind }
+
+/// `Author` is DERIVED from `@owner`, never assigned.
+enum BoardRole { Owner, Editor, Viewer, Author }
+type Member = { actor: int, share: int, role: BoardRole }
+
+/// `@in board`, `@owner author`, `@server import_key`.
+type Card = { id: int = 0, board: int, author: int, title: string, import_key: string = "" }
+
+// PLACEHOLDER policy: verb -> allowed roles, whatever the ruled spelling.
+fn allowed(v: Verb) -> List<BoardRole> {
+    match v {
+        .Read -> [.Owner, .Editor, .Viewer]
+        .Create -> [.Owner, .Editor]
+        .Update -> [.Owner, .Editor, .Author]
+        .Delete -> [.Owner, .Author]
+    }
+}
+
+/// An actor's roles on one row: its member role in the row's share, plus `Author` when it owns the row.
+fn roles_on(a: Actor, ms: List<Member>, row: Card) -> List<BoardRole> {
+    let held = [m.role for m in ms if m.actor == a.id && m.share == row.board]
+    if a.id != 0 && row.author == a.id { held.concat([BoardRole.Author]) } else { held }
+}
+
+fn permits(v: Verb, roles: List<BoardRole>) -> bool { allowed(v).any((r) -> roles.contains(r)) }
+
+fn readable(a: Actor, ms: List<Member>, row: Card) -> bool { permits(.Read, roles_on(a, ms, row)) }
+
+/// Create: the server stamps `@owner`, whatever the client sent.
+fn commit_create(a: Actor, ms: List<Member>, sent: Card) -> Result<Card, AuthError> {
+    let row = sent with { author: a.id }
+    if !readable(a, ms, row) { return .Err(.NotFound) }
+    if !permits(.Create, roles_on(a, ms, row)) { return .Err(.Forbidden(.Create)) }
+    .Ok(row)
+}
+
+/// Update: `@owner` and `@in` never change here; a move is its own action.
+fn commit_update(a: Actor, ms: List<Member>, now: Card, next: Card) -> Result<Card, AuthError> {
+    if !readable(a, ms, now) { return .Err(.NotFound) }
+    if next.author != now.author || next.board != now.board { return .Err(.Forbidden(.Update)) }
+    if !permits(.Update, roles_on(a, ms, now)) { return .Err(.Forbidden(.Update)) }
+    .Ok(next)
+}
+
+/// On-behalf-of: the service AND the user must each pass, for the same row.
+fn commit_update_for(service: Actor, user: Actor, ms: List<Member>, now: Card, next: Card) -> Result<Card, AuthError> {
+    let _ = commit_update(service, ms, now, next)?
+    commit_update(user, ms, now, next)
+}
+
+/// A sync frame: rows the recipient reads, `@server` fields stripped, then re-checked.
+fn frame(a: Actor, ms: List<Member>, rows: List<Card>) -> List<Card> {
+    [r with { import_key: "" } for r in rows if readable(a, ms, r)]
+}
+
+fn frame_rechecked(a: Actor, ms: List<Member>, out: List<Card>) -> bool {
+    out.all((r) -> readable(a, ms, r) && r.import_key == "")
+}
+
+fn said(r: Result<Card, AuthError>) -> string {
+    match r {
+        .Ok(c) -> "ok(author ${c.author})"
+        .Err(e) -> match e {
+            .NotFound -> "NotFound"
+            .Forbidden(_) -> "Forbidden"
+            .Unauthenticated or .SessionExpired or .Gone or .Conflict(_) -> "other"
+        }
+    }
+}
+
+/// Roles each role may assign. PLACEHOLDER spelling, as the policy's.
+fn assignable(by: BoardRole) -> List<BoardRole> {
+    match by {
+        .Owner -> [.Owner, .Editor, .Viewer]
+        .Editor -> [.Editor, .Viewer]
+        .Viewer or .Author -> []
+    }
+}
+
+/// A membership row is updated only by an actor who may assign BOTH its current role and the new one,
+/// and never so that the share loses its last owner.
+fn commit_set_role(by: Actor, ms: List<Member>, target: Member, next: BoardRole) -> Result<Member, AuthError> {
+    let mine? = ms.find(it.actor == by.id && it.share == target.share) else { return .Err(.NotFound) }
+    let may = assignable(mine.role)
+    if !may.contains(target.role) || !may.contains(next) { return .Err(.Forbidden(.Update)) }
+    let owners = ms.filter((m) -> m.share == target.share && m.role == BoardRole.Owner).length
+    if target.role == BoardRole.Owner && next != BoardRole.Owner && owners == 1 { return .Err(.Conflict(.Update)) }
+    .Ok(target with { role: next })
+}
+
+fn told(r: Result<Member, AuthError>) -> string {
+    match r {
+        .Ok(m) -> "ok(${if m.role == BoardRole.Viewer { "viewer" } else { "changed" }})"
+        .Err(e) -> match e {
+            .Forbidden(_) -> "Forbidden"
+            .Conflict(_) -> "Conflict"
+            .NotFound -> "NotFound"
+            .Unauthenticated or .SessionExpired or .Gone -> "other"
+        }
+    }
+}
+
+let ms = [
+    Member { actor: 1, share: 1, role: .Owner },
+    Member { actor: 7, share: 1, role: .Editor },
+    Member { actor: 8, share: 1, role: .Editor },
+]
+let ed = Actor { id: 7, kind: .User }
+let owner = Actor { id: 1, kind: .User }
+println("3 editor demotes the owner: ${told(commit_set_role(ed, ms, ms[0], .Viewer))}, editor demotes an editor: ${told(commit_set_role(ed, ms, ms[2], .Viewer))}, editor makes an owner: ${told(commit_set_role(ed, ms, ms[2], .Owner))}")
+println("last owner demotes self: ${told(commit_set_role(owner, ms, ms[0], .Editor))}")
+```
+
+### `rand.av`
+
+```avra
+use @std.text.{base64url}
+use @std.hash.{blake3_hex}
+
+extern fn avra_random_bytes(n: int) -> Bytes?
+
+let raw = avra_random_bytes(32)!
+let token = "avt_${base64url(raw)}"
+println("${token.length} ${blake3_hex(token.bytes()).length}")
 ```
