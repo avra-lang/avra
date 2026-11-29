@@ -337,7 +337,8 @@ row() {
 # ROWS THAT READ NOTHING ANOTHER WROTE RUN BESIDE ONE ANOTHER — each keeper a target of its own, each
 # dealt row a witness of its own — as many at once as memory admits, AVRA_SLOT_MB a row, counted when
 # the batch begins; a slice that reads a stopwatch runs its rows alone, one after another. The
-# objects and libraries every row links are built first, once, so no two rows build one file.
+# objects every row links are built first, once, so no two rows build one file; the libraries are
+# `compiler`'s, made before any batch.
 rows_beside() {
     case $slice in
         keepers-clock | keepers-alone-* | keepers-determinism) echo 1; return ;;
@@ -345,26 +346,34 @@ rows_beside() {
     avail=$(awk '/^MemAvailable:/ { print int($2 / 1024) }' /proc/meminfo 2>/dev/null)
     n=$(( ${avail:-0} / ${AVRA_SLOT_MB:-3500} ))
     [ "$n" -ge 1 ] || n=1
-    [ "$n" -le 1 ] || make -s -o avra objects libs >"$out/beside-prerequisites.log" 2>&1 || :
+    [ "$n" -le 1 ] || make -s -o avra objects >"$out/beside-prerequisites.log" 2>&1 || :
     echo "$n"
 }
 
-# a row launched beside the others once fewer than `beside` run: its words whole in its own log, its
-# verdict kept for `rows_joined` under its place in the order the rows were named
+# a row launched beside the others once one of the `beside` slots is free: its words whole in its own
+# log, its verdict kept for `rows_joined` under its place in the order the rows were named. The slots
+# are tokens in a pipe (fd 9) — a row takes one to start and gives it back when it ends — so a row
+# waits on a read, never on a clock.
 row_beside() {
     name=$1; shift
     rows=$((rows + 1))
-    mkdir -p "$out/.beside"
-    while [ "$(find "$out/.beside" -name '*.running' | wc -l)" -ge "$beside" ]; do sleep 1; done
+    if [ -z "${slots:-}" ]; then
+        mkdir -p "$out/.beside"
+        slots=$out/.beside/slots
+        mkfifo "$slots"
+        exec 9<>"$slots"
+        i=0
+        while [ "$i" -lt "$beside" ]; do echo >&9; i=$((i + 1)); done
+    fi
+    read -r _ <&9
     beside_n=$(( ${beside_n:-0} + 1 ))
     id=$(printf '%05d' "$beside_n")
-    : >"$out/.beside/$id.running"
     echo "$name" >>"$out/.running"
     (
         t0=$(date +%s)
-        if sh tools/bounded.sh "$ROW_SECS" "$@" >"$out/$name.log" 2>&1; then v=pass; else v=FAIL; fi
+        if sh tools/bounded.sh "$ROW_SECS" "$@" >"$out/$name.log" 2>&1 9>&-; then v=pass; else v=FAIL; fi
         echo "$name $v $(( $(date +%s) - t0 ))" >"$out/.beside/$id.done"
-        rm -f "$out/.beside/$id.running"
+        echo >&9
     ) </dev/null &
 }
 
@@ -377,6 +386,7 @@ rows_joined() {
         echo "row $n $v ${s}s" >>"$out/rows"
         [ "$v" = pass ] || { failed=$((failed + 1)); failures="$failures $n"; }
     done
+    if [ -n "${slots:-}" ]; then exec 9>&-; slots=; fi
     [ ! -d "$out/.beside" ] || find "$out/.beside" -delete
     : >"$out/.running"
     beside=1
