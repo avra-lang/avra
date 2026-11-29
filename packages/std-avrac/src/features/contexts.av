@@ -1,7 +1,7 @@
 //! THE READS OVER FACTS — one definition each, crossing values
 //! (a type's fields ask the declaration table; a name's declaration
 //! asks the namespace) — and the CONTEXTS' vocabularies: every
-//! method a feature's rule calls on a TypeCx, LowerCx or statement
+//! method a feature's rule calls on a LowerCx or statement
 //! context forwards from here to the one definition.
 use core.{
     Expr,
@@ -148,26 +148,6 @@ impl Decls {
         let d: DeclId? = names.names.type_decl(name)
         if d == null || !self.is_trait(d!) { return null }
         d
-    }
-
-    /// The impl table's answer — a sig whose params[0] is `self`.
-    fn method_sig_of(target: DeclId, mname: string) -> FnSig? {
-        let m? = self.method(target, mname) else { return null }
-        self.sig(m)?.fn_sig()
-    }
-
-    /// A trait method's sig — `Self` at seat 0, like every method — or
-    /// absence, the trait by its name in this file's scope.
-    fn trait_sig_of(names: NameFacts, tname: string, mname: string) -> FnSig? {
-        let decl? = self.trait_named(names, tname) else { return null }
-        self.trait_sig_under(decl, mname)
-    }
-
-    /// A trait method's sig under the trait's DECLARATION — what a
-    /// `dyn` carries, so a contract dispatches wherever it travels.
-    fn trait_sig_under(tdecl: DeclId, mname: string) -> FnSig? {
-        let f? = self.trait_member(tdecl, mname) else { return null }
-        self.sig(f)?.fn_sig()
     }
 
     /// A trait's member DECLARATION by name — the contract's own word
@@ -526,118 +506,6 @@ export fn viewed(types: TypeRegistry, sub: Sub?, ty: TypeId) -> TypeId {
 }
 
 // ── The contexts' reads: forwards to the one definition ──
-
-impl TypeCx {
-    fn type_at(e: ExprId) -> TypeId { self.facts.type_at(e) }
-    /// A type literal's answer — `cx.type(T)` interns into this view's table.
-    fn interned(t: TypeLit) -> TypeId { self.view.types.interned(t) }
-    fn shape_at(e: ExprId) -> Type { self.view.types.shape_of(self.type_at(e)) }
-    /// A NAME IS OPAQUE AT A SEAT AND TRANSPARENT AT A READ: these
-    /// are the read's two doors — the shape a node reads AS, and the
-    /// type a name stands over. A seat law asks `shape_at`/`type_at`
-    /// and keeps the name.
-    fn seen_at(e: ExprId) -> Type { self.view.types.seen_shape(self.type_at(e)) }
-    fn seen(ty: TypeId) -> TypeId { self.view.types.seen_through(ty) }
-    /// Whether typing already refused here — the cause spoke, so the
-    /// site absorbs instead of speaking twice.
-    fn errored(e: ExprId) -> bool { self.shape_at(e) is .Error }
-    fn errored_ty(ty: TypeId) -> bool { self.view.types.shape_of(ty) is .Error }
-    fn name_at(e: ExprId) -> string { self.view.types.name_of(self.type_at(e)) }
-    fn loc_of(e: ExprId) -> Loc? { self.view.loc_of(e) }
-    fn stmt_loc(s: StmtId) -> Loc? { self.view.stmt_loc(s) }
-    fn emit(d: Diag) { self.facts.speak(self.told(d)) }
-
-    /// A refusal spoken while a sugar's minted node is typed also says
-    /// what the sugar means, at the sugar the author wrote.
-    fn told(d: Diag) -> Diag {
-        let sugar? = self.rewriting else { return d }
-        let note? = self.view.store.means_note(sugar) else { return d }
-        if note.is_empty() { return d }
-        d with { secondary: d.secondary.concat([Frame { label: note, loc: self.loc_of(sugar) }]) }
-    }
-    fn stmt_sig(s: StmtId) -> FnSig? {
-        let d? = self.view.decls.decl_of(self.view.file, s) else { return null }
-        self.view.decls.sig(d)?.fn_sig()
-    }
-    fn bound_decl(e: ExprId) -> DeclId? { bound_decl_of(self.names, e) }
-    fn tparams(d: DeclId) -> List<string> { self.view.decls.tparams(d) }
-    fn tbounds(d: DeclId) -> List<string> { self.view.decls.tbounds(d) }
-    fn sig_of(e: ExprId) -> FnSig? { sig_of_at(self.names, self.view.decls, e) }
-    fn fields_of(ty: TypeId) -> StructSig? { self.view.decls.fields_of_type(ty) }
-    fn variants_of(ty: TypeId) -> EnumSig? { self.view.decls.variants_of_type(ty) }
-    /// THE FAILURE VIEW a subject carries: a `Result`'s own sides, or
-    /// the view the row its READ selected declares (`await` answers
-    /// `(T, Cancelled)`). `catch` asks this ONE verb; the pair is never
-    /// interned as a `Result`.
-    fn failure_view(e: ExprId) -> FailureView {
-        let direct? = self.view.types.res_parts(self.type_at(e)) else { return self.read_view(e) }
-        FailureView.Sides(direct)
-    }
-    /// The view of the row a property READ selected; none for any
-    /// other expression.
-    fn read_view(e: ExprId) -> FailureView {
-        let read? = property_prop(
-            self.view.types,
-            self.view.lang.properties,
-            self.view.store,
-            e,
-            (s) -> self.type_at(s),
-        ) else {
-            return FailureView.Nothing
-        }
-        read.row.view(self, self.type_at(e))
-    }
-    fn method_sig(target: DeclId, mname: string) -> FnSig? { self.view.decls.method_sig_of(target, mname) }
-    fn trait_sig(tname: string, mname: string) -> FnSig? { self.view.decls.trait_sig_of(self.names, tname, mname) }
-    fn implements(ty: TypeId, tname: string) -> bool { implements_of(self.view.types, self.view.decls, self.names, ty, tname) }
-    /// Whether `ty` meets a declaration's bound — the trait read in the
-    /// file that WROTE the bound, never the caller's: a caller need not
-    /// import the trait a callee is bounded by.
-    fn meets_bound(decl: DeclId, tname: string, ty: TypeId, at: List<TypeId> = []) -> bool {
-        let tr = self.bound_trait(decl, tname)
-        if at.is_empty() { return implements_named(self.view.types, self.view.decls, ty, tname, tr) }
-        let g? = tr else { return false }
-        self.view.decls.implements_at(ty, g, at)
-    }
-    /// The trait a declaration's bound names — read in the file that
-    /// WROTE the bound, then where the asking file stands.
-    fn bound_trait(decl: DeclId, tname: string) -> DeclId? {
-        let written: DeclId? = self.written_in(self.view.decls.decl(decl).file).type_decl(tname)
-        if written != null && self.view.decls.is_trait(written!) { written } else { self.view.decls.trait_named(self.names, tname) }
-    }
-    fn implements_decl(ty: TypeId, tr: DeclId) -> bool { implements_trait(self.view.types, self.view.decls, ty, tr) }
-    /// A `mut` binding: a `mut` local, a receiver, a `mut` seat — or
-    /// a lambda's seat that HEARD its mark from the slot, which only
-    /// typing knows.
-    fn is_mut(e: ExprId) -> bool { is_mut_at(self.names, self.view, e) || self.heard_mut_at(e) }
-    fn heard_mut_at(e: ExprId) -> bool {
-        let b? = self.names.binding(e) else { return false }
-        match b { .LambdaParam(l, i) -> self.heard_mut(l, i), _ -> false }
-    }
-    fn def_type(s: StmtId) -> TypeId { def_type_of(self.facts, self.view, self.error_type, s) }
-    fn bind_types(v: ExprId, tys: List<TypeId>) { self.facts.bind_types(v, tys) }
-    fn pat_loc(p: PatId) -> Loc? { self.view.pat_loc(p) }
-    fn widen(v: ExprId, ty: TypeId) { self.facts.widen(v, ty) }
-    fn record_ask(e: ExprId, subject: ExprId, on_present: bool) { self.facts.record_ask(e, subject, on_present) }
-    fn ask_of(e: ExprId) -> Asked? { self.facts.ask_of(e) }
-    fn record_subst(e: ExprId, target: DeclId, targs: List<TypeId>, consts: List<string>) { self.facts.record_subst(e, target, targs, consts) }
-    fn subst_at(e: ExprId) -> Sub? { self.facts.subst_at(e) }
-    fn record_chosen(e: ExprId, m: DeclId) { self.facts.record_chosen(e, m) }
-    fn record_dispatch(e: ExprId, d: RunChoice) { self.facts.record_dispatch(e, d) }
-    fn record_binding(s: StmtId, ty: TypeId) { self.facts.record_binding(s, ty) }
-    fn record_index_type(s: StmtId, ty: TypeId) { self.facts.record_index_type(s, ty) }
-    fn index_type(s: StmtId) -> TypeId? { self.facts.index_type(s) }
-    fn want_at(e: ExprId) -> TypeId? { self.facts.want_at(e) }
-    fn narrowed_at(e: ExprId) -> TypeId? { self.facts.narrowed_at(e) }
-    fn starved_at(e: ExprId) -> TypeId? { self.facts.starved_at(e) }
-    fn go_hungry(e: ExprId) { self.facts.go_hungry(e) }
-    fn absorb_hunger(e: ExprId) { self.facts.absorb_hunger(e) }
-    fn starve(e: ExprId, want: TypeId) -> bool {
-        let starved = self.facts.starve(e, want)
-        if starved { let _ = self.facts.starve(self.view.store.closure_of(e), want) }
-        starved
-    }
-}
 
 impl LowerCx {
     fn viewed(ty: TypeId) -> TypeId { viewed(self.view.types, self.sub, ty) }

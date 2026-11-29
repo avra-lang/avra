@@ -4,7 +4,7 @@
 //! method, like `push`.
 use core.{BinOp, ExprId, Reg, Ins, Type, TypeId, TypeRegistry}
 use diagnostics.{Voice, refusal, said_as}
-use features.{TypeCx, LowerCx, MethodCall, Refusal, TypeArgs, state_slot}
+use features.{LowerCx, MethodCall, Refusal, TypeArgs, state_slot}
 
 /// The empty literal takes the rows too — it is refused in the
 /// map's own words.
@@ -14,52 +14,11 @@ export fn on_map(t: Type) -> bool {
 
 // ── The rows' rules ──
 
-export fn check_get(mut cx: TypeCx, mc: MethodCall) -> TypeId {
-    let value? = value_held(cx, mc, "get") else { return cx.error_type }
-    got_type(cx, mc.e, mc.subject, mc.args, value)
-}
-export fn check_set(mut cx: TypeCx, mc: MethodCall) -> TypeId {
-    let value? = value_held(cx, mc, "set") else { return cx.error_type }
-    set_type(cx, mc.e, mc.subject, mc.args, value)
-}
 export fn lower_get(mut cx: LowerCx, mc: MethodCall) -> Reg {
     got_reg(cx, mc.e, mc.subject, mc.args[0])
 }
 export fn lower_set(mut cx: LowerCx, mc: MethodCall) -> Reg {
     set_reg(cx, mc.e, mc.subject, mc.args[0], mc.args[1])
-}
-
-export fn check_has(mut cx: TypeCx, mc: MethodCall) -> TypeId {
-    let _held? = value_held(cx, mc, "has") else { return cx.error_type }
-    if mc.args.length != 1 {
-        cx.wrong_arity(mc.e, "has", 1, mc.args.length)
-        return cx.error_type
-    }
-    let key = key_held(cx, mc.subject)
-    if !cx.accepts(mc.args[0], key) { cx.wrong_argument("has", 0, key, mc.args[0]) }
-    cx.type(bool)
-}
-
-export fn check_keys(mut cx: TypeCx, mc: MethodCall) -> TypeId {
-    let _held? = value_held(cx, mc, "keys") else { return cx.error_type }
-    if !cx.seated(mc, "keys", []) { return cx.error_type }
-    let key = key_held(cx, mc.subject)
-    cx.type(List<key>)
-}
-
-export fn check_values(mut cx: TypeCx, mc: MethodCall) -> TypeId {
-    let value? = value_held(cx, mc, "values") else { return cx.error_type }
-    if !cx.seated(mc, "values", []) { return cx.error_type }
-    cx.type(List<value>)
-}
-
-/// `m.entries()` answers the prelude's `Entry<K, V>` — a record
-/// the program can name, whatever the file calls its own types.
-export fn check_entries(mut cx: TypeCx, mc: MethodCall) -> TypeId {
-    let value? = value_held(cx, mc, "entries") else { return cx.error_type }
-    if !cx.seated(mc, "entries", []) { return cx.error_type }
-    let held? = cx.entry_type(mc.e, key_held(cx, mc.subject), value) else { return cx.error_type }
-    cx.type(List<held>)
 }
 
 export fn lower_has(mut cx: LowerCx, mc: MethodCall) -> Reg {
@@ -99,26 +58,6 @@ fn entries_reg(mut cx: LowerCx, e: ExprId, subject: ExprId, value: TypeId, entry
     dst
 }
 
-export fn check_remove(mut cx: TypeCx, mc: MethodCall) -> TypeId {
-    let value? = value_held(cx, mc, "remove") else { return cx.error_type }
-    let root? = cx.view.store.place_root(mc.subject) else { return cx.not_a_place_call(mc.e, "remove") }
-    if !cx.is_mut(root) { return cx.not_mut_call(mc.e, "remove", cx.view.store.ident_name(root) ?? "this name") }
-    cx.alias_copy_law(mc.e, mc.subject, root)
-    if mc.args.length != 1 {
-        cx.wrong_arity(mc.e, "remove", 1, mc.args.length)
-        return cx.error_type
-    }
-    let key = key_held(cx, mc.subject)
-    if !cx.accepts(mc.args[0], key) { cx.wrong_argument("remove", 0, key, mc.args[0]) }
-    cx.type(value?)
-}
-
-export fn check_is_empty(mut cx: TypeCx, mc: MethodCall) -> TypeId {
-    if cx.seen_at(mc.subject) is .EmptyMap { return cx.unmeasurable_empty(mc.e, "{}", "Map<string, int>") }
-    if !cx.seated(mc, "is_empty", []) { return cx.error_type }
-    cx.type(bool)
-}
-
 /// `m.remove(k)`: the value read before the key drops, so a managed
 /// value keeps a reference of its own past the map's release.
 fn removed_reg(mut cx: LowerCx, e: ExprId, subject: ExprId, key: ExprId) -> Reg {
@@ -138,48 +77,6 @@ fn removed_reg(mut cx: LowerCx, e: ExprId, subject: ExprId, key: ExprId) -> Reg 
 
 export fn lower_remove(mut cx: LowerCx, mc: MethodCall) -> Reg {
     removed_reg(cx, mc.e, mc.subject, mc.args[0])
-}
-
-/// THE PRELUDE both rows share: the value type the receiver holds.
-/// The empty literal refuses in the row's words and absorbs. A ROW
-/// READS ITS RECEIVER THROUGH THE READ DOOR — a NAMED type reached
-/// this row by standing over a map, so the map is what it holds.
-fn value_held(mut cx: TypeCx, mc: MethodCall, name: string) -> TypeId? {
-    if cx.seen_at(mc.subject) is .EmptyMap {
-        let _ = unknowable_map(cx, mc.e, name)
-        return null
-    }
-    let held: TypeId? = match cx.seen_at(mc.subject) { .Map(_, v) -> v, _ -> null }
-    held
-}
-
-/// The key type the map `subject` files: text for `{}`, which names none.
-fn key_held(cx: TypeCx, subject: ExprId) -> TypeId {
-    match cx.seen_at(subject) { .Map(k, _) -> k, _ -> cx.type(string) }
-}
-
-fn got_type(mut cx: TypeCx, e: ExprId, subject: ExprId, args: List<ExprId>, value: TypeId) -> TypeId {
-    if args.length != 1 {
-        cx.wrong_arity(e, "get", 1, args.length)
-        return cx.error_type
-    }
-    let key = key_held(cx, subject)
-    if !cx.accepts(args[0], key) { cx.wrong_argument("get", 0, key, args[0]) }
-    cx.type(value?)
-}
-
-fn set_type(mut cx: TypeCx, e: ExprId, subject: ExprId, args: List<ExprId>, value: TypeId) -> TypeId {
-    if args.length != 2 {
-        cx.wrong_arity(e, "set", 2, args.length)
-        return cx.error_type
-    }
-    let root? = cx.view.store.place_root(subject) else { return cx.not_a_place_call(e, "set") }
-    if !cx.is_mut(root) { return cx.not_mut_call(e, "set", cx.view.store.ident_name(root) ?? "this name") }
-    cx.alias_copy_law(e, subject, root)
-    let key = key_held(cx, subject)
-    if !cx.accepts(args[0], key) { cx.wrong_argument("set", 0, key, args[0]) }
-    if !cx.accepts(args[1], value) { cx.wrong_argument("set", 1, value, args[1]) }
-    cx.type(void)
 }
 
 /// `m.get(k)`: ONE probe names the key's slot, and the value is
@@ -311,10 +208,6 @@ fn is_root(cx: LowerCx, e: ExprId) -> bool {
 
 // ── The voices ──
 
-fn unknowable_map(mut cx: TypeCx, e: ExprId, name: string) -> TypeId {
-    cx.spoken(said_as("type.map_value", cx.loc_of(e), map_unknowable(name)))
-}
-
 /// The map verb `name` called on `{}`, whose values nothing says.
 export fn map_unknowable(name: string) -> Voice {
     Voice {
@@ -374,10 +267,5 @@ export fn key_place_unsigned(found: string, callee: string, param: string) -> Vo
         label: "`${param}` is `${found}` here",
         help: "key it in the signature — a seat or the answer that is a `Map<${found}, …>`",
     }
-}
-
-export fn check_map_length(mut cx: TypeCx, e: ExprId, ty: TypeId) -> TypeId {
-    if cx.view.types.shape_of(ty) is .EmptyMap { return cx.unmeasurable_empty(e, "{}", "Map<string, int>") }
-    cx.type(int)
 }
 
