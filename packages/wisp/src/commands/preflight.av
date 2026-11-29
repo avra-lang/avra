@@ -25,6 +25,7 @@ use @std.hash.{blake3_hex}
 use @std.time.{host_ms}
 
 const KEEPER_SECONDS: string = "tools/gate/keeper.seconds"
+const PATH_SECONDS: string = "tools/gate/path.seconds"
 const RESULTS: string = "build/preflight/results"
 /// The paths whose change can move what a program does, so every program test proves the engines again.
 const CODEGEN: List<string> = ["runtime", "packages/std-avrac/src/compiler/backend"]
@@ -50,7 +51,7 @@ export command preflight {
 fn planned(base: string) -> int {
     let began = host_ms()
     let change = change_of(base, changed_since(base))
-    let ix = tree_index(lines(stdout_of("git ls-files -co --exclude-standard")))
+    let ix = this_tree()
     let reached = reached_units(change, ix)
     let keys = units_keyed(reached, ix, tree_print())
     for i, k in keys {
@@ -111,7 +112,7 @@ fn asked(base: string) -> int {
     }
     println("preflight: compiler ${compiler.said}")
     let avra = "AVRA_BIN=${compiler.bin} ./avra"
-    let ix = tree_index(lines(stdout_of("git ls-files -co --exclude-standard")))
+    let ix = this_tree()
     ran = ran
         .concat([kept_step(q.work, q.inputs, compiler.print) for q in quick_units(change, avra, ix)])
     ran = ran.concat([step(u) for u in sorted_by(keeper_units(change), cheaper)])
@@ -161,12 +162,34 @@ fn cores() -> int { parse_int(stdout_of("nproc")) ?? 1 }
 /// The memory this container has free now, in KB.
 fn available_kb() -> int { parse_int(stdout_of("awk '/^MemAvailable:/ { print \$2 }' /proc/meminfo")) ?? 0 }
 
-/// A group's paths dealt into as many shards as the cores, a shard at least four paths.
+/// A group's paths dealt into as many shards as the cores, a shard at least four paths: the heaviest first,
+/// each to the shard lightest so far, weighed by tools/gate/path.seconds (a path it does not name weighs
+/// their median), so the shards end together.
 fn sharded(group: List<Kept>, n: int) -> List<List<AskedPath>> {
     let all = flatten_asked([asked_of(k) for k in group])
     let want = (all.length + 3) / 4
-    let count = if want < 1 { 1 } else if want < n { want } else { n }
-    [[a for j, a in all if j % count == i] for i in 0..count]
+    let count = when {
+        want < 1 -> 1
+        want < n -> want
+        _ -> n
+    }
+    let weights = seconds_of(text_or_empty(PATH_SECONDS))
+    let dflt = weight_median(weights)
+    let heavy = sorted_by(all, (a, b) -> weights.get(a.test) ?? dflt > weights.get(b.test) ?? dflt)
+    mut shards: List<List<AskedPath>> = [[] for _i in 0..count]
+    mut load: List<int> = [0 for _i in 0..count]
+    for a in heavy {
+        mut at = 0
+        for i in 0..count { if load[i] < load[at] { at = i } }
+        shards[at] = shards[at].concat([a])
+        load[at] = load[at] + (weights.get(a.test) ?? dflt)
+    }
+    shards
+}
+
+fn weight_median(weights: Map<string, int>) -> int {
+    let ns = sorted_by([n for _k, n in weights], (a, b) -> a < b)
+    if ns.is_empty() { 60 } else { ns[ns.length / 2] }
 }
 
 fn flatten_asked(xss: List<List<AskedPath>>) -> List<AskedPath> { xss.fold([], (acc, xs) -> acc.concat(xs)) }
@@ -195,7 +218,7 @@ fn paths_of(s: List<AskedPath>) -> List<string> { [a.test for a in s] }
 
 /// One shard: its paths' suite run, then the gate's judgement of it over those paths.
 fn shard_line(avra: string, package: string, paths: List<string>, run: string) -> string {
-    "( /usr/bin/time -f '%M' -o ${run}.peak env AVRA_SUITE_ALL=1 ${avra} test ${paths.join(" ")} > ${run} 2>&1; st=\$?; ./wisp test --judge=${run} --status=\$st --package=packages/${package} ${paths.join(" ")} > ${run}.judged 2>&1; echo \$? > ${run}.verdict )"
+    "( /usr/bin/time -f '%M' -o ${run}.peak env AVRA_SUITE_ALL=1 ${avra} test ${paths.join(" ")} > ${run} 2>&1; st=\$?; ./wisp test --judge=${run} --status=\$st --package=${package} ${paths.join(" ")} > ${run}.judged 2>&1; echo \$? > ${run}.verdict )"
 }
 
 /// What a batch's shards said: each shard's judgement, a red one's words, what each keeps; a shard whose
@@ -214,7 +237,7 @@ fn shard_said(r: ShardRun, pages: bool) -> ShardSaid {
         let unrunnable = !pages &&
             !failing.is_empty() &&
             failing.all((f) -> s.any((a) -> a.ui && f.ends_with("/${a.test}")))
-        let p = parse_int(text_or_empty("${run}.peak").trim()) ?? 0
+        let p = parse_int(lines(text_or_empty("${run}.peak")).last() ?? "") ?? 0
         if p > peak { peak = p }
         if !verdict {
             if unrunnable {
@@ -227,29 +250,18 @@ fn shard_said(r: ShardRun, pages: bool) -> ShardSaid {
             }
         }
         for a in s {
-            let named = failing.any((f) -> f.ends_with("/${a.test}"))
+            let named = failing.any(it.ends_with("/${a.test}"))
             if verdict && !named || whole && !a.program && !named { let _ = write_text(result_of(a.key, a.test), "pass\n") }
         }
     }
     println(
         "preflight: ${if held { "held" } else { "REFUSED" }} ${r.ran.name}, judged by the gate's pins, peak ${peak / 1024} MB",
     )
-    ShardSaid { ran: Ran { name: r.ran.name, held: held, secs: r.ran.secs }, peak_kb: peak }
+    ShardSaid { ran: r.ran with { held: held }, peak_kb: peak }
 }
 
 /// A unit's key with only its test paths no result is kept for.
-fn unkept(k: Kept) -> Kept {
-    Kept {
-        unit: TestUnit {
-            home: k.unit.home,
-            package: k.unit.package,
-            tests: [t for t in k.unit.tests if !exists(result_of(k.key, t))],
-            program: k.unit.program,
-        },
-        key: k.key,
-        ui: k.ui,
-    }
-}
+fn unkept(k: Kept) -> Kept { k with { unit: k.unit with { tests: [t for t in k.unit.tests if !exists(result_of(k.key, t))] } } }
 
 /// Where one test path's result is kept, under its unit's key.
 fn result_of(key: string, test: string) -> string { "${RESULTS}/${blake3_hex("${key}\n${test}".bytes())}" }
@@ -347,6 +359,9 @@ fn units_keyed(reached: List<Reached>, ix: TreeIndex, print: string) -> List<Kep
         ui: closures[i].any(it.starts_with("packages/std-ui/")),
     } for i, r in reached]
 }
+
+/// The tree as git holds it, untracked files among it.
+fn this_tree() -> TreeIndex { tree_index(lines(stdout_of("git ls-files -co --exclude-standard"))) }
 
 /// Each path's bytes' hash, by one `git hash-object`.
 fn blobs_of(all: List<string>) -> Map<string, string> {
