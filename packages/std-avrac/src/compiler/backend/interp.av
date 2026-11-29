@@ -68,6 +68,9 @@ enum Val {
     Y(v: Bytes)
     /// An aggregate — a handle into the machine's array table.
     A(id: int)
+    /// A box the runtime counts and the program holds — a resource's handle — by its address: a
+    /// retain and a release here are the runtime's own, so its last release closes the resource.
+    H(at: int)
     /// A packed value, held whole: the words a register pair carries.
     /// It is no box — no identity, no handle, no count of its own.
     P(parts: List<Val>)
@@ -90,7 +93,7 @@ impl Val {
         match self {
             .A(id) -> "a${id}",
             .M(id) -> "m${id}",
-            .I(_) or .F(_) or .B(_) or .S(_) or .Y(_) or .P(_) or .C(_) or .N or .Gone -> "",
+            .I(_) or .H(_) or .F(_) or .B(_) or .S(_) or .Y(_) or .P(_) or .C(_) or .N or .Gone -> "",
         }
     }
 }
@@ -852,6 +855,7 @@ impl Machine {
                 ],
             ),
             .N -> fp(9, []),
+            .H(a) -> fp(12, [a]),
             .Gone -> fp(11, []),
         }
     }
@@ -1265,7 +1269,7 @@ impl Machine {
             .A(id) -> { heap.node([self.meta_of(x, heap) for x in self.arrays[id]]) },
             .P(parts) -> { heap.node([self.meta_of(x, heap) for x in parts]) },
             .M(id) -> heap.map(self.map_keys(id), [self.meta_of(x, heap) for x in self.map_vals(id)]),
-            .C(_) -> MetaVal.Absent,
+            .C(_) or .H(_) -> MetaVal.Absent,
         }
     }
 
@@ -1423,7 +1427,7 @@ impl Machine {
         match v {
             .S(s) -> s,
             .Y(data) -> self.decoded(data),
-            .I(_) or .F(_) or .B(_) or .A(_) or .P(_) or .M(_) or .C(_) or .N or .Gone -> {
+            .I(_) or .H(_) or .F(_) or .B(_) or .A(_) or .P(_) or .M(_) or .C(_) or .N or .Gone -> {
                 self.defect("a non-string reached text")
                 ""
             },
@@ -1851,6 +1855,7 @@ impl Machine {
             .Y(_) -> "<Bytes>",
             .C(_) -> "<cell>",
             .M(_) -> "<map>",
+            .H(_) -> "handle",
             .N or .Gone -> "null",
         }
     }
@@ -2106,7 +2111,20 @@ impl Machine {
             // every row (runtime/avra_rt.h), so the symbol is there
             .Trap -> self.trap_val(vals),
             .Unhosted -> self.hosted_extern(row, callee, vals),
+            .HandleMade -> self.handle_made_val(row, callee, vals),
         }
+    }
+
+    /// A handle's open: the closer it names (its second seat) given its entry in the closer table —
+    /// the closer's own symbol, called through the uniform frame as every extern here is — and then
+    /// the row's own C body, which finds that entry; its box held as a handle, or absent.
+    fn handle_made_val(sig: RtSig, callee: string, vals: List<Val>) -> Val {
+        let closer = self.text_val(vals[1])
+        let sym = self.symbol_of(closer)
+        if sym == 0 { return self.no_symbol(closer) }
+        avra_ffi_closer_set(closer, sym)
+        let opened = self.hosted_extern(sig, callee, vals)
+        match opened { .I(at) -> Val.H(at), rest -> opened }
     }
 
     /// Every text seat of a non-inert row checked before it crosses.
@@ -2214,7 +2232,7 @@ impl Machine {
             .S(t) -> self.staged_text(at, t),
             .Y(_) -> self.stage_bytes(at, v),
             .N or .Gone -> self.staged_at(at, 0),
-            .I(a) -> self.staged_at(at, a),
+            .I(a) or .H(a) -> self.staged_at(at, a),
             .F(_) or .B(_) or .A(_) or .P(_) or .M(_) or .C(_) -> false,
         }
     }
@@ -2228,7 +2246,7 @@ impl Machine {
     fn staged_cell(at: int, v: Val) -> bool {
         match v {
             .C(id) -> self.seeded(at, id),
-            .S(_) or .Y(_) or .N or .Gone or .I(_) or .F(_) or .B(_) or .A(_) or .P(_) or .M(_) -> false,
+            .S(_) or .Y(_) or .N or .Gone or .I(_) or .H(_) or .F(_) or .B(_) or .A(_) or .P(_) or .M(_) -> false,
         }
     }
 
@@ -2526,6 +2544,7 @@ impl Machine {
             .A(id) -> self.retained(id),
             .M(id) -> self.map_retained(id),
             .P(parts) -> { for x in parts { self.retains(x) } },
+            .H(at) -> avra_rc_retain(avra_ptr_at(at)!),
             rest -> nothing(),
         }
     }
@@ -2535,6 +2554,7 @@ impl Machine {
             .A(id) -> { if self.lapsed(id) { self.reclaimed(v) } },
             .M(id) -> { if self.map_lapsed(id) { self.reclaimed(v) } },
             .P(parts) -> { for x in parts { self.releases_val(x) } },
+            .H(at) -> { if self.freeing { avra_rc_release(avra_ptr_at(at)!) } },
             rest -> nothing(),
         }
     }
@@ -2673,7 +2693,7 @@ impl Machine {
                 copy
             },
             .M(id) -> self.map_copy(id),
-            .I(_) or .B(_) or .S(_) or .Y(_) or .P(_) or .C(_) or .N or .Gone -> v,
+            .I(_) or .H(_) or .B(_) or .S(_) or .Y(_) or .P(_) or .C(_) or .N or .Gone -> v,
         }
     }
 
@@ -2929,7 +2949,7 @@ impl Machine {
             .B(b) -> if b { "1" } else { "0" },
             .A(id) -> self.parts_text(self.arrays[id]),
             .P(parts) -> self.parts_text(parts),
-            .S(_) or .F(_) or .Y(_) or .C(_) or .M(_) or .N or .Gone -> self.text_val(key),
+            .S(_) or .H(_) or .F(_) or .Y(_) or .C(_) or .M(_) or .N or .Gone -> self.text_val(key),
         }
     }
 
@@ -2940,7 +2960,7 @@ impl Machine {
     fn part_text(v: Val) -> string {
         match v {
             .N or .Gone -> "-",
-            .I(_) or .F(_) or .B(_) or .S(_) or .Y(_) or .A(_) or .P(_) or .C(_) or .M(_) -> {
+            .I(_) or .H(_) or .F(_) or .B(_) or .S(_) or .Y(_) or .A(_) or .P(_) or .C(_) or .M(_) -> {
                 let t = self.key_text(v)
                 "${t.length}:${t}"
             },
@@ -2960,7 +2980,7 @@ impl Machine {
         match v {
             .B(b) -> b,
             .I(n) -> n != 0,
-            .F(_) or .S(_) or .Y(_) or .A(_) or .P(_) or .C(_) or .M(_) or .N or .Gone -> {
+            .F(_) or .H(_) or .S(_) or .Y(_) or .A(_) or .P(_) or .C(_) or .M(_) or .N or .Gone -> {
                 self.defect("a flag seat held neither a bool nor a word")
                 false
             },

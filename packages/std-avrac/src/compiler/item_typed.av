@@ -5,6 +5,8 @@ use features.{NodeVariant, meta_moved_from}
 use features.annotations.{meta_foreign}
 use diagnostics.{Diag, said_as}
 use core.{
+    Resource,
+    RtKind,
     MethodParts,
     flatten,
     FieldSeat,
@@ -335,6 +337,30 @@ fn marked_owner(engine: QueryEngine, ty: SignedType) -> bool {
     wears_mark(engine, d, OWNS_MARK)
 }
 
+/// The resource `ty` is: a type the program declares wearing `@resource(c)`, closed by the
+/// extern `c` its declaring file names, whose one seat takes the word the resource's C answers; absent
+/// for any other type.
+fn resource_of(engine: QueryEngine, ty: SignedType) -> Resource? {
+    let at? = declared_at(ty with { nulls: 0 }) else { return null }
+    let d? = file_declares_named(engine, at.file, at.name)
+        .names
+        .find(it.name == at.name && it.kind != ItemKind.Fn) else { return null }
+    let item = read_item(engine, d.file, d.item)
+    let s? = item.stmts.find((x) -> item.store.declared_name(x) == at.name) else { return null }
+    let mark? = item.store.annotations_of(s).find(it.name == RESOURCE_MARK) else { return null }
+    let named? = mark.args.first() else { return null }
+    let closer? = item.store.ident_name(named) else { return null }
+    let seat? = fn_signature(engine, at.file, closer)?.params?.first() else { return null }
+    Resource {
+        name: at.name,
+        closer: closer,
+        raw: if seat.ty?.owns(OwnType.Ptr) ?? false { RtKind.Ptr } else { RtKind.I64 },
+    }
+}
+
+/// The mark a type declares itself a resource by, its closer its one argument.
+const RESOURCE_MARK: string = "resource"
+
 /// The module that seals `ty`, a type the program declares wearing `@sealed`, where it is another
 /// module than `file`'s; absent for any other type.
 fn sealed_home(engine: QueryEngine, file: SourceFileAddress, ty: SignedType) -> string? {
@@ -421,6 +447,7 @@ fn program_answered(
         named_next: (ty: SignedType) -> named_next_over(engine, ty),
         owner: (ty: SignedType) -> marked_owner(engine, ty),
         sealed_home: (ty: SignedType) -> sealed_home(engine, file, ty),
+        resource_of: (ty: SignedType) -> resource_of(engine, ty),
         unbranched: (ty: SignedType) -> unbranched_type(engine, ty),
         declared_here: (ty: SignedType) -> declared_in(ty, file),
         enum_of: (ty: SignedType) -> kept_answer(
