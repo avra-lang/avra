@@ -1607,7 +1607,6 @@ impl Decls {
     /// node alike, both keeping the template's own offset.
     fn spanned_expr_of(f: FileId, e: ExprId) -> FileId? { self.origins.get()[f.index].spanned_at(self.origins.get()[f.index].exprs.get(), e.index) }
     fn spanned_stmt_of(f: FileId, s: StmtId) -> FileId? { self.origins.get()[f.index].spanned_at(self.origins.get()[f.index].stmts.get(), s.index) }
-    fn spanned_pat_of(f: FileId, p: PatId) -> FileId? { self.origins.get()[f.index].spanned_at(self.origins.get()[f.index].pats.get(), p.index) }
 
     /// What a file's expansion refused, kept for its resolve to speak.
     /// IDEMPOTENT, BECAUSE THE EXPANSION RUNS TWICE BY DESIGN.
@@ -1678,10 +1677,6 @@ impl Decls {
         self.generations.get()[f.index].find(it.runs.stmts.holds(s.index))
     }
 
-    fn generation_of_pat(f: FileId, p: PatId) -> Generation? {
-        self.generations.get()[f.index].find(it.runs.pats.holds(p.index))
-    }
-
     /// The declaration a statement of a file makes, when it does.
     fn decl_of(f: FileId, s: StmtId) -> DeclId? { self.decl_ids.get()[f.index].get().get(s.index).decl }
 
@@ -1702,17 +1697,6 @@ impl Decls {
     }
 
     fn store(d: DeclId) -> SyntaxArena { self.store_of(self.decl(d).file) }
-
-    /// The component a declaration names, read from its file's parse. A
-    /// held declaration whose statement no longer stands there as that
-    /// component answers absent, never a read past the parse.
-    fn component_parts_of(d: DeclId) -> ComponentParts? {
-        let x = self.decl(d)
-        let store = self.store(d)
-        if x.stmt.index >= store.stmts.count() { return null }
-        let c? = store.component_parts(x.stmt) else { return null }
-        if c.name == x.name { c } else { null }
-    }
 
     fn module_of(d: DeclId) -> string { self.module_name(self.file(self.decl(d).file).module_id) }
 
@@ -1998,14 +1982,6 @@ impl Decls {
         self.seat_types.get()[d.index] ?? []
     }
 
-    /// `seats`' table read alone, NEVER triggering the hook: for the fn's
-    /// own natural signing (`declare_sig`, `seated_answer`), which already
-    /// holds the correct `fparams` to type itself — an extern's among them,
-    /// which the hook cannot derive (it walks the statement structurally,
-    /// and `fn_parts` does not recognize an extern's shape). Null answers
-    /// "not yet typed by an early asker," never "there are none."
-    fn seat_types_so_far(d: DeclId) -> List<TypeId>? { self.seat_types.get()[d.index] }
-
     /// Records a fn's own parameters — the receiver's first when it has
     /// one, in the same order `sig`'s own `FnSig.params` wears. Idempotent:
     /// whichever caller's ask lands first (`seats`'s hook, or the fn's own
@@ -2014,12 +1990,6 @@ impl Decls {
     fn record_seat_types(d: DeclId, ts: List<TypeId>) {
         self.wrote(Signing.SeatTypes(d, ts))
         self.seat_types.set_at(d.index, ts)
-    }
-
-    /// The trait arguments seat `j`'s bound names — `[]` for a bound that takes none.
-    fn bound_args(d: DeclId, j: int) -> List<TypeId> {
-        let all? = self.bound_types.get()[d.index] else { return [] }
-        if j < 0 || j >= all.length { [] } else { all[j] }
     }
 
     /// Records every type parameter's bound's trait arguments, in seat order.
@@ -2584,14 +2554,6 @@ impl Decls {
         self.declared_writes.get()[d.index] || answered && self.seat_written_so_far(d, 0)
     }
 
-    /// The receiver's bit as the receivers pass found it, or null where the pass could
-    /// not be asked: an absence of a finding is no finding of absence.
-    @bracket("receivers")
-    fn written_found(d: DeclId) -> bool? {
-        if !(self.ensure_writes.get())(d) { return null }
-        self.seat_written_so_far(d, 0)
-    }
-
     /// Whether the body writes through seat `i` as the pass found it, false where the
     /// pass could not be asked; the declared `mut` is what the caller's law reads.
     @bracket("receivers")
@@ -2765,14 +2727,6 @@ impl Decls {
     }
 
     fn is_builtin(d: DeclId) -> bool { self.decl(d).kind is .Builtin }
-
-    /// Whether a declaration is one a record literal is written of.
-    fn is_record(d: DeclId) -> bool {
-        match self.decl(d).kind {
-            .Record -> true,
-            .Fn or .Named or .Alias or .Enum or .Trait or .Syntax or .Method or .Default or .Impl or .Main or .Case or .Const or .Collect or .CollectEnum or .Builtin or .State -> false,
-        }
-    }
 
     /// The type a builtin declaration stands for: the shape its row
     /// builds over these arguments.
@@ -3110,13 +3064,6 @@ impl Decls {
             .find((a) -> a.args.length == 1 && self.is_meta_annotation(a, file, "composes"))
     }
 
-    /// The record every component composed by `tr` carries — the one its
-    /// `@composes` names, as the trait's own file reads the name.
-    fn carried_by(tr: DeclId) -> DeclId? {
-        let mark? = self.composes_mark(tr) else { return null }
-        (self.namespace_of.get())(self.annotation_home(tr)).type_decl(mark.args[0].text)
-    }
-
     /// THE TRAIT AN IMPL IS FOR, read where its name was WRITTEN: a
     /// generated impl's in its template's file, a written one's in its
     /// own. None for an inherent impl, and for a name that binds no
@@ -3134,14 +3081,6 @@ impl Decls {
     fn lacking(record: DeclId) -> List<Lacked> {
         let file = self.annotation_home(record)
         [Lacked { field: a.args[0].text, why: a.args[1].text } for a in self.annotations_of(record) if self.lacks_mark(a, file)]
-    }
-
-    /// Whether a type carries `@std/meta`'s `@sealed`.
-    fn is_sealed(d: DeclId) -> bool {
-        let file = self.annotation_home(d)
-        self
-            .annotations_of(d)
-            .any((a: AnnotationFact) -> self.is_meta_annotation(a, file, "sealed"))
     }
 
     fn lacks_mark(a: AnnotationFact, file: FileId) -> bool {
@@ -3202,17 +3141,6 @@ impl Decls {
         let _ = self.sig(d)
         let held: DeclId? = self.answers.get()[d.index]
         held ?? self.contract_member(d)
-    }
-
-    /// Whether a fn's body is lowered once for every caller: no type
-    /// parameters of its own, nor of the type its impl serves.
-    fn lowered_once(d: DeclId) -> bool {
-        if !self.tparams(d).is_empty() { return false }
-        let block? = self.decl(d).parent else { return true }
-        // the DECLARATION first: a member's sig records its impl's target
-        let _ = self.sig(d)
-        let target? = self.target_of(block) else { return true }
-        self.tparams(target).is_empty()
     }
 
     /// Where a declaration is — a generated one homed at the template
@@ -3410,70 +3338,9 @@ impl Decls {
         [self.decl(m).name for m in self.trait_fns(d) if !self.is_static_of(m)]
     }
 
-    /// Every type in the program that implements `tr` — its records,
-    /// enums, named types and builtins, each asked through the hook, so
-    /// a held module answers from its interface.
-    ///
-    /// THE TYPES ARE READ FILE BY FILE, each file's rows as its own bucket: a file read as
-    /// source, and every held file whose record declares a type (minted first). Asking a type's
-    /// table then mints files that declare none, which moves no bucket this read stands on.
-    fn implementors_of(tr: DeclId) -> List<DeclId> {
-        [d for f in self.unheld_files() for d in self.decls_of_file(f) if implements_kind(self.decl(d).kind) && self.implements(d, tr)]
-    }
-
-    /// Whether a type answers a generic trait at these arguments: a
-    /// parameter by a bound naming the trait there, any other type by a
-    /// member for each one the trait leaves to its impls.
-    fn implements_at(recv: TypeId, g: DeclId, args: List<TypeId>) -> bool {
-        match self.types.shape_of(recv) {
-            .Var(d, j, _) -> self.bound_name(d, j) == self.decl(g).name && self.bound_args(d, j) == args,
-            _ -> self.implemented_at(recv, g, [recv].concat(args)),
-        }
-    }
-
-    fn implemented_at(recv: TypeId, g: DeclId, at: List<TypeId>) -> bool {
-        let d? = self.implementor(recv) else { return false }
-        self.trait_fns(g).all((r) -> self.has_body(r) || self.answered_at(d, r, g, at))
-    }
-
-    /// Whether `d` has a method answering trait member `r` at `at` — its
-    /// seats AND its answer, since an argument may ride either.
-    fn answered_at(d: DeclId, r: DeclId, g: DeclId, at: List<TypeId>) -> bool {
-        let want? = self.sig(r)?.fn_sig() else { return false }
-        let wanted = FnSig {
-            params: [self.types.substituted(p, g, at) for p in want.params],
-            ret: self.types.substituted(want.ret, g, at),
-        }
-        self.methods_named(d, self.decl(r).name).any((m) -> self.same_sig(m, wanted))
-    }
-
-    /// Whether a method's seats past its receiver, and its answer, are exactly these.
-    fn same_sig(m: DeclId, wanted: FnSig) -> bool {
-        let sig? = self.sig(m)?.fn_sig() else { return false }
-        let from = if self.is_static_of(m) { 0 } else { 1 }
-        let n = wanted.params.length
-        sig.params.length == n &&
-            sig.params.slice(from, n) == wanted.params.slice(from, n) &&
-            same_type(sig.ret, wanted.ret)
-    }
-
     /// A type's runtime tag in a `dyn` box: its symbol's fingerprint —
     /// the same in every unit and every run, so a held object agrees.
     fn type_tag(d: DeclId) -> int { fp_str(self.symbol(d)) }
-
-    /// A trait's associated `derive` member, or none — the ONE name
-    /// the compiler runs for `@derive`.
-    fn trait_derive(d: DeclId) -> DeclId? {
-        self.trait_fns(d).find((m: DeclId) -> self.fn_name(m) == "derive")
-    }
-
-    /// A trait's associated `marks` member, or none — what its
-    /// `derive` says it READS off the declaration's members. A derive
-    /// that declares none claims none, and every mark written on a
-    /// declaration it alone serves is then unread.
-    fn trait_marks(d: DeclId) -> DeclId? {
-        self.trait_fns(d).find((m: DeclId) -> self.fn_name(m) == "marks")
-    }
 
     /// A type's method by name — asking IS the query: the hook fills
     /// the type's table from every impl that names it, and the ask
