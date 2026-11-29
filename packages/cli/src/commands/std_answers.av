@@ -35,18 +35,23 @@ use @std.program.source_facts.{source_text, toolchain_verdict}
 /// What names a binary's mark in the machine's store: its std answers were laid in.
 const MARK: string = "std-answers-"
 
-/// Where the toolchain keeps its std answers, beside the std this binary reads: a checkout's in
-/// `build/answers` over its `packages`, an install's in `<prefix>/lib/avra/answers` over its
-/// `lib/avra/std`; none for a std found further above.
-fn shipped_answers() -> string? {
+/// Where the toolchain keeps its std answers, beside the std this binary reads, as a path under the
+/// binary's own directory: a checkout's in `build/answers` over its `packages`, an install's in
+/// `<prefix>/lib/avra/answers` over its `lib/avra/std`; none for a std found further above.
+fn answers_named() -> string? {
     let std? = std_root() else { return null }
     let roots = std_roots()
-    let beside = toolchain_files(["answers", "../lib/avra/answers"])
     when {
-        std == roots[0] -> beside[0]
-        std == roots[1] -> beside[1]
+        std == roots[0] -> "answers"
+        std == roots[1] -> "../lib/avra/answers"
         _ -> null
     }
+}
+
+/// Where the toolchain keeps its std answers on this host (`answers_named`).
+fn shipped_answers() -> string? {
+    let named? = answers_named() else { return null }
+    toolchain_files([named])[0]
 }
 
 /// Whether the machine's store at `directory` stands for this process: made where it isn't, said
@@ -153,10 +158,10 @@ fn verdict_at(dir: string, print: string) -> string { joined_path(dir, "verdict-
 /// lines are judged as one answer (`verdict_package`), so a run where no std file moved takes them as
 /// they stand.
 fn vouched_files(engine: QueryEngine, disk: Disk) -> List<string> {
-    let shipped? = shipped_answers() else { return [] }
+    let answers? = answers_named() else { return [] }
     let print? = own_print() else { return [] }
-    let at = verdict_at(shipped, print)
-    let lines = [line for line in toolchain_verdict(engine, at).split("\n") if !line.is_empty()]
+    let named = verdict_at(answers, print)
+    let lines = [line for line in toolchain_verdict(engine, named).split("\n") if !line.is_empty()]
     // the verdict is written a package at a time, so a line's package is read where its prefix changes
     mut seen: Map<string, bool> = {}
     mut prefix = "\t"
@@ -168,7 +173,7 @@ fn vouched_files(engine: QueryEngine, disk: Disk) -> List<string> {
     }
     let packages = seen.keys()
     if packages.is_empty() || packages.any((p) -> !p.starts_with("@std/") || disk.deps.has(p)) { return [] }
-    if !packages.all((p) -> verdict_package(engine, at, p)) { return [] }
+    if !packages.all((p) -> verdict_package(engine, named, p)) { return [] }
     let files = [source_file(parts[0], parts[1]) for l in lines for parts in [l.split("\t")]]
     mut named: Map<string, bool> = {}
     for f in files { named.set("${f.package_name}\t${f.path_in_package}", true) }
