@@ -72,8 +72,8 @@ measured() {
     i=1
     while [ "$i" -le "$R" ]; do
         aside
-        echo "$label	cold$i	$(python3 "$here/spent.py" "$out/t" "$bin" check --time "$pkg")"
-        echo "$label	noop$i	$(python3 "$here/spent.py" "$out/t" "$bin" check --time "$pkg")"
+        echo "$label	cold$i	$(sh "$tree/wisp" measure spent "$out/t" -- "$bin" check --time "$pkg")"
+        echo "$label	noop$i	$(sh "$tree/wisp" measure spent "$out/t" -- "$bin" check --time "$pkg")"
         i=$((i + 1))
     done
     if command -v perf > /dev/null 2>&1; then

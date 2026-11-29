@@ -485,6 +485,25 @@ int64_t avra_proc_cpu_ms(void) {
     return ms;
 }
 
+/* WHAT A PROCESS SPENT, one fact a call: `who` 0 is this process, 1 its
+   reaped children together (a child counts once it is waited for); `what`
+   0 is user CPU and 1 system CPU, in milliseconds, and 2 the peak resident
+   set in KB — the largest child's for the children (Darwin counts it in
+   bytes, Linux in KB). -1 for a word it does not know or a kernel that
+   does not answer. */
+int64_t avra_proc_usage(int64_t who, int64_t what) {
+    struct rusage u;
+    if ((who != 0 && who != 1) || getrusage(who == 0 ? RUSAGE_SELF : RUSAGE_CHILDREN, &u) != 0) return -1;
+    if (what == 0) return (int64_t)u.ru_utime.tv_sec * 1000 + u.ru_utime.tv_usec / 1000;
+    if (what == 1) return (int64_t)u.ru_stime.tv_sec * 1000 + u.ru_stime.tv_usec / 1000;
+#ifdef __APPLE__
+    if (what == 2) return (int64_t)u.ru_maxrss / 1024;
+#else
+    if (what == 2) return (int64_t)u.ru_maxrss;
+#endif
+    return -1;
+}
+
 /* A READ END REPORTING HUP WITH NOTHING LEFT TO READ IS DONE FOREVER —
    POLLHUP is sticky, so leaving it in the poll set makes every later
    call answer at once regardless of its timeout, the SAME spin the
