@@ -24,7 +24,8 @@
 # `total` is the SUM of the jobs' own clocks — the run's work, which no queue between jobs can
 # inflate; `makespan` is the first start to the last end, the wall a run is waited for, and carries
 # the runner's queue too. A job the event skipped has no clock and is left out; the ledger judges
-# what was measured. Plain shell, curl and jq.
+# what was measured. A RERUN IS ITS OWN ATTEMPT: a job that started before the attempt did ran in an
+# earlier one, whose clock its listing carries over, so it is left out too. Plain shell, curl and jq.
 #
 # `landed` answers one word for the green gate run whose head is <sha>: `unread` when its verdict
 # ran the `gate wall unread` step, `judged` when its `gate wall` step ran alone, `none` when no such
@@ -33,13 +34,15 @@ set -u
 
 HOST=${WALL_HOST:-ci-wall}
 
-# lines <jobs json> <now, epoch seconds>: the metrics stream. A job with no start was not run; a
-# skipped job carries a clock that did not (end <= start); a running job takes `now` as its end.
+# lines <jobs json> <now, epoch seconds> [<attempt began, epoch seconds>]: the metrics stream. A job with
+# no start was not run; a skipped job carries a clock that did not (end <= start); a job that started
+# before the attempt began ran in an earlier attempt; a running job takes `now` as its end.
 lines() {
-    printf '%s' "$1" | jq -r --argjson now "$2" --arg host "$HOST" '
+    printf '%s' "$1" | jq -r --argjson now "$2" --argjson since "${3:-0}" --arg host "$HOST" '
         def secs: if . == null then null else fromdateiso8601 end;
         [ .jobs[] | { name, start: (.started_at | secs), end: (.completed_at | secs) }
           | select(.start != null)
+          | select(.start >= $since)
           | select(.end == null or .end > .start)
           | { name, start, end: (.end // $now) } ] as $runs
         | [ $runs[] | { name, ms: ((.end - .start) * 1000) } ] as $rows
@@ -95,6 +98,16 @@ wall total 160000
 wall makespan 175000"
     [ "$got" = "$want" ] || { echo "ci_wall: SELF-TEST FAILED — read:" >&2; echo "$got" >&2; exit 1; }
     [ "$(lines '{"jobs":[]}' "$now")" = "host ci-wall" ] || { echo "ci_wall: SELF-TEST FAILED — no jobs wrote a total" >&2; exit 1; }
+    rerun='{"jobs":[
+      {"name":"kept","started_at":"2026-01-01T00:00:05Z","completed_at":"2026-01-01T00:01:05Z"},
+      {"name":"again","started_at":"2026-01-01T01:00:00Z","completed_at":"2026-01-01T01:02:00Z"}]}'
+    since=$(printf '2026-01-01T00:59:00Z' | jq -R 'fromdateiso8601')
+    got=$(lines "$rerun" "$now" "$since")
+    want="host ci-wall
+wall again 120000
+wall total 120000
+wall makespan 120000"
+    [ "$got" = "$want" ] || { echo "ci_wall: SELF-TEST FAILED — a rerun's wall read an earlier attempt's job:" >&2; echo "$got" >&2; exit 1; }
     runs='{"workflow_runs":[{"id":7,"name":"gate","conclusion":"failure"},{"id":9,"name":"gate","conclusion":"success"},
       {"id":8,"name":"gate","conclusion":"success"},{"id":12,"name":"checks","conclusion":"success"}]}'
     [ "$(newest "$runs")" = 9 ] || { echo "ci_wall: SELF-TEST FAILED — the newest green gate run is not 9" >&2; exit 1; }
@@ -179,4 +192,5 @@ if [ "$verb" = landed ]; then
     exit 0
 fi
 jobs=$(jobs_of "$run_id") || exit 1
-lines "$jobs" "$(jq -n 'now | floor')"
+began=$(asked "actions/runs/$run_id" | jq -r '.run_started_at // empty | fromdateiso8601') || began=
+lines "$jobs" "$(jq -n 'now | floor')" "${began:-0}"
