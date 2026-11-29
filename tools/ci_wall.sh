@@ -79,7 +79,7 @@ record() {
 # cost-only commit after it may stand on; a run with no slice job ran none, and is no such run
 slices_green() {
     printf '%s' "$1" | jq -e '
-        ([.jobs[] | select(.name | startswith("slice ("))] as $s
+        ([.jobs[] | select(.name | startswith("slice (") or startswith("share ("))] as $s
          | ($s | length) > 0 and all($s[]; .conclusion == "success"))
         and any(.jobs[]; .name == "seed" and .conclusion == "success")' > /dev/null
 }
