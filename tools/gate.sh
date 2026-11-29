@@ -48,7 +48,6 @@ DOORS_B="std-ui std-http"
 slices() {
     cat <<'EOF'
 build      make try; make avra twice, the second cold, the two binaries one; cli build cold+warm
-avrac-a    test packages/std-avrac — half of src/compiler/tests, dealt in turn, and every dir of src/compiler but tests and soundness
 avrac-g    test packages/std-avrac — the other half of src/compiler/tests, and src/compiler/soundness
 avrac-f    test packages/std-avrac — src/features' own files, and every dir of src/ but compiler and features
 idioms-avrac  check --baseline tools/idioms.baseline on std-avrac, as tools/gate_changed.sh checks a lane's
@@ -102,6 +101,7 @@ EOF
 # part runs its share; a row, a case or a path added joins its family's list, never one part's.
 splits() {
     cat <<'EOF'
+avrac-a|2|test packages/std-avrac — half of src/compiler/tests, and every dir of src/compiler but tests and soundness, dealt in turn
 avrac-b|3|test packages/std-avrac — src/features/[a-e]*, its dirs dealt in turn
 avrac-d|2|test packages/std-avrac — src/features/[n-r]*, its dirs dealt in turn
 avrac-c|2|test packages/std-avrac — src/features/[f-m]*, its dirs dealt in turn
@@ -453,13 +453,12 @@ avrac() {
 }
 # half of std-avrac's src/compiler/tests, the `$1`-th (from 0), dealt in turn
 compiler_tests_half() { find packages/std-avrac/src/compiler/tests -mindepth 1 -maxdepth 1 ! -name '.*' | sort | dealt "$1" 2; }
-slice_avrac_a() {
-    avrac $(
-        {
-            compiler_tests_half 0
-            find packages/std-avrac/src/compiler -mindepth 1 -maxdepth 1 ! -name tests ! -name soundness ! -name '.*'
-        } | sort
-    )
+# avrac-a's list: half of src/compiler/tests and every dir of src/compiler but tests and soundness
+avrac_a_list() {
+    {
+        compiler_tests_half 0
+        find packages/std-avrac/src/compiler -mindepth 1 -maxdepth 1 ! -name tests ! -name soundness ! -name '.*'
+    } | sort
 }
 slice_avrac_g() { avrac $({ compiler_tests_half 1; echo packages/std-avrac/src/compiler/soundness; } | sort); }
 slice_avrac_f() {
@@ -994,6 +993,7 @@ part_of() {
     [ -n "$3" ] && [ "$2" -ge 1 ] && [ "$2" -le "$3" ] || { judged "part-$slice" 1; return; }
     case $1 in
         idioms) idioms_part "$2" "$3" ;;
+        avrac-a) avrac $(avrac_a_list | dealt "$(($2 - 1))" "$3") ;;
         avrac-b) avrac $(features '[a-e]*' | dealt "$(($2 - 1))" "$3") ;;
         avrac-c) avrac $(features '[f-m]*' | dealt "$(($2 - 1))" "$3") ;;
         avrac-d) avrac $(features '[n-r]*' | dealt "$(($2 - 1))" "$3") ;;
@@ -1122,7 +1122,6 @@ if compiler; then
             row census-pack tar -czf "build/gate/census-$sha8.tar.gz" build/avra.census build/.avra.census-built-from
             ;;
         build) slice_build ;;
-        avrac-a) slice_avrac_a ;;
         avrac-g) slice_avrac_g ;;
         avrac-f) slice_avrac_f ;;
         idioms-avrac) idioms_on std-avrac ;;
