@@ -3,7 +3,8 @@
 //! the package's own store and the machine's. It names the files read (and those read WHOLE, by their
 //! text), the declarations read (an item-keyed answer, named and printed from the file as it stands),
 //! a digest of every (question, answer seen) pair with the compiler's print, and `runs`: `process`
-//! or `io` where the closure reads that std package. `whole_by` names each family of questions that
+//! or `io` where the closure reads that std package. `c` lists the C a test links (every `.c`/`.h` of a
+//! linking package in its closure, and the runtime's), an input no answer reads. `whole_by` names each family of questions that
 //! read ANOTHER file's text whole (`source_text`), with how many such reads: what keeps the grain
 //! file-wide where it could be a declaration's.
 //!
@@ -17,8 +18,8 @@
 //! its file no longer has. A store another process laid down is read like one this process wrote.
 use @std.avrac.compiler.{ItemId, item_key, items_of_text}
 use @std.avrac.core.{distinct, hex_word}
-use @std.io.{read_text}
-use @std.path.{joined_path, normalized}
+use @std.io.{is_dir, list_dir, read_text}
+use @std.path.{dir_of, joined_path, normalized}
 use @std.program.sorted.{sorted_by}
 use @std.text.{text_before}
 use @std.json.{Json, field, to_text}
@@ -43,6 +44,7 @@ export type Closure = {
     whole: List<string>,
     runs: List<string>,
     whole_by: List<WholeReader>,
+    c: List<string>,
     decls: List<ClosedDecl>,
 }
 
@@ -80,6 +82,7 @@ export fn closure_of(root: string, file: string, kept: Layers, print: string) ->
         whole: [],
         runs: [],
         whole_by: [],
+        c: [],
         decls: [],
     }
     let roots = [q.known_as for q in kept.questions.values() if file_key(q) == file]
@@ -118,15 +121,17 @@ export fn closure_of(root: string, file: string, kept: Layers, print: string) ->
         ),
     )
     let named_decls = decls_of(root, reached)
+    let c = c_inputs(root, files)
     Closure {
         test: file,
         complete: whys.is_empty() && named_decls.why == null,
         why: whys.first() ?? named_decls.why,
-        digest: digest_of(print, pairs),
+        digest: digest_of(print, pairs.concat(c.map("c ${it} ${c_print(it)}"))),
         files: files,
         whole: whole,
         runs: runs_of(files),
         whole_by: by_count(whole_by),
+        c: c,
         decls: named_decls.decls,
     }
 }
@@ -142,6 +147,43 @@ type Reach = { word: string, package: string }
 
 fn runs_of(files: List<string>) -> List<string> {
     [r.word for r in REACHES if files.any(it.starts_with("${r.package}/"))]
+}
+
+/// THE C A TEST LINKS, which no answer reads: every `.c` and `.h` of each package in its closure that
+/// links objects, and the runtime's beside this compiler. A check reads none of it; the test's run links
+/// all of it, so its bytes are inputs of the digest. Paths are the tree's, in byte order.
+fn c_inputs(root: string, files: List<string>) -> List<string> {
+    let packages = distinct([pkg! for f in files for pkg in [package_of_file(f)] if pkg != null])
+    let linking = [d! for p in packages for d in [package_dir(root, p)] if d != null && !manifest_at(d!).objects.is_empty()]
+    let runtime = [r for r in [std_root()] if r != null]
+        .map(joined_path(dir_of(it!), "runtime"))
+        .filter(is_dir(it))
+    in_text_order(concat_c([c_files_under(d) for d in linking.concat(runtime)]))
+}
+
+fn concat_c(xss: List<List<string>>) -> List<string> { xss.fold([], (acc, xs) -> acc.concat(xs)) }
+
+/// Every `.c` and `.h` under `dir`, build products and caches left out.
+fn c_files_under(dir: string) -> List<string> {
+    concat_c(
+        [when {
+            is_dir(p) && (n == "build" || n.starts_with(".")) -> []
+            is_dir(p) -> c_files_under(p)
+            n.ends_with(".c") || n.ends_with(".h") -> [p]
+            _ -> []
+        } for n in list_dir(dir) catch [] for p in [joined_path(dir, n)]],
+    )
+}
+
+/// A C file's bytes, folded.
+fn c_print(path: string) -> string {
+    named(content_hash((read_text(path) catch "").bytes()))
+}
+
+/// The package a file the program names lies in.
+fn package_of_file(file: string) -> string? {
+    let cut = if file.starts_with("@") { file.index_of("/") + 1 + file.substring(file.index_of("/") + 1, file.length).index_of("/") } else { file.index_of("/") }
+    if cut <= 0 { null } else { file.substring(0, cut) }
 }
 
 /// A family of questions that read another file's text whole, and how many such reads the closure holds.
@@ -259,6 +301,7 @@ export fn closure_json(c: Closure) -> string {
                             field("files", Json.Arr(c.files.map((f) -> Json.Str(f)))),
                             field("whole", Json.Arr(c.whole.map((f) -> Json.Str(f)))),
                             field("runs", Json.Arr(c.runs.map((r) -> Json.Str(r)))),
+                            field("c", Json.Arr(c.c.map((f) -> Json.Str(f)))),
                             field(
                                 "whole_by",
                                 Json
