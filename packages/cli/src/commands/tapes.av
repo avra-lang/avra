@@ -2030,6 +2030,7 @@ fn line_at(lines: List<string>, at: int) -> string { if at < lines.length { "`${
 
 /// What running program tests came to: how many were made, how many printed their `.expected` in
 /// each engine, each failing run, and each test not made yet counted by why.
+@codec
 type RanTally = {
     made: int = 0,
     evaluated: int = 0,
@@ -2043,6 +2044,8 @@ type RanTally = {
     /// How many programs' evaluator legs ran because no agreement of theirs stood, and in how long.
     owed: int = 0,
     owed_ns: int = 0,
+    /// What a listing says of each test as it is taken, in the tests' order.
+    said: List<string> = [],
 }
 
 /// Each program test the suites run under `dir` whose path starts with the receipt's `only`, as `avra
@@ -2062,39 +2065,38 @@ fn ran_held(
     let tests = program_tests(disk.root, dir, disk.only)
     let printing = tests.filter(it.expected != null)
     let roots = distinct([t.root for t in printing])
+    let home = printing.filter(it.root == disk.root)
+    disk.entered()
+    let rooted = ran_in(
+        engine,
+        disk,
+        (path: string) -> disk.spelled(path),
+        home,
+        shown,
+        RanTally {},
+        null,
+        apart: store,
+    )
+    let nested = [r for r in roots if r != disk.root]
+    let disks = [disk_at(r, "") for r in nested]
+    if disks.any(it == null) { return std_unfound() }
+    let worked = (i: int) -> root_ran(disk, disks[i]!, printing.filter(it.root == nested[i]), shown)
+    let kept = (i: int) -> joined_path(disk.root, ".avra-cache/tapes-ran/root-${i}.tally")
+    for i in 0..nested.length { let _ = remove(kept(i)) }
+    let ran_apart = each_apart(
+        store,
+        nested.length,
+        ahead_count(),
+        (i: int) -> worked(i).encoded_in(indexed_scope()),
+        kept,
+    )
     mut tally = RanTally {}
     for root in roots {
-        let mine = printing.filter(it.root == root)
-        if root == disk.root {
-            disk.entered()
-            tally = ran_in(
-                engine,
-                disk,
-                (path: string) -> disk.spelled(path),
-                mine,
-                shown,
-                tally,
-                null,
-                apart: store,
-            )
-            continue
-        }
-        let nested? = disk_at(root, "") else { return std_unfound() }
-        let own = program_store_at(joined_path(root, ".avra-cache/tapes"))
-        let inner = query_engine(own, avra_fact_definitions(), nested.name)
-        tally = ran_in(
-            inner,
-            nested,
-            (path: string) -> disk.spelled(path),
-            mine,
-            shown,
-            tally,
-            null,
-            apart: own,
-        )
-        inner.frontier_kept()
-        let _ = own.saved()
+        let i = nested.index_of(root)
+        let r = if i < 0 { rooted } else { if ran_apart { tally_kept(kept(i)) } else { null } ?? worked(i) }
+        tally = tallies_joined(tally, r)
     }
+    for l in tally.said { println(l) }
     for f in tally.failing { println("fails: ${f}") }
     if shown {
         for t in tests { println("found: ${disk.spelled(t.path)}") }
@@ -2144,6 +2146,54 @@ fn ran_in(
         out = ran_folded(out, spell(p.path), kept ?? worked(i), shown)
     }
     out
+}
+
+/// The program tests `tests` of the package `nested` holds under `disk`, made through an engine over
+/// its own store with its own places entered, and run, each named as `disk` names its path.
+fn root_ran(disk: Disk, nested: Disk, tests: List<ProgramTest>, shown: bool) -> RanTally {
+    nested.entered()
+    let own = program_store_at(joined_path(nested.root, ".avra-cache/tapes"))
+    let inner = query_engine(own, avra_fact_definitions(), nested.name)
+    let tally = ran_in(
+        inner,
+        nested,
+        (path: string) -> disk.spelled(path),
+        tests,
+        shown,
+        RanTally {},
+        null,
+        apart: own,
+    )
+    inner.frontier_kept()
+    let _ = own.saved()
+    tally
+}
+
+/// The tally a process kept at `path`, taken; absent where none was kept whole.
+fn tally_kept(path: string) -> RanTally? {
+    let octets = match read_bytes(path) { .Ok(b) -> b, .Err(_) -> { return null } }
+    let _ = remove(path)
+    match RanTally.decoded_in(indexed_scope(), octets) { .Ok(r) -> r, .Err(_) -> null }
+}
+
+/// Two tallies as one, `b`'s after `a`'s.
+fn tallies_joined(a: RanTally, b: RanTally) -> RanTally {
+    mut unmade = a.unmade
+    for why, n in b.unmade { unmade.set(why, (unmade.get(why) ?? 0) + n) }
+    RanTally {
+        made: a.made + b.made,
+        evaluated: a.evaluated + b.evaluated,
+        native: a.native + b.native,
+        failing: a.failing.concat(b.failing),
+        unmade: unmade,
+        proved: a.proved.concat(b.proved),
+        left: a.left.concat(b.left),
+        wrong: a.wrong.concat(b.wrong),
+        lines: a.lines.concat(b.lines),
+        owed: a.owed + b.owed,
+        owed_ns: a.owed_ns + b.owed_ns,
+        said: a.said.concat(b.said),
+    }
 }
 
 /// Program tests worked in this process because no store was given to fork over.
@@ -2231,12 +2281,20 @@ fn ran_folded(tally: RanTally, label: string, r: TestRan, shown: bool) -> RanTal
             tally with { failing: tally.failing.concat(["${label} (making): ${said}"]), wrong: tally.wrong.concat(["${label}: ${said}"]), lines: tally.lines.concat(["${label}: ${said}"]) }
         },
         .Unmade(why, at) -> {
-            if shown { println("left: ${why} in ${label}, at ${at}") }
-            unmade_folded(tally, why, "${label}: ${why}, at ${at}")
+            let listed = if shown { ["left: ${why} in ${label}, at ${at}"] } else { [] }
+            unmade_folded(
+                tally with { said: tally.said.concat(listed) },
+                why,
+                "${label}: ${why}, at ${at}",
+            )
         },
         .Refused -> {
-            if shown { println("left: ${refused_why()} in ${label}") }
-            unmade_folded(tally, refused_why(), "${label}: ${refused_why()}")
+            let listed = if shown { ["left: ${refused_why()} in ${label}"] } else { [] }
+            unmade_folded(
+                tally with { said: tally.said.concat(listed) },
+                refused_why(),
+                "${label}: ${refused_why()}",
+            )
         },
         .Made(owed, owed_ns, agreed, legs) -> made_folded(tally, label, owed, owed_ns, agreed, legs),
     }
