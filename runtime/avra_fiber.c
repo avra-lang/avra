@@ -246,6 +246,7 @@ struct Fiber {
     uint8_t parked;         // switched out on an unclaimed set
     uint8_t legacy;         // parked by a sleep, a join or a descriptor park: cleared at its claim
     uint8_t deaf;           // a scope's end joining what it owns: no cancel cuts the join
+    uint8_t join_told;      // this join, on a task waiting on signals alone, has been said once
     uint8_t heeds;          // the task's deadline may claim this park; every park writes it
     uint8_t timed_out;      // whether the last legacy park ended by time
     uint8_t interrupted;    // whether the last descriptor park ended by an interrupt
@@ -2049,6 +2050,8 @@ static Fiber* ready_picked(void) {
 }
 
 __attribute__((noinline))
+static int64_t join_note_bounded(int64_t wait);
+
 static Fiber* next_with_world(void) {
     g_world_visits++;
     // A TASK THAT PARKS HAS WAITED: its count of reads of a frozen clock
@@ -2100,7 +2103,7 @@ static Fiber* next_with_world(void) {
         }
         pool_trim();
         if (world_waited_virtually()) continue;
-        int64_t wait = g_timers_len > 0 ? g_timers[0].at - now_ns() : -1;
+        int64_t wait = join_note_bounded(g_timers_len > 0 ? g_timers[0].at - now_ns() : -1);
         int held = g_parked_fds > 0;
         __atomic_store_n(&avra_tick_wanted, 0, __ATOMIC_RELAXED);   // nothing runs: the source may park
         if (held) avra_clock_hold(1);
@@ -2634,6 +2637,7 @@ static int64_t* task_awaited(void* task, int deaf) {
     if (claimed_by_cut(self)) cancel_met();
     self->joining = NULL;
     self->deaf = 0;
+    self->join_told = 0;
     return task_cells(task);
 }
 
@@ -3546,6 +3550,77 @@ static void waits_said(FILE* out, Numbered no, const Fiber* f) {
     }
     for (uint32_t i = 0; i < f->held_n; i++) waiter_said(out, no, f, &f->held[i]);
     for (const Over* o = f->more; o; o = o->next) waiter_said(out, no, f, &o->w);
+}
+
+// A SCOPE'S END JOINING A TASK THAT WAITS ON SIGNALS ALONE holds until a
+// signal arrives, and nothing else can end the wait: no deadlock is
+// reported, since the world may still send one. After a short while the
+// join says so, once, naming the task and its signals, so the hold never
+// reads as a lost wake.
+enum { JOIN_NOTE_NS = 1000000000 };
+static int64_t g_join_note_at = 0;
+
+// Whether `t` is parked on signals and on nothing else: no descriptor, no
+// time, no join and no deadline that could end the wait.
+static int signals_alone(const Fiber* t) {
+    if (!t || t->state != FIBER_PARKED || t->joining || t->more || t->deadline != 0 || t->held_n == 0) return 0;
+    for (uint32_t i = 0; i < t->held_n; i++) {
+        if (t->held[i].kind != W_SIG || !t->held[i].filed) return 0;
+    }
+    return 1;
+}
+
+// The task a scope's end in `f` is joining; NULL for any other park.
+static void* settled_on(const Fiber* f) {
+    return f->state == FIBER_PARKED && f->deaf ? f->joining : NULL;
+}
+
+// Whether `f`'s scope's end joins a task waiting on signals alone, and has
+// not yet said so.
+static int joins_signals_alone(const Fiber* f) {
+    void* task = f->join_told ? NULL : settled_on(f);
+    return task && signals_alone((const Fiber*)(uintptr_t)task_cells(task)[TASK_FIBER]);
+}
+
+// A fiber — the program's own run or a spawned task — whose scope's end
+// joins a task waiting on signals alone, and has not yet said so; NULL when
+// none.
+static Fiber* signal_joiner(void) {
+    if (joins_signals_alone(&g_main)) return &g_main;
+    for (Fiber* f = g_all; f; f = f->all_next) {
+        if (joins_signals_alone(f)) return f;
+    }
+    return NULL;
+}
+
+__attribute__((noinline, cold))
+static void join_noted(Fiber* j) {
+    j->join_told = 1;
+    const Fiber* t = (const Fiber*)(uintptr_t)task_cells(settled_on(j))[TASK_FIBER];
+    fputs("avra: a scope's end is joining ", stderr);
+    task_said(stderr, process_id, t);
+    waits_said(stderr, process_id, t);
+    fputs(", and nothing else can end that wait: the join holds until the signal arrives — end the task before its owner's `}` to let the scope go\n", stderr);
+}
+
+// The world's wait, bounded so a join on a task waiting on signals alone is
+// said once it has stood JOIN_NOTE_NS.
+__attribute__((noinline))
+static int64_t join_note_bounded(int64_t wait) {
+    Fiber* j = signal_joiner();
+    if (!j) {
+        g_join_note_at = 0;
+        return wait;
+    }
+    int64_t now = now_ns();
+    if (!g_join_note_at) g_join_note_at = now + JOIN_NOTE_NS;
+    if (now >= g_join_note_at) {
+        join_noted(j);
+        g_join_note_at = 0;
+        return wait;
+    }
+    int64_t left = g_join_note_at - now;
+    return wait < 0 || left < wait ? left : wait;
 }
 
 // A DEADLOCK NAMES ITS TASKS: the header the case report uses, then one
