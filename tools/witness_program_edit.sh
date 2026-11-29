@@ -399,14 +399,15 @@ derived_edit() {
 }
 # A law's edit, over a package of its own: an impl's method renamed to a name an earlier impl of its
 # type already took, so a law silent before refuses; the warm refusal must be the cold one, word for
-# word, and taken back, the first cold product.
+# word, and taken back, the first cold product. A wait for a compile slot is the machine's, never
+# the refusal's, and is no word of it.
 lawed_edit() {
     pkg="$tmp/lawed"
     mkdir -p "$pkg/src"
     printf '[package]\nname = "lawed"\nversion = "0.0.1"\n' >"$pkg/avra.toml"
     body() { printf 'type P = { n: int }\nimpl P {\n    fn a() -> int { self.n }\n}\nimpl P {\n    fn %s() -> int { self.n + 1 }\n}\nfn shown(p: P) -> int { p.a() }\nprintln("${shown(P { n: 1 })}")\n' "$1" >"$pkg/src/main.av"; }
     made() { "$avra" build "$pkg" >"$tmp/log" 2>&1 || { echo "witness_program_edit: the lawed build failed:" >&2; tail -5 "$tmp/log" >&2; exit 1; }; unsigned_at "$pkg/src/main" "$1" ""; }
-    refused() { if "$avra" build "$pkg" >"$tmp/log" 2>&1; then echo "witness_program_edit: the lawed edit was not refused" >&2; exit 1; fi; grep -v '^warning' "$tmp/log" | sed "s|$pkg|<pkg>|g" >"$1"; }
+    refused() { if "$avra" build "$pkg" >"$tmp/log" 2>&1; then echo "witness_program_edit: the lawed edit was not refused" >&2; exit 1; fi; grep -v '^warning' "$tmp/log" | grep -v '^avra: waiting for a compile slot' | sed "s|$pkg|<pkg>|g" >"$1"; }
     afresh() { find "$pkg/.avra-cache" -mindepth 1 -delete 2>/dev/null || :; find "$AVRA_CACHE_DIR" -mindepth 1 -delete; }
     body b
     afresh
