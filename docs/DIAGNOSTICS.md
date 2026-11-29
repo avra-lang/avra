@@ -4048,7 +4048,7 @@ error[type.method]: `List<int>` has no method `reverse`
   · ┬
   · ╰── this is `List<int>`
 ──╯
-help: `List<int>` has `map`, `filter`, `filter_map`, `flat_map`, `flatten`, `take`, `drop`, `take_while`, `drop_while`, `find` and 28 more
+help: `List<int>` has `map`, `filter`, `filter_map`, `flat_map`, `take`, `drop`, `take_while`, `drop_while`, `find`, `find_last` and 26 more
 
 error[type.method]: `List<int>` has no method `lenght`
   ╭─[<source>:2:1]
@@ -7066,6 +7066,25 @@ error[type.map_entry]: a map's entries are the prelude's `Entry`, and this progr
   · ╰── asked here
 ──╯
 help: a file in a package sees the prelude — or walk the pairs, `for k, v in m`
+```
+
+## type.set_add
+
+a key is added to a set, a map whose values are void
+
+```avra
+mut m: Map<string, int> = {}
+m.add("a")
+```
+
+```
+error[type.set_add]: `add` writes a key into a set, a map whose values are void — this map's values are `int`
+  ╭─[<source>:2:1]
+2 │ m.add("a")
+  · ┬
+  · ╰── added here
+──╯
+help: write the key with its value — `m.set(key, value)` — or hold the keys alone in a `Set<K>`
 ```
 
 ## type.to_int

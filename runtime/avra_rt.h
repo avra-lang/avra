@@ -104,6 +104,12 @@ extern const char avra_rt_held_avra_rc_release_tagged __asm__(AVRA_RT_LABEL(avra
 extern const char avra_rt_held_avra_cell_forget __asm__(AVRA_RT_LABEL(avra_cell_forget));
 extern const char avra_rt_held_avra_map_new __asm__(AVRA_RT_LABEL(avra_map_new));
 extern const char avra_rt_held_avra_map_w_new __asm__(AVRA_RT_LABEL(avra_map_w_new));
+extern const char avra_rt_held_avra_set_new __asm__(AVRA_RT_LABEL(avra_set_new));
+extern const char avra_rt_held_avra_set_w_new __asm__(AVRA_RT_LABEL(avra_set_w_new));
+extern const char avra_rt_held_avra_set_g_new __asm__(AVRA_RT_LABEL(avra_set_g_new));
+extern const char avra_rt_held_avra_set_add __asm__(AVRA_RT_LABEL(avra_set_add));
+extern const char avra_rt_held_avra_set_w_add __asm__(AVRA_RT_LABEL(avra_set_w_add));
+extern const char avra_rt_held_avra_set_g_add __asm__(AVRA_RT_LABEL(avra_set_g_add));
 extern const char avra_rt_held_avra_map_sized __asm__(AVRA_RT_LABEL(avra_map_sized));
 extern const char avra_rt_held_avra_map_w_sized __asm__(AVRA_RT_LABEL(avra_map_w_sized));
 extern const char avra_rt_held_avra_map_len __asm__(AVRA_RT_LABEL(avra_map_len));
@@ -546,6 +552,12 @@ __attribute__((used)) static const void* const avra_rt_held[] = {
     &avra_rt_held_avra_cell_forget,
     &avra_rt_held_avra_map_new,
     &avra_rt_held_avra_map_w_new,
+    &avra_rt_held_avra_set_new,
+    &avra_rt_held_avra_set_w_new,
+    &avra_rt_held_avra_set_g_new,
+    &avra_rt_held_avra_set_add,
+    &avra_rt_held_avra_set_w_add,
+    &avra_rt_held_avra_set_g_add,
     &avra_rt_held_avra_map_sized,
     &avra_rt_held_avra_map_w_sized,
     &avra_rt_held_avra_map_len,
@@ -1031,6 +1043,18 @@ _Static_assert(__builtin_classify_type(avra_map_new()) == AVRA_RT_POINTER,
     "avra_map_new: its row answers ptr, so its C body answers a pointer");
 _Static_assert(__builtin_classify_type(avra_map_w_new()) == AVRA_RT_POINTER,
     "avra_map_w_new: its row answers ptr, so its C body answers a pointer");
+_Static_assert(__builtin_classify_type(avra_set_new()) == AVRA_RT_POINTER,
+    "avra_set_new: its row answers ptr, so its C body answers a pointer");
+_Static_assert(__builtin_classify_type(avra_set_w_new()) == AVRA_RT_POINTER,
+    "avra_set_w_new: its row answers ptr, so its C body answers a pointer");
+_Static_assert(__builtin_classify_type(avra_set_g_new(AVRA_RT_PTR)) == AVRA_RT_POINTER,
+    "avra_set_g_new: its row answers ptr, so its C body answers a pointer");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_set_add(AVRA_RT_PTR, AVRA_RT_PTR)), int64_t),
+    "avra_set_add: its row answers i64, so its C body answers int64_t");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_set_w_add(AVRA_RT_PTR, AVRA_RT_I64)), int64_t),
+    "avra_set_w_add: its row answers i64, so its C body answers int64_t");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_set_g_add(AVRA_RT_PTR, AVRA_RT_PTR)), int64_t),
+    "avra_set_g_add: its row answers i64, so its C body answers int64_t");
 _Static_assert(__builtin_classify_type(avra_map_sized(AVRA_RT_I64)) == AVRA_RT_POINTER,
     "avra_map_sized: its row answers ptr, so its C body answers a pointer");
 _Static_assert(__builtin_classify_type(avra_map_w_sized(AVRA_RT_I64)) == AVRA_RT_POINTER,
