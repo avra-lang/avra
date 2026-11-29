@@ -34,6 +34,8 @@
 /* The compiler holds every runtime row (runtime/avra_rt.h says why). */
 #define AVRA_RT_HOST
 #include "avra_rt.h"
+#include "avra_box.h"
+#include "avra_runtime.h"
 
 enum { AVRA_FFI_MAX_I = 10, AVRA_FFI_MAX_F = 8 };
 
@@ -248,6 +250,35 @@ int64_t avra_ffi_call(int64_t sym) {
     answer = ((avra_ffi_word)(uintptr_t)sym)(AVRA_FFI_ARGS);
     g_ffi_in_call = 0;
     return answer;
+}
+
+/* A RESOURCE'S CLOSER, CALLED THROUGH THE UNIFORM FRAME: the closer's
+   symbol (`ctx`), handed the handle's raw word in its first seat, as every
+   extern this evaluator calls is handed its words — so the closer table's
+   entry is what the evaluator already calls by name, and nothing is
+   compiled for it. */
+static void ffi_closer_called(void* ctx, int64_t raw) {
+    g_ffi_in_call = 1;
+    (void)((avra_ffi_word)ctx)(raw, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    g_ffi_in_call = 0;
+}
+
+/* The evaluator's closer-table entry for `closer`, whose symbol it resolved
+   as `sym`. The name is kept as the table's own copy: the table outlives
+   every value of the program that named it. */
+#define FFI_CLOSERS 256
+static const char* g_ffi_closers[FFI_CLOSERS];
+static int g_ffi_closer_count = 0;
+
+void avra_ffi_closer_set(const char* closer, int64_t sym) {
+    for (int i = 0; i < g_ffi_closer_count; i++) {
+        if (strcmp(g_ffi_closers[i], closer) == 0) return;
+    }
+    if (g_ffi_closer_count == FFI_CLOSERS) avra_trap("more resource closers than the evaluator's closer table holds");
+    char* kept = strdup(closer);
+    if (kept == NULL) avra_trap("out of memory keeping a closer's name");
+    g_ffi_closers[g_ffi_closer_count++] = kept;
+    avra_closer_set(kept, ffi_closer_called, (void*)(uintptr_t)sym);
 }
 
 /* A double answer, handed back as BITS for the same reason the
