@@ -221,7 +221,7 @@ export fn suite_judged(
         unproved: unproved,
         pinned_programs: pinned_programs,
         unproved_words: unproved_words,
-        told: row_flakes_told(pins.names, failed, !trapped.is_empty() || !row_ran_any(lines))
+        told: row_flakes_told(pkg, pins.names, failed, !trapped.is_empty() || !row_ran_any(lines), scope)
             .concat([row_program_told(f, proved) for f in flaky if programs.contains(f[0])]),
         pin_words: row_pins_said(
             pkg,
@@ -295,8 +295,7 @@ fn row_pin_said(
     // A TOLD FLAKE fails or passes as it falls, and is said either way; it holds while its ticket is open
     if row_flake(words) { return if shut.contains(words[2]) { row_flake_closed(pin, words[1], words[2], name) } else { null } }
     if unseen || failed.contains(name) { return null }
-    let scoped = scopes.any((s: string) -> file == s || file.starts_with("${s}/"))
-    if scoped { row_pin_passes(pin, words[1], words[2], name) } else { null }
+    if row_held(scopes, file) { row_pin_passes(pin, words[1], words[2], name) } else { null }
 }
 
 /// The `.unproved` lines that mark a told flake — `<program> <owner> <ticket> flake …` — each as its words.
@@ -319,14 +318,25 @@ fn row_closed_of(text: string?) -> List<string> {
     [l.trim() for l in t.split("\n") if !l.starts_with("#") && l.trim() != ""]
 }
 
-/// Each told flake whose case passed in a run that ran its cases, said with its debt: a pinned failure says
-/// the other outcome, so every run says which way each fell.
-fn row_flakes_told(names: string?, failed: List<string>, unseen: bool) -> List<string> {
+/// Each told flake whose case passed in a run that ran its cases and held its file, said with its debt: a
+/// pinned failure says the other outcome, so every run that holds a flake says which way it fell, and a run
+/// whose scope never held its file says nothing of it.
+fn row_flakes_told(
+    pkg: string,
+    names: string?,
+    failed: List<string>,
+    unseen: bool,
+    scope: List<string>,
+) -> List<string> {
     let text? = names else { return [] }
     if unseen { return [] }
     [row_flake_passed(row_case_of(l), row_word_at(l, 1), row_word_at(l, 2)) for l in row_pin_lines(text) if row_flake([w for w in row_after_tab(l).split(" ") if w != ""]) &&
-        !failed.contains(row_case_of(l))]
+        !failed.contains(row_case_of(l)) &&
+        row_held(scope, "packages/${pkg}/src/${row_word_at(l, 0)}")]
 }
+
+/// Whether a row's scope holds a file: the file itself or a directory above it.
+fn row_held(scope: List<string>, file: string) -> bool { scope.any((s: string) -> file == s || file.starts_with("${s}/")) }
 
 /// The failed cases a pin file pins, each with its owner and ticket.
 fn row_pinned_of(names: string?, failed: List<string>) -> List<PinnedCase> {
