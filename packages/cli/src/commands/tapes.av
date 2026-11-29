@@ -514,7 +514,10 @@ fn disk_built(
     let engine = worked.engine
     if timed || avrac_settings().debug.query_times || !(ledger_asked().get() is .Unsaid) { engine.time_queries() }
     let refused = manifests_door(engine, disk)
-    if refused != null { return .Err(refused!) }
+    if refused != null {
+        needs_written(engine, disk)
+        return .Err(refused!)
+    }
     let _ = program_placed(worked, disk.file_at(bin), ahead_count(), asks_timed)
     let asked = binary_asked(engine, disk, bin, stem, mode, tools)
     reads_kept(engine, disk, bin)
@@ -541,6 +544,7 @@ fn disk_built(
         Pass.Laws,
         () -> program_refused(engine, asked.entry, disk.name, vouched_files(engine, disk)),
     )
+    needs_written(engine, disk)
     if !refusing.is_empty() {
         let said = refusals_said(engine, disk, refusing, asked.entry)
         store_left_kept(engine, store)
@@ -1755,28 +1759,40 @@ fn waits_said(engine: QueryEngine, disk: Disk, left: bool) -> int {
 /// A fn held, and the file declaring it.
 type WaitsAt = { file: SourceFileAddress, held: WaitsHeld }
 
-/// Each item of every file the package's program reads where a law skipped by the kinds it needs
-/// finds something when asked, with those laws, one per line, then how many items were held and how
-/// many such: 0, or 1 where any is.
+/// The needs verdict said, one line each: what `needs_lines` holds, then 0, or 1 where an item stood
+/// apart.
 fn needs_said(engine: QueryEngine, disk: Disk) -> int {
+    let lines = needs_lines(engine, disk)
+    for l in lines { println(l) }
+    if lines.any(it.starts_with(APART)) { 1 } else { 0 }
+}
+
+/// THE NEEDS VERDICT over the package on `disk`: each item of every file its program reads where a
+/// law skipped by the kinds it needs finds something when asked, with those laws, then how many items
+/// were held and how many such. `tapes --needs` says it, and a build asked `--needs-to` writes it.
+export fn needs_lines(engine: QueryEngine, disk: Disk) -> List<string> {
     let files = sorted_by(
         program_files(engine, disk.name),
         (a, b) -> text_before(a.path_in_package, b.path_in_package),
     )
-    mut held = 0
-    mut apart = 0
-    for f in files {
-        held = held + item_ids(engine, f).length
-        for n in needs_held(engine, f) {
-            apart = apart + 1
-            println(
-                "apart: ${f.package_name}:${f.path_in_package} item ${n.at.of} ${n.laws.join(" ")}",
-            )
-        }
-    }
-    println("needs: ${held} items held, ${apart} apart")
-    if apart == 0 { 0 } else { 1 }
+    let apart = ["${APART}${f.package_name}:${f.path_in_package} item ${n.at.of} ${n.laws.join(" ")}" for f in files for n in needs_held(engine, f)]
+    let held = files.fold(0, (n, f) -> n + item_ids(engine, f).length)
+    apart.concat(["needs: ${held} items held, ${apart.length} apart"])
 }
+
+/// What opens a needs verdict's line naming an item apart.
+const APART: string = "apart: "
+
+/// The needs verdict over the package on `disk` written where this process's build was asked to write
+/// it (`--needs-to`); nothing where it was not.
+fn needs_written(engine: QueryEngine, disk: Disk) {
+    let at = needs_asked().get()
+    if at == "" { return }
+    let _ = write_text(at, needs_lines(engine, disk).join("\n") + "\n")
+}
+
+/// Where this process's build writes its needs verdict: what `build --needs-to` names, else nothing.
+export once fn needs_asked() -> Cell<string> { Cell.new("") }
 
 /// The file `f` and where it stands on `disk`.
 fn program_file(disk: Disk, f: SourceFileAddress) -> ProgramFile {
