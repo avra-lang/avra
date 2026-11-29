@@ -974,6 +974,15 @@ keepers_run() {
                 continue
             fi
         fi
+        # SEED-CHECK READS THE SEED AND THE COMPILER SOURCE ALONE, and both lie under the compiler's paths:
+        # where this tree holds program's head's, the landing already compiled HEAD with that seed, so its
+        # verdict stands and the third compiler build is not made again, said
+        if [ "$k" = seed-check ] && git -C "$root" fetch -q --depth=1 origin program 2>/dev/null &&
+            git -C "$root" diff --quiet FETCH_HEAD HEAD -- $(sh "$root/tools/compiler_paths.sh" "$root") ':(exclude,glob)**/tests/**'; then
+            rows=$((rows + 1))
+            echo "row keeper-seed-check pass 0s (seed-check: key unmoved since $(git -C "$root" rev-parse --short=8 FETCH_HEAD))" >>"$out/rows"
+            continue
+        fi
         owed=$(awk -v k="$k" '$1 == k { print $2; exit }' "$root/tools/gate/keepers.owed")
         if [ -z "$owed" ]; then
             row "keeper-$k" env AVRA_NO_SUPERVISOR_TESTS=1 UI_BROWSER_ENGINES="firefox webkit webkit-iphone" $(keeper_env "$k") ${keeper_via:-} make -s -o avra "$k"
