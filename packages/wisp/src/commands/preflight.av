@@ -1,62 +1,68 @@
-//! `wisp preflight [--base <ref>] [--budget <seconds>]` — WHAT THE GATE WOULD SAY, ASKED
-//! IN THE LANE'S OWN CONTAINER, OVER ITS OWN WARM STORE, BEFORE IT SENDS. Cold proving is the gate's: here
-//! every check reads the store the lane's builds and checks already filled, so only what the change
-//! touched is worked out again. Against `--base` (origin/program), with this tree's compiler — the
-//! standing build/avra or `make try`'s product where its record names this tree, else `make try` once —
-//! it runs the fixed steps, then the suites and narrowed keepers that fit what is left of the budget
-//! (180 s; 480 s where compiler source changed):
+//! `wisp preflight [--base <ref>]` — WHAT THE GATE WOULD SAY OF THE TESTS A CHANGE REACHES, ASKED IN
+//! THE LANE'S OWN CONTAINER BEFORE IT SENDS, never on a runner. Against `--base` (origin/program), with
+//! this tree's compiler — the one standing for its source, else the depot's (`work compiler`), else
+//! `make try` once; the second generation is the gate's — it runs:
 //!
-//!   - fmt over the changed `.av`, a parse of each and nothing more;
-//!   - each touched package's warm check against the idiom baseline, so only the edited items recompute
-//!     — by the compiler the lane ran before, where compiler source changed, since a new compiler's
-//!     store is cold (the gate checks with the new one);
-//!   - voices, where compiler source changed: every voice and its witness are the compiler's;
-//!   - the touched packages' test files, cheapest first by tools/gate/path.seconds, and of each
-//!     package that depends on them (tools/affected_packages.sh) the few that `use` a changed one;
-//!   - every static keeper (`wisp keepers`, the set that needs no compiler) a change owes, and every
-//!     other the one table of what a check reads (`ci_path_gate`) narrows to a changed path;
-//!   - where compiler source changed (tools/compiler_paths.sh), the cost gate's cheap rows — the program's cold check — over the
-//!     pinned snapshot, by a census compiler of this tree kept or made once, judged by `wisp
-//!     cost` — and only there: the rows measure the compiler, so nothing else can move them.
+//!   - fmt over the changed `.av`, each touched package's warm check against the idiom baseline, and
+//!     voices where compiler source changed;
+//!   - every static keeper a changed path owes;
+//!   - EVERY TEST WHOSE INPUT CLOSURE REACHES A CHANGED FILE, and no other (closure.av): a test file's
+//!     closure is its module's, so a directory's test files are asked together; a change to runtime or
+//!     codegen asks every program test as well, which prove the two engines agree;
+//!   - each test's result KEPT under the compiler's print and its closure's bytes
+//!     (build/preflight/results), so a run after a rebase asks again only what the landing changed;
+//!   - a package's asked tests in one run, std-avrac's one directory at a time, each judged as the gate's
+//!     row judges it (`gate.sh held`) and each run's peak said.
 //!
-//! Each step says its seconds. What it does not run is said by name, with why, so a lane knows what
-//! the gate still owns; the compiler's two-generation fixed point is always the gate's. 0 when nothing
-//! it ran refused.
+//! It ends on one verdict and the run's wall. Cost is measured by the train's gate alone, never here.
 use @std.cli.{CliResult, Runnable, command, option, flag}
 use @std.process.{Tool, status_of}
-use @std.io.{read_text, exists, write_text}
+use @std.io.{read_text, exists, write_text, make_dirs}
 use @std.process.{tool, cmd, inherited}
 use @std.text.{parse_int, text_before}
 use @std.program.sorted.{sorted_by}
+use @std.hash.{blake3_hex}
+use @std.time.{host_ms}
 
-/// The budget a change that leaves the compiler alone gets, and one that changes it.
-const BUDGET_S: int = 180
-const COMPILER_BUDGET_S: int = 480
-/// How many of a dependent's test files run: those that `use` a changed package, cheapest first.
-const DEPENDENT_FILES: int = 5
-/// What a census compiler takes to make, once a tree, and the cheap rows with one standing.
-const CENSUS_S: int = 240
-const COST_S: int = 45
-const PATH_SECONDS: string = "tools/gate/path.seconds"
 const KEEPER_SECONDS: string = "tools/gate/keeper.seconds"
+const RESULTS: string = "build/preflight/results"
+/// The paths whose change can move what a program does, so every program test proves the engines again.
+const CODEGEN: List<string> = ["runtime", "packages/std-avrac/src/compiler/backend"]
 
 type PreflightCmd = {}
 
 impl Runnable for PreflightCmd {
     fn run(args: CliResult) -> int {
-        let base = args.option("base")
-        asked(
-            if base.is_empty() { "origin/program" } else { base },
-            parse_int(args.option("budget")),
-        )
+        let said = args.option("base")
+        let base = if said.is_empty() { "origin/program" } else { said }
+        if args.has_flag("plan") { planned(base) } else { asked(base) }
     }
 }
 
 export command preflight {
-    description: "What the gate would say, asked over this lane's warm store before it sends: fmt, idioms, the static keepers and the suites and keepers a change reaches, and the cheap cost rows where compiler source changed"
+    description: "What the gate would say of the tests a change reaches, asked in this lane's own container: fmt, idioms, the static keepers, and every test whose input closure meets a changed file, each kept by the compiler and its closure"
     option base { description: "the ref the change is measured from (origin/program)" }
-    option budget { description: "seconds to spend (180, or 480 where compiler source changed); what does not fit is said by name" }
+    flag plan { description: "say the test units the change reaches, each kept or to ask, and run nothing" }
     run: PreflightCmd {}
+}
+
+/// The units a change reaches, each with why and whether a result is kept for it under this tree's print.
+fn planned(base: string) -> int {
+    let began = host_ms()
+    let change = change_of(base, changed_since(base))
+    let ix = tree_index(lines(stdout_of("git ls-files -co --exclude-standard")))
+    let reached = reached_units(change, ix)
+    let keys = units_keyed(reached, ix, tree_print())
+    for i, k in keys {
+        let why = if reached[i].closure == null { "its closure is unknown: ${reached[i].unknown}" } else { "${reached[i].closure!.length} file(s) in its closure" }
+        println(
+            "${if exists("${RESULTS}/${k.key}") { "kept" } else { "ask " }} ${k.unit.home} — ${k.unit.tests.length} test path(s), ${why}",
+        )
+    }
+    println(
+        "preflight: plan — ${change.paths.length} path(s) changed, ${reached.length} unit(s) reached, in ${(host_ms() - began) / 1000} s",
+    )
+    0
 }
 
 /// A step run: its name, whether it held, its seconds.
@@ -65,157 +71,282 @@ type Ran = { name: string, held: bool, secs: int }
 /// One piece of work: its name, its weight in seconds, the shell line that runs it.
 type Work = { name: string, secs: int, line: string }
 
-/// What a run asks: the paths changed, the compiler's source paths and whether one is among them, the packages touched and
-/// those that depend on them.
-type Change = { base: string, paths: List<string>, compiler_paths: List<string>, compiler: bool, touched: List<string>, dependents: List<string> }
+/// What a run asks: the paths changed, the compiler's source paths and whether one is among them, and the
+/// packages touched.
+type Change = { base: string, paths: List<string>, compiler_paths: List<string>, compiler: bool, touched: List<string> }
 
-fn asked(base: string, budget_said: int?) -> int {
+/// Tests that share one input closure: the module directory they stand in, its package, the paths
+/// `avra test` is given.
+type TestUnit = { home: string, package: string, tests: List<string>, program: bool }
+
+/// A unit the change reaches, and the key its result is kept under.
+type Kept = { unit: TestUnit, key: string }
+
+/// A unit the change reaches and its closure, null where the closure is unknown.
+type Reached = { unit: TestUnit, closure: List<string>?, unknown: string }
+
+fn asked(base: string) -> int {
+    let began = host_ms()
+    let _ = make_dirs("build/preflight")
     let paths = changed_since(base)
     if paths.is_empty() {
         println("preflight: nothing changed since ${base} — nothing to ask")
         return 0
     }
     let change = change_of(base, paths)
-    let budget = budget_said ?? if change.compiler { COMPILER_BUDGET_S } else { BUDGET_S }
     println(
-        "preflight: ${paths.length} path(s) changed since ${base}; ${change.touched.length} package(s) touched, ${change.dependents.length} depending; compiler source ${if change.compiler { "changed" } else { "unchanged" }}; budget ${budget} s",
+        "preflight: ${paths.length} path(s) changed since ${base}; ${change.touched.length} package(s) touched; compiler source ${if change.compiler { "changed" } else { "unchanged" }}",
     )
     mut ran: List<Ran> = []
-    mut left: List<string> = []
     let compiler = this_compiler()
     if compiler.ran != null {
         ran.push(compiler.ran!)
         if !compiler.ran!.held {
             return ended(
                 ran,
+                began,
                 ["every check: this tree's compiler did not build (build/preflight/compiler.log)"],
             )
         }
     }
     println("preflight: compiler ${compiler.said}")
     let avra = "AVRA_BIN=${compiler.bin} ./avra"
-    ran = ran.concat([step(u) for u in quick_units(change, avra, compiler.warm)])
-    ran = ran
-        .concat([step(u) for u in sorted_by(keeper_units(change, compiler.bin, true), cheaper)])
-    if change.compiler {
-        let priced = cost_steps(compiler)
-        ran = ran.concat(priced.ran)
-        left = left.concat(priced.left)
-    } else {
-        left
-            .push(
-                "voices: no compiler source changed — every voice and its witness are the compiler's",
-            )
-        left
-            .push(
-                "cost: no compiler source changed — the rows measure the compiler over the pinned snapshot, so they can't move",
-            )
-    }
-    let picked = fitted(
-        test_units(change).concat(keeper_units(change, compiler.bin, false)),
-        budget - spent(ran),
+    ran = ran.concat([step(u) for u in quick_units(change, avra)])
+    ran = ran.concat([step(u) for u in sorted_by(keeper_units(change), cheaper)])
+    let ix = tree_index(lines(stdout_of("git ls-files -co --exclude-standard")))
+    let reached = reached_units(change, ix)
+    let keys = units_keyed(reached, ix, compiler.print)
+    let fresh = [a for a in [unkept(k) for k in keys] if !a.unit.tests.is_empty()]
+    let reached_tests = keys.fold(0, (n, k) -> n + k.unit.tests.length)
+    let asked_tests = fresh.fold(0, (n, k) -> n + k.unit.tests.length)
+    println(
+        "preflight: ${reached.length} test unit(s) reached by the change, ${reached_tests} test path(s): ${reached_tests - asked_tests} kept from a run before, ${asked_tests} to ask",
     )
-    ran = ran.concat([step(u) for u in grouped(picked.take, avra)])
-    ended(
-        ran,
-        left
-            .concat(left_tests(change, picked.leave))
-            .concat([leftover_said(u) for u in picked.leave if !u.name.starts_with("test ")]),
-    )
-}
-
-/// What the cost steps ran and left: the census compiler where none of this tree's stands, then the
-/// cheap rows.
-type Priced = { ran: List<Ran>, left: List<string> }
-
-fn cost_steps(compiler: Compiler) -> Priced {
-    mut ran: List<Ran> = []
-    if !census_stands() {
-        let made = step(
-            Work {
-                name: "census",
-                secs: CENSUS_S,
-                line: "CENSUS_BUILDER=${compiler.bin} sh tools/census_compiler.sh build/avra.census",
-            },
-        )
-        ran.push(made)
-        if !made.held {
-            return Priced {
-                ran: ran,
-                left: [
-                    "the cheap cost rows: the census compiler did not build (build/preflight/census.log)",
-                ],
+    if !fresh.is_empty() { ran.push(step(Work { name: "libs", secs: 0, line: "make -s -o avra libs" })) }
+    let _ = make_dirs(RESULTS)
+    for group in grouped(fresh) {
+        let w = suite_work(avra, group)
+        let r = step(w)
+        ran.push(r)
+        let words = text_or_empty("build/preflight/${log_name(w.name)}.run")
+        // a red run keeps its files that no failure names only where it reached its own count: one cut
+        // short by a trap or a bound said nothing of the files it never ran
+        let whole = words.contains(" tests passed")
+        let failing = failing_files(words)
+        for a in group {
+            for t in a.unit.tests {
+                if r.held || whole && !a.unit.program && !failing.any((f) -> f.ends_with("/${t}")) { let _ = write_text(result_of(a.key, t), "pass\n") }
             }
         }
     }
-    ran.push(step(cost_unit(compiler.gen < 2)))
-    Priced {
-        ran: ran,
-        left: [
-            "cost: the cli's rows, warm and laid — each stands behind the cli's cold check, the gate's",
-        ],
+    ended(ran, began, [])
+}
+
+/// A unit's key with only its test paths no result is kept for.
+fn unkept(k: Kept) -> Kept {
+    Kept {
+        unit: TestUnit {
+            home: k.unit.home,
+            package: k.unit.package,
+            tests: [t for t in k.unit.tests if !exists(result_of(k.key, t))],
+            program: k.unit.program,
+        },
+        key: k.key,
     }
+}
+
+/// Where one test path's result is kept, under its unit's key.
+fn result_of(key: string, test: string) -> string { "${RESULTS}/${blake3_hex("${key}\n${test}".bytes())}" }
+
+/// The files a run's failing cases name: each `✗ … @ <file>:<line>`.
+fn failing_files(run: string) -> List<string> {
+    [failing_file(l) for l in run.split("\n") if l.contains("✗") && l.contains(" @ ")]
+}
+
+fn failing_file(line: string) -> string {
+    let at = line.split(" @ ").last() ?? ""
+    let colon = at.split(":")
+    colon.take(if colon.length > 1 { colon.length - 1 } else { 1 }).join(":")
 }
 
 fn change_of(base: string, paths: List<string>) -> Change {
     let compiler_paths = lines(stdout_of("sh tools/compiler_paths.sh"))
-    let touched = packages_of("--touched", base)
     Change {
         base: base,
         paths: paths,
         compiler_paths: compiler_paths,
         compiler: paths.any((p) -> compiler_paths.any((c) -> under(p, c))),
-        touched: touched,
-        dependents: [d for d in packages_of("", base) if !touched.contains(d)],
+        touched: ["packages/${n}" for n in lines(
+            stdout_of(
+                "sh tools/affected_packages.sh --touched --worktree ${base} HEAD . 2>/dev/null",
+            ),
+        )],
     }
 }
 
-/// The packages a change since `base` reaches, the files not yet committed among it, as paths.
-fn packages_of(flags: string, base: string) -> List<string> {
-    ["packages/${n}" for n in lines(stdout_of("sh tools/affected_packages.sh ${flags} --worktree ${base} HEAD . 2>/dev/null"))]
+// THE TESTS A CHANGE REACHES
+
+/// Every test unit whose input closure meets a changed path, or whose closure is unknown; every program
+/// test as well where runtime or codegen changed.
+fn reached_units(change: Change, ix: TreeIndex) -> List<Reached> {
+    mut seen = resolved_none()
+    let changed = set_of(change.paths)
+    let gone = set_of([dir_of_path(p) for p in change.paths if !ix.paths.has(p)])
+    let proofs = change.paths.any((p) -> CODEGEN.any((c) -> under(p, c)))
+    mut out: List<Reached> = []
+    for u in units_of(ix) {
+        let files = input_closure(u.home, ix, seen)
+        let meets = files == null ||
+            proofs && u.program ||
+            files!.any((f) -> changed.has(f) || gone.has(dir_of_path(f)))
+        if meets {
+            out
+                .push(
+                    Reached {
+                        unit: u,
+                        closure: files,
+                        unknown: if files == null { unknown_said(seen) } else { "" },
+                    },
+                )
+        }
+    }
+    out
+}
+
+/// Every test of the tree as units: a directory's `_test.av` files together, and each program test — a
+/// directory whose own name marks its `.expected`, `.refuses` or `.verdict` — on its own.
+fn units_of(ix: TreeIndex) -> List<TestUnit> {
+    let files = sorted_by(
+        [p for p in ix.paths.keys() if p.starts_with("packages/") && p.contains("/tests/")],
+        text_before,
+    )
+    let suites = set_of([dir_of_path(f) for f in files if f.ends_with("_test.av")])
+    let programs = set_of([dir_of_path(f) for f in files if marks_program(f)])
+    [TestUnit {
+        home: d,
+        package: package_of(d),
+        tests: [f for f in ix.files_in.get(d) ?? [] if f.ends_with("_test.av")],
+        program: false,
+    } for d in sorted_by(suites.keys(), text_before)]
+        .concat(
+            [TestUnit { home: d, package: package_of(d), tests: [d], program: true } for d in sorted_by(programs.keys(), text_before)],
+        )
+}
+
+/// Whether `f` is the marker of the program test whose directory it stands in.
+fn marks_program(f: string) -> bool {
+    let d = dir_of_path(f)
+    let own = "${d}/${last_segment(d)}"
+    f == "${own}.expected" || f == "${own}.refuses" || f == "${own}.verdict"
+}
+
+/// Each reached unit with the key its result is kept under: the compiler's print, the unit, and the bytes
+/// of every file its closure holds, read by one `git hash-object`.
+fn units_keyed(reached: List<Reached>, ix: TreeIndex, print: string) -> List<Kept> {
+    let closures = [r.closure ?? ix.paths.keys() for r in reached]
+    let all = sorted_by(set_of([f for c in closures for f in c]).keys(), text_before)
+    let _ = make_dirs("build/preflight")
+    let _ = write_text("build/preflight/closure.paths", all.join("\n") + "\n")
+    let hashes = lines(stdout_of("git hash-object --stdin-paths < build/preflight/closure.paths"))
+    mut blob: Map<string, string> = {}
+    for i, f in all { blob.set(f, if i < hashes.length { hashes[i] } else { "" }) }
+    [Kept { unit: r.unit, key: blake3_hex(key_text(print, r.unit.home, closures[i], blob).bytes()) } for i, r in reached]
+}
+
+/// What a unit's key is the digest of: the compiler's print, the unit, and each closure file with its bytes'
+/// hash, in order.
+fn key_text(print: string, home: string, closure: List<string>, blob: Map<string, string>) -> string {
+    "${print}\n${home}\n${[f + " " + (blob.get(f) ?? "") for f in sorted_by(closure, text_before)].join("\n")}"
+}
+
+/// The units to ask, a run each: a package's together, std-avrac's one directory at a time.
+fn grouped(asked: List<Kept>) -> List<List<Kept>> {
+    let packages = set_of([a.unit.package for a in asked])
+    flatten_groups(
+        [if p == "std-avrac" { [[a] for a in asked if a.unit.package == p] } else { [[a for a in asked if a.unit.package == p]] } for p in sorted_by(packages.keys(), text_before)],
+    )
+}
+
+fn flatten_groups(xss: List<List<List<Kept>>>) -> List<List<Kept>> { xss.fold([], (acc, xs) -> acc.concat(xs)) }
+
+/// One run of a group's tests over the warm store, judged as the gate's row judges it, its peak said.
+fn suite_work(avra: string, group: List<Kept>) -> Work {
+    let p = group[0].unit.package
+    let name = if group.length == 1 { "tests ${group[0].unit.home}" } else { "tests packages/${p} (${group.length} units)" }
+    let run = "build/preflight/${log_name(name)}.run"
+    let paths = [t for a in group for t in a.unit.tests].join(" ")
+    Work {
+        name: name,
+        secs: 0,
+        line: "{ /usr/bin/time -f 'peak %M KB' -o ${run}.peak env AVRA_SUITE_ALL=1 ${avra} test ${paths} > ${run} 2>&1; st=\$?; cat ${run} ${run}.peak; sh tools/gate.sh held packages/${p} ${run} \$st; }",
+    }
 }
 
 // THE COMPILER
 
-/// This tree's compiler: the binary, its generation, how it was had, the run that made it if one did,
-/// and the compiler the lane ran before it, which its store is warm for.
-type Compiler = { bin: string, gen: int, said: string, ran: Ran?, warm: string }
+/// This tree's compiler: the binary, its print, its generation, how it was had, and the run that made it
+/// if one did.
+type Compiler = { bin: string, print: string, gen: int, said: string, ran: Ran? }
 
 fn this_compiler() -> Compiler {
     let tree = tree_print()
+    let standing = standing_compiler(tree, "kept")
+    if standing != null { return standing! }
+    if status("sh tools/work compiler > build/preflight/depot.log 2>&1") == 0 {
+        let held = standing_compiler(tree, "from the depot")
+        if held != null { return held! }
+    }
+    for door in pack_doors(tree) {
+        if status("{ ${door.line}; } > build/preflight/pack.log 2>&1") == 0 {
+            let held = standing_compiler(tree, door.name)
+            if held != null { return held! }
+        }
+    }
+    let r = step(Work { name: "compiler", secs: 0, line: "make -s try" })
+    Compiler {
+        bin: "build/avra-try",
+        print: tree,
+        gen: generation(text_or_empty(record_of("build/avra-try"))),
+        said: "build/avra-try, made by `make try` (${r.secs} s)",
+        ran: r,
+    }
+}
+
+/// Where a gate's pack of this source may already stand: the landed head's release, then the pack any gate
+/// run kept under the source's hash (`gate-pack-<hash>`, read with `gh` where the lane has it). `unpack`
+/// holds either to the tree by the hash its stamp names, so a pack of other source seeds nothing — the
+/// release's compiler is then laid down only as the builder of `make try`, where no compiler stands.
+fn pack_doors(tree: string) -> List<Work> {
+    let into = "build/preflight/pack"
+    [
+        Work {
+            name: "from the landed head's pack",
+            secs: 0,
+            line: "mkdir -p ${into} && curl -fsSL --retry 2 -o ${into}/builder.tar.gz https://github.com/avra-lang/avra/releases/download/gate-builder/compiler.tar.gz && { sh tools/gate.sh unpack ${into}/builder.tar.gz || { [ -x build/avra ] || tar -xzf ${into}/builder.tar.gz build/avra; false; }; }",
+        },
+        Work {
+            name: "from a gate run's pack of this source",
+            secs: 0,
+            line: "run=\$(gh api \"repos/avra-lang/avra/actions/artifacts?name=gate-pack-${tree}&per_page=10\" --jq '[.artifacts[] | select(.expired == false)] | first | .workflow_run.id // empty') && [ -n \"\$run\" ] && mkdir -p ${into}/keyed && gh run download \"\$run\" -R avra-lang/avra -n gate-pack-${tree} -D ${into}/keyed && sh tools/gate.sh unpack \$(ls ${into}/keyed/compiler-*.tar.gz | head -1)",
+        },
+    ]
+}
+
+/// The compiler standing for this tree's source, `how` it came, or null.
+fn standing_compiler(tree: string, how: string) -> Compiler? {
     for bin in ["build/avra", "build/avra-try"] {
         let rec = text_or_empty(record_of(bin))
         if exists(bin) && first_word(rec) == tree {
             return Compiler {
                 bin: bin,
+                print: tree,
                 gen: generation(rec),
-                said: "${bin}, this tree's (generation ${generation(rec)}), kept",
+                said: "${bin}, this tree's (generation ${generation(rec)}), ${how}",
                 ran: null,
-                warm: bin,
             }
         }
     }
-    let warm = if exists("build/avra-try") { "build/avra-try.warm" } else { "build/avra" }
-    let r = step(
-        Work {
-            name: "compiler",
-            secs: 0,
-            line: "{ [ ! -x build/avra-try ] || cp build/avra-try build/avra-try.warm; } && make -s try",
-        },
-    )
-    Compiler {
-        bin: "build/avra-try",
-        gen: generation(text_or_empty(record_of("build/avra-try"))),
-        said: "build/avra-try, made by `make try` (${r.secs} s); idioms read by ${warm}, the compiler this lane's store is warm for",
-        ran: r,
-        warm: warm,
-    }
-}
-
-/// Whether a census compiler of this tree stands.
-fn census_stands() -> bool {
-    exists("build/avra.census") &&
-        first_word(text_or_empty(record_of("build/avra.census"))) == tree_print()
+    null
 }
 
 /// What this tree's source prints as, the key a compiler's build record names.
@@ -232,13 +363,13 @@ fn generation(record: string) -> int { parse_int(word_at(record, 2)) ?? 1 }
 
 /// fmt over the changed `.av`, each touched package's warm check against the idiom baseline, and voices
 /// where compiler source changed: the quick ones, first.
-fn quick_units(change: Change, avra: string, warm: string) -> List<Work> {
+fn quick_units(change: Change, avra: string) -> List<Work> {
     let avs = [p for p in change.paths if p.ends_with(".av") && exists(p)]
     let fmt = if avs.is_empty() { [] } else { [Work { name: "fmt", secs: 1, line: "${avra} fmt --check ${avs.join(" ")}" }] }
     let idioms = [Work {
         name: "idioms ${p}",
         secs: 10,
-        line: "AVRA_BIN=${warm} ./avra check ${p} --baseline tools/idioms.baseline",
+        line: "${avra} check ${p} --baseline tools/idioms.baseline",
     } for p in change.touched if exists("${p}/src")]
     let voices = if change.compiler {
         [
@@ -254,122 +385,27 @@ fn quick_units(change: Change, avra: string, warm: string) -> List<Work> {
     fmt.concat(idioms).concat(voices)
 }
 
-/// Every test file of a touched package, and of each dependent the files that `use` a changed package.
-fn test_units(change: Change) -> List<Work> {
-    let weights = seconds_of(text_or_empty(PATH_SECONDS))
-    let dflt = median(weights)
-    let uses = [std_name(p) for p in change.touched if std_name(p) != ""]
-    let own = [test_unit(f, weights, dflt) for p in change.touched for f in test_files(p)]
-    let theirs = [f for d in change.dependents for f in sorted_by(
-        [f for f in test_files(d) if uses.any((u) -> text_or_empty(f).contains("@std.${u}"))],
-        (a, b) -> weights.get(a) ?? dflt < weights.get(b) ?? dflt,
-    )
-        .take(DEPENDENT_FILES)]
-    own.concat([test_unit(f, weights, dflt) for f in theirs])
-}
-
-fn test_unit(f: string, weights: Map<string, int>, dflt: int) -> Work {
-    Work { name: "test ${f}", secs: weights.get(f) ?? dflt, line: "" }
-}
-
-/// Every keeper a change owes that runs here: each static one, which needs no compiler, and each the
-/// one table narrows to a changed path, weighed by tools/gate/keeper.seconds. One it holds no row of and
-/// that drives the compiler reads every path and is the gate's, whose cold run it needs.
-fn keeper_units(change: Change, bin: string, statics: bool) -> List<Work> {
+/// Every static keeper a changed path owes — those that need no compiler — weighed by
+/// tools/gate/keeper.seconds.
+fn keeper_units(change: Change) -> List<Work> {
     let weights = seconds_of(text_or_empty(KEEPER_SECONDS))
-    let dflt = median(weights)
     [Work {
         name: "keeper ${k.name}",
-        secs: weights.get(k.name) ?? dflt,
-        line: "AVRA_BIN=${bin} make -s -o avra ${k.name}",
-    } for k in KEEPERS if if statics { k.free } else { !k.free && narrowed(k.name) } &&
-        owed(k.name, "pull_request", change.paths, change.compiler_paths)]
-}
-
-/// Whether the table holds a row of `k`: a row narrows, so a path no row names owes it nothing.
-fn narrowed(k: string) -> bool { !owed(k, "pull_request", ["preflight/an-unread-path"], []) }
-
-/// The cheap cost rows, judged.
-fn cost_unit(gen1: bool) -> Work {
-    let flags = if gen1 { " --builder-gen1" } else { "" }
-    Work {
-        name: "cost-cheap",
-        secs: COST_S,
-        line: "COST_PART=cheap COST_COMPILER=build/avra.census sh tools/cost.sh judge${flags}",
-    }
-}
-
-/// What fits, cheapest first, and what is left.
-type Picked = { take: List<Work>, leave: List<Work> }
-
-fn fitted(units: List<Work>, budget: int) -> Picked {
-    mut take: List<Work> = []
-    mut leave: List<Work> = []
-    mut room = budget
-    for u in sorted_by(units, cheaper) {
-        if u.secs <= room {
-            take.push(u)
-            room = room - u.secs
-        } else {
-            leave.push(u)
-        }
-    }
-    Picked { take: take, leave: leave }
+        secs: weights.get(k.name) ?? 60,
+        line: "make -s -o avra ${k.name}",
+    } for k in KEEPERS if k.free && owed(k.name, "pull_request", change.paths, change.compiler_paths)]
 }
 
 fn cheaper(a: Work, b: Work) -> bool { a.secs < b.secs || a.secs == b.secs && text_before(a.name, b.name) }
-
-/// The units chosen, a package's test files joined into one call over the warm store behind the C
-/// objects the suites link; every other unit as it is.
-fn grouped(units: List<Work>, avra: string) -> List<Work> {
-    let tests = [test_path(u) for u in units if u.name.starts_with("test ")]
-    let all = [package_of(f) for f in tests]
-    let packages = [p for i, p in all if all.index_of(p) == i]
-    // `-o avra`: the compiler standing is the one asked, never rebuilt
-    let libs = if tests.is_empty() { [] } else { [Work { name: "libs", secs: 0, line: "make -s -o avra libs" }] }
-    [u for u in units if !u.name.starts_with("test ")]
-        .concat(libs)
-        .concat(
-            [Work {
-                name: "tests ${p}",
-                secs: 0,
-                line: suite_line(avra, p, [f for f in tests if package_of(f) == p]),
-            } for p in packages],
-        )
-}
-
-/// A package's test files run over the warm store, held as a gate's row holds them: each case that fails
-/// must be one tools/gate/<package>.names pins, each that ends the run one its .traps lists
-/// (`gate.sh held`, the gate's own judgement).
-fn suite_line(avra: string, p: string, files: List<string>) -> string {
-    let run = "build/preflight/suite-${p}.run"
-    "{ ${avra} test ${files.join(" ")} > ${run} 2>&1; st=\$?; cat ${run}; sh tools/gate.sh held ${p} ${run} \$st; }"
-}
-
-fn test_path(u: Work) -> string { u.name.substring(5, u.name.length) }
-
-/// What a package's suite leaves to the gate, counted by package: the files the budget did not take,
-/// and a dependent's files past its few.
-fn left_tests(change: Change, leave: List<Work>) -> List<string> {
-    let dropped = [package_of(test_path(u)) for u in leave if u.name.starts_with("test ")]
-    ["${package_of("${p}/x")}: ${test_files(p).length - ran_count(p, change, dropped)} test file(s) left to the gate" for p in change.touched.concat(change.dependents) if test_files(p).length > ran_count(p, change, dropped)]
-}
-
-/// How many of a package's test files the run takes.
-fn ran_count(p: string, change: Change, dropped: List<string>) -> int {
-    let all = test_files(p).length
-    let chosen = if change.touched.contains(p) { all } else { if all < DEPENDENT_FILES { all } else { DEPENDENT_FILES } }
-    chosen - dropped.filter(it == package_of("${p}/x")).length
-}
 
 // THE RUN
 
 /// One unit run under `sh -c`, its words kept in build/preflight/<name>.log.
 fn step(u: Work) -> Ran {
     let log = "build/preflight/${log_name(u.name)}.log"
-    let began = stdout_of("date +%s%3N")
+    let began = host_ms()
     let st = status("mkdir -p build/preflight && { ${u.line}; } > ${log} 2>&1")
-    let ms = (parse_int(stdout_of("date +%s%3N")) ?? 0) - (parse_int(began) ?? 0)
+    let ms = host_ms() - began
     println(
         "preflight: ${if st == 0 { "pass" } else { "FAIL" }} ${u.name} ${ms / 1000}.${ms % 1000 / 100} s${if st == 0 { "" } else { " — ${log}" }}",
     )
@@ -377,19 +413,17 @@ fn step(u: Work) -> Ran {
     Ran { name: u.name, held: st == 0, secs: ms / 1000 }
 }
 
-fn spent(ran: List<Ran>) -> int { ran.fold(0, (sum, r) -> sum + r.secs) }
-
-fn ended(ran: List<Ran>, left: List<string>) -> int {
+/// The one verdict: what ran, what refused, and the run's wall.
+fn ended(ran: List<Ran>, began: int, refused_before: List<string>) -> int {
     let failed = [r.name for r in ran if !r.held]
-    for l in left { println("preflight: left to the gate — ${l}") }
-    println("preflight: fixed point: the gate's build slice judges it")
+    for l in refused_before { println("preflight: refused — ${l}") }
+    let wall = (host_ms() - began) / 1000
+    let ok = failed.is_empty() && refused_before.is_empty()
     println(
-        "preflight: ${ran.length} ran in ${spent(ran)} s, ${failed.length} refused, ${left.length} left to the gate",
+        "preflight: ${if ok { "PASS" } else { "FAIL" }} in ${wall} s — ${ran.length} step(s), ${failed.length} refused${if failed.is_empty() { "" } else { ": ${failed.join(", ")}" }}; the fixed point and cost are the gate's",
     )
-    if failed.is_empty() { 0 } else { 1 }
+    if ok { 0 } else { 1 }
 }
-
-fn leftover_said(u: Work) -> string { "${u.name}: past the budget" }
 
 // THE WORDS AND THE FILES
 
@@ -405,15 +439,6 @@ fn changed_since(base: string) -> List<string> {
 /// Whether `path` is `entry` or under it.
 fn under(path: string, entry: string) -> bool { path == entry || path.starts_with("${entry}/") }
 
-/// A package's test files.
-fn test_files(p: string) -> List<string> { lines(stdout_of("find ${p}/src -name '*_test.av' -path '*/tests/*' 2>/dev/null | sort")) }
-
-/// `packages/std-x` -> `x`, as a `use @std.x` names it; a package that is no std one has none.
-fn std_name(p: string) -> string {
-    let n = package_of("${p}/x")
-    if n.starts_with("std-") { n.substring(4, n.length).replace("-", "_") } else { "" }
-}
-
 /// `<name> <seconds>` lines, read past `#`.
 fn seconds_of(text: string) -> Map<string, int> {
     mut out: Map<string, int> = {}
@@ -426,14 +451,22 @@ fn seconds_of(text: string) -> Map<string, int> {
     out
 }
 
-fn median(weights: Map<string, int>) -> int {
-    let ns = sorted_by([n for _k, n in weights], (a, b) -> a < b)
-    if ns.is_empty() { 60 } else { ns[ns.length / 2] }
+fn set_of(xs: List<string>) -> Map<string, bool> {
+    mut out: Map<string, bool> = {}
+    for x in xs { out.set(x, true) }
+    out
 }
+
+fn dir_of_path(p: string) -> string {
+    let at = p.split("/")
+    at.take(at.length - 1).join("/")
+}
+
+fn last_segment(p: string) -> string { p.split("/").last() ?? "" }
 
 fn package_of(path: string) -> string { path.split("/")[1] }
 
-fn log_name(name: string) -> string { name.replace(" ", "-").replace("/", "_") }
+fn log_name(name: string) -> string { name.replace(" ", "-").replace("/", "_").replace("(", "").replace(")", "") }
 
 fn lines(text: string) -> List<string> { [l.trim() for l in text.split("\n") if !l.trim().is_empty()] }
 

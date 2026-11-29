@@ -1,0 +1,185 @@
+//! A TEST'S INPUT CLOSURE, read from the source alone: every file a check of it reads — its own
+//! directory whole, each module its files `use` and theirs, each reached package's manifest and C, and
+//! the prelude — over one index of the tree. A `use` that names a module the tree does not hold makes
+//! the closure unknown, and a test whose closure is unknown is taken whatever changed.
+use @std.io.{read_text}
+use @std.path.{dir_of, joined_path, normalized}
+
+/// The tree as one index: every path, and each directory's own files and directories.
+export type TreeIndex = { paths: Map<string, bool>, files_in: Map<string, List<string>>, dirs: Map<string, bool> }
+
+/// The index of `paths`, each a file's path from the tree's root.
+export fn tree_index(paths: List<string>) -> TreeIndex {
+    mut files_in: Map<string, List<string>> = {}
+    mut dirs: Map<string, bool> = {}
+    mut all: Map<string, bool> = {}
+    for p in paths {
+        all.set(p, true)
+        let d = dir_of(p)
+        files_in.set(d, (files_in.get(d) ?? []).concat([p]))
+        mut up = d
+        while up != "" && up != "." && !dirs.has(up) {
+            dirs.set(up, true)
+            up = dir_of(up)
+        }
+    }
+    TreeIndex { paths: all, files_in: files_in, dirs: dirs }
+}
+
+/// What a file's `use` statements resolve to: the files of each module named, or null where one names
+/// a module the tree does not hold. Kept per file, since every test that reaches a file asks it again.
+export type Resolved = { files: Map<string, List<string>>, unknown: Map<string, string> }
+
+export fn resolved_none() -> Resolved { Resolved { files: {}, unknown: {} } }
+
+/// Why `test`'s closure is unknown: the first `use` the tree holds no module of, as the last closure
+/// asked met it.
+export fn unknown_said(seen: Resolved) -> string { seen.unknown.values().last() ?? "" }
+
+/// `test`'s input closure over `ix`, `seen` the resolutions already made, or null where it is unknown.
+export fn input_closure(test: string, ix: TreeIndex, mut seen: Resolved) -> List<string>? {
+    let home = if ix.dirs.has(test) { test } else { dir_of(test) }
+    mut todo = [p for p in ix.paths.keys() if p.starts_with("${home}/")]
+    mut taken: Map<string, bool> = {}
+    mut packages: Map<string, bool> = {}
+    todo.push("packages/std-prelude/avra.toml")
+    todo = todo.concat(module_files_in(ix, "packages/std-prelude/src"))
+    mut i = 0
+    while i < todo.length {
+        let f = todo[i]
+        i = i + 1
+        if taken.has(f) { continue }
+        taken.set(f, true)
+        let root = package_root_in(ix, f)
+        if root != "" && !packages.has(root) {
+            packages.set(root, true)
+            todo = todo.concat(package_own(ix, root))
+        }
+        if !f.ends_with(".av") { continue }
+        let reached? = uses_resolved(f, ix, seen) else { return null }
+        todo = todo.concat(reached)
+    }
+    [p for p in taken.keys() if ix.paths.has(p)]
+}
+
+/// The files `f`'s `use` statements reach, resolved once and kept in `seen`.
+fn uses_resolved(f: string, ix: TreeIndex, mut seen: Resolved) -> List<string>? {
+    if seen.unknown.has(f) { return null }
+    if seen.files.has(f) { return seen.files.get(f) }
+    mut out: List<string> = []
+    for p in use_paths_of(read_text(f) catch "") {
+        let found = module_named(ix, p, f)
+        if found == null && p.starts_with("@") && package_held(ix, p, f) {
+            seen.unknown.set(f, "${f} uses `${p}`")
+            return null
+        }
+        out = out.concat(found ?? [])
+    }
+    seen.files.set(f, out)
+    out
+}
+
+/// The files of the module a `use` path names, as `from` reads it: a package's own — the one `from`'s
+/// manifest names a path for, else a `@std.` one the tree carries — else one of `from`'s package, else
+/// one beside `from`. A path that names none is no module (a template's words), never unknown.
+fn module_named(ix: TreeIndex, path: string, from: string) -> List<string>? {
+    let segs = path.split(".")
+    let root = package_root_in(ix, from)
+    if path.starts_with("@") {
+        if segs.length < 2 { return null }
+        let dep = dependency_dir(root, "${segs[0]}/${segs[1]}")
+        let at = if dep != "" { "${dep}/src" } else if segs[0] == "@std" { "packages/std-${segs[1]}/src" } else { "" }
+        if at == "" || !ix.dirs.has(at) { return null }
+        return module_at(ix, at, segs.drop(2))
+    }
+    if root != "" {
+        let found = module_at(ix, "${root}/src", segs)
+        if found != null { return found }
+    }
+    module_at(ix, dir_of(from), segs)
+}
+
+/// Whether the package an `@` path names stands in the tree for `from`: one its manifest names a path
+/// for, or a `@std.` one the tree carries. A path naming none is a program's text, never an import.
+fn package_held(ix: TreeIndex, path: string, from: string) -> bool {
+    let segs = path.split(".")
+    if segs.length < 2 { return false }
+    dependency_dir(package_root_in(ix, from), "${segs[0]}/${segs[1]}") != "" ||
+        segs[0] == "@std" && ix.dirs.has("packages/std-${segs[1]}")
+}
+
+/// The directory a package's manifest names for dependency `name` by path, from the tree's root; "" where
+/// it names none.
+fn dependency_dir(root: string, name: string) -> string {
+    if root == "" { return "" }
+    let quoted = "\"${name}\""
+    for line in (read_text("${root}/avra.toml") catch "").split("\n") {
+        let l = line.trim()
+        if !l.starts_with(quoted) { continue }
+        let at = index_from(l, "path", 0)
+        if at < 0 { return "" }
+        let open = index_from(l, "\"", at)
+        let close = if open < 0 { -1 } else { index_from(l, "\"", open + 1) }
+        if close < 0 { return "" }
+        return normalized(joined_path(root, l.substring(open + 1, close)))
+    }
+    ""
+}
+
+/// The module `segs` names under `base`: a directory's own `.av` files, or the one file a segment names;
+/// a last segment that is neither is a name the module above declares.
+fn module_at(ix: TreeIndex, base: string, segs: List<string>) -> List<string>? {
+    mut at = base
+    for i, s in segs {
+        let dir = "${at}/${s}"
+        if ix.dirs.has(dir) {
+            at = dir
+            continue
+        }
+        if ix.paths.has("${dir}.av") { return ["${dir}.av"] }
+        if i == segs.length - 1 && i > 0 { return module_files_in(ix, at) }
+        return null
+    }
+    module_files_in(ix, at)
+}
+
+/// A directory's own `.av` files.
+fn module_files_in(ix: TreeIndex, dir: string) -> List<string> { [f for f in ix.files_in.get(dir) ?? [] if f.ends_with(".av")] }
+
+/// A package's own inputs beside its sources: its manifest and its C.
+fn package_own(ix: TreeIndex, root: string) -> List<string> {
+    ["${root}/avra.toml"].concat([p for p in ix.paths.keys() if p.starts_with("${root}/src/c/")])
+}
+
+/// The directory of the nearest `avra.toml` above `f`, or "" where none stands.
+fn package_root_in(ix: TreeIndex, f: string) -> string {
+    mut d = dir_of(f)
+    while d != "" && d != "." {
+        if ix.paths.has("${d}/avra.toml") { return d }
+        d = dir_of(d)
+    }
+    ""
+}
+
+/// The dotted path of each `use` statement in `text`, `export use` among them.
+export fn use_paths_of(text: string) -> List<string> {
+    [use_path_at(text, at) for at in line_starts(text) if use_word_at(text, at) > 0]
+}
+
+/// How far the `use` word at `at` runs, `export use` included; 0 where none stands.
+fn use_word_at(text: string, at: int) -> int {
+    if stands_at(text, "use", at) && at + 3 < text.length && blank(text.char_code(at + 3)) { return 4 }
+    if stands_at(text, "export use", at) && at + 10 < text.length && blank(text.char_code(at + 10)) { return 11 }
+    0
+}
+
+/// The dotted path of the `use` statement at `at`: its words up to the brace list, an `as` or the line's end.
+fn use_path_at(text: string, at: int) -> string {
+    let from = at + use_word_at(text, at)
+    let stop = use_end(text, from - 4)
+    let words = text.substring(from, stop).trim()
+    let brace = index_from(words, ".{", 0)
+    let head = if brace >= 0 { words.substring(0, brace) } else { words }
+    let space = index_from(head, " ", 0)
+    if space >= 0 { head.substring(0, space) } else { head }
+}
