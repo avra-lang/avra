@@ -1,0 +1,37 @@
+//! The server: the page, and one sync door for every share root. The page's root sets its own wiring.
+use @std.http.server.{server}
+use @std.http.route.{get, group}
+use @std.ui_http.{app_page}
+use @std.sync.{Sync, Simulated, wired, replica, heal}
+use board.{Board, page}
+use wiring.{server_wiring}
+
+fn serving() -> Result<int, string> {
+    let wiring = match server_wiring() {
+        .Ok(w) -> w,
+        .Err(_) -> { return .Err("the sync settings did not load") },
+    }
+    ctx sync = wired(wiring.value)
+    server site {
+        get "/" { _req -> app_page("Board", page(Board.first()!)) }
+        group "/sync" { Board.sync_routes() }
+    }
+    match site.run() { .Ok(n) -> .Ok(n), .Err(e) -> .Err(e.describe().message) }
+}
+
+/// Two replicas vote while partitioned from each other, then the network heals.
+fn partitioned_votes() -> string {
+    ctx sync = Sync {
+        store: .Memory,
+        outbox: .Memory,
+        transport: Simulated { seed: 7, partition: [[0, 1], [2]] },
+    }
+    let a = replica(0)
+    let c = replica(2)
+    a.cards[0].votes = a.cards[0].votes + 1
+    c.cards[0].votes = c.cards[0].votes + 1
+    heal()
+    "${a.cards[0].votes} ${c.cards[0].votes}"
+}
+
+match serving() { .Ok(n) -> "served ${n} connections", .Err(why) -> "board: ${why}" }

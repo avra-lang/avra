@@ -1,0 +1,109 @@
+//! The shared board: cards everyone on a board sees and changes, who is here, and where they point.
+use @std.share.{share, policy, Permit, Principal}
+use @std.sync.{Lost, QueryStatus, shares_of}
+use @std.db.{model}
+use @std.ui.components.{button, checkbox, column, field, list, row, text}
+
+// ── who may see and change what: the policy (auth v2) ───────────────────────
+
+/// The roles of a board. The policy table holds each one exactly once.
+export enum BoardRole { Owner, Editor, Viewer }
+
+/// A board is a share root: members, a policy, and an implicit `room`.
+@share(BoardRole)
+@model
+export type Board = { id: id<Board>, name: string }
+
+alias BoardPermit = Permit<BoardRole>
+
+const card_policy: List<BoardPermit> = table<BoardPermit> {
+    role    | reads | creates | writes | removes
+    .Owner  | .Yes  | .Yes    | .Yes   | .Yes
+    .Editor | .Yes  | .Yes    | .Yes   | .Own
+    .Viewer | .Yes  | .No     | .No    | .No
+}
+
+/// A card lives in one board. `slug` is unique, so a write to it is asked of the server.
+@policy(card_policy)
+@model
+export type Card = {
+    id: id<Card>,
+    @in board: id<Board>,
+    @owner author: id<Principal>,
+    title: string,
+    done: bool = false,
+    votes: int = 0,
+    rank: int = 0,
+    @unique slug: string,
+}
+
+// ── the page ────────────────────────────────────────────────────────────────
+
+export component board_page(b: Board) {
+    state cards: List<Card> = Card.where(board: self.b.id).ordered(by: .rank) in self.b
+    state cursor: Point? = null in self.b.room
+
+    column {
+        row {
+            text self.b.name
+            for p in self.b.room.people { text p.name }
+            text status_words(self.cards.status)
+        }
+        list {
+            placeholder: Card { title: "A card title of usual length", slug: "a-slug" }
+            for c in self.cards { card_row c { key: c.id } }
+            empty { text "No cards yet" }
+            failed { text "Cannot load cards: ${self.cards.status.reason}" }
+        }
+        for p in self.b.room.people {
+            if !p.me { marker p.name { at: self.cursor.of(p) } }
+        }
+        button "New card" {
+            on press { self.cards.push(Card { title: "", slug: fresh_slug() }) }
+            disabled: self.b.seat.permit.creates == .No
+        }
+    }
+    on pointer_move(at: Point) { self.cursor = at }
+}
+
+/// The board's page.
+export fn page(b: Board) -> column { column { board_page b } }
+
+/// Where another person points.
+type Point = { x: int, y: int }
+
+/// Another person's pointer, drawn where they point.
+component marker(label: string) {
+    at: Point? = null
+    text self.label
+}
+
+component card_row(state c: Card) {
+    row {
+        checkbox "Done" { checked: self.c.done }
+        field "Title" { value: self.c.title }
+        field "Slug" { value: self.c.slug }
+        button "+${self.c.votes}" { on press { self.c.votes = self.c.votes + 1 } }
+        if self.c.sync.pending { text "saving" }
+        if self.c.sync.lost != null { text lost_words(self.c.sync.lost!) }
+    }
+}
+
+/// What a refused write says: the field kept the server's value, and why.
+fn lost_words(l: Lost) -> string { "${l.field} kept: ${l.reason}" }
+
+fn status_words(s: QueryStatus) -> string {
+    match s.state {
+        .Loading -> "loading",
+        .Live -> if s.pending > 0 { "${s.pending} unsaved" } else { "" },
+        .Offline(since) -> "offline since ${since}",
+        .Failed(why) -> why,
+    }
+}
+
+// ── a service: its own principal, a member row like anyone's ────────────────
+
+/// Ranks the done cards of every board where the indexer holds a member row.
+export fn card_indexer(me: Principal) {
+    for c in shares_of(me).live(Card.where(done: true)) { c.rank = 0 - c.votes }
+}
