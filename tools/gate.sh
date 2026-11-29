@@ -80,6 +80,7 @@ warnings-a witness_program_warnings — the cli built cold and again with no cha
 warnings-b witness_program_warnings — the cases under tools/program-warnings/, against their frozen warnings
 warnings-c witness_program_warnings — the cli edited, built warm on the program layer
 edit       witness_program_edit whole — the packages of their own, the fixture's numbered edits, its rename and its modes — the frontier walk checked
+edit-planted witness_edit_planted: a planted compiler built once, each edit-witness case refusing its planted stale answer, naming its case
 keepers-a1 every keeper of KEEPERS_A1 no other slice runs, a row each
 keepers-a2 the same of KEEPERS_A2
 keepers-wasm the same of KEEPERS_WASM, the browser's libraries beside it
@@ -1129,6 +1130,7 @@ if compiler; then
         warnings-b) warnings_part cases ;;
         warnings-c) warnings_part edit ;;
         edit) edit_part "" ;;
+        edit-planted) row edit-planted-compiler sh tools/witness_edit_planted.sh --build && row edit-planted sh tools/witness_edit_planted.sh build/avra-planted ;;
         keepers-a1) keepers_list KEEPERS_A1; planted_row fmt-lossless ;;
         keepers-a2) keepers_list KEEPERS_A2; planted_row traps ;;
         keepers-wasm) keepers_list KEEPERS_WASM; planted_row wasm-refuses ;;

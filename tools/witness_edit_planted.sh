@@ -22,7 +22,7 @@ PLANTED='check|lowered_under|after the held fn'"'"'s edit
 embed|const_settlement|after the embedded file'"'"'s edit
 infer|lowered_under|after a reached fn gains a failure
 derived|file_items|after a derived record'"'"'s edit
-lawed|const_settlement|after a law'"'"'s edit
+lawed|law_findings|the lawed edit was not refused
 composed|file_items|after a composition'"'"'s body edit
 gathered|lowered_gathered|the gathered program printed
 1|lowered_under|after the edit of app/src/cache.av
