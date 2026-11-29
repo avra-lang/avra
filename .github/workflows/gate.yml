@@ -324,6 +324,20 @@ jobs:
       - name: census compiler
         if: startsWith(matrix.slice, 'cost-') && !startsWith(matrix.slice, 'cost-matrix-') && matrix.slice != 'cost-answers-gen2'
         run: tar -xzf census/census-${{ needs.seed.outputs.sha8 }}.tar.gz
+      # THE LANDING'S COST RUNS, each carrying the key it was measured under (tools/gate.sh `measure_key`):
+      # a part whose key this tree holds too is judged over the landed run instead of measured again. They
+      # come from the `gate-builder` release alone, which only a landing writes, never another gate's run
+      - name: the landing's cost runs
+        if: startsWith(matrix.slice, 'cost-')
+        run: |
+          if curl -fsSL --retry 3 -o cost-runs.tar.gz https://github.com/avra-lang/avra/releases/download/gate-builder/cost-runs.tar.gz \
+              && tar -tzf cost-runs.tar.gz | awk '$0 !~ /^cost-[a-z0-9-]+\.tar\.gz$/ { bad = 1 } END { exit bad }'; then
+            mkdir -p build/gate/cost-kept && tar -xzf cost-runs.tar.gz -C build/gate/cost-kept
+            echo "cost runs: the landing's $(ls build/gate/cost-kept | wc -l | tr -d ' '), laid at build/gate/cost-kept"
+          else
+            echo "cost runs: the release holds none this gate can read — every cost part measures"
+          fi
+          rm -f cost-runs.tar.gz
       # THE BROWSER LEG'S MACHINE, for a job holding a keeper of KEEPERS_B or KEEPERS_WASM, as checks.yml's
       # keepers-b job carries it: the browser's host libraries, the pinned Node, Playwright's WebKit (its
       # cache is main's, which every branch reads) and gdb, which the defects keeper dumps a stall with
@@ -705,6 +719,18 @@ jobs:
       - if: always() && needs.seed.result == 'success' && steps.table.outputs.others == '0'
         uses: actions/download-artifact@v4
         with: { pattern: gate-costrun-*, path: costruns, merge-multiple: true }
+      # THE COST RUNS THIS GATE STOOD ON, measured or judged, for a landing to publish beside the builder as
+      # cost-runs.tar.gz: what the next gate's parts are judged over where their key holds
+      - if: always() && needs.seed.result == 'success' && steps.table.outputs.others == '0' && hashFiles('costruns/*.tar.gz') != ''
+        name: the cost runs
+        run: |
+          (cd costruns && tar -czf ../cost-runs.tar.gz cost-*.tar.gz)
+          echo "cost runs: $(tar -tzf cost-runs.tar.gz | wc -l | tr -d ' ') kept as gate-cost-runs"
+      - if: always() && needs.seed.result == 'success' && steps.table.outputs.others == '0' && hashFiles('cost-runs.tar.gz') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: gate-cost-runs
+          path: cost-runs.tar.gz
       - if: always() && needs.seed.result == 'success' && steps.table.outputs.others == '0'
         uses: actions/download-artifact@v4
         with: { pattern: gate-verdict-cost-*, path: costwords, merge-multiple: true }
