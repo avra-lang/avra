@@ -20,7 +20,8 @@
 #     everywhere.
 #
 # stdout is the raw measurement the judge reads (`host <key>`,
-# `warm first-edit <ms>`, `warm unchanged <ms>`, `warm edit <ms>`); every word of its own goes to
+# `warm first-edit <ms>`, `warm unchanged <ms>`, `warm findings-unchanged <ms>`,
+# `warm edit <ms>`); every word of its own goes to
 # stderr. THE STORE MEASURED IS THE COMPILER'S OWN (the tree's is set aside and
 # put back) and a run that cannot judge is a
 # FAILURE, never a silent pass: a named reason and status 1, with the
@@ -193,6 +194,21 @@ while [ "$i" -lt "$rounds" ]; do
     if [ "$least" -eq 0 ] || [ "$ms" -lt "$least" ]; then least=$ms; fi
 done
 printf 'warm unchanged %s\n' "$least" >> "$raw"
+# THE FINDINGS OF AN UNCHANGED PACKAGE (`tapes --findings`), warmed once and then the least of the
+# rounds, held to the same target as an unchanged check.
+"$avra" tapes --findings "$target" >/dev/null 2>&1
+least=0
+i=0
+while [ "$i" -lt "$rounds" ]; do
+    i=$((i + 1))
+    s=$(now)
+    "$avra" tapes --findings "$target" >/dev/null 2>&1
+    st=$?
+    ms=$((($(now) - s) / 1000000))
+    [ "$st" = 0 ] || { echo "warm_edit_bench: unchanged findings exited $st — not measured" >&2; cat "$raw"; rm -f "$raw"; exit 1; }
+    if [ "$least" -eq 0 ] || [ "$ms" -lt "$least" ]; then least=$ms; fi
+done
+printf 'warm findings-unchanged %s\n' "$least" >> "$raw"
 # WHERE THE HIT'S MILLISECONDS GO, to stderr beside the number: the process's own
 # start (an arg-less run, no check) and the check's `--time` phases, so a runner that
 # is slower reads as a slower START, never as a slower compiler. Not judged.
