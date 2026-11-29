@@ -313,9 +313,14 @@ rows=0
 failed=0
 failures=""
 
-# one row: `$1` its name, the rest its command, bounded; its words at $out/<name>.log
+# one row: `$1` its name, the rest its command, bounded; its words at $out/<name>.log. Where rows run
+# beside one another (`beside` past 1) it is launched as a process of its own and judged at `rows_joined`.
 row() {
     name=$1; shift
+    if [ "${beside:-1}" -gt 1 ]; then
+        row_beside "$name" "$@"
+        return 0
+    fi
     rows=$((rows + 1))
     t0=$(date +%s)
     echo "$name" >"$out/.running"
@@ -327,6 +332,54 @@ row() {
     failures="$failures $name"
     echo "row $name FAIL $(( $(date +%s) - t0 ))s" >>"$out/rows"
     return 1
+}
+
+# ROWS THAT READ NOTHING ANOTHER WROTE RUN BESIDE ONE ANOTHER — each keeper a target of its own, each
+# dealt row a witness of its own — as many at once as memory admits, AVRA_SLOT_MB a row, counted when
+# the batch begins; a slice that reads a stopwatch runs its rows alone, one after another. The
+# objects and libraries every row links are built first, once, so no two rows build one file.
+rows_beside() {
+    case $slice in
+        keepers-clock | keepers-alone-* | keepers-determinism) echo 1; return ;;
+    esac
+    avail=$(awk '/^MemAvailable:/ { print int($2 / 1024) }' /proc/meminfo 2>/dev/null)
+    n=$(( ${avail:-0} / ${AVRA_SLOT_MB:-3500} ))
+    [ "$n" -ge 1 ] || n=1
+    [ "$n" -le 1 ] || make -s -o avra objects libs >"$out/beside-prerequisites.log" 2>&1 || :
+    echo "$n"
+}
+
+# a row launched beside the others once fewer than `beside` run: its words whole in its own log, its
+# verdict kept for `rows_joined` under its place in the order the rows were named
+row_beside() {
+    name=$1; shift
+    rows=$((rows + 1))
+    mkdir -p "$out/.beside"
+    while [ "$(find "$out/.beside" -name '*.running' | wc -l)" -ge "$beside" ]; do sleep 1; done
+    beside_n=$(( ${beside_n:-0} + 1 ))
+    id=$(printf '%05d' "$beside_n")
+    : >"$out/.beside/$id.running"
+    echo "$name" >>"$out/.running"
+    (
+        t0=$(date +%s)
+        if sh tools/bounded.sh "$ROW_SECS" "$@" >"$out/$name.log" 2>&1; then v=pass; else v=FAIL; fi
+        echo "$name $v $(( $(date +%s) - t0 ))" >"$out/.beside/$id.done"
+        rm -f "$out/.beside/$id.running"
+    ) </dev/null &
+}
+
+# every row launched beside the others waited out, each judged in the order it was named
+rows_joined() {
+    wait
+    for d in "$out"/.beside/*.done; do
+        [ -f "$d" ] || continue
+        read -r n v s <"$d"
+        echo "row $n $v ${s}s" >>"$out/rows"
+        [ "$v" = pass ] || { failed=$((failed + 1)); failures="$failures $n"; }
+    done
+    [ ! -d "$out/.beside" ] || find "$out/.beside" -delete
+    : >"$out/.running"
+    beside=1
 }
 
 # a row that judges what an earlier row left: `$1` its name, `$2` the verdict (0 holds)
@@ -856,7 +909,9 @@ EOF
 # from a file, in this shell, so every row is counted, and handed no input of the list's
 rows_dealt() {
     "$1" | dealt "$(($2 - 1))" "$3" > "$out/dealt"
+    beside=$(rows_beside)
     while IFS= read -r line; do eval "$line" < /dev/null; done < "$out/dealt"
+    rows_joined
 }
 
 # std-avrac's feature dirs whose names match `$1`, sorted
@@ -890,6 +945,7 @@ keeper_wants() {
 }
 # each keeper named, a row, under the words `keeper_via` names before its make; an owed one (tools/gate/keepers.owed) is judged by its line, not its run
 keepers_run() {
+    beside=$(rows_beside)
     for k in "$@"; do
         keeper_wants "$k" || { judged "keeper-$k-wants" 1; continue; }
         # A RUNG TRAIN'S SEED IS OWED BY THE NEXT ONE: no seed reads a rung, so seed-check stands down, said,
@@ -900,9 +956,12 @@ keepers_run() {
                 echo "fact keeper seed-check SKIPPED: this train carries $(echo $rungs | wc -w) rung(s) ($rungs) — no seed reads a rung; its seed is emitted beside the verdict (seed.ll.gz), and the next train commits it" >>"$out/rows"
                 # the cli's whole IR is the largest thing a compiler is asked for (about 8 GB at its peak),
                 # past the shim's default cap: the emit is let take the runner, less a margin, as the Mac's seed is
+                was=$beside
+                beside=1
                 row keeper-seed-emitted env AVRA_CAP_MB="$(awk '/^MemTotal:/ { print int($2 / 1024) - 1200 }' /proc/meminfo)" make -s -o avra seed &&
                     cp bootstrap/seed.ll.gz bootstrap/seed.sources "$out/" &&
                     git checkout -q -- bootstrap/seed.ll.gz bootstrap/seed.sources
+                beside=$was
                 continue
             fi
         fi
@@ -927,6 +986,7 @@ keepers_run() {
             echo "row keeper-$k OWED $(( $(date +%s) - t0 ))s ($owed: $(awk -v k="$k" '$1 == k { $1 = ""; $2 = ""; sub(/^  /, ""); print; exit }' "$root/tools/gate/keepers.owed"))" >>"$out/rows"
         fi
     done
+    rows_joined
 }
 # a keeper list that names nothing fails: a renamed set keeps nothing silently
 keepers_list() {
