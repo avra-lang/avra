@@ -1,26 +1,41 @@
 //! INPUTS HELD BY A STAMP. An input that reads one file or one directory may be held by that path's
-//! stamp (`@std/io` `stamp`): its kind, size, modification and change times and inode as one number,
-//! taken only of a path that hasn't changed within the last two seconds. THE LAW: an answer is kept
-//! beside a stamp only where the path wore that stamp both before and after the read that made it,
-//! and it is held without a read only where the path wears that stamp now. A write to a file, and an
-//! entry added to, removed from or renamed in a directory, moves its change time, which no caller can
-//! set and which lands at least two seconds past the change time a kept stamp saw — so a path that
-//! changed after the read wears another stamp, whatever its size and whatever it set its modification
-//! time to; a change while the path was being read moves it between the two stamps, and nothing is
-//! kept. Wherever a stamp can't be taken — a path changed this second, one absent or of another kind,
-//! a store whose stamps don't read back — the input is read and hashed as it always is. A question
-//! names what it reads, never where: a stamp holds only under the places it was read under (`places`,
-//! the world's print of where each question's path lies), so the same question placed elsewhere is
-//! read there. What the law
-//! leans on: a file system that moves a change time on every write, at a grain under two seconds,
-//! and a clock not set back by more than that.
+//! stamp (`worn`). A FILE'S is `@std/io`'s `stamp`: its kind, size, modification and change times and
+//! inode as one number, taken only of a file that hasn't changed within the last two seconds. A
+//! DIRECTORY'S is the digest of the names it lists, less the store's own directory: what a listing
+//! answers and what an absent path below it depends on, exact at any age, and moved by no store a
+//! process makes or writes beside its sources. THE LAW: an answer is kept beside a stamp only where
+//! the path wore that stamp both before and after the read that made it, and it is held without a
+//! read only where the path wears that stamp now. A write to a file moves its change time, which no
+//! caller can set and which lands at least two seconds past the change time a kept stamp saw — so a
+//! file that changed after the read wears another stamp, whatever its size and whatever it set its
+//! modification time to; a change while the path was being read moves it between the two stamps, and
+//! nothing is kept. Wherever a stamp can't be taken — a file changed this second, a path absent or of
+//! another kind, a store whose stamps don't read back — the input is read and hashed as it always is.
+//! A question names what it reads, never where: a stamp holds only under the places it was read under
+//! (`places`, the world's print of where each question's path lies), so the same question placed
+//! elsewhere is read there. What the law leans on: a file system that moves a change time on every
+//! write, at a grain under two seconds, and a clock not set back by more than that.
 use answer_record.{ContentHash, content_hash}
 use hash_keyed_table.{HashKeyedTable, hash_keyed_table}
-use @std.io.{drafted, read_bytes, remove, word_hex}
+use @std.io.{drafted, is_dir, list_dir, read_bytes, remove, stamp, word_hex}
 use @std.meta.{derive}
 use saved_derive.{Saved}
 use saved_layout.{SavedList, SavedSource, saved_root_record}
 use sorted.{sorted_by}
+use @std.text.{from_codepoint, text_before}
+
+/// The name of the directory a package's store stands in, beside its sources.
+export const STORE_DIR: string = ".avra-cache"
+
+/// THE STAMP A READ IS HELD BY: a file's `stamp`; a directory's names, less the store's own
+/// directory, digested. A directory answers only by what it names, so its names hold it exactly, at
+/// any age, and a store made or written beside the sources moves nothing a read is held by.
+export fn worn(path: string) -> int? {
+    if !is_dir(path) { return stamp(path) }
+    let names? = match list_dir(path) { .Ok(n) -> n, .Err(_) -> null } else { return null }
+    let kept = sorted_by([n for n in names if n != STORE_DIR], text_before)
+    content_hash(kept.join(from_codepoint(0)).bytes()).high_word
+}
 
 /// An input's answer held by the stamp of the one path it read: its question, its answer, the path,
 /// the stamp the path wore before and after the read, and the places it was read under.
