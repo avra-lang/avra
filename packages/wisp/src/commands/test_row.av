@@ -192,11 +192,19 @@ export fn suite_judged(
     )
     let unproved = [p for p in programs if !proved.contains(p)]
     let pinned_programs = if pins.unproved == null { null } else { row_distinct_sorted(row_first_words(pins.unproved!)) }
+    let flaky = row_flaky_programs(pins.unproved)
+    let flaky_names = flaky.map(it[0])
+    let shut = row_closed_of(pins.closed)
     let unproved_words = if pinned_programs == null {
         []
     } else {
         [row_unproved_unpinned(p) for p in unproved if !pinned_programs!.contains(p)]
-            .concat([row_proved_still_pinned(pkg, p) for p in proved if pinned_programs!.contains(p)])
+            .concat(
+                [row_proved_still_pinned(pkg, p) for p in proved if pinned_programs!.contains(p) && !flaky_names.contains(p)],
+            )
+            .concat(
+                [row_flake_closed("tools/gate/${pkg}.unproved", f[1], f[2], f[0]) for f in flaky if shut.contains(f[2])],
+            )
     }
     let untrapped = [t for t in trapped if !traps.contains(t)]
     let unpinned = [f for f in failed if !known.contains(f)]
@@ -213,7 +221,8 @@ export fn suite_judged(
         unproved: unproved,
         pinned_programs: pinned_programs,
         unproved_words: unproved_words,
-        told: row_flakes_told(pins.names, failed, !trapped.is_empty() || !row_ran_any(lines)),
+        told: row_flakes_told(pins.names, failed, !trapped.is_empty() || !row_ran_any(lines))
+            .concat([row_program_told(f, proved) for f in flaky if programs.contains(f[0])]),
         pin_words: row_pins_said(
             pkg,
             pins.names,
@@ -288,6 +297,17 @@ fn row_pin_said(
     if unseen || failed.contains(name) { return null }
     let scoped = scopes.any((s: string) -> file == s || file.starts_with("${s}/"))
     if scoped { row_pin_passes(pin, words[1], words[2], name) } else { null }
+}
+
+/// The `.unproved` lines that mark a told flake — `<program> <owner> <ticket> flake …` — each as its words.
+fn row_flaky_programs(text: string?) -> List<List<string>> {
+    let t? = text else { return [] }
+    [ws for l in row_pin_lines(t) for ws in [[w for w in l.trim().split(" ") if w != ""]] if row_flake(ws)]
+}
+
+/// A told-flake program said the way it fell, with its debt.
+fn row_program_told(f: List<string>, proved: List<string>) -> string {
+    if proved.contains(f[0]) { row_flake_passed(f[0], f[1], f[2]) } else { row_flake_fell(f[0], f[1], f[2]) }
 }
 
 /// Whether a pin's words mark it a told flake: `<file> <owner> <ticket> flake`.
@@ -418,6 +438,8 @@ fn row_pin_passes(pin: string, owner: string, ticket: string, name: string) -> s
 }
 
 fn row_flake_passed(name: string, owner: string, ticket: string) -> string { "told flake: ${name} passed — ${owner} ${ticket}" }
+
+fn row_flake_fell(name: string, owner: string, ticket: string) -> string { "told flake: ${name} fell — ${owner} ${ticket}" }
 
 fn row_flake_closed(pin: string, owner: string, ticket: string, name: string) -> string {
     "a told flake whose ticket is closed — ${ticket} is in tools/gate/closed.tickets, so its fix strikes this line in ${pin} (${owner}): ${name}"
