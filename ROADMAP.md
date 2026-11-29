@@ -3260,6 +3260,19 @@ freeze, and KILLed by its host grace. Still open beside it, gate-speed's: `dev_t
 "by signal 9" did not reproduce in those eight rounds, and every full-grace KILL there measured 5 s
 on both clocks; what is owed is the dev child's own shutdown time at each such KILL.
 
+### A child that cannot be reaped reads as killed (filed 2026-11-29, P1)
+
+`@std/process`'s `Child.ended_with` answers `Exit.Signal(sigkill, false)` whenever
+`avra_proc_reap` answers zero or below: a child still running after the second grace, and a reap
+that FAILED (`-ECHILD`, `-EBADF`, any `-errno`), both read as a KILL that may never have been sent.
+`until_gone` leaves its loop on any nonzero answer, so a reap error skips the KILL too and the
+caller hears "by signal 9" about a child nobody signalled. A voice that states a kill states a
+fact the code never checked. An unreapable child says so: what the reap answered, and that no exit
+was read. `Exit` grows the variant that names it, every `exit_text` and `match o.exit` site pays it,
+and a witness builds the failed reap (a handle whose child another waiter reaped) and pins the words.
+Found reading `dev_test.av`'s "by signal 9" red at 46253654866; not that red's cause, since
+gate-speed measured those KILLs at a full 5 s on both clocks.
+
 ### A noop check pays the item-grained reads a moved file needs (measured 2026-11-26)
 
 A `check packages/cli` where nothing moved costs 688,268 boxes and 1,690,916 list writes (the cost
