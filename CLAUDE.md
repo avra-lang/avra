@@ -2043,29 +2043,19 @@ Runtime facts, ours to ratify:
   therefore `seed-check` and `make bootstrap` alike. THE BRANCH CANNOT
   GATE BY CONSTRUCTION, and the first buildable point is a tree
   carrying BOTH the row and a seed that knows it.
-  THE LADDER IS TWO RUNGS, ONE LANDING. The row alone, hosted
-  `Unhosted` — which is TRUE, since the evaluator has no arm yet —
-  with its C body and whatever keeper table names it, is ONE commit,
-  marked with a `Rung: <why>` trailer; the declaration, the `RtHost`
-  variant and its arm, and the callers are the next. CI builds the tree
-  at each mark with the product of the one before it (`./wisp ladder`,
-  the one definition CI calls), never with a compiler that
-  cannot read it, and HEAD last, twice, as for any tree; the whole
-  ladder is capped at fifteen minutes and costs about one generation
-  per rung. A rung's product is cached per PR, so a re-push that leaves
-  the marked commits alone pays only HEAD. The squash merge drops the
-  rung trees, so main's own run reads `(#N)` from the title and replays
-  the ladder from `refs/pull/N/head`, which GitHub keeps. `seed-check`
-  is SPOKEN as skipped on a run that carries rungs — the seed cannot
-  build a tree whose reader needs the row it lacks, by construction —
-  and the seed refresh is owed after the landing, not before it. A
-  tree whose compiler failed to build a rung says which rung and shows
-  its log: the way out is a rung boundary one commit earlier, never a
-  bypass. Before the ladder this took two landings with a seed refresh
-  between them; the law that survives is the first sentence of this
-  entry: no single TREE can be gated by a compiler that lacks its row,
-  only a chain of trees can.
-  AND A ROW WHOSE SEAT TAKES A BOX HAS THREE RUNGS: the row, its arm,
+  THE PATH IS SPLIT LANDINGS, each gated alone and each a
+  self-hosting fixed point. The row alone, hosted `Unhosted` — which is
+  TRUE, since the evaluator has no arm yet — with its C body, whatever
+  keeper table names it and a seed refreshed to carry it, is ONE
+  branch; it lands, and its compiler becomes the next gate's builder.
+  The declaration, the `RtHost` variant and its arm, and the callers
+  are the NEXT branch, rebased onto that program and gated by a
+  compiler and a seed that already read the row. A gate whose tree its
+  builder cannot read says so in its build: the way out is to split
+  one landing earlier, never a bypass. The law is the first sentence
+  of this entry: no single TREE can be gated by a compiler that lacks
+  its row, only a sequence of landings can.
+  AND A ROW WHOSE SEAT TAKES A BOX HAS THREE LANDINGS: the row, its arm,
   its declaration. `crossing_law` exempts a row only when it is ARMED
   — an arm is what materialises the aggregate — so a compiler that
   knows a row `Unhosted` refuses a box at its seat exactly as one that
