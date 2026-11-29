@@ -1,6 +1,5 @@
 #!/bin/sh
-# A GATHERED ENUM'S DEPENDENCIES, ATTACKED — the same shape as
-# tools/type_named_cache_attack.sh: one package built through the SAME
+# A GATHERED ENUM'S DEPENDENCIES, ATTACKED: one package built through the SAME
 # `.avra-cache` across separate `avra` invocations. `Shape` is declared
 # in one module and its members stand in another; its signature reads
 # what the members WRITE. Editing a member's field type must move the
