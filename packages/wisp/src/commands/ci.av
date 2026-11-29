@@ -3,6 +3,9 @@
 //!     wisp ci step-cpu [--state] <label> -- <command…>
 //!     wisp ci dup-run --repo <owner/repo> --sha <head> --run <own run id> [--accept <key>] [--any]
 //!     wisp ci dup-run --self-test
+//!     wisp ci drop-caches --api <repo api> --prefix <p> --keep <suffix>
+//!                                              every Actions cache keyed under the prefix but the kept one
+//!                                              (`--dry-run` says which, and drops none)
 //!
 //! STEP-CPU RUNS ONE CI STEP AND RECORDS WHAT IT COST: the largest process's peak RSS (said), and the
 //! step's user+sys CPU appended to speed.log as `speed cpu-<cpu>-<label>[-warm|-cold|-part] <seconds>`.
@@ -38,6 +41,12 @@ impl Runnable for CiCmd {
         match args.arg("verb") {
             "step-cpu" -> if rest.length >= 2 { step_cpu(args.has_flag("state"), rest[0], rest.drop(1)) } else { usage() },
             "dup-run" -> if args.has_flag("self_test") { dup_self_test() } else { dup_run(args) },
+            "drop-caches" -> drop_caches(
+                args.option("api"),
+                args.option("prefix"),
+                args.option("keep"),
+                args.has_flag("dry_run"),
+            ),
             _ -> usage(),
         }
     }
@@ -59,13 +68,17 @@ export command ci {
     option run { description: "dup-run: this run's id" }
     option accept { description: "dup-run: the waiver key this run judges under" }
     flag any { description: "dup-run: a light run's verdict counts too" }
+    option api { description: "drop-caches: the repository's API root, `\$GITHUB_API_URL/repos/<owner>/<repo>`" }
+    option prefix { description: "drop-caches: the cache keys' prefix" }
+    option keep { description: "drop-caches: the kept cache's key suffix" }
+    flag dry_run { description: "drop-caches: say what would be dropped, and drop nothing" }
     flag self_test { description: "dup-run: the decision held to its cases" }
     run: CiCmd {}
 }
 
 fn usage() -> int {
     eprintln(
-        "usage: wisp ci step-cpu [--state] <label> -- <command…> | dup-run --repo <r> --sha <s> --run <id> [--accept <key>] [--any] | dup-run --self-test",
+        "usage: wisp ci step-cpu [--state] <label> -- <command…> | dup-run --repo <r> --sha <s> --run <id> [--accept <key>] [--any] | dup-run --self-test | drop-caches --api <a> --prefix <p> --keep <k>",
     )
     2
 }
@@ -491,4 +504,56 @@ fn dup_self_test() -> int {
         "ci_dup_run: self-test clean — ${dup_cases().length + full_cases().length + 1} case(s)",
     )
     0
+}
+
+// ── drop-caches ──
+
+/// Every Actions cache whose key begins `prefix` and does not end `keep`, deleted and said.
+fn drop_caches(api: string, prefix: string, keep: string, dry: bool) -> int {
+    if api == "" || prefix == "" || keep == "" { return usage() }
+    let token = env_or("GH_TOKEN", "")
+    let listed = fetched("${api}/actions/caches?key=${prefix}&per_page=100", token)
+    let caches = items_at(listed, "actions_caches")
+    if listed is .Null {
+        eprintln("ci: ${api}/actions/caches did not answer")
+        return 1
+    }
+    for c in dropped_of(caches, prefix, keep) {
+        if dry {
+            println("would drop ${text_at(c, "key")}")
+            continue
+        }
+        if !deleted("${api}/actions/caches/${int_at(c, "id")}", token) {
+            eprintln("ci: cache ${text_at(c, "key")} was not deleted")
+            return 1
+        }
+        println("dropped ${text_at(c, "key")}")
+    }
+    0
+}
+
+/// The caches a sweep drops: keyed under the prefix, and not the kept one.
+export fn dropped_of(caches: List<Json>, prefix: string, keep: string) -> List<Json> {
+    caches
+        .filter((c) -> text_at(c, "key").starts_with(prefix) && !text_at(c, "key").ends_with(keep))
+}
+
+fn deleted(url: string, token: string) -> bool {
+    let curl? = match tool("curl") { .Ok(t) -> t, .Err(_) -> null } else { return false }
+    let words = [
+        "-fsS",
+        "-m",
+        "30",
+        "-X",
+        "DELETE",
+        "-H",
+        "Authorization: Bearer ${token}",
+        "-H",
+        "Accept: application/vnd.github+json",
+        url,
+    ]
+    match (cmd(curl, words) with { env: inherited(), timeout: secs(60) }).run() {
+        .Ok(_) -> true,
+        .Err(_) -> false,
+    }
 }
