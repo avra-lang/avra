@@ -1752,8 +1752,8 @@ Runtime facts, ours to ratify:
 
 ## How work lands
 
-- WORK LANDS THROUGH A TRAIN, AND ONLY A TRAIN. Program is the trunk;
-  nothing pushes to it but the landing.
+- WORK LANDS THROUGH ITS OWN GATE, AND ONLY THROUGH IT. Program is the
+  trunk; nothing pushes to it but the landing.
   1. A lane works on `lane/<lane>/<what>`, rebased onto `origin/program`.
   2. PRE-FLIGHT, in the lane's own container: the tests the change
      touches, `make keepers-static` (no compiler build: it runs the published wisp), every keeper over what it touches,
@@ -1761,14 +1761,22 @@ Runtime facts, ours to ratify:
      source. A keeper in `tools/gate/keepers.owed` that the change makes
      pass has its line struck in the same branch. The lane then reports
      `READY <branch> <sha>`.
-  3. THE TRAIN: the lead folds the ready branches into one commit over
-     program's head and pushes it to `gate/lane-train<N>`; `gate.yml`
-     runs every slice `tools/gate.sh list` names, from one seeded
-     compiler. Every keeper runs on every gate, and a red one is either
-     the train's or a line of `keepers.owed`, which names its owner.
-  4. A green train is pushed to program as that one commit (`land:
-     train<N> …`), and the landing makes its compiler the next gate's
-     builder.
+  3. THE GATE: each branch gates ALONE, never folded with another and
+     never climbing rungs — rebased onto program's head at release and
+     pushed to `gate/lane-<name>-<sha8>`, where `gate.yml` runs every
+     slice `tools/gate.sh list` names, from one seeded compiler. Every
+     keeper runs on every gate, and a red one is either the branch's or
+     a line of `keepers.owed`, which names its owner. A flake is TOLD —
+     a told-flake pin and a ticket — never re-run.
+  4. ONE COMPILER-MOVING GATE IS IN FLIGHT AT A TIME, released only once
+     the one before it LANDS or is dropped, since its tree's compiler is
+     the next gate's builder; a branch that moves no compiler source
+     fills the slots beside it. A move in the counted cost needs a
+     `Cost:` cause, on an empty commit on top of the branch; the verdict
+     then commits the accepted rows onto the gated sha as
+     `accept/<gate branch>`, and the landing takes that.
+  5. A green gate lands on program as its own commits, and the landing
+     makes its compiler the next gate's builder.
 
   `sh tools/work new|run|status|done` keep the lanes; none of them
   lands anything.
