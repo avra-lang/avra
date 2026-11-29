@@ -1911,9 +1911,84 @@ const char* avra_guard_words(void) { return str_owned(g_guard_text, strlen(g_gua
 // too (`AVRA_CASE`), so what a child leaves is filed under its case.
 static const char* g_case = NULL;
 
+// A SHARD OF A SUITE (AVRA_CASE_SHARD=<k>/<n>:<dir>): a run works every n-th item from the k-th, each
+// one's words kept at <dir>/<i>.out and its verdict at <dir>/<i>.v, and every other item's words go
+// nowhere; the runner that dealt the shards puts them back in the items' order. An empty label begins
+// no item: what follows is the report's own words, which the runner says itself.
+#include <fcntl.h>
+static int g_shard_n = 0;
+static int g_shard_k = 0;
+static char g_shard_dir[1024];
+static long long g_shard_item = -1;
+static int g_shard_mine = 1;
+
+__attribute__((constructor)) static void shard_settled(void) {
+#ifndef __wasm__
+    const char* s = getenv(AVRA_SET_CASE_SHARD);
+    int k = 0, n = 0, at = 0;
+    if (!s || sscanf(s, "%d/%d:%n", &k, &n, &at) != 2 || at == 0 || n < 1 || k < 0 || k >= n) return;
+    snprintf(g_shard_dir, sizeof g_shard_dir, "%s", s + at);
+    g_shard_k = k;
+    g_shard_n = n;
+#endif
+}
+
+// The process's words from here on: kept at `path`, or gone where it is null.
+static void shard_words_to(const char* path) {
+#ifndef __wasm__
+    fflush(stdout);
+    int fd = path ? open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644) : open("/dev/null", O_WRONLY);
+    if (fd < 0) return;
+    dup2(fd, 1);
+    close(fd);
+#else
+    (void)path;
+#endif
+}
+
 void avra_case_begin(const char* label) {
+    if (label && !*label) label = NULL;
     g_case = label;
     if (label) setenv("AVRA_CASE", label, 1);
+    else unsetenv("AVRA_CASE");
+    if (!g_shard_n) return;
+    if (!label) {
+        shard_words_to(NULL);
+        return;
+    }
+    g_shard_item++;
+    g_shard_mine = g_shard_item % g_shard_n == g_shard_k;
+    if (!g_shard_mine) {
+        shard_words_to(NULL);
+        return;
+    }
+    char path[1100];
+    snprintf(path, sizeof path, "%s/%lld.out", g_shard_dir, g_shard_item);
+    shard_words_to(path);
+}
+
+// Whether the item in flight is another shard's, so this run works none of it.
+int avra_case_shard_skips(void) { return g_shard_n && !g_shard_mine; }
+
+// The verdict on this shard's item in flight, kept beside its words: its kind (`c` a case, `p` a
+// program) and whether it passed.
+void avra_case_shard_verdict(char kind, int64_t passed) {
+    if (!g_shard_n || !g_shard_mine) return;
+    char path[1100];
+    snprintf(path, sizeof path, "%s/%lld.v", g_shard_dir, g_shard_item);
+    FILE* f = fopen(path, "w");
+    if (!f) return;
+    fprintf(f, "%c%d\n", kind, passed ? 1 : 0);
+    fclose(f);
+}
+
+// Where a shard keeps one of the notes a run says once at its end, `kind` naming which; null in a
+// run of the whole suite, which says it on stderr.
+FILE* avra_case_shard_note(const char* kind) {
+    if (!g_shard_n) return NULL;
+    char path[1100];
+    snprintf(path, sizeof path, "%s/%s.%d", g_shard_dir, kind, g_shard_k);
+    return fopen(path, "w");
 }
 
 const char* avra_case_now(void) {
