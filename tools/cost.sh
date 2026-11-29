@@ -131,37 +131,30 @@ shared() {
 shared_edits() { edits | shared; }
 
 # THE BASE ONCE, ITS SHARES EACH FROM IT: under `--shares <n>` a part's edits are dealt in n shares, as
-# COST_EDITS=<k>/<n> deals them, and each share starts from the stores its cold base left, kept aside
-# once (`stores_held`) and put back before every share after the first (`stores_put_back`) — what a run
-# of that one share alone starts from, so each count is that share's alone. The stores are every
-# `.avra-cache` under the snapshot and the run's cache; the sources are never copied, a file's stamp
-# carrying its inode, and each edit is taken back in place.
-stores_held() {
-    [ ! -e "$place/held" ] || find "$place/held" -delete
-    mkdir -p "$place/held/src"
-    (cd "$src" && find . -name .avra-cache -prune -print) > "$place/held.list"
-    while read -r d; do
-        mkdir -p "$place/held/src/$(dirname "$d")"
-        cp -a "$src/$d" "$place/held/src/$d"
-    done < "$place/held.list"
-    cp -a "$cache" "$place/held/cache"
+# COST_EDITS=<k>/<n> deals them, and each share starts from the place its cold base left — the snapshot's
+# sources, every store and product in it, and the run's cache — kept once (`place_held`) and put back
+# before every share after the first (`place_put_back`): what a run of that one share alone starts from,
+# so each count is that share's alone. The copy is kept outside the place, which a run reads around
+# itself; putting it back rewrites only what differs and removes what is new, so a source an edit took
+# back keeps its inode, which its stamp carries.
+held=$root/build/cost-held
+place_held() {
+    [ ! -e "$held" ] || find "$held" -delete
+    mkdir -p "$held"
+    rsync -a "$place/" "$held/"
 }
-stores_put_back() {
-    (cd "$src" && find . -name .avra-cache -prune -exec find {} -delete \;)
-    while read -r d; do cp -a "$place/held/src/$d" "$src/$d"; done < "$place/held.list"
-    find "$cache" -delete
-    cp -a "$place/held/cache" "$cache"
-}
+place_put_back() { rsync -a --delete "$held/" "$place/"; }
 # `$1` run over each share: the whole list where no --shares is named
 by_shares() {
     if [ -z "$shares" ]; then "$1"; return; fi
-    stores_held
+    place_held
     k=1
     while [ "$k" -le "$shares" ]; do
-        [ "$k" = 1 ] || stores_put_back
+        [ "$k" = 1 ] || place_put_back
         COST_EDITS="$k/$shares" "$1"
         k=$((k + 1))
     done
+    find "$held" -delete
 }
 
 mkdir -p "$out"
