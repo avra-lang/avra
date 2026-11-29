@@ -301,7 +301,7 @@ impl Runnable for TapesCmd {
         let ledger = if args.has_flag("passes_shown") { if args.has_flag("passes_rows") { LedgerSaid.Rows } else { LedgerSaid.Table } } else { LedgerSaid.Unsaid }
         if avrac_settings().debug.query_times || !(ledger is .Unsaid) { engine.time_queries() }
         if args.option("share") != "" { return share_said(store, engine, disk, args.option("share")) }
-        let code = held(engine, disk, args, argued)
+        let code = held(engine, store, disk, args, argued)
         ledger_said(
             engine,
             ledger,
@@ -1299,10 +1299,19 @@ fn worked_by_query(engine: QueryEngine) -> string {
 }
 
 /// The receipt `args` names, held over the package on `disk`: its exit code.
-fn held(engine: QueryEngine, disk: Disk, args: CliResult, argued: string) -> int {
+fn held(engine: QueryEngine, store: LayeredStore, disk: Disk, args: CliResult, argued: string) -> int {
     if args.option("first") != "" { return first_asked(engine, disk, args.option("first")) }
     if args.has_flag("core") { return core_held(engine, disk, args.has_flag("left")) }
-    if args.has_flag("program_runs") { return ran_held(engine, disk, argued, args.has_flag("left"), args.has_flag("all_made")) }
+    if args.has_flag("program_runs") {
+        return ran_held(
+            engine,
+            store,
+            disk,
+            argued,
+            args.has_flag("left"),
+            args.has_flag("all_made"),
+        )
+    }
     if args.has_flag("entry_run") { return entry_ran(engine, disk, args.option("args") ?? "") }
     if args.has_flag("link_words") { return link_words_held(engine, disk) }
     if args.has_flag("generators") { return generators_held(engine, disk, args.has_flag("left")) }
@@ -2042,7 +2051,14 @@ type RanTally = {
 /// clock, each schedule's output held to the test's `.expected`; one not made yet counted by why;
 /// each run as a child counted, not run here. Answers 1 when a made test fails, or when `all_made`
 /// asks and one that prints is not made yet.
-fn ran_held(engine: QueryEngine, disk: Disk, dir: string, shown: bool, all_made: bool) -> int {
+fn ran_held(
+    engine: QueryEngine,
+    store: LayeredStore,
+    disk: Disk,
+    dir: string,
+    shown: bool,
+    all_made: bool,
+) -> int {
     let tests = program_tests(disk.root, dir, disk.only)
     let printing = tests.filter(it.expected != null)
     let roots = distinct([t.root for t in printing])
@@ -2059,12 +2075,13 @@ fn ran_held(engine: QueryEngine, disk: Disk, dir: string, shown: bool, all_made:
                 shown,
                 tally,
                 null,
+                apart: store,
             )
             continue
         }
         let nested? = disk_at(root, "") else { return std_unfound() }
-        let store = program_store_at(joined_path(root, ".avra-cache/tapes"))
-        let inner = query_engine(store, avra_fact_definitions(), nested.name)
+        let own = program_store_at(joined_path(root, ".avra-cache/tapes"))
+        let inner = query_engine(own, avra_fact_definitions(), nested.name)
         tally = ran_in(
             inner,
             nested,
@@ -2073,9 +2090,10 @@ fn ran_held(engine: QueryEngine, disk: Disk, dir: string, shown: bool, all_made:
             shown,
             tally,
             null,
+            apart: own,
         )
         inner.frontier_kept()
-        let _ = store.saved()
+        let _ = own.saved()
     }
     for f in tally.failing { println("fails: ${f}") }
     if shown {
@@ -2111,6 +2129,7 @@ fn ran_in(
         r
     }
     for p in tests { let _ = remove(outcome_at(disk, p)) }
+    if apart == null && tests.length > 1 { eprintln(worked_here_unstored(tests.length)) }
     let ran_apart = apart != null &&
         each_apart(
             apart!,
@@ -2125,6 +2144,11 @@ fn ran_in(
         out = ran_folded(out, spell(p.path), kept ?? worked(i), shown)
     }
     out
+}
+
+/// Program tests worked in this process because no store was given to fork over.
+fn worked_here_unstored(count: int) -> string {
+    "avra: ${count} program tests are worked here, one after another — no store was given to work them apart over"
 }
 
 /// How one program test came out: the compiler trapped making it, the layer can't make it yet or a
@@ -2653,10 +2677,11 @@ fn shard_items(dir: string) -> List<ShardItem> {
 
 /// The item `i` its shard kept under `dir`; absent where its shard never worked it.
 fn shard_item(dir: string, i: int) -> ShardItem? {
-    let verdict? = text_at(joined_path(dir, "${i}.v")) else { return null }
+    let kept? = text_at(joined_path(dir, "${i}.v")) else { return null }
+    let verdict = kept.split("\n").first() ?? ""
     ShardItem {
         program: verdict.starts_with("p"),
-        passed: verdict.trim().ends_with("1"),
+        passed: verdict.ends_with("1"),
         words: text_at(joined_path(dir, "${i}.out")) ?? "",
     }
 }
