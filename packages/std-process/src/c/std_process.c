@@ -695,9 +695,11 @@ int64_t avra_proc_pid(int64_t h) {
     return p ? (p->pid < 0 ? -ESRCH : p->pid) : -EBADF;
 }
 
-/* The handle let go: every end closed, and the child reaped if it has
-   ended. A child still running is NOT waited for here — the caller
-   decides whether to stop it; this only stops us holding its ends. */
+/* The handle let go: every end closed, and the child gone — killed if it
+   still runs, and reaped either way, so no closed handle leaves a zombie
+   behind it. A killed child answers `waitpid` at once; the wait is never
+   on the child's own pace. A caller that wants the child's verdict reaps
+   it first, and this then has nothing left to wait for. */
 int64_t avra_proc_close(int64_t h) {
     Proc* p = proc_at(h);
     if (!p) return -EBADF;
@@ -707,8 +709,11 @@ int64_t avra_proc_close(int64_t h) {
     close_fd(&p->exit_fd);
     if (p->pid >= 0) {
         int st = 0;
-        // the clock: not a wait on time — WNOHANG answers at once
-        if (waitpid(p->pid, &st, WNOHANG) > 0) p->pid = -1;
+        if (waitpid(p->pid, &st, WNOHANG) == 0) {
+            (void)kill(p->pid, SIGKILL);
+            while (waitpid(p->pid, &st, 0) < 0 && errno == EINTR) {}
+        }
+        p->pid = -1;
     }
     p->live = 0;
     p->gen++;
