@@ -3729,6 +3729,14 @@ static inline const AvraArray* map_described(const AvraMap* m) {
     return m->key_class > AVRA_KEYS_WORDS ? (const AvraArray*)(uintptr_t)m->key_class : NULL;
 }
 
+// How a probe reads a map's keys, fixed by the row that asks: PLAIN by the map's own class, text or
+// words, which runs no code but the runtime's; DESCRIBED through the composite key type's own hash and
+// equality. A row of a plain map never asks DESCRIBED, so its probe reaches no call out.
+typedef enum { KEYS_PLAIN, KEYS_DESCRIBED } KeyPath;
+
+// The path a map of any class is probed by.
+static inline KeyPath map_key_path(const AvraMap* m) { return map_described(m) ? KEYS_DESCRIBED : KEYS_PLAIN; }
+
 // A composite key's hash, its type's own fold under the process's seeds — or, past the probe
 // tripwire, under the SipHash secrets, which the fold takes as its seeds.
 __attribute__((always_inline))
@@ -3744,19 +3752,17 @@ static inline uint64_t word_hash(int keyed, int64_t k) {
 }
 
 __attribute__((always_inline))
-static inline uint64_t map_key_hash(const AvraMap* m, int keyed, MapKey k) {
+static inline uint64_t map_key_hash(const AvraMap* m, int keyed, MapKey k, KeyPath kp) {
+    if (kp == KEYS_DESCRIBED) return described_hash(map_described(m), keyed, k);
     if (map_words(m)) return word_hash(keyed, k);
-    const AvraArray* ops = map_described(m);
-    if (__builtin_expect(ops != NULL, 0)) return described_hash(ops, keyed, k);
     return key_hash(keyed, (const char*)(uintptr_t)k);
 }
 
 __attribute__((always_inline))
-static inline int map_key_same(const AvraMap* m, MapKey a, MapKey b) {
+static inline int map_key_same(const AvraMap* m, MapKey a, MapKey b, KeyPath kp) {
     if (a == b) return 1;
+    if (kp == KEYS_DESCRIBED) return ((AvraKeySame)(uintptr_t)map_described(m)->data[1])(a, b) != 0;
     if (map_words(m)) return 0;
-    const AvraArray* ops = map_described(m);
-    if (__builtin_expect(ops != NULL, 0)) return ((AvraKeySame)(uintptr_t)ops->data[1])(a, b) != 0;
     return avra_streq((const char*)(uintptr_t)a, (const char*)(uintptr_t)b);
 }
 
@@ -3834,27 +3840,27 @@ static int64_t table_for(int64_t n) {
     return icap;
 }
 
-static void index_rehashed(AvraMap* m, int64_t icap, int keyed);
+static void index_rehashed(AvraMap* m, int64_t icap, int keyed, KeyPath kp);
 
 // A probe past the tripwire, in chunks; and a map that passed it, filed
 // again under the keyed hash.
 static inline int past_tripwire(int64_t walked) { return walked > PROBE_TRIPWIRE; }
 
 __attribute__((noinline, cold))
-static void map_rekeyed(AvraMap* m) {
-    index_rehashed(m, m->icap, 1);
+static void map_rekeyed(AvraMap* m, KeyPath kp) {
+    index_rehashed(m, m->icap, 1, kp);
 }
 
 // Every live entry filed afresh, its key HASHED again, into a table of
 // `icap` chunks (or the tags of a SMALL index, for -1) under the hash
 // `keyed` names. A key the fast hash files past the tripwire files them
 // all again, keyed.
-static void index_rehashed(AvraMap* m, int64_t icap, int keyed) {
+static void index_rehashed(AvraMap* m, int64_t icap, int keyed, KeyPath kp) {
     index_made(m, icap, keyed);
     AvraArray* keys = m->keys;
     if (icap < 0) {
         for (int64_t s = 0; s < keys->len; s++) {
-            uint64_t h = map_key_hash(m, 0, keys->data[s]);
+            uint64_t h = map_key_hash(m, 0, keys->data[s], kp);
             index_small(m)->tag[s] = small_tag(h);
             index_small(m)->h32[s] = (uint32_t)h;
         }
@@ -3862,7 +3868,7 @@ static void index_rehashed(AvraMap* m, int64_t icap, int keyed) {
     }
     for (int64_t s = 0; s < keys->len; s++) {
         if (!map_entry_live(m, keys, s)) continue;
-        if (past_tripwire(index_filed(m, (uint32_t)map_key_hash(m, keyed, keys->data[s]), s)) && !keyed) { index_rehashed(m, icap, 1); return; }
+        if (past_tripwire(index_filed(m, (uint32_t)map_key_hash(m, keyed, keys->data[s], kp), s)) && !keyed) { index_rehashed(m, icap, 1, kp); return; }
     }
 }
 
@@ -3871,7 +3877,7 @@ static void index_rehashed(AvraMap* m, int64_t icap, int keyed) {
 // `h32` when `s` is not negative. A word filed past the tripwire hashes
 // every key again, keyed; a keyed table files on, having no stronger
 // hash to fall back to.
-static void index_refiled(AvraMap* m, int64_t icap, uint32_t h32, int64_t s) {
+static void index_refiled(AvraMap* m, int64_t icap, uint32_t h32, int64_t s, KeyPath kp) {
     int64_t old_cap = m->icap;
     IndexHead* old = index_head(m);
     int64_t holes = old->holes;
@@ -3893,7 +3899,7 @@ static void index_refiled(AvraMap* m, int64_t icap, uint32_t h32, int64_t s) {
     }
     index_block_freed(old, old_cap);
     if (!(passed && !keyed) && s >= 0) passed |= past_tripwire(index_filed(m, h32, s));
-    if (passed && !keyed) index_rehashed(m, icap, 1);
+    if (passed && !keyed) index_rehashed(m, icap, 1, kp);
 }
 
 // A SMALL index outgrown by slot `s`: its entries filed into a table by
@@ -3958,13 +3964,13 @@ static void map_reclaim(void* p) {
 // KEYS under the load it keeps — a table too small for them has no
 // EMPTY byte, and a miss's probe never ends.
 __attribute__((noinline, cold))
-static void map_index_first(AvraMap* m) {
+static void map_index_first(AvraMap* m, KeyPath kp) {
     int64_t n = m->keys->len;
-    index_rehashed(m, n <= SMALL ? -1 : table_for(n), 0);
+    index_rehashed(m, n <= SMALL ? -1 : table_for(n), 0, kp);
 }
 
-static inline void map_indexed(AvraMap* m) {
-    if (__builtin_expect(m->icap == 0, 0)) map_index_first(m);
+static inline void map_indexed(AvraMap* m, KeyPath kp) {
+    if (__builtin_expect(m->icap == 0, 0)) map_index_first(m, kp);
 }
 
 // AN ARRAY THE MAP WRITES IS ITS OWN: one a walk, a clone or a list
@@ -4013,7 +4019,7 @@ static void map_stats_settled(void) {
 typedef struct { int64_t slot; uint64_t hash; uint64_t at; int64_t walked; } Probe;
 
 __attribute__((always_inline))
-static inline Probe small_probe(AvraMap* m, MapKey key, uint64_t h) {
+static inline Probe small_probe(AvraMap* m, MapKey key, uint64_t h, KeyPath kp) {
     const SmallIndex* x = index_small(m);
     const int64_t* keys = m->keys->data;
     int64_t n = m->keys->len;
@@ -4021,7 +4027,7 @@ static inline Probe small_probe(AvraMap* m, MapKey key, uint64_t h) {
     // a place past the entries holds tag 0, which no tag equals
     for (uint64_t b = tags_matching_all(word_at(x->tag), small_tag(h)); b; b &= b - 1) {
         int64_t s = lane_of(b);
-        if (s < n && x->h32[s] == h32 && map_key_same(m, keys[s], key)) return (Probe){ s, h, (uint64_t)s, 0 };
+        if (s < n && x->h32[s] == h32 && map_key_same(m, keys[s], key, kp)) return (Probe){ s, h, (uint64_t)s, 0 };
     }
     return (Probe){ -1, h, (uint64_t)n, 0 };
 }
@@ -4030,7 +4036,7 @@ static inline Probe small_probe(AvraMap* m, MapKey key, uint64_t h) {
 // may lie past the chunk the miss ends at: that chunk ends the search
 // when nothing passed it, full or not.
 __attribute__((always_inline))
-static inline Probe chunk_probe(AvraMap* m, MapKey key, uint64_t h, int placing) {
+static inline Probe chunk_probe(AvraMap* m, MapKey key, uint64_t h, int placing, KeyPath kp) {
     uint64_t mask = (uint64_t)m->icap - 1;
     uint32_t h32 = (uint32_t)h;
     uint8_t tag = chunk_tag(h32);
@@ -4047,7 +4053,7 @@ static inline Probe chunk_probe(AvraMap* m, MapKey key, uint64_t h, int placing)
             int64_t w = ch->word[lane];
             if ((uint32_t)((uint64_t)w >> 32) != h32 || (uint32_t)w == 0) continue;
             int64_t s = (int64_t)(uint32_t)w - 1;
-            if (map_key_same(m, keys[s], key)) return (Probe){ s, h, c * 8 + (uint64_t)lane, walked };
+            if (map_key_same(m, keys[s], key, kp)) return (Probe){ s, h, c * 8 + (uint64_t)lane, walked };
         }
         if (placing && at == UINT64_MAX) {
             uint64_t e = tags_empty(tags);
@@ -4064,20 +4070,20 @@ static inline Probe chunk_probe(AvraMap* m, MapKey key, uint64_t h, int placing)
 }
 
 __attribute__((always_inline))
-static inline Probe map_probed(AvraMap* m, MapKey key, int placing) {
-    map_indexed(m);
+static inline Probe map_probed(AvraMap* m, MapKey key, int placing, KeyPath kp) {
+    map_indexed(m, kp);
     if (__builtin_expect(g_map_stats, 0)) g_map_probes++;
     // a SMALL map is never keyed: eight keys build no chain
-    if (m->icap < 0) return small_probe(m, key, map_key_hash(m, 0, key));
-    return chunk_probe(m, key, map_key_hash(m, map_keyed(m), key), placing);
+    if (m->icap < 0) return small_probe(m, key, map_key_hash(m, 0, key, kp), kp);
+    return chunk_probe(m, key, map_key_hash(m, map_keyed(m), key, kp), placing, kp);
 }
 
 __attribute__((always_inline))
-static inline Probe map_probe(AvraMap* m, MapKey key) { return map_probed(m, key, 1); }
+static inline Probe map_probe(AvraMap* m, MapKey key, KeyPath kp) { return map_probed(m, key, 1, kp); }
 
 // The slot a key names, or -1.
-static inline int64_t map_find(AvraMap* m, MapKey key) {
-    return map_probed(m, key, 0).slot;
+static inline int64_t map_find(AvraMap* m, MapKey key, KeyPath kp) {
+    return map_probed(m, key, 0, kp).slot;
 }
 
 // Slot `s` filed at the place `at` names, `walked` chunks past home —
@@ -4108,7 +4114,7 @@ static int64_t chunk_placed(AvraMap* m, uint32_t h32, uint64_t at, int64_t walke
 // map taking its own reference to it — the index growing first where it
 // must. The fresh slot's value is the caller's to push.
 __attribute__((always_inline))
-static inline int64_t map_filed(AvraMap* m, MapKey key, Probe p) {
+static inline int64_t map_filed(AvraMap* m, MapKey key, Probe p, KeyPath kp) {
     if (map_words(m)) avra_array_push(map_keys_owned(m), key);
     else avra_array_push_owned(map_keys_owned(m), (void*)(uintptr_t)key);
     int64_t s = m->keys->len - 1;
@@ -4125,27 +4131,27 @@ static inline int64_t map_filed(AvraMap* m, MapKey key, Probe p) {
     if (index_head(m)->filed + 1 > m->icap * CHUNK_FILL) {
         // a young table quadruples: half the re-files and the tables a growing map makes, and a
         // map still filling ends at the size doubling reaches
-        index_refiled(m, (m->icap < GROW_FOUR_BELOW ? 4 : 2) * m->icap, h32, s);
+        index_refiled(m, (m->icap < GROW_FOUR_BELOW ? 4 : 2) * m->icap, h32, s, kp);
         return s;
     }
     int64_t walked = chunk_placed(m, h32, p.at, p.walked, s);
     if (walked < 0) walked = index_filed(m, h32, s);
-    if (__builtin_expect(past_tripwire(walked) && !map_keyed(m), 0)) map_rekeyed(m);
+    if (__builtin_expect(past_tripwire(walked) && !map_keyed(m), 0)) map_rekeyed(m, kp);
     return s;
 }
 
 // The slot a key names — a NEW key appended and filed. `*fresh` says which.
 __attribute__((always_inline))
-static inline int64_t map_claimed(AvraMap* m, MapKey key, int* fresh) {
-    Probe p = map_probe(m, key);
+static inline int64_t map_claimed(AvraMap* m, MapKey key, int* fresh, KeyPath kp) {
+    Probe p = map_probe(m, key, kp);
     *fresh = p.slot < 0;
     if (p.slot >= 0) return p.slot;
-    return map_filed(m, key, p);
+    return map_filed(m, key, p, kp);
 }
 
 // `map_claimed`, out of line: the one copy every write but a plain `set` shares.
 __attribute__((noinline))
-static int64_t map_claim(AvraMap* m, MapKey key, int* fresh) { return map_claimed(m, key, fresh); }
+static int64_t map_claim(AvraMap* m, MapKey key, int* fresh, KeyPath kp) { return map_claimed(m, key, fresh, kp); }
 
 // A PROBE AS ONE WORD, so the write that follows a read walks nothing:
 // a hit is its slot; a miss is negative — the sign bit, the generation
@@ -4171,30 +4177,30 @@ static inline int64_t probe_token(AvraMap* m, Probe p) {
 // map's miss is checked against its own tags. Anything else is probed
 // afresh. One copy, out of line, for every write under a token.
 __attribute__((noinline))
-static int64_t map_claim_at(AvraMap* m, MapKey key, int64_t token, int* fresh) {
-    if (token == -1) return map_claim(m, key, fresh);
+static int64_t map_claim_at(AvraMap* m, MapKey key, int64_t token, int* fresh, KeyPath kp) {
+    if (token == -1) return map_claim(m, key, fresh, kp);
     if (token >= 0) {
         if (token < m->keys->len) {
-            if (map_entry_live(m, m->keys, token) && map_key_same(m, m->keys->data[token], key)) { *fresh = 0; return token; }
+            if (map_entry_live(m, m->keys, token) && map_key_same(m, m->keys->data[token], key, kp)) { *fresh = 0; return token; }
         }
-        return map_claim(m, key, fresh);
+        return map_claim(m, key, fresh, kp);
     }
     uint64_t at = (uint64_t)token & TOKEN_AT_MASK;
     uint64_t gen = ((uint64_t)token >> TOKEN_AT_BITS) & GEN_SPENT;
-    if (token == -1 || m->icap == 0 || gen != map_gen(m)) return map_claim(m, key, fresh);
+    if (token == -1 || m->icap == 0 || gen != map_gen(m)) return map_claim(m, key, fresh, kp);
     Probe p;
     if (m->icap < 0) {
         // a SMALL map checks its own tags: the filing hashes the key either way, and one compare
         // of eight tags says whether it arrived since — so its remove need mint no generation
-        p = small_probe(m, key, map_key_hash(m, 0, key));
+        p = small_probe(m, key, map_key_hash(m, 0, key, kp), kp);
         if (p.slot >= 0) { *fresh = 0; return p.slot; }
     } else if ((at >> 3) >= (uint64_t)m->icap || (at & 7) >= CHUNK_SLOTS || index_chunks(m)[at >> 3].tag[at & 7] != 0) {
-        return map_claim(m, key, fresh);
+        return map_claim(m, key, fresh, kp);
     } else {
-        p = (Probe){ -1, map_key_hash(m, map_keyed(m), key), at, -1 };
+        p = (Probe){ -1, map_key_hash(m, map_keyed(m), key, kp), at, -1 };
     }
     *fresh = 1;
-    return map_filed(m, key, p);
+    return map_filed(m, key, p, kp);
 }
 
 int64_t avra_map_len(void* map) {
@@ -4254,7 +4260,7 @@ void* avra_map_walk_vals(void* map) {
 
 // Both arrays' holes closed up in one pass, the live entries keeping
 // their order and their references, then every key filed again.
-static void map_closed_up(AvraMap* m) {
+static void map_closed_up(AvraMap* m, KeyPath kp) {
     AvraArray* keys = map_keys_owned(m);
     AvraArray* vals = map_valued(m) ? map_vals_owned(m) : NULL;
     int64_t j = 0;
@@ -4280,7 +4286,7 @@ static void map_closed_up(AvraMap* m) {
     if (vals) vals->len = j;
     int keyed = map_keyed(m);
     index_head(m)->holes = 0;
-    index_rehashed(m, table_for(j), keyed);
+    index_rehashed(m, table_for(j), keyed, kp);
 }
 
 // Cell `s` of an array the map holds alone, emptied: what it owned released, its word and mark zeroed.
@@ -4299,7 +4305,7 @@ static inline void hole_left(AvraArray* a, int64_t s) {
 // up once they outnumber the live entries; and it takes a new
 // generation, since a place a miss passed is free now. A SMALL map shifts
 // its few cells.
-static void map_removed(AvraMap* m, int64_t s, uint64_t h, uint64_t at, int64_t walked) {
+static void map_removed(AvraMap* m, int64_t s, uint64_t h, uint64_t at, int64_t walked, KeyPath kp) {
     if (m->icap < 0) {
         // eight cells at most, moved down in one loop: the calls a memmove each would cost more
         AvraArray* keys = map_keys_owned(m);
@@ -4342,14 +4348,14 @@ static void map_removed(AvraMap* m, int64_t s, uint64_t h, uint64_t at, int64_t 
     IndexHead* hd = index_head(m);
     hd->holes++;
     index_regenerated(m);
-    if (hd->holes * 2 > m->keys->len) map_closed_up(m);
+    if (hd->holes * 2 > m->keys->len) map_closed_up(m, kp);
 }
 
 // A key removed. A key that is not there removes nothing.
-static inline void keyed_remove(void* map, MapKey key) {
+static inline void keyed_remove(void* map, MapKey key, KeyPath kp) {
     AvraMap* m = (AvraMap*)map;
-    Probe p = map_probed(m, key, 0);
-    if (p.slot >= 0) map_removed(m, p.slot, p.hash, p.at, p.walked);
+    Probe p = map_probed(m, key, 0, kp);
+    if (p.slot >= 0) map_removed(m, p.slot, p.hash, p.at, p.walked, kp);
 }
 
 // A key removed at the slot its read's word named, which a hit's read
@@ -4357,39 +4363,39 @@ static inline void keyed_remove(void* map, MapKey key) {
 // slot holds this very key, else the key is probed afresh. The text is
 // not compared again where the slot holds the very box, and a table finds
 // the key's place by the word naming the slot, comparing no text at all.
-static inline void keyed_remove_at(void* map, MapKey key, int64_t token) {
+static inline void keyed_remove_at(void* map, MapKey key, int64_t token, KeyPath kp) {
     AvraMap* m = (AvraMap*)map;
-    if (token < 0 || token >= m->keys->len || m->icap == 0) { keyed_remove(map, key); return; }
-    if (!map_entry_live(m, m->keys, token) || !map_key_same(m, m->keys->data[token], key)) { keyed_remove(map, key); return; }
+    if (token < 0 || token >= m->keys->len || m->icap == 0) { keyed_remove(map, key, kp); return; }
+    if (!map_entry_live(m, m->keys, token) || !map_key_same(m, m->keys->data[token], key, kp)) { keyed_remove(map, key, kp); return; }
     // a SMALL map shifts its cells by the slot alone: no hash, no place
-    if (m->icap < 0) { map_removed(m, token, 0, 0, 0); return; }
-    uint64_t h = map_key_hash(m, map_keyed(m), key);
+    if (m->icap < 0) { map_removed(m, token, 0, 0, 0, kp); return; }
+    uint64_t h = map_key_hash(m, map_keyed(m), key, kp);
     const Chunk* chunks = index_chunks(m);
     uint64_t mask = (uint64_t)m->icap - 1, c = (uint32_t)h & mask;
     int64_t want = index_word((uint32_t)h, token);
     for (int64_t walked = 0; walked <= m->icap; c = chunk_step(c, ++walked, mask)) {
         for (uint64_t b = tags_matching(word_at(chunks[c].tag), chunk_tag((uint32_t)h)); b; b &= b - 1) {
             int lane = lane_of(b);
-            if (chunks[c].word[lane] == want) { map_removed(m, token, h, c * 8 + (uint64_t)lane, walked); return; }
+            if (chunks[c].word[lane] == want) { map_removed(m, token, h, c * 8 + (uint64_t)lane, walked, kp); return; }
         }
         if (chunks[c].overflow == 0) break;
     }
-    keyed_remove(map, key);
+    keyed_remove(map, key, kp);
 }
 
-static inline int64_t keyed_has(void* map, MapKey key) {
-    return map_find((AvraMap*)map, key) >= 0;
+static inline int64_t keyed_has(void* map, MapKey key, KeyPath kp) {
+    return map_find((AvraMap*)map, key, kp) >= 0;
 }
 
 // The value under a key — read only after avra_map_has said so.
-static inline int64_t keyed_get(void* map, MapKey key) {
+static inline int64_t keyed_get(void* map, MapKey key, KeyPath kp) {
     AvraMap* m = (AvraMap*)map;
-    int64_t s = map_find(m, key);
+    int64_t s = map_find(m, key, kp);
     return s < 0 ? 0 : m->vals->data[s];
 }
 
-static inline void* keyed_get_owned(void* map, MapKey key) {
-    void* v = (void*)(uintptr_t)keyed_get(map, key);
+static inline void* keyed_get_owned(void* map, MapKey key, KeyPath kp) {
+    void* v = (void*)(uintptr_t)keyed_get(map, key, kp);
     avra_rc_retain(v);
     return v;
 }
@@ -4398,9 +4404,9 @@ static inline void* keyed_get_owned(void* map, MapKey key) {
 // that is not there. The reads below take that slot, so `get` hashes
 // once whatever it asks after — and a write handed the word back
 // (`avra_map_set_at`) walks nothing where the map confirms it.
-static inline int64_t keyed_slot(void* map, MapKey key) {
+static inline int64_t keyed_slot(void* map, MapKey key, KeyPath kp) {
     AvraMap* m = (AvraMap*)map;
-    return probe_token(m, map_probe(m, key));
+    return probe_token(m, map_probe(m, key, kp));
 }
 
 // The value in a slot `avra_map_slot` named.
@@ -4436,154 +4442,154 @@ int64_t avra_map_present_at(void* map, int64_t slot) {
 // owned value released), a new key appends in written order and
 // the map takes its own reference to the key. Answers the slot.
 __attribute__((always_inline))
-static inline int64_t map_put_at(AvraMap* m, MapKey key, int64_t token, int64_t v) {
+static inline int64_t map_put_at(AvraMap* m, MapKey key, int64_t token, int64_t v, KeyPath kp) {
     int fresh;
-    int64_t s = map_claim_at(m, key, token, &fresh);
+    int64_t s = map_claim_at(m, key, token, &fresh, kp);
     if (fresh) avra_array_push(map_vals_owned(m), v);
     else avra_slot_set(map_vals_owned(m), s, v);
     return s;
 }
 
 // A write under a key no probe's word names — the commonest write, so its claim is its own.
-static inline int64_t map_put(AvraMap* m, MapKey key, int64_t v) {
+static inline int64_t map_put(AvraMap* m, MapKey key, int64_t v, KeyPath kp) {
     int fresh;
-    int64_t s = map_claimed(m, key, &fresh);
+    int64_t s = map_claimed(m, key, &fresh, kp);
     if (fresh) avra_array_push(map_vals_owned(m), v);
     else avra_slot_set(map_vals_owned(m), s, v);
     return s;
 }
 
-static inline void keyed_set(void* map, MapKey key, int64_t v) {
-    map_put((AvraMap*)map, key, v);
+static inline void keyed_set(void* map, MapKey key, int64_t v, KeyPath kp) {
+    map_put((AvraMap*)map, key, v, kp);
 }
 
 // A nullable scalar under a key: its word, its absence in the value
 // cell's mark — the slots' own law, one table over.
-static inline void keyed_set_maybe(void* map, MapKey key, int64_t present, int64_t v) {
+static inline void keyed_set_maybe(void* map, MapKey key, int64_t present, int64_t v, KeyPath kp) {
     AvraMap* m = (AvraMap*)map;
-    int64_t s = map_put(m, key, present ? v : 0);
+    int64_t s = map_put(m, key, present ? v : 0, kp);
     m->vals->marks[s] = present ? 0 : MARK_ABSENT;
 }
 
 // Whether the value under a key is there — 0 for a key that is not.
-static inline int64_t keyed_value_present(void* map, MapKey key) {
+static inline int64_t keyed_value_present(void* map, MapKey key, KeyPath kp) {
     AvraMap* m = (AvraMap*)map;
-    int64_t s = map_find(m, key);
+    int64_t s = map_find(m, key, kp);
     return s >= 0 && !(m->vals->marks[s] & MARK_ABSENT);
 }
 
-static inline void keyed_set_owned(void* map, MapKey key, void* v) {
+static inline void keyed_set_owned(void* map, MapKey key, void* v, KeyPath kp) {
     AvraMap* m = (AvraMap*)map;
     int fresh;
-    int64_t s = map_claim(m, key, &fresh);
+    int64_t s = map_claim(m, key, &fresh, kp);
     if (fresh) avra_array_push_owned(map_vals_owned(m), v);
     else avra_slot_set_owned(map_vals_owned(m), s, v);
 }
 
-static inline void keyed_set_maybe_owned(void* map, MapKey key, int64_t present, void* v) {
-    if (present) keyed_set_owned(map, key, v);
-    else keyed_set_maybe(map, key, 0, 0);
+static inline void keyed_set_maybe_owned(void* map, MapKey key, int64_t present, void* v, KeyPath kp) {
+    if (present) keyed_set_owned(map, key, v, kp);
+    else keyed_set_maybe(map, key, 0, 0, kp);
 }
 
 // THE SET FAMILY UNDER A TOKEN: the write `avra_map_slot`'s word
 // already found the place for. Each is its twin above, less the probe.
-static inline void keyed_set_at(void* map, MapKey key, int64_t token, int64_t v) {
-    map_put_at((AvraMap*)map, key, token, v);
+static inline void keyed_set_at(void* map, MapKey key, int64_t token, int64_t v, KeyPath kp) {
+    map_put_at((AvraMap*)map, key, token, v, kp);
 }
 
-static inline void keyed_set_at_maybe(void* map, MapKey key, int64_t token, int64_t present, int64_t v) {
+static inline void keyed_set_at_maybe(void* map, MapKey key, int64_t token, int64_t present, int64_t v, KeyPath kp) {
     AvraMap* m = (AvraMap*)map;
-    int64_t s = map_put_at(m, key, token, present ? v : 0);
+    int64_t s = map_put_at(m, key, token, present ? v : 0, kp);
     m->vals->marks[s] = present ? 0 : MARK_ABSENT;
 }
 
-static inline void keyed_set_at_owned(void* map, MapKey key, int64_t token, void* v) {
+static inline void keyed_set_at_owned(void* map, MapKey key, int64_t token, void* v, KeyPath kp) {
     AvraMap* m = (AvraMap*)map;
     int fresh;
-    int64_t s = map_claim_at(m, key, token, &fresh);
+    int64_t s = map_claim_at(m, key, token, &fresh, kp);
     if (fresh) avra_array_push_owned(map_vals_owned(m), v);
     else avra_slot_set_owned(map_vals_owned(m), s, v);
 }
 
-static inline void keyed_set_at_maybe_owned(void* map, MapKey key, int64_t token, int64_t present, void* v) {
-    if (present) keyed_set_at_owned(map, key, token, v);
-    else keyed_set_at_maybe(map, key, token, 0, 0);
+static inline void keyed_set_at_maybe_owned(void* map, MapKey key, int64_t token, int64_t present, void* v, KeyPath kp) {
+    if (present) keyed_set_at_owned(map, key, token, v, kp);
+    else keyed_set_at_maybe(map, key, token, 0, 0, kp);
 }
 
 // THE KEYED ROWS, three times: under a text key, under a word key for a map
 // made by `avra_map_w_new`, and under a composite key's box for one made by
 // `avra_map_g_new`.
-int64_t avra_map_has(void* map, const char* key) { return keyed_has(map, (MapKey)(uintptr_t)key); }
-int64_t avra_map_w_has(void* map, int64_t key) { return keyed_has(map, key); }
-int64_t avra_map_get(void* map, const char* key) { return keyed_get(map, (MapKey)(uintptr_t)key); }
-int64_t avra_map_w_get(void* map, int64_t key) { return keyed_get(map, key); }
-void* avra_map_get_owned(void* map, const char* key) { return keyed_get_owned(map, (MapKey)(uintptr_t)key); }
-void* avra_map_w_get_owned(void* map, int64_t key) { return keyed_get_owned(map, key); }
-int64_t avra_map_slot(void* map, const char* key) { return keyed_slot(map, (MapKey)(uintptr_t)key); }
-int64_t avra_map_w_slot(void* map, int64_t key) { return keyed_slot(map, key); }
-void avra_map_set(void* map, const char* key, int64_t v) { keyed_set(map, (MapKey)(uintptr_t)key, v); }
-void avra_map_w_set(void* map, int64_t key, int64_t v) { keyed_set(map, key, v); }
-void avra_map_set_owned(void* map, const char* key, void* v) { keyed_set_owned(map, (MapKey)(uintptr_t)key, v); }
-void avra_map_w_set_owned(void* map, int64_t key, void* v) { keyed_set_owned(map, key, v); }
-void avra_map_set_maybe(void* map, const char* key, int64_t present, int64_t v) { keyed_set_maybe(map, (MapKey)(uintptr_t)key, present, v); }
-void avra_map_w_set_maybe(void* map, int64_t key, int64_t present, int64_t v) { keyed_set_maybe(map, key, present, v); }
-void avra_map_set_maybe_owned(void* map, const char* key, int64_t present, void* v) { keyed_set_maybe_owned(map, (MapKey)(uintptr_t)key, present, v); }
-void avra_map_w_set_maybe_owned(void* map, int64_t key, int64_t present, void* v) { keyed_set_maybe_owned(map, key, present, v); }
-int64_t avra_map_value_present(void* map, const char* key) { return keyed_value_present(map, (MapKey)(uintptr_t)key); }
-int64_t avra_map_w_value_present(void* map, int64_t key) { return keyed_value_present(map, key); }
-void avra_map_remove(void* map, const char* key) { keyed_remove(map, (MapKey)(uintptr_t)key); }
-void avra_map_w_remove(void* map, int64_t key) { keyed_remove(map, key); }
-void avra_map_remove_at(void* map, const char* key, int64_t token) { keyed_remove_at(map, (MapKey)(uintptr_t)key, token); }
-void avra_map_w_remove_at(void* map, int64_t key, int64_t token) { keyed_remove_at(map, key, token); }
-void avra_map_set_at(void* map, const char* key, int64_t token, int64_t v) { keyed_set_at(map, (MapKey)(uintptr_t)key, token, v); }
-void avra_map_w_set_at(void* map, int64_t key, int64_t token, int64_t v) { keyed_set_at(map, key, token, v); }
-void avra_map_set_at_maybe(void* map, const char* key, int64_t token, int64_t present, int64_t v) { keyed_set_at_maybe(map, (MapKey)(uintptr_t)key, token, present, v); }
-void avra_map_w_set_at_maybe(void* map, int64_t key, int64_t token, int64_t present, int64_t v) { keyed_set_at_maybe(map, key, token, present, v); }
-void avra_map_set_at_owned(void* map, const char* key, int64_t token, void* v) { keyed_set_at_owned(map, (MapKey)(uintptr_t)key, token, v); }
-void avra_map_w_set_at_owned(void* map, int64_t key, int64_t token, void* v) { keyed_set_at_owned(map, key, token, v); }
-void avra_map_set_at_maybe_owned(void* map, const char* key, int64_t token, int64_t present, void* v) { keyed_set_at_maybe_owned(map, (MapKey)(uintptr_t)key, token, present, v); }
-void avra_map_w_set_at_maybe_owned(void* map, int64_t key, int64_t token, int64_t present, void* v) { keyed_set_at_maybe_owned(map, key, token, present, v); }
+int64_t avra_map_has(void* map, const char* key) { return keyed_has(map, (MapKey)(uintptr_t)key, KEYS_PLAIN); }
+int64_t avra_map_w_has(void* map, int64_t key) { return keyed_has(map, key, KEYS_PLAIN); }
+int64_t avra_map_get(void* map, const char* key) { return keyed_get(map, (MapKey)(uintptr_t)key, KEYS_PLAIN); }
+int64_t avra_map_w_get(void* map, int64_t key) { return keyed_get(map, key, KEYS_PLAIN); }
+void* avra_map_get_owned(void* map, const char* key) { return keyed_get_owned(map, (MapKey)(uintptr_t)key, KEYS_PLAIN); }
+void* avra_map_w_get_owned(void* map, int64_t key) { return keyed_get_owned(map, key, KEYS_PLAIN); }
+int64_t avra_map_slot(void* map, const char* key) { return keyed_slot(map, (MapKey)(uintptr_t)key, KEYS_PLAIN); }
+int64_t avra_map_w_slot(void* map, int64_t key) { return keyed_slot(map, key, KEYS_PLAIN); }
+void avra_map_set(void* map, const char* key, int64_t v) { keyed_set(map, (MapKey)(uintptr_t)key, v, KEYS_PLAIN); }
+void avra_map_w_set(void* map, int64_t key, int64_t v) { keyed_set(map, key, v, KEYS_PLAIN); }
+void avra_map_set_owned(void* map, const char* key, void* v) { keyed_set_owned(map, (MapKey)(uintptr_t)key, v, KEYS_PLAIN); }
+void avra_map_w_set_owned(void* map, int64_t key, void* v) { keyed_set_owned(map, key, v, KEYS_PLAIN); }
+void avra_map_set_maybe(void* map, const char* key, int64_t present, int64_t v) { keyed_set_maybe(map, (MapKey)(uintptr_t)key, present, v, KEYS_PLAIN); }
+void avra_map_w_set_maybe(void* map, int64_t key, int64_t present, int64_t v) { keyed_set_maybe(map, key, present, v, KEYS_PLAIN); }
+void avra_map_set_maybe_owned(void* map, const char* key, int64_t present, void* v) { keyed_set_maybe_owned(map, (MapKey)(uintptr_t)key, present, v, KEYS_PLAIN); }
+void avra_map_w_set_maybe_owned(void* map, int64_t key, int64_t present, void* v) { keyed_set_maybe_owned(map, key, present, v, KEYS_PLAIN); }
+int64_t avra_map_value_present(void* map, const char* key) { return keyed_value_present(map, (MapKey)(uintptr_t)key, KEYS_PLAIN); }
+int64_t avra_map_w_value_present(void* map, int64_t key) { return keyed_value_present(map, key, KEYS_PLAIN); }
+void avra_map_remove(void* map, const char* key) { keyed_remove(map, (MapKey)(uintptr_t)key, KEYS_PLAIN); }
+void avra_map_w_remove(void* map, int64_t key) { keyed_remove(map, key, KEYS_PLAIN); }
+void avra_map_remove_at(void* map, const char* key, int64_t token) { keyed_remove_at(map, (MapKey)(uintptr_t)key, token, KEYS_PLAIN); }
+void avra_map_w_remove_at(void* map, int64_t key, int64_t token) { keyed_remove_at(map, key, token, KEYS_PLAIN); }
+void avra_map_set_at(void* map, const char* key, int64_t token, int64_t v) { keyed_set_at(map, (MapKey)(uintptr_t)key, token, v, KEYS_PLAIN); }
+void avra_map_w_set_at(void* map, int64_t key, int64_t token, int64_t v) { keyed_set_at(map, key, token, v, KEYS_PLAIN); }
+void avra_map_set_at_maybe(void* map, const char* key, int64_t token, int64_t present, int64_t v) { keyed_set_at_maybe(map, (MapKey)(uintptr_t)key, token, present, v, KEYS_PLAIN); }
+void avra_map_w_set_at_maybe(void* map, int64_t key, int64_t token, int64_t present, int64_t v) { keyed_set_at_maybe(map, key, token, present, v, KEYS_PLAIN); }
+void avra_map_set_at_owned(void* map, const char* key, int64_t token, void* v) { keyed_set_at_owned(map, (MapKey)(uintptr_t)key, token, v, KEYS_PLAIN); }
+void avra_map_w_set_at_owned(void* map, int64_t key, int64_t token, void* v) { keyed_set_at_owned(map, key, token, v, KEYS_PLAIN); }
+void avra_map_set_at_maybe_owned(void* map, const char* key, int64_t token, int64_t present, void* v) { keyed_set_at_maybe_owned(map, (MapKey)(uintptr_t)key, token, present, v, KEYS_PLAIN); }
+void avra_map_w_set_at_maybe_owned(void* map, int64_t key, int64_t token, int64_t present, void* v) { keyed_set_at_maybe_owned(map, key, token, present, v, KEYS_PLAIN); }
 
-int64_t avra_map_g_has(void* map, void* key) { return keyed_has(map, (MapKey)(uintptr_t)key); }
-int64_t avra_map_g_get(void* map, void* key) { return keyed_get(map, (MapKey)(uintptr_t)key); }
-void* avra_map_g_get_owned(void* map, void* key) { return keyed_get_owned(map, (MapKey)(uintptr_t)key); }
-int64_t avra_map_g_slot(void* map, void* key) { return keyed_slot(map, (MapKey)(uintptr_t)key); }
-void avra_map_g_set(void* map, void* key, int64_t v) { keyed_set(map, (MapKey)(uintptr_t)key, v); }
-void avra_map_g_set_owned(void* map, void* key, void* v) { keyed_set_owned(map, (MapKey)(uintptr_t)key, v); }
-void avra_map_g_set_maybe(void* map, void* key, int64_t present, int64_t v) { keyed_set_maybe(map, (MapKey)(uintptr_t)key, present, v); }
-void avra_map_g_set_maybe_owned(void* map, void* key, int64_t present, void* v) { keyed_set_maybe_owned(map, (MapKey)(uintptr_t)key, present, v); }
-int64_t avra_map_g_value_present(void* map, void* key) { return keyed_value_present(map, (MapKey)(uintptr_t)key); }
-void avra_map_g_remove(void* map, void* key) { keyed_remove(map, (MapKey)(uintptr_t)key); }
-void avra_map_g_remove_at(void* map, void* key, int64_t token) { keyed_remove_at(map, (MapKey)(uintptr_t)key, token); }
-void avra_map_g_set_at(void* map, void* key, int64_t token, int64_t v) { keyed_set_at(map, (MapKey)(uintptr_t)key, token, v); }
-void avra_map_g_set_at_maybe(void* map, void* key, int64_t token, int64_t present, int64_t v) { keyed_set_at_maybe(map, (MapKey)(uintptr_t)key, token, present, v); }
-void avra_map_g_set_at_owned(void* map, void* key, int64_t token, void* v) { keyed_set_at_owned(map, (MapKey)(uintptr_t)key, token, v); }
-void avra_map_g_set_at_maybe_owned(void* map, void* key, int64_t token, int64_t present, void* v) { keyed_set_at_maybe_owned(map, (MapKey)(uintptr_t)key, token, present, v); }
+int64_t avra_map_g_has(void* map, void* key) { return keyed_has(map, (MapKey)(uintptr_t)key, KEYS_DESCRIBED); }
+int64_t avra_map_g_get(void* map, void* key) { return keyed_get(map, (MapKey)(uintptr_t)key, KEYS_DESCRIBED); }
+void* avra_map_g_get_owned(void* map, void* key) { return keyed_get_owned(map, (MapKey)(uintptr_t)key, KEYS_DESCRIBED); }
+int64_t avra_map_g_slot(void* map, void* key) { return keyed_slot(map, (MapKey)(uintptr_t)key, KEYS_DESCRIBED); }
+void avra_map_g_set(void* map, void* key, int64_t v) { keyed_set(map, (MapKey)(uintptr_t)key, v, KEYS_DESCRIBED); }
+void avra_map_g_set_owned(void* map, void* key, void* v) { keyed_set_owned(map, (MapKey)(uintptr_t)key, v, KEYS_DESCRIBED); }
+void avra_map_g_set_maybe(void* map, void* key, int64_t present, int64_t v) { keyed_set_maybe(map, (MapKey)(uintptr_t)key, present, v, KEYS_DESCRIBED); }
+void avra_map_g_set_maybe_owned(void* map, void* key, int64_t present, void* v) { keyed_set_maybe_owned(map, (MapKey)(uintptr_t)key, present, v, KEYS_DESCRIBED); }
+int64_t avra_map_g_value_present(void* map, void* key) { return keyed_value_present(map, (MapKey)(uintptr_t)key, KEYS_DESCRIBED); }
+void avra_map_g_remove(void* map, void* key) { keyed_remove(map, (MapKey)(uintptr_t)key, KEYS_DESCRIBED); }
+void avra_map_g_remove_at(void* map, void* key, int64_t token) { keyed_remove_at(map, (MapKey)(uintptr_t)key, token, KEYS_DESCRIBED); }
+void avra_map_g_set_at(void* map, void* key, int64_t token, int64_t v) { keyed_set_at(map, (MapKey)(uintptr_t)key, token, v, KEYS_DESCRIBED); }
+void avra_map_g_set_at_maybe(void* map, void* key, int64_t token, int64_t present, int64_t v) { keyed_set_at_maybe(map, (MapKey)(uintptr_t)key, token, present, v, KEYS_DESCRIBED); }
+void avra_map_g_set_at_owned(void* map, void* key, int64_t token, void* v) { keyed_set_at_owned(map, (MapKey)(uintptr_t)key, token, v, KEYS_DESCRIBED); }
+void avra_map_g_set_at_maybe_owned(void* map, void* key, int64_t token, int64_t present, void* v) { keyed_set_at_maybe_owned(map, (MapKey)(uintptr_t)key, token, present, v, KEYS_DESCRIBED); }
 
 // A key added to a set, which answers whether it was new: a key it holds stays where it stands.
-static inline int64_t keyed_add(void* set, MapKey key) {
+static inline int64_t keyed_add(void* set, MapKey key, KeyPath kp) {
     int fresh = 0;
-    (void)map_claim((AvraMap*)set, key, &fresh);
+    (void)map_claim((AvraMap*)set, key, &fresh, kp);
     return fresh;
 }
 
 // A key taken out of a set, which answers whether it held it.
-static inline int64_t keyed_taken(void* set, MapKey key) {
+static inline int64_t keyed_taken(void* set, MapKey key, KeyPath kp) {
     AvraMap* m = (AvraMap*)set;
-    Probe p = map_probed(m, key, 0);
+    Probe p = map_probed(m, key, 0, kp);
     if (p.slot < 0) return 0;
-    map_removed(m, p.slot, p.hash, p.at, p.walked);
+    map_removed(m, p.slot, p.hash, p.at, p.walked, kp);
     return 1;
 }
 
 // THE SET ROWS, under a text key, a word key, and a composite key's box; a set asks whether it holds a
 // key, counts and walks its keys through the map's own rows.
-int64_t avra_set_add(void* set, const char* key) { return keyed_add(set, (MapKey)(uintptr_t)key); }
-int64_t avra_set_w_add(void* set, int64_t key) { return keyed_add(set, key); }
-int64_t avra_set_g_add(void* set, void* key) { return keyed_add(set, (MapKey)(uintptr_t)key); }
-int64_t avra_set_remove(void* set, const char* key) { return keyed_taken(set, (MapKey)(uintptr_t)key); }
-int64_t avra_set_w_remove(void* set, int64_t key) { return keyed_taken(set, key); }
-int64_t avra_set_g_remove(void* set, void* key) { return keyed_taken(set, (MapKey)(uintptr_t)key); }
+int64_t avra_set_add(void* set, const char* key) { return keyed_add(set, (MapKey)(uintptr_t)key, KEYS_PLAIN); }
+int64_t avra_set_w_add(void* set, int64_t key) { return keyed_add(set, key, KEYS_PLAIN); }
+int64_t avra_set_g_add(void* set, void* key) { return keyed_add(set, (MapKey)(uintptr_t)key, KEYS_DESCRIBED); }
+int64_t avra_set_remove(void* set, const char* key) { return keyed_taken(set, (MapKey)(uintptr_t)key, KEYS_PLAIN); }
+int64_t avra_set_w_remove(void* set, int64_t key) { return keyed_taken(set, key, KEYS_PLAIN); }
+int64_t avra_set_g_remove(void* set, void* key) { return keyed_taken(set, (MapKey)(uintptr_t)key, KEYS_DESCRIBED); }
 
 // A composite key's hash is a fold over its parts, each mixed into the running word: the seed is
 // its first state, so a word part alone hashes as a word key does.
@@ -4606,7 +4612,7 @@ int64_t avra_map_probes(void) {
 // map files text by.
 int64_t avra_map_worst_probe(void* map) {
     AvraMap* m = (AvraMap*)map;
-    map_indexed(m);
+    map_indexed(m, map_key_path(m));
     if (m->icap < 0) return 0;
     uint64_t mask = (uint64_t)m->icap - 1;
     int64_t worst = 0;
@@ -4625,7 +4631,7 @@ int64_t avra_map_worst_probe(void* map) {
 
 int64_t avra_map_keyed(void* map) {
     AvraMap* m = (AvraMap*)map;
-    map_indexed(m);
+    map_indexed(m, map_key_path(m));
     return map_keyed(m);
 }
 
