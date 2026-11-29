@@ -5724,13 +5724,52 @@ static HandleTally* handle_tally(const char* resource, const char* closer) {
 
 static HandleTally* handle_tally_of(AvraHandle* hd) { return handle_tally(hd->resource, hd->closer); }
 
-// A handle around `raw`, which `close` releases: `resource` names what it
-// holds and `closer` what closes it, both static text the program never
-// frees.
-void* avra_handle_made(int64_t raw, void (*close)(int64_t), const char* resource, const char* closer) {
+// THE CLOSER TABLE: one entry per resource the program declares, in the
+// order the compiler numbers them. A native program carries its own as
+// `avra_program_closers` (weak here, so a program with no resource links
+// without one); the evaluator fills these slots at a program's start, and
+// a slot it set is the one asked first.
+#define CLOSER_SLOTS 256
+
+extern const AvraCloser avra_program_closers[] __attribute__((weak));
+extern const int64_t avra_program_closer_count __attribute__((weak));
+
+static AvraCloser g_closers[CLOSER_SLOTS];
+
+void avra_closer_set(int64_t at, void (*call)(void* ctx, int64_t raw), void* ctx) {
+    if (at < 0 || at >= CLOSER_SLOTS) avra_trap(WORDS("a closer's place is past the closer table"));
+    g_closers[at].call = call;
+    g_closers[at].ctx = ctx;
+}
+
+__attribute__((noinline, cold, noreturn))
+static void closer_missing(AvraHandle* hd) {
+    static char words[256];
+    snprintf(words, sizeof words, "no closer stands at `%s`'s place in the closer table (`%s`)", hd->resource, hd->closer);
+    avra_trap(words);
+}
+
+// The closer `hd` is owed, called with its raw word.
+static void closer_called(AvraHandle* hd) {
+    int64_t at = hd->closer_at;
+    if (at >= 0 && at < CLOSER_SLOTS && g_closers[at].call != NULL) {
+        g_closers[at].call(g_closers[at].ctx, hd->raw);
+        return;
+    }
+    if (&avra_program_closer_count != NULL && at >= 0 && at < avra_program_closer_count) {
+        avra_program_closers[at].call(avra_program_closers[at].ctx, hd->raw);
+        return;
+    }
+    closer_missing(hd);
+}
+
+// A handle around `raw`, which the closer at `closer_at` in the closer
+// table releases: `resource` names what it holds and `closer` what closes
+// it, both static text the program never frees.
+void* avra_handle_made(int64_t raw, int64_t closer_at, const char* resource, const char* closer) {
     AvraHandle* hd = (AvraHandle*)box_alloc(sizeof(AvraHandle), KIND_HANDLE);
     hd->raw = raw;
-    hd->close = close;
+    hd->closer_at = closer_at;
     hd->resource = resource;
     hd->closer = closer;
     hd->open = 1;
@@ -5743,7 +5782,7 @@ static void handle_closed(AvraHandle* hd) {
     if (!hd->open) return;
     hd->open = 0;
     handle_tally_of(hd)->closed++;
-    hd->close(hd->raw);
+    closer_called(hd);
 }
 
 static void handle_released(AvraHandle* hd) { handle_closed(hd); }
