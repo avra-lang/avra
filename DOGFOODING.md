@@ -829,21 +829,25 @@ reintroducing loops.push_loop's blind spot names the two spellings it lost.
       `try_read`'s `.Eof` or `.Pending` is also how std-net proves
       `try_read` itself.
 
-## A `Tasks` owner is JOINED at its scope's exit, a `List<Task>` is CANCELLED
+## Every task owner is JOINED at its scope's exit, never cancelled there
 
-Two owners settle differently, and the difference is silent until a task
-is parked. A `List<Task<T>>` (or a bound task) is cancelled, then joined,
-at its scope's exit; a `Tasks` group is only JOINED, so a member parked
-in a wait nobody wakes holds the exit for ever (the runtime reports
-"every task is waiting — deadlock"). `packages/std-ui/src/native/sources.av`
+Every owner is JOINED at its scope's exit and none is cancelled there
+(CHANNELS §5.3; `avra_task_settle` cancels only when the owner itself is
+being cancelled): a bound task, a `List<Task<T>>` and a `Tasks` group
+alike, so a task parked in a wait nobody wakes holds the exit for ever.
+When nothing could ever wake it the runtime reports "every task is
+waiting — deadlock"; a task parked on `signals([...]).next()` can still
+be woken from outside, so its join waits for that signal, silently. A
+`let _ = spawn watch()` beside a `child.wait(null)` read as the child
+never waking, when the wait had returned and the scope's `}` was joining
+the watcher. `packages/std-ui/src/native/sources.av`
 hit it: a worker's inner job outlived its loop until the worker cancelled
 the job itself (`run.cancel()` in the cut arm and the ended arm). The
-idiom: when a fn owns tasks through a `Tasks` group, every exit path of
-the fn gives each member a way to END — close its source, send its cut,
-or cancel it — because the group will not do it. Pick `Tasks` when the
-set must be handed to a helper; pick a local list when the exit should
-cancel for you. (Reported to CHANNELS as the join-without-cancel
-asymmetry.)
+idiom: when a fn owns tasks, every exit path of the fn gives each one a
+way to END — close its source, send its cut, or cancel it — because the
+exit will not. Pick `Tasks` when the
+set must be handed to a helper, and a local owner when it need not; either
+way the exit joins, and ending each task is the fn's own work.
 
 ## A scan that ACCEPTS beside a parser that EXPLAINS
 
