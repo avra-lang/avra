@@ -25,6 +25,7 @@
 #include <unistd.h>
 #include <limits.h>
 #include <time.h>
+#include <sys/stat.h>
 #ifdef __APPLE__
 #include <sys/event.h>
 #endif
@@ -288,6 +289,26 @@ int64_t avra_net_peer_family(int64_t fd) {
     int64_t r = net_peer(fd, &ss);
     if (r < 0) return r;
     return ss.ss_family == AF_INET ? 4 : ss.ss_family == AF_INET6 ? 6 : 0;
+}
+
+// What descriptor `fd` is: 0 not open, 1 a socket, 2 a pipe, 3 an epoll poller, 4 a file,
+// device or directory, 5 anything else (a kqueue among them).
+int64_t avra_net_fd_kind(int64_t fd) {
+    struct stat st;
+    if (fd < 0 || fstat((int)fd, &st) != 0) return 0;
+    if (S_ISSOCK(st.st_mode)) return 1;
+    if (S_ISFIFO(st.st_mode)) return 2;
+    if (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode) || S_ISCHR(st.st_mode) || S_ISBLK(st.st_mode)) return 4;
+#ifdef __linux__
+    char path[64], seen[64];
+    snprintf(path, sizeof path, "/proc/self/fd/%d", (int)fd);
+    ssize_t n = readlink(path, seen, sizeof seen - 1);
+    if (n > 0) {
+        seen[n] = 0;
+        if (strcmp(seen, "anon_inode:[eventpoll]") == 0) return 3;
+    }
+#endif
+    return 5;
 }
 
 // The peer's port, or -errno.
