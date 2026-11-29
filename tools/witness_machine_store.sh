@@ -4,9 +4,11 @@
 # (`AVRA_MACHINE_STORE=1`, under `AVRA_CACHE_DIR`) keeps once the answers every package this binary
 # builds shares; a project reuses one only where its record still holds. Each case below builds a
 # product two ways and the two must be one file:
-#   (a) the cli with every store empty, machine store on, against the machine store off;
-#   (b) a copy of the cli in a fresh directory over the warm machine store, against (a); the copy's
-#       own store holds less than half what a cold one does, so the machine store answered;
+#   (a) the edit fixture's program (tools/lib/edit_fixture.sh) with every store empty, machine store
+#       on, against the machine store off;
+#   (b) a copy of that program and its library in a fresh directory over the warm machine store,
+#       against (a); the copy's own store holds less than half what a cold one does, so the machine
+#       store answered;
 #   (c) a second program, over std alone, cold and over the warm machine store;
 #   (d) that program under a copy of the toolchain whose std has one file changed, over the warm
 #       machine store, against the same toolchain fully cold;
@@ -29,7 +31,7 @@ export AVRA_PROGRAM_MODE=release
 fail() { echo "witness_machine_store: $*"; exit 1; }
 # every store a build reads emptied: the packages', and the machine store at `$1`
 stores_emptied() {
-    for d in "$root"/packages/*/.avra-cache "$root"/.avra-cache "$w"/*/.avra-cache; do [ -e "$d" ] && find "$d" -delete; done
+    for d in "$root"/packages/*/.avra-cache "$root"/.avra-cache "$w"/*/.avra-cache "$w"/*/*/.avra-cache; do [ -e "$d" ] && find "$d" -delete; done
     [ -e "$1" ] && find "$1" -delete
     :
 }
@@ -53,21 +55,26 @@ let n = parse_int("41") ?? 0
 println("${n + 1} ${["a", "b"].join("-")}")
 AV
 
+# the edit fixture: a program over a library, std beneath both
+fx="$w/fx"
+. "$(dirname "$0")/lib/edit_fixture.sh"
+fixture_written
+
 m="$w/machine"
 # (a)
 stores_emptied "$m"
-built "$avra" "$root/packages/cli" "$w/none" off "$w/cli-off"
-cold_own=$(octets "$root/packages/cli/.avra-cache/tapes")
+built "$avra" "$fx/app" "$w/none" off "$w/fx-off"
+cold_own=$(octets "$fx/app/.avra-cache/tapes")
 stores_emptied "$m"
-built "$avra" "$root/packages/cli" "$m" on "$w/cli-on"
-same "$w/cli-off" "$w/cli-on" "(a) the cli, machine store on and off"
+built "$avra" "$fx/app" "$m" on "$w/fx-on"
+same "$w/fx-off" "$w/fx-on" "(a) the fixture's program, machine store on and off"
 [ -n "$(ls "$m/tapes" 2>/dev/null | grep '^pack-' || :)" ] || fail "(a) the machine store kept nothing"
 # (b)
-mkdir -p "$w/cli-copy" && cp -r "$root/packages/cli/avra.toml" "$root/packages/cli/src" "$w/cli-copy/"
-find "$w/cli-copy/src" -name main -delete
-built "$avra" "$w/cli-copy" "$m" on "$w/cli-copy-on"
-same "$w/cli-on" "$w/cli-copy-on" "(b) a copy of the cli over the warm machine store"
-copy_own=$(octets "$w/cli-copy/.avra-cache/tapes")
+for p in app lib; do mkdir -p "$w/fx-copy/$p" && cp -r "$fx/$p/avra.toml" "$fx/$p/src" "$w/fx-copy/$p/"; done
+find "$w/fx-copy/app/src" -name main -delete
+built "$avra" "$w/fx-copy/app" "$m" on "$w/fx-copy-on"
+same "$w/fx-on" "$w/fx-copy-on" "(b) a copy of the fixture over the warm machine store"
+copy_own=$(octets "$w/fx-copy/app/.avra-cache/tapes")
 [ "$((copy_own * 2))" -lt "$cold_own" ] || fail "(b) the copy's own store holds ${copy_own} KB of a cold ${cold_own} KB: the machine store answered too little"
 # (c)
 built "$avra" "$w/small" "$w/none" off "$w/small-off"

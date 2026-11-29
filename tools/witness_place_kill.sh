@@ -3,8 +3,9 @@
 # its binary first and saves its store after; this kills one between the two (AVRA_KILL_AFTER_PLACE)
 # and asks of what it leaves: the binary it placed is the cold build's of the edited tree; the store
 # is the one the build before left, file for file; the next build over it, warm, places the same
-# binary and saves; and the edit taken back over that store builds the first cold product. On the
-# cli, with a literal edited, through the program layer.
+# binary and saves; and the edit taken back over that store builds the first cold product. Over the
+# edit fixture (tools/lib/edit_fixture.sh), with a literal edited, through the program layer: each
+# build takes seconds, and each step reads the one before, so the chain runs as one.
 #   sh tools/witness_place_kill.sh [compiler]   (default build/avra-try)
 . "$(dirname "$0")/lib/scratch.sh"
 set -eu
@@ -21,20 +22,21 @@ export AVRA_STORE_KEPT_HERE=1
 # beside the world it last linked, so a warm dev product never holds a cold one's bytes.
 export AVRA_PROGRAM_MODE=release
 mkdir -p "$AVRA_CACHE_DIR"
-file=packages/cli/src/commands/cache.av
+fx="$tmp/fx"
+. "$(dirname "$0")/lib/edit_fixture.sh"
+fixture_written
+file="$fx/app/src/cache.av"
 cp "$file" "$tmp/orig.av"
-restore() { cp "$tmp/orig.av" "$file"; find "$tmp" -delete; }
-scratch_also restore
 
-store=packages/cli/.avra-cache
+store="$fx/app/.avra-cache"
 afresh() { find "$store" -mindepth 1 -delete 2>/dev/null || :; find "$AVRA_CACHE_DIR" -mindepth 1 -delete; }
-unsigned() { cp packages/cli/src/main "$1"; codesign --remove-signature "$1" 2>/dev/null || :; }
-built() { "$avra" build packages/cli >"$tmp/log" 2>&1 || { echo "witness_place_kill: $1 failed:" >&2; tail -5 "$tmp/log" >&2; exit 1; }; }
+unsigned() { cp "$fx/app/src/main" "$1"; codesign --remove-signature "$1" 2>/dev/null || :; }
+built() { "$avra" build "$fx/app" >"$tmp/log" 2>&1 || { echo "witness_place_kill: $1 failed:" >&2; tail -5 "$tmp/log" >&2; exit 1; }; }
 # every file the store holds, with its size and digest, in path order; a draft, which no build
 # reads and the next store opened removes once its process is gone, left out
 held() { (cd "$store" && find . -type f ! -path './tapes-build/*' ! -name '*.draft' -exec cksum {} + | sort -k3); }
 drafts() { find "$store" -name '*.draft' ! -path '*/tapes-build/*' | wc -l | tr -d ' '; }
-edit() { sed 's/compiler(s) kept/compiler(s) held/' "$tmp/orig.av" >"$file"; }
+edit() { sed 's/ · kept"/ · held"/' "$tmp/orig.av" >"$file"; }
 
 afresh
 built "the cold build"
@@ -43,7 +45,7 @@ held >"$tmp/held.before"
 
 edit
 status=0
-AVRA_KILL_AFTER_PLACE=1 "$avra" build packages/cli >"$tmp/log" 2>&1 || status=$?
+AVRA_KILL_AFTER_PLACE=1 "$avra" build "$fx/app" >"$tmp/log" 2>&1 || status=$?
 [ "$status" = 137 ] || { echo "witness_place_kill: the killed build exited $status, not 137" >&2; tail -5 "$tmp/log" >&2; exit 1; }
 unsigned "$tmp/killed"
 held >"$tmp/held.after"
@@ -68,7 +70,7 @@ echo "witness_place_kill: the binary the killed build placed is the cold one —
 afresh
 built "the cold build again"
 edit
-AVRA_KILL_AFTER_PLACE=1 "$avra" build packages/cli >"$tmp/log" 2>&1 || :
+AVRA_KILL_AFTER_PLACE=1 "$avra" build "$fx/app" >"$tmp/log" 2>&1 || :
 cp "$tmp/orig.av" "$file"
 built "the edit taken back after a kill"
 unsigned "$tmp/back"
