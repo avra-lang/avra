@@ -254,9 +254,7 @@ if [ "$slice" = seconds ]; then
     exit 0
 fi
 if [ "$slice" = unpack ]; then unpacked "$@"; fi
-# the seed keeps the rungs it climbs where `--ladder-cache <dir>` says, and takes up what is kept there
-ladder_cache=
-if [ "$slice" = seed ] && [ "${1:-}" = --ladder-cache ]; then ladder_cache=$(cd "${2:?gate: --ladder-cache names a directory}" && pwd); shift 2; fi
+# the seed is the pack: HEAD's compiler, built once and packed for every slice
 [ "$slice" = seed ] && slice=pack
 [ "$slice" = pack ] || [ "$slice" = census ] || slices | awk '{ print $1 }' | grep -qx "$slice" || { echo "gate: no slice \`$slice\` — \`sh tools/gate.sh list\` names them" >&2; exit 2; }
 
@@ -359,17 +357,17 @@ cold() { for p in "$@"; do find "packages/$p" -name .avra-cache -prune -exec fin
 compiler() {
     if compiler_stands; then return 0; fi
     if [ ! -x build/avra ]; then row compiler-recover make recover || return 1; fi
-    rungs_read
-    if [ -n "$rungs" ]; then
-        # A RUNG IS A TREE THE STANDING COMPILER CANNOT READ: each is built by the product of the one
-        # before (`make compiler`, `./wisp ladder`), as a pull request's check builds it, and HEAD's
-        # generation 1 by the last
-        echo "fact rungs $(echo $rungs | wc -w) over $(printf '%.8s' "$rung_base"): $rungs" >>"$out/rows"
-        row compiler-ladder env AVRA_STD_ANSWERS=0 make -s compiler RUNGS="$rungs" LADDER_BASE="$rung_base" LADDER_BOUND=1800 LADDER_CACHE="$ladder_cache" GENS=1 || return 1
-    else
-        row compiler-gen1 env AVRA_STD_ANSWERS=0 make avra || return 1
-    fi
+    row compiler-gen1 env AVRA_STD_ANSWERS=0 make avra || return 1
     row compiler-libs make -o avra libs
+}
+
+# A TRAIN CARRIES NO RUNG: it builds seed, generation 1 and generation 2 and matches them, nothing else. A
+# compiler feature lands alone; the compiler's own source adopts it in the next train, built by the
+# product that knows it.
+rungs_refused() {
+    echo "fact rungs $(echo $rungs | wc -w) over $(printf '%.8s' "$rung_base"): $rungs" >>"$out/rows"
+    judged train-rungs 1
+    echo "gate: a train carries no rung — $(echo $rungs | wc -w) commit(s) mark \`Rung:\` ($(echo $rungs)). Land the feature alone; the compiler's own source adopts it in the next train, built by the product that knows it." >&2
 }
 
 # THE RUNGS THIS BRANCH CARRIES over the program it lands on (tools/rungs.sh), oldest first, into
@@ -896,20 +894,6 @@ keeper_wants() {
 keepers_run() {
     for k in "$@"; do
         keeper_wants "$k" || { judged "keeper-$k-wants" 1; continue; }
-        # A RUNG TRAIN'S SEED IS OWED BY THE NEXT ONE: no seed reads a rung, so seed-check stands down, said,
-        # and the train's own compiler emits the seed (`make seed`) for the landing to commit as the next train
-        if [ "$k" = seed-check ]; then
-            rungs_read
-            if [ -n "$rungs" ]; then
-                echo "fact keeper seed-check SKIPPED: this train carries $(echo $rungs | wc -w) rung(s) ($rungs) — no seed reads a rung; its seed is emitted beside the verdict (seed.ll.gz), and the next train commits it" >>"$out/rows"
-                # the cli's whole IR is the largest thing a compiler is asked for (about 8 GB at its peak),
-                # past the shim's default cap: the emit is let take the runner, less a margin, as the Mac's seed is
-                row keeper-seed-emitted env AVRA_CAP_MB="$(awk '/^MemTotal:/ { print int($2 / 1024) - 1200 }' /proc/meminfo)" make -s -o avra seed &&
-                    cp bootstrap/seed.ll.gz bootstrap/seed.sources "$out/" &&
-                    git checkout -q -- bootstrap/seed.ll.gz bootstrap/seed.sources
-                continue
-            fi
-        fi
         owed=$(awk -v k="$k" '$1 == k { print $2; exit }' "$root/tools/gate/keepers.owed")
         if [ -z "$owed" ]; then
             row "keeper-$k" env AVRA_NO_SUPERVISOR_TESTS=1 UI_BROWSER_ENGINES="firefox webkit webkit-iphone" $(keeper_env "$k") ${keeper_via:-} make -s -o avra "$k"
@@ -1079,6 +1063,15 @@ facts() {
         "start=$(( (t1 - t0) / 10000000 ))ms avra-version=$(( (t2 - t1) / 10000000 ))ms" >>"$out/rows"
 }
 [ ! -x build/avra ] || facts
+
+if [ "$slice" = pack ]; then
+    rungs_read
+    if [ -n "$rungs" ]; then
+        rungs_refused
+        echo "GATE $slice $sha8 FAIL rows=$rows failed=$failed $(( $(date +%s) - began ))s"
+        exit 1
+    fi
+fi
 
 if compiler; then
     case $slice in
