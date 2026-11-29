@@ -7,7 +7,9 @@
 //! own.
 use @std.io.{make_dirs, write_text}
 use @std.process.{tool, cmd, inherited, exit_text, Ready, Exit, ProcessError}
-use @std.time.{ms, stamp}
+use @std.time.{ms, secs, stamp}
+use @std.net.{connect}
+use @std.text.{parse_int}
 use @std.http.frame.{framed, limits}
 use @std.http.http.{Request, Unrouted, Response, Pulled}
 use @std.http.body.{Body}
@@ -166,6 +168,29 @@ fn ended_by_signal() -> Result<string, ProcessError> {
     "${exit_text(exit)} ${released}${unclean_words(exit, child.err)}"
 }
 
+/// A running `dev` sent SIGTERM while a client holds one connection open, idle after its answer, as
+/// a browser's keep-alive does: whether it left cleanly.
+fn ended_holding_a_connection() -> Result<string, ProcessError> {
+    let root = plain_dir()
+    let asked = cmd(tool(avra_bin())?, ["dev", "--port", "0", root]) with { env: inherited(), timeout: hang_bound() }
+    mut child = asked.start(Ready.Line(" at http://127.0.0.1:"), ms(120000))?
+    let port = parse_int(
+        (child.out.split(" at http://127.0.0.1:").last() ?? "").split("/").first() ?? "",
+    ) ?? 0
+    let held = match connect("127.0.0.1", port, secs(5)) {
+        .Ok(c) -> c,
+        .Err(e) -> {
+            let _ = child.stop()
+            return .Ok("unconnected: ${e.describe().message}")
+        },
+    }
+    let _ = held.write("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".bytes())
+    let _ = held.read(4096)
+    let exit = child.stop()
+    let _ = held.close()
+    "${exit_text(exit)}${unclean_words(exit, child.err)}"
+}
+
 /// What `dev` said of its stopping, when it did not stop cleanly.
 fn unclean_words(exit: Exit, said: string) -> string { if exit is .Clean { "" } else { " — dev said: ${said}" } }
 
@@ -177,6 +202,14 @@ fn signal_said() -> string {
 spec "avra dev — stopped the way a service is" {
     given "a running server sent SIGTERM" {
         then "it leaves cleanly and its port is free again" { signal_said() == "clean true" }
+    }
+    given "a running server sent SIGTERM while a client holds a connection open" {
+        then "it leaves cleanly, the idle connection ended with it" {
+            match ended_holding_a_connection() {
+                .Ok(said) -> said,
+                .Err(e) -> "refused: ${e.describe().message}",
+            } == "clean"
+        }
     }
 }
 
