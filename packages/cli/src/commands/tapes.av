@@ -225,6 +225,7 @@ use @std.avrac.compiler.{
     LoweredFn,
     resolved_in,
 }
+use @std.relation.{codec, indexed_scope}
 use @std.io.{
     IoError,
     env,
@@ -276,7 +277,7 @@ use @std.program.query_engine.{QueryEngine, decodes_said, key_reader, query_engi
 use @std.program.saved_query.{ListedQuery, definitions_of, query, query_definition}
 use @std.program.answer_record.{Question}
 use @std.program.saved_derive.{Saved}
-use @std.program.worked_ahead.{Apart, answered_apart, cores_online, saved_by_heir}
+use @std.program.worked_ahead.{Apart, answered_apart, cores_online, each_apart, saved_by_heir}
 use @std.meta.{derive, guarded}
 use @std.program.sorted.{sorted_by}
 use @std.program.held_values.{held_spoken}
@@ -2087,7 +2088,9 @@ fn ran_held(engine: QueryEngine, disk: Disk, dir: string, shown: bool, all_made:
 }
 
 /// The program tests `tests`, all standing in the package on `disk`, made through `engine` and run,
-/// added to `tally`, each named as `spell` names its path.
+/// added to `tally`, each named as `spell` names its path. With a store `apart`, the tests are worked
+/// across the processes a build works ahead across, each test's outcome kept beside it and taken here
+/// in order; a test whose outcome no process kept is worked here.
 fn ran_in(
     engine: QueryEngine,
     disk: Disk,
@@ -2096,131 +2099,180 @@ fn ran_in(
     shown: bool,
     tally: RanTally,
     agreeing: string?,
+    apart: LayeredStore? = null,
 ) -> RanTally {
     let packaged = linking(engine, disk)
     let libraries = linked_libraries(engine, disk)
-    mut asking = engine
-    mut made = tally.made
-    mut evaluated = tally.evaluated
-    mut native = tally.native
-    mut failing = tally.failing
-    mut unmade = tally.unmade
-    mut proved = tally.proved
-    mut left = tally.left
-    mut wrong = tally.wrong
-    mut lines = tally.lines
-    mut owed = tally.owed
-    mut owed_ns = tally.owed_ns
-    for p in tests {
-        let path = p.path.substring(disk.root.length + 1, p.path.length)
-        let label = spell(p.path)
-        let expected = p.expected ?? ""
-        let kept = joined_path(disk.root, ".avra-cache/tapes-ran/${path.replace("/", "_")}")
-        let got: Cell<MadeProgram?> = Cell.new(null)
-        let maker = asking
-        let trapped = guarded(
-            () -> {
-                if !trap_hook().is_empty() && path.ends_with(trap_hook()) { defect("the making of ${path} trapped, as AVRA_RAN_TRAP asks") }
-                got.set(made_program(maker, disk.file_at(path)))
-                true
-            },
+    let asking = Cell.new(engine)
+    let worked = (i: int) -> {
+        let r = ran_test(asking.get(), disk, spell, tests[i], libraries, packaged, agreeing)
+        if r is .Trapped { asking.set(engine_afresh(disk)) }
+        r
+    }
+    for p in tests { let _ = remove(outcome_at(disk, p)) }
+    let ran_apart = apart != null &&
+        each_apart(
+            apart!,
+            tests.length,
+            ahead_count(),
+            (i: int) -> worked(i).encoded_in(indexed_scope()),
+            (i: int) -> outcome_at(disk, tests[i]),
         )
-        if trapped != null {
-            let said = "the compiler trapped making it: ${trapped ?? ""}"
-            failing.push("${label} (making): ${said}")
-            wrong.push("${label}: ${said}")
-            lines.push("${label}: ${said}")
-            asking = query_engine(
-                program_store_at(joined_path(disk.root, ".avra-cache/tapes")),
-                avra_fact_definitions(),
-                disk.name,
-            )
-            continue
-        }
-        let lowered = match got.get()! {
-            .Made(l) -> l,
-            .Unmade(why, at) -> {
-                unmade.set(why, (unmade.get(why) ?? 0) + 1)
-                left.push("${label}: ${why}, at ${at}")
-                lines.push("${label}: ${why}, at ${at} — not made on the program layer yet")
-                if shown { println("left: ${why} in ${label}, at ${at}") }
-                continue
-            },
-            .Refused(_) -> {
-                unmade.set(refused_why(), (unmade.get(refused_why()) ?? 0) + 1)
-                left.push("${label}: ${refused_why()}")
-                lines.push("${label}: ${refused_why()} — not made on the program layer yet")
-                if shown { println("left: ${refused_why()} in ${label}") }
-                continue
-            },
-        }
-        made = made + 1
-        let proof = "${kept}.proof"
-        let reads = agreement(asking, disk, p, agreeing)
-        let agreed = reads != null && text_at(proof) == reads
-        if p.evaluated && !agreed { owed = owed + 1 }
-        // LICENSED input.clock: a timing reads the clock, never an input of what is built
-        let began = now_ns()
-        let heard = if p.evaluated && !agreed {
-            [
-                Ran {
-                    engine: "eval",
-                    differs: evaluated_apart(
-                        lowered with { libraries: libraries },
-                        ProgramCall {
-                            symbol: ENTRY_SYMBOL,
-                            label: label,
-                            expected: expected,
-                            evaluated: true,
-                        },
-                        "${kept}.eval",
-                    ),
-                },
-            ]
-        } else {
-            []
-        }
-        // LICENSED input.clock: a timing reads the clock, never an input of what is built
-        owed_ns = owed_ns + now_ns() - began
-        if p.evaluated && agreed { evaluated = evaluated + 1 }
-        agreement_kept(proof, reads, heard)
-        let legs = heard
-            .concat(
-                [
-                    Ran {
-                        engine: "native",
-                        differs: native_differs(heard_as_case(lowered, label, expected), kept, packaged),
+    mut out = tally
+    for i, p in tests {
+        let kept = if ran_apart { outcome_kept(outcome_at(disk, p)) } else { null }
+        out = ran_folded(out, spell(p.path), kept ?? worked(i), shown)
+    }
+    out
+}
+
+/// How one program test came out: the compiler trapped making it, the layer can't make it yet or a
+/// law refuses a body it reaches, or it was made and run in each leg it owes.
+@codec
+enum TestRan {
+    Trapped(said: string)
+    Unmade(why: string, at: string)
+    Refused
+    Made(owed: bool, owed_ns: int, agreed: bool, legs: List<Ran>)
+}
+
+/// The program test `p` made through `engine` and run in each leg it owes.
+fn ran_test(
+    engine: QueryEngine,
+    disk: Disk,
+    spell: fn(string) -> string,
+    p: ProgramTest,
+    libraries: List<LinkedPackage>,
+    packaged: Linking,
+    agreeing: string?,
+) -> TestRan {
+    let path = p.path.substring(disk.root.length + 1, p.path.length)
+    let label = spell(p.path)
+    let expected = p.expected ?? ""
+    let kept = joined_path(disk.root, ".avra-cache/tapes-ran/${path.replace("/", "_")}")
+    let got: Cell<MadeProgram?> = Cell.new(null)
+    let trapped = guarded(
+        () -> {
+            if !trap_hook().is_empty() && path.ends_with(trap_hook()) { defect("the making of ${path} trapped, as AVRA_RAN_TRAP asks") }
+            got.set(made_program(engine, disk.file_at(path)))
+            true
+        },
+    )
+    if trapped != null { return TestRan.Trapped(trapped ?? "") }
+    let lowered = match got.get()! {
+        .Made(l) -> l,
+        .Unmade(why, at) -> { return TestRan.Unmade(why, "${at}") },
+        .Refused(_) -> { return TestRan.Refused },
+    }
+    let proof = "${kept}.proof"
+    let reads = agreement(engine, disk, p, agreeing)
+    let agreed = reads != null && text_at(proof) == reads
+    // LICENSED input.clock: a timing reads the clock, never an input of what is built
+    let began = now_ns()
+    let heard = if p.evaluated && !agreed {
+        [
+            Ran {
+                engine: "eval",
+                differs: evaluated_apart(
+                    lowered with { libraries: libraries },
+                    ProgramCall {
+                        symbol: ENTRY_SYMBOL,
+                        label: label,
+                        expected: expected,
+                        evaluated: true,
                     },
-                ],
-            )
-        for r in legs {
-            let differs? = r.differs else {
-                if r.engine == "eval" { evaluated = evaluated + 1 } else { native = native + 1 }
-                continue
-            }
-            failing.push("${label} (${r.engine}): ${differs}")
-            wrong.push(differs)
-            lines.push(differs)
-        }
-        if legs.all(it.differs == null) {
-            proved.push(label)
-            lines
-                .push("${label}: ${if p.evaluated { "eval == native" } else { "native" }} == expected")
-        }
+                    "${kept}.eval",
+                ),
+            },
+        ]
+    } else {
+        []
     }
-    RanTally {
-        made: made,
-        evaluated: evaluated,
-        native: native,
-        failing: failing,
-        unmade: unmade,
-        proved: proved,
-        left: left,
-        wrong: wrong,
-        lines: lines,
-        owed: owed,
-        owed_ns: owed_ns,
+    // LICENSED input.clock: a timing reads the clock, never an input of what is built
+    let owed_ns = now_ns() - began
+    agreement_kept(proof, reads, heard)
+    let native = Ran {
+        engine: "native",
+        differs: native_differs(heard_as_case(lowered, label, expected), kept, packaged),
     }
+    TestRan.Made(p.evaluated && !agreed, owed_ns, p.evaluated && agreed, heard.concat([native]))
+}
+
+/// `tally` with the program test `label`'s outcome `r` added, each line said as the suite says it.
+fn ran_folded(tally: RanTally, label: string, r: TestRan, shown: bool) -> RanTally {
+    match r {
+        .Trapped(trapped) -> {
+            let said = "the compiler trapped making it: ${trapped}"
+            tally with { failing: tally.failing.concat(["${label} (making): ${said}"]), wrong: tally.wrong.concat(["${label}: ${said}"]), lines: tally.lines.concat(["${label}: ${said}"]) }
+        },
+        .Unmade(why, at) -> {
+            if shown { println("left: ${why} in ${label}, at ${at}") }
+            unmade_folded(tally, why, "${label}: ${why}, at ${at}")
+        },
+        .Refused -> {
+            if shown { println("left: ${refused_why()} in ${label}") }
+            unmade_folded(tally, refused_why(), "${label}: ${refused_why()}")
+        },
+        .Made(owed, owed_ns, agreed, legs) -> made_folded(tally, label, owed, owed_ns, agreed, legs),
+    }
+}
+
+/// `tally` with a program test the layer can't make yet, for `why`, said as `line`.
+fn unmade_folded(tally: RanTally, why: string, line: string) -> RanTally {
+    mut unmade = tally.unmade
+    unmade.set(why, (unmade.get(why) ?? 0) + 1)
+    tally with { unmade: unmade, left: tally.left.concat([line]), lines: tally.lines.concat(["${line} — not made on the program layer yet"]) }
+}
+
+/// `tally` with a made program test `label` added: each leg that agreed counted, each that differs
+/// failing, and the test proved where every leg agreed.
+fn made_folded(
+    tally: RanTally,
+    label: string,
+    owed: bool,
+    owed_ns: int,
+    agreed: bool,
+    legs: List<Ran>,
+) -> RanTally {
+    let differing = [r for r in legs if r.differs != null]
+    let held = legs.filter(it.differs == null)
+    let evaluated = if agreed { 1 } else { 0 } + held.filter(it.engine == "eval").length
+    tally with { made: tally.made + 1, evaluated: tally.evaluated + evaluated, native: tally.native + held.filter(it.engine != "eval").length, failing: tally.failing.concat(["${label} (${r.engine}): ${r.differs!}" for r in differing]), wrong: tally.wrong.concat([r.differs! for r in differing]), lines: tally
+        .lines
+        .concat([r.differs! for r in differing])
+        .concat(
+            if differing.is_empty() {
+                [
+                    "${label}: ${if owed || agreed { "eval == native" } else { "native" }} == expected",
+                ]
+            } else {
+                []
+            },
+        ), proved: tally.proved.concat(if differing.is_empty() { [label] } else { [] }), owed: tally.owed + if owed { 1 } else { 0 }, owed_ns: tally.owed_ns + owed_ns }
+}
+
+/// Where a program test's outcome is kept while its tests are worked apart.
+fn outcome_at(disk: Disk, p: ProgramTest) -> string {
+    joined_path(
+        disk.root,
+        ".avra-cache/tapes-ran/${p.path.substring(disk.root.length + 1, p.path.length).replace("/", "_")}.ran",
+    )
+}
+
+/// The outcome a process kept at `path`, taken: absent where none was kept whole.
+fn outcome_kept(path: string) -> TestRan? {
+    let octets = match read_bytes(path) { .Ok(b) -> b, .Err(_) -> { return null } }
+    let _ = remove(path)
+    match TestRan.decoded_in(indexed_scope(), octets) { .Ok(r) -> r, .Err(_) -> null }
+}
+
+/// A fresh engine over the package's store, after a making that trapped.
+fn engine_afresh(disk: Disk) -> QueryEngine {
+    query_engine(
+        program_store_at(joined_path(disk.root, ".avra-cache/tapes")),
+        avra_fact_definitions(),
+        disk.name,
+    )
 }
 
 /// THE AGREEMENT A PROGRAM TEST'S EVALUATOR LEG IS KEPT BY, as the old runner keeps it: what the
@@ -2325,6 +2377,7 @@ export fn program_tested(paths: List<string>, timed: bool = false) -> int {
             false,
             RanTally {},
             compiler_identity(),
+            apart: s.store,
         )
         if !stands { eprintln(proofs_said(tally.owed, printing.length, tally.owed_ns / 1000000)) }
         s.engine.frontier_kept()
@@ -2721,6 +2774,7 @@ fn exit_spelled(e: Exit) -> string {
 
 /// One engine's run of a program test: how it differs from what the test expects, absent when it
 /// printed exactly that under every schedule the case runner ran.
+@codec
 type Ran = { engine: string, differs: string? }
 
 /// The symbol a made program's top level is known by.
