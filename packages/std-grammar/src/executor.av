@@ -906,12 +906,21 @@ fn match_repetition<T, N>(
 ) -> MatchResult<T, N> {
     mut cursor = entry
     mut bindings = entry_bindings
+    mut turns: List<List<Binding<T, N>>> = []
     mut collected: List<Captured<T, N>> = []
     mut diagnostics: List<Failure> = []
     mut farthest: FarthestFailure? = null
     mut count = 0
     while true {
-        let r = match_prim<T, N>(cx, rule_name, member, cursor, bindings, true, capped)
+        let r = match_prim<T, N>(
+            cx,
+            rule_name,
+            member,
+            cursor,
+            if member.collects { [] } else { bindings },
+            true,
+            capped,
+        )
         farthest = far_merge(farthest, r.farthest)
         // A repetition is a speculation boundary: a failed iteration
         // (committed included) ends the loop; its story lives in `farthest`.
@@ -920,7 +929,7 @@ fn match_repetition<T, N>(
             return fatal_defect<T, N>(
                 cx,
                 cursor,
-                labeled_bindings<T, N>(bindings, member, collected),
+                labeled_bindings<T, N>(turns_bound<T, N>(bindings, turns), member, collected),
                 diagnostics,
                 farthest,
             )
@@ -933,18 +942,51 @@ fn match_repetition<T, N>(
         }
         diagnostics = diagnostics.concat(r.diagnostics)
         collected.push(r.value)
-        bindings = r.bindings
+        if member.collects { turns.push(r.bindings) } else { bindings = r.bindings }
         cursor = r.cursor
         count = count + 1
     }
     if count < min { return missed<T, N>(cx, entry, entry_bindings, diagnostics, farthest) }
     matched<T, N>(
         cursor,
-        labeled_bindings<T, N>(bindings, member, collected),
+        labeled_bindings<T, N>(turns_bound<T, N>(bindings, turns), member, collected),
         captured_many<T, N>(collected),
         diagnostics,
         farthest,
     )
+}
+
+/// What a collecting repetition's turns captured, bound once over `bindings`: each label the turns
+/// bound, in the order a turn first bound it, holding every turn's values in turn order — what
+/// accumulating turn by turn answers, with one copy for the run instead of one a turn.
+fn turns_bound<T, N>(bindings: List<Binding<T, N>>, turns: List<List<Binding<T, N>>>) -> List<
+    Binding<T, N>,
+> {
+    distinct_labels([[b.label for b in turn] for turn in turns].flatten())
+        .fold(
+            bindings,
+            (acc: List<Binding<T, N>>, label: int) -> bind_label_all<T, N>(
+                acc,
+                label,
+                turn_values<T, N>(turns, label),
+            ),
+        )
+}
+
+/// Every value the turns bound under `label`, in turn order.
+fn turn_values<T, N>(turns: List<List<Binding<T, N>>>, label: int) -> List<Captured<T, N>> {
+    [held_values<T, N>(binding_for<T, N>(turn, label)) for turn in turns].flatten()
+}
+
+/// The values one turn holds under a label: a collected run's own, nothing when it bound none.
+fn held_values<T, N>(v: Captured<T, N>?) -> List<Captured<T, N>> {
+    let one? = v else { return [] }
+    match one { .Many(items) -> items, .Terminal(_) or .Node(_) or .Absent -> [one] }
+}
+
+/// `labels` with each kept at its first place only.
+fn distinct_labels(labels: List<int>) -> List<int> {
+    [l for i, l in labels if labels.index_of(l) == i]
 }
 
 /// The bindings with the fold's seed label holding the value so far,
