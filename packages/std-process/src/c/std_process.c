@@ -664,6 +664,32 @@ int64_t avra_proc_signal(int64_t h, int64_t sig, int64_t to_group) {
     return rc == 0 || errno == ESRCH ? 0 : -errno;
 }
 
+int64_t avra_sig_number(int64_t kind);
+
+/* A signal RELAYED to the child: the one this process was sent, named by
+   its kind in @std/task's `Sig` and sent as this system's number for it,
+   so a parent standing in front of a child is no wall between the child
+   and whoever signalled. 0, or what `avra_proc_signal` answers. */
+int64_t avra_proc_relay(int64_t h, int64_t kind) {
+    return avra_proc_signal(h, avra_sig_number(kind), 0);
+}
+
+/* THIS PROCESS ENDS AS ITS CHILD DID: signal `sig`, its default action
+   restored and unblocked, raised on itself, so whoever waits on this
+   process sees the death the child died, never a code standing in for
+   it. Answers only when the signal's default is not to end the process,
+   and then 128 + `sig`, the status a shell gives that death. */
+int64_t avra_proc_reraised(int64_t sig) {
+    signal((int)sig, SIG_DFL);
+    sigset_t one;
+    sigemptyset(&one);
+    sigaddset(&one, (int)sig);
+    sigprocmask(SIG_UNBLOCK, &one, NULL);
+    fflush(NULL);
+    raise((int)sig);
+    return 128 + sig;
+}
+
 int64_t avra_proc_pid(int64_t h) {
     Proc* p = proc_at(h);
     return p ? (p->pid < 0 ? -ESRCH : p->pid) : -EBADF;

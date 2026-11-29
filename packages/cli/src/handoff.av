@@ -1,0 +1,61 @@
+//! `avra dev` is the dev server's, never the compiler's: its words go to the
+//! `avra-dev` binary beside this one, whole and unparsed. The server stands
+//! outside the compiler, so nothing it reaches is the compiler's source. A
+//! parent in front of a child stands between it and nobody: every signal this
+//! process is sent is sent on, and this process ends as the server did.
+use @std.path.{dir_of, joined_path}
+use @std.process.{Child, Exit, Ready, cmd, exit, tool}
+use @std.task.{Sig, Signals, signals}
+use @std.time.{secs}
+use commands.{at_the_terminal, own_binary, refused_by_host}
+
+/// The signals a person or a service manager sends a server.
+const relayed_sigs: List<Sig> = [.Hup, .Int, .Quit, .Term, .Usr1, .Usr2, .Winch]
+
+/// `avra dev …` run by the dev server, this process ending as it ends; null for any other line, and
+/// a refusal's exit when the server could not be started.
+export fn dev_handed(words: List<string>) -> Exit? {
+    if words.first() != "dev" { return null }
+    let own? = own_binary() else {
+        eprintln(no_server())
+        return Exit.Code(2)
+    }
+    let server = match tool(joined_path(dir_of(own), "avra-dev")) {
+        .Ok(t) -> t,
+        .Err(e) -> { return Exit.Code(refused_by_host(e)) },
+    }
+    // ARMED BEFORE THE CHILD STARTS, so no signal falls in the gap
+    // LICENSED input.live_process: a hand-off parks on the process's own signals, and no compile answer reads it
+    let sent: Signals = signals(relayed_sigs)
+    let child = match at_the_terminal(cmd(server, words)).start(Ready.Started, secs(30)) {
+        .Ok(c) -> c,
+        .Err(e) -> { return Exit.Code(refused_by_host(e)) },
+    }
+    let end = spawn ended(child)
+    relaying(sent, child)
+    // the child's end ends this process, so only it answers
+    end.await
+    null
+}
+
+/// The child seen out, and this process ended as it ended — from a task of its own, so the
+/// entry's task is free to relay.
+fn ended(c: Child) {
+    mut child = c
+    match child.wait(null) {
+        .Ok(o) -> exit(o.exit),
+        .Err(e) -> exit(Exit.Code(refused_by_host(e))),
+    }
+}
+
+/// Every signal this process is sent, sent on to the child.
+fn relaying(sent: Signals, child: Child) {
+    while true {
+        let s? = sent.next() else { return }
+        child.relayed(s)
+    }
+}
+
+// ── voices ──────────────────────────────────────────────────────
+
+fn no_server() -> string { "avra dev: the dev server stands beside the compiler's binary, which this one cannot find" }

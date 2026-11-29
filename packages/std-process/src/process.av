@@ -17,6 +17,7 @@ use @std.time.{Duration, host_ms, now_ns, secs}
 use @std.errors.{Error, ErrorInfo, info}
 use @std.text.{nul_at}
 use @std.io.{env}
+use @std.task.{Sig, sig_kind}
 
 // THIS PACKAGE'S OWN C (src/c/std_process.c) — the spawn table, the
 // pipes, the signals and the reaping, every one answering an int. A
@@ -42,6 +43,8 @@ extern fn avra_proc_pid(h: int) -> int
 extern fn avra_proc_close(h: int) -> int
 extern fn avra_proc_executable(path: string) -> int
 extern fn avra_proc_signal_pid(pid: int, which: int) -> int
+extern fn avra_proc_relay(h: int, kind: int) -> int
+extern fn avra_proc_reraised(sig: int) -> int
 
 // THE RUNTIME'S OWN — the descriptor rows.
 extern fn avra_fd_read(fd: int, max: int) -> int
@@ -889,6 +892,12 @@ impl Child {
         self.ended_with(began)
     }
 
+    /// The signal this process was sent, sent on to the child: a parent in
+    /// front of a child stands between it and nobody.
+    fn relayed(s: Sig) {
+        let _ = avra_proc_relay(self.stage.h, sig_kind(s))
+    }
+
     /// The child ended: TERM to its tree, `stop_grace`, then KILL — and
     /// the exit it met. The handle is released.
     fn stop() -> Exit {
@@ -1608,9 +1617,13 @@ export fn plan() -> dyn Runner {
 // ── This program's own verdict ──────────────────────────────────
 
 /// Exit this program with a VERDICT, never a count: a tally of
-/// failures cannot be handed here by mistake.
+/// failures cannot be handed here by mistake. A `Signal` ends it by that
+/// signal, its default action restored, so a waiter sees that death.
 export fn exit(v: Exit) {
-    avra_process_exit(status_of(v))
+    match v {
+        .Signal(s, _) -> avra_process_exit(avra_proc_reraised(s)),
+        .Clean or .Code(_) -> avra_process_exit(status_of(v)),
+    }
 }
 
 /// An exit as the process status a shell would see: the code, or
