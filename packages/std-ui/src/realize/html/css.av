@@ -17,9 +17,9 @@ use realize.html.tags.{HtmlTag}
 
 /// One atomic rule: its class name (already state-prefixed), the state
 /// it applies in, the selector it applies under (the parent axis a size
-/// or a growth speaks for; nothing for a rule that needs no parent), and
-/// the declaration it carries.
-export type CssRule = { name: string, state: Interaction?, under: string, decl: string }
+/// or a growth speaks for; nothing for a rule that needs no parent), the
+/// declaration it carries, and the media it holds under (nothing: every one).
+export type CssRule = { name: string, state: Interaction?, under: string, decl: string, media: string = "" }
 
 /// The pseudo-class a state maps to on the web — ONE match, so no
 /// per-row aggregate settles.
@@ -395,15 +395,33 @@ export fn drawn_box(n: Node) -> Box {
     n.box with { layout: n.box.layout with { height: .Fixed(height) } }
 }
 
+/// Every rule a node names: its box's and its states'.
+fn own_rules(n: Node) -> List<CssRule> { node_rules(n.prim, drawn_box(n)).concat([r for a in n.attrs for r in state_rules(a)]) }
+
+/// The rules a state draws: a selected node's mark, which stands where a system's own colours
+/// replace every background — a border at the inline start in the node's own ink, and bold, the
+/// border in the system's highlight under forced colours. Any other attribute draws none here.
+fn state_rules(a: Attribute) -> List<CssRule> {
+    match a { .Selected(on) -> if on { selected_rules() } else { [] }, rest -> [] }
+}
+
+fn selected_rules() -> List<CssRule> {
+    rule("selected", null, "border-inline-start:3px solid currentColor;font-weight:700")
+        .concat(
+            rule("selected", null, "border-inline-start-color:Highlight")
+                .map(it with { media: "forced-colors:active" }),
+        )
+}
+
 /// Every rule a tree's nodes name, in walk order.
 export fn rules_of(n: Node) -> List<CssRule> {
-    node_rules(n.prim, drawn_box(n)).concat([r for c in n.children for r in rules_of(c)])
+    own_rules(n).concat([r for c in n.children for r in rules_of(c)])
 }
 
 /// Every class a node names, once, in rule order.
 /// A stamped node also names its theme's scope, where `scopes` (`scopes_of` its page) holds it.
 export fn class_names(n: Node, scopes: List<string> = []) -> List<string> {
-    let own = names_once([r.name for r in node_rules(n.prim, drawn_box(n))])
+    let own = names_once([r.name for r in own_rules(n)])
     let stamp? = rethemed(n) else { return own }
     let scope? = theme_scope(stamp.theme, scopes) else { return own }
     own.concat([scope])
@@ -417,8 +435,8 @@ export fn distinct_rules(rules: List<CssRule>) -> List<CssRule> {
     mut seen: List<string> = []
     mut out: List<CssRule> = []
     for r in rules {
-        if !seen.contains("${r.under}${r.name}") {
-            seen = seen.concat(["${r.under}${r.name}"])
+        if !seen.contains("${r.media}${r.under}${r.name}") {
+            seen = seen.concat(["${r.media}${r.under}${r.name}"])
             out = out.concat([r])
         }
     }
@@ -476,6 +494,7 @@ fn appearance_vocabulary() -> List<CssRule> {
         [text_size_rule(z, s) for s in states() for z in TypeSize.every()].flatten(),
         [line_height_rule(h, s) for s in states() for h in LineHeight.every()].flatten(),
         [tracking_rule(t, s) for s in states() for t in Tracking.every()].flatten(),
+        selected_rules(),
     ]
         .flatten()
 }
@@ -589,7 +608,10 @@ fn pseudo_of(s: Interaction?) -> string {
     }
 }
 
-fn rule_source(r: CssRule) -> string { "${r.under}${selector(r.name)}${pseudo_of(r.state)}{${r.decl}}" }
+fn rule_source(r: CssRule) -> string {
+    let own = "${r.under}${selector(r.name)}${pseudo_of(r.state)}{${r.decl}}"
+    if r.media.is_empty() { own } else { "@media(${r.media}){${own}}" }
+}
 
 /// These tags as one selector.
 fn tags(of: List<HtmlTag>) -> string { [t.word() for t in of].join(",") }
