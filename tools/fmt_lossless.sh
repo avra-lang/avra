@@ -7,28 +7,28 @@
 # counts FILES that do not come back at all, whatever the cause —
 # comment loss, a reordered annotation, a dropped `export`, layout.
 #
-# ONE PROCESS, TREE-WIDE: `avra fmt --check` walks every package
-# under `root` itself, in a digest-keyed cache of its own
-# (cli/commands/fmt.av, avra-8sb5.25.37) — the per-file `avra` this
-# script once spawned (~730 times, ~30s of nothing but process
-# launches) is gone; the whole tree now runs cold in seconds and warm
-# in under one. GATE-CHECKED: the tree reports 0 differing
-# (docs/2026_09_21_FORMATTER_DESIGN.md §4, §10 phase 4), and `avra fmt
+# EVERY TRACKED `.av`, NAMED: the files are git's list, never a walk of
+# one directory, so a nested package, a case under tools/ and a
+# benchmark are each judged, and the summary says how many were
+# examined. A file that is its case's evidence — its case's expected
+# words read the source as written (cli/commands/fmt.av,
+# `fixture_as_written`) — is skipped by `fmt` itself, each one said;
+# there is no list here. ONE PROCESS for the whole tree; `avra fmt
 # --check`'s own exit status IS this script's — 1 when anything
-# differs, 0 otherwise.
+# differs or is refused, 0 otherwise.
 set -u
 avra=${AVRA:-build/avra}
 root=${1:-.}
-# `shift` with NOTHING left to shift is an ORDINARY failure under bash
-# (which `|| true` catches) and a FATAL one under dash — Ubuntu's
-# `/bin/sh`, and so every Sprite's — where a shift past `$#` aborts
-# the script before `|| true` is ever consulted. `make fmt-lossless`
-# calls this with zero arguments, so the bare form crashed on every
-# Linux run and never once on a Mac's bash-as-sh (found running the
-# land train's own Sprite proof, docs/2026_09_29_LAND_TRAIN.md).
+# `shift` with NOTHING left to shift is fatal under dash, so it is guarded
 [ "$#" -gt 0 ] && shift
 if [ "$#" -gt 0 ]; then
     "$avra" fmt --check "$@"
-else
-    "$avra" fmt --check "$root/packages"
+    exit
 fi
+case $avra in /*) ;; *) avra=$(pwd)/$avra ;; esac
+files=$(git -C "$root" ls-files -- '*.av') || { echo "fmt-lossless: $root is no git tree, so no tracked file is known" >&2; exit 1; }
+[ -n "$files" ] || { echo "fmt-lossless: git tracks no .av under $root" >&2; exit 1; }
+# each path is handed over as one word, so a tracked path holding a space is refused by name
+spaced=$(printf '%s\n' "$files" | grep '[[:space:]]' || :)
+[ -z "$spaced" ] || { echo "fmt-lossless: a tracked path holds a space, which this list cannot hand over: $spaced" >&2; exit 1; }
+cd "$root" && "$avra" fmt --check $files
