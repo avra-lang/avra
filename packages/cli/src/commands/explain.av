@@ -35,7 +35,7 @@ type ExplainCmd = {}
 
 /// What `avra explain` was asked: about what, in which form, and the
 /// directory a relative target is read from.
-type Asked = { target: string, from: string, stats: bool = false, why: bool = false, sites: bool = false, cost: bool = false, libs: bool = false, closure: bool = false }
+type Asked = { target: string, from: string, stats: bool = false, why: bool = false, sites: bool = false, cost: bool = false, libs: bool = false, closure: bool = false, more: List<string> = [] }
 
 /// What an answer or a refusal prints, line by line.
 alias Lines = Result<List<string>, List<string>>
@@ -65,6 +65,7 @@ impl Runnable for ExplainCmd {
                     cost: args.has_flag("cost"),
                     libs: args.has_flag("libs"),
                     closure: args.has_flag("closure"),
+                    more: args.args_of("more"),
                 },
             ),
         )
@@ -88,23 +89,19 @@ fn printed(said: Lines) -> int {
 /// What a form answers: the lines it prints, or the lines of its refusal.
 /// Every refusal the words alone decide is spoken before anything is read.
 fn explain_answer(a: Asked) -> Lines {
+    if a.closure && (a.stats || a.why || a.sites || a.cost || a.libs) { return .Err([closure_alone()]) }
+    if a.closure { return closures_answer([a.target].concat(a.more), a.from) }
+    if !a.more.is_empty() { return .Err([one_target()]) }
     let aim = match aimed(a.target, a.from) { .Ok(aim) -> aim, .Err(why) -> { return .Err([why]) } }
     if a.stats && a.why { return .Err([stats_or_why()]) }
     if a.sites && (a.stats || a.why) { return .Err([sites_alone()]) }
     if a.cost && (a.stats || a.why || a.sites) { return .Err([cost_alone()]) }
     if a.libs && (a.stats || a.why || a.sites || a.cost) { return .Err([libs_alone()]) }
-    if a.closure && (a.stats || a.why || a.sites || a.cost || a.libs) { return .Err([closure_alone()]) }
     let subject = match placed(a.target, aim.subject) {
         .Ok(subject) -> subject,
         .Err(why) -> { return .Err([why]) },
     }
     if a.libs { return if subject is .Package { libs_answer(aim.root) } else { .Err([libs_wants_package(a.target)]) } }
-    if a.closure {
-        return match subject {
-            .File(at) -> closure_answer(aim.root, at),
-            .Package or .Decl(_) or .Query(_) -> .Err([closure_wants_file(a.target)]),
-        }
-    }
     if a.why { return why_answer(aim.root) }
     if a.sites { return sites_answer(a, aim.root, subject) }
     if a.cost { return cost_answer(a, aim.root, subject) }
@@ -456,6 +453,10 @@ export command explain {
     arg target {
         description: "a file, a package's directory, `@name` for a declaration, or an answer as `query(subject)` — the package the command stands in when absent"
     }
+    arg more {
+        description: "with `--closure`, further test files or directories"
+        variadic: true
+    }
     flag stats { description: "count the package's kept answers and their reads, a row a query" }
     flag why { description: "why the last build of the package was worked out again: the way from the input that moved to the build" }
     flag sites { description: "for a fn `@name`, what each call of its body was resolved to: a declared fn, a method, a generic instance, an extern row; hosted, gathering" }
@@ -488,7 +489,7 @@ fn libs_answer(root: string) -> Lines {
 
 fn closure_alone() -> string { "avra: `explain --closure` is a form of its own — it goes with none of `--stats`, `--why`, `--sites`, `--cost` or `--libs`" }
 
-fn closure_wants_file(target: string) -> string { "avra: `explain --closure` reads a test file's answers — `${target}` is not a file" }
+fn one_target() -> string { "avra: `explain` reads one target — only `--closure` takes several" }
 
 fn libs_alone() -> string { "avra: `explain --libs` is a form of its own — it goes with none of `--stats`, `--why`, `--sites` or `--cost`" }
 

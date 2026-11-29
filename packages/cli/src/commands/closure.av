@@ -1,4 +1,4 @@
-//! `avra explain --closure <test>` — EVERYTHING A TEST'S CHECK READ, from the store alone. The roots are
+//! `avra explain --closure <path>…` — EVERYTHING A TEST'S CHECK READ, from the store alone. The roots are
 //! the answers keyed by the test's file; the closure is every answer their kept read sets reach, through
 //! the package's own store and the machine's. It names the files read (and those read WHOLE, by their
 //! text), the declarations read (an item-keyed answer, named and printed from the file as it stands),
@@ -19,7 +19,7 @@
 use @std.avrac.compiler.{ItemId, item_key, items_of_text}
 use @std.avrac.core.{distinct, hex_word}
 use @std.io.{is_dir, list_dir, read_text}
-use @std.path.{dir_of, joined_path, normalized}
+use @std.path.{dir_of, is_absolute, joined_path, normalized}
 use @std.program.sorted.{sorted_by}
 use @std.text.{text_before}
 use @std.json.{Json, field, to_text}
@@ -48,10 +48,73 @@ export type Closure = {
     decls: List<ClosedDecl>,
 }
 
-/// The closure of the test at `at`, in the package at `root`, as one JSON line.
-fn closure_answer(root: string, at: string) -> Lines {
+/// The closure of every test the paths name — a test file, or each test under a directory (a `tests/`
+/// directory, a program test's, a package root) — one JSON line each, in one process: each package's
+/// store is read once for all of its tests. A path that names no test answers a line saying so.
+fn closures_answer(paths: List<string>, from: string) -> Lines {
     let print? = own_print() else { return .Err([no_own_print()]) }
-    .Ok([closure_json(closure_of(root, file_named(root, at), layers_for(root, print), print))])
+    mut layers: Map<string, Layers> = {}
+    mut lines: List<string> = []
+    for path in paths {
+        let at = if is_absolute(path) { normalized(path) } else { normalized(joined_path(from, path)) }
+        let root? = package_root(if is_dir(at) { at } else { dir_of(at) }) else {
+            lines.push(closure_json(refused_closure(path, no_package_above(at))))
+            continue
+        }
+        if !exists_at(at) {
+            lines.push(closure_json(refused_closure(path, no_such_path(path))))
+            continue
+        }
+        let tests = if is_dir(at) { tests_under(at) } else { [at] }
+        if tests.is_empty() {
+            lines.push(closure_json(refused_closure(path, no_tests(path))))
+            continue
+        }
+        if !layers.has(root) { layers.set(root, layers_for(root, print)) }
+        lines = lines
+            .concat(
+                [closure_json(closure_of(root, file_named(root, t), layers.get(root)!, print)) for t in tests],
+            )
+    }
+    .Ok(lines)
+}
+
+fn refused_closure(path: string, why: string) -> Closure {
+    Closure {
+        test: path,
+        complete: false,
+        why: why,
+        digest: "",
+        files: [],
+        whole: [],
+        runs: [],
+        whole_by: [],
+        c: [],
+        decls: [],
+    }
+}
+
+/// Every test under `dir`, in byte order: a `*_test.av` under a `tests/` directory, and a program test
+/// (`tests/<name>/<name>.av`). Build products and caches are left out.
+fn tests_under(dir: string) -> List<string> {
+    in_text_order(
+        concat_c(
+            [when {
+                is_dir(p) && (n == "build" || n.starts_with(".")) -> []
+                is_dir(p) -> tests_under(p)
+                is_test(p) -> [p]
+                _ -> []
+            } for n in list_dir(dir) catch [] for p in [joined_path(dir, n)]],
+        ),
+    )
+}
+
+fn is_test(path: string) -> bool {
+    let parts = path.split("/")
+    let n = parts.length
+    if n < 2 || !path.ends_with(".av") { return false }
+    parts[n - 2] == "tests" && path.ends_with("_test.av") ||
+        n >= 3 && parts[n - 3] == "tests" && parts[n - 1] == "${parts[n - 2]}.av"
 }
 
 /// The package's own store and the machine's, the packs this compiler wrote alone.
@@ -344,6 +407,8 @@ export fn closure_json(c: Closure) -> string {
 }
 
 // ── voices ──
+
+fn no_tests(path: string) -> string { "${path} holds no test" }
 
 fn no_own_print() -> string { "avra: `explain --closure` needs this compiler's own print, and it could not read its binary" }
 
