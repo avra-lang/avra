@@ -5,12 +5,12 @@
 # compiler cache both ask it, so "did the compiler change" has one answer.
 #
 #   sh tools/compiler_paths.sh [<root>]          # one path per line
-#   sh tools/compiler_paths.sh --key [<root>]    # a hash of what git holds there
+#   sh tools/compiler_paths.sh --key [<root>]    # a hash of the compiler source as it stands there
 #
 # A package's tests/ are never the compiler's: a build never reads them, and
 # the key leaves them out. So the walk reads no test source, and an edge is a
-# `use` that begins a line: a program quoted in a string imports nothing. The key reads the INDEX, so it names a commit's
-# tree; a caller hashing a dirty tree walks the paths itself.
+# `use` that begins a line: a program quoted in a string imports nothing. The key hashes each file
+# git tracks as it stands, so a clean tree keys as its commit and an edit moves it.
 set -eu
 key=0
 [ "${1:-}" != --key ] || { key=1; shift; }
@@ -61,7 +61,17 @@ if [ "$key" = 1 ]; then
     # hash nothing into a key every tree would share.
     files=$(git ls-files -s -- $listed | awk -F'\t' '$2 !~ /(^|\/)tests\//')
     [ -n "$files" ] || { echo "compiler_paths: git lists no compiler source here" >&2; exit 1; }
-    printf '%s\n' "$files" | git hash-object --stdin
+    # EACH FILE AS IT STANDS: its blob hashed from the tree (one `hash-object` for all), written in the
+    # index's own line, so a clean tree keys exactly as its commit does and an edit moves the key; a file
+    # git tracks and the tree no longer holds is left out, as a build would find it
+    present=$(printf '%s\n' "$files" | cut -f2 | while IFS= read -r p; do [ ! -f "$p" ] || printf '%s\n' "$p"; done)
+    [ -n "$present" ] || { echo "compiler_paths: no compiler source stands here" >&2; exit 1; }
+    blobs=$(printf '%s\n' "$present" | git hash-object --stdin-paths)
+    awk -v P="$present" -v B="$blobs" -v F="$files" 'BEGIN {
+        n = split(P, p, "\n"); split(B, b, "\n"); for (i = 1; i <= n; i++) sha[p[i]] = b[i]
+        n = split(F, f, "\n")
+        for (i = 1; i <= n; i++) { split(f[i], t, "\t"); if (!(t[2] in sha)) continue; split(t[1], m, " "); printf "%s %s 0\t%s\n", m[1], sha[t[2]], t[2] }
+    }' | git hash-object --stdin
 else
     paths
 fi
