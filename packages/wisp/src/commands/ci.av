@@ -1,0 +1,126 @@
+//! `wisp ci <verb> …` — what a CI step asks of the run it stands in.
+//!
+//!     wisp ci drop-caches --api <repo api> --prefix <p> --keep <suffix>
+//!                                              every Actions cache keyed under the prefix but the kept one
+//!                                              (`--dry-run` says which, and drops none)
+use @std.cli.{CliResult, Runnable, arg, command, flag, option}
+use @std.io.{env_or}
+use @std.json.{Json, parse}
+use @std.process.{cmd, inherited, tool}
+use @std.time.{secs}
+
+type CiCmd = {}
+
+impl Runnable for CiCmd {
+    fn run(args: CliResult) -> int {
+        match args.arg("verb") {
+            "drop-caches" -> drop_caches(
+                args.option("api"),
+                args.option("prefix"),
+                args.option("keep"),
+                args.has_flag("dry_run"),
+            ),
+            _ -> usage(),
+        }
+    }
+}
+
+export command ci {
+    description: "What a CI step asks of its run: `drop-caches`, a lane's older saves deleted"
+    arg verb {
+        description: "`drop-caches`"
+        required: true
+    }
+    option api { description: "drop-caches: the repository's API root, `\$GITHUB_API_URL/repos/<owner>/<repo>`" }
+    option prefix { description: "drop-caches: the cache keys' prefix" }
+    option keep { description: "drop-caches: the kept cache's key suffix" }
+    flag dry_run { description: "drop-caches: say what would be dropped, and drop nothing" }
+    run: CiCmd {}
+}
+
+fn usage() -> int {
+    eprintln("usage: wisp ci drop-caches --api <a> --prefix <p> --keep <k> [--dry-run]")
+    2
+}
+
+/// Every Actions cache whose key begins `prefix` and does not end `keep`, deleted and said.
+fn drop_caches(api: string, prefix: string, keep: string, dry: bool) -> int {
+    if api == "" || prefix == "" || keep == "" { return usage() }
+    let token = env_or("GH_TOKEN", "")
+    let listed = fetched("${api}/actions/caches?key=${prefix}&per_page=100", token)
+    let caches = items_at(listed, "actions_caches")
+    if listed is .Null {
+        eprintln("ci: ${api}/actions/caches did not answer")
+        return 1
+    }
+    for c in dropped_of(caches, prefix, keep) {
+        if dry {
+            println("would drop ${text_at(c, "key")}")
+            continue
+        }
+        if !deleted("${api}/actions/caches/${int_at(c, "id")}", token) {
+            eprintln("ci: cache ${text_at(c, "key")} was not deleted")
+            return 1
+        }
+        println("dropped ${text_at(c, "key")}")
+    }
+    0
+}
+
+/// The caches a sweep drops: keyed under the prefix, and not the kept one.
+export fn dropped_of(caches: List<Json>, prefix: string, keep: string) -> List<Json> {
+    caches
+        .filter((c) -> text_at(c, "key").starts_with(prefix) && !text_at(c, "key").ends_with(keep))
+}
+
+/// The caches of an Actions cache list's text, or none when it is no JSON array.
+export fn caches_of(text: string) -> List<Json> { match parse(text) catch Json.Null { .Arr(items) -> items, rest -> [] } }
+
+fn member(v: Json, key: string) -> Json {
+    match v { .Obj(fields) -> fields.find(it.key == key)?.value ?? Json.Null, rest -> Json.Null }
+}
+
+fn text_at(v: Json, key: string) -> string { match member(v, key) { .Str(s) -> s, rest -> "" } }
+
+fn int_at(v: Json, key: string) -> int { match member(v, key) { .Int(n) -> n, rest -> 0 } }
+
+fn items_at(v: Json, key: string) -> List<Json> { match member(v, key) { .Arr(items) -> items, rest -> [] } }
+
+/// The API's answer at `url`, or null JSON when it did not answer.
+fn fetched(url: string, token: string) -> Json {
+    let curl? = match tool("curl") { .Ok(t) -> t, .Err(_) -> null } else { return Json.Null }
+    let words = [
+        "-fsS",
+        "-m",
+        "30",
+        "-H",
+        "Authorization: Bearer ${token}",
+        "-H",
+        "Accept: application/vnd.github+json",
+        url,
+    ]
+    match (cmd(curl, words) with { env: inherited(), timeout: secs(60) }).run() {
+        .Ok(o) -> parse(o.stdout) catch Json.Null,
+        .Err(_) -> Json.Null,
+    }
+}
+
+fn deleted(url: string, token: string) -> bool {
+    let curl? = match tool("curl") { .Ok(t) -> t, .Err(_) -> null } else { return false }
+    let words = [
+        "-fsS",
+        "-m",
+        "30",
+        "-X",
+        "DELETE",
+        "-H",
+        "Authorization: Bearer ${token}",
+        "-H",
+        "Accept: application/vnd.github+json",
+        url,
+    ]
+    match (cmd(curl, words) with { env: inherited(), timeout: secs(60) }).run() {
+        .Ok(_) -> true,
+        .Err(_) -> false,
+    }
+}
