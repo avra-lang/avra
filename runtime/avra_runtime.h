@@ -159,6 +159,10 @@ typedef struct {
     const char* (*refused)(int64_t code);
 } AvraPool;
 void avra_pool_install(const AvraPool* pool);
+// THE POOL'S SIZE: the bytes a slot covers, the most slots a pool holds, and how many this machine's
+// pool holds (runtime/avra_pool_size.c) — 0 when the pool is turned off.
+enum { AVRA_POOL_SLOT_BYTES = 256 << 20, AVRA_POOL_MOST_SLOTS = 1024 };
+int64_t avra_pool_slots_sized(void);
 // What tasks abandoned while holding the world held, let go: only that
 // share, never the holds a live task stands in.
 void avra_clock_holds_let_go(int64_t n);

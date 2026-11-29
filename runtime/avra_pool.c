@@ -28,9 +28,6 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
-#if defined(__APPLE__)
-#include <sys/sysctl.h>
-#endif
 #include "avra_door.h"
 #include "avra_settings.h"
 #include "avra_platform.h"
@@ -38,14 +35,10 @@
 
 #if AVRA_MEASURES_MEMORY && !defined(__wasm32__)
 
-enum { SLOT_BYTES = 256 << 20, MOST_SLOTS = 1024, PATH_BYTES = 4096 };
+enum { SLOT_BYTES = AVRA_POOL_SLOT_BYTES, MOST_SLOTS = AVRA_POOL_MOST_SLOTS, PATH_BYTES = 4096 };
 
 // What a process may use before it holds any slot.
 static const int64_t FREE_BYTES = (int64_t)SLOT_BYTES;
-
-// The share of the machine's memory the pool hands out; the rest is the system's, and every
-// process's free allowance.
-static const int64_t POOL_PERCENT = 60;
 
 // How long a process holding slots waits for one more before it refuses.
 static const int64_t GROWTH_WAIT_MS = 120000;
@@ -55,17 +48,6 @@ static int64_t g_wait_ms = GROWTH_WAIT_MS;
 static int g_held[MOST_SLOTS];
 static int g_held_count = 0;
 static char g_dir[PATH_BYTES];
-
-static int64_t machine_bytes(void) {
-#if defined(__APPLE__)
-    int64_t bytes = 0;
-    size_t size = sizeof bytes;
-    return sysctlbyname("hw.memsize", &bytes, &size, NULL, 0) == 0 ? bytes : 0;
-#else
-    long pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGESIZE);
-    return pages > 0 && page > 0 ? (int64_t)pages * page : 0;
-#endif
-}
 
 // A forked child holds none of its parent's slots: its memory is its own, and the parent's copy
 // of each descriptor keeps the parent's lock. The child asks this itself, first, while the
@@ -80,11 +62,10 @@ static void pool_forked(void) {
 static void pool_settled(void) {
     if (g_slot_count >= 0) return;
     g_slot_count = 0;
-    const char* sized = getenv(AVRA_SET_MEM_POOL_MB);
-    int64_t bytes = sized && *sized ? (int64_t)atoll(sized) << 20 : machine_bytes() / 100 * POOL_PERCENT;
+    int64_t slots = avra_pool_slots_sized();
     const char* waits = getenv(AVRA_SET_MEM_POOL_WAIT_MS);
     if (waits && *waits) g_wait_ms = atoll(waits);
-    if (bytes <= 0) return;
+    if (slots <= 0) return;
     const char* placed = getenv(AVRA_SET_MEM_POOL_DIR);
     if (placed && *placed) {
         snprintf(g_dir, sizeof g_dir, "%s", placed);
@@ -95,8 +76,7 @@ static void pool_settled(void) {
         snprintf(g_dir, sizeof g_dir, "%s/avra-pool", base);
     }
     if (mkdir(g_dir, 0700) != 0 && errno != EEXIST) return;
-    int64_t slots = bytes / SLOT_BYTES;
-    g_slot_count = (int)(slots < 1 ? 1 : slots > MOST_SLOTS ? MOST_SLOTS : slots);
+    g_slot_count = (int)slots;
 }
 
 // One free slot taken, its file naming this process, or -1 when every slot is held.
