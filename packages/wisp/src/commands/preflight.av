@@ -206,9 +206,10 @@ type ShardRun = { ran: Ran, shards: List<List<AskedPath>>, runs: List<string> }
 fn shard_run(batch: List<List<AskedPath>>, avra: string, package: string) -> ShardRun {
     let runs = ["build/preflight/tests-${log_name(package)}-${i}-${blake3_hex(paths_of(s).join(" ").bytes()).substring(0, 8)}.run" for i, s in batch]
     let lines = [shard_line(avra, package, paths_of(s), runs[i]) for i, s in batch]
-    let name = "tests packages/${package} (${batch.length} shard(s), ${batch.fold(0, (n, s) -> n + s.length)} path(s))"
+    let first = (runs.first() ?? "").split("-").last() ?? ""
+    let name = "tests packages/${package} ${first.replace(".run", "")} (${batch.length} shard(s), ${batch.fold(0, (n, s) -> n + s.length)} path(s))"
     ShardRun {
-        ran: step(Work { name: name, secs: 0, line: "${lines.join(" & ")}; wait" }),
+        ran: timed(Work { name: name, secs: 0, line: "${lines.join(" & ")}; wait" }),
         shards: batch,
         runs: runs,
     }
@@ -246,7 +247,8 @@ fn shard_said(r: ShardRun, pages: bool) -> ShardSaid {
                 )
             } else {
                 held = false
-                println(stdout_of("grep -v '^verdict\\|^empty\$' ${run}.judged | tail -12"))
+                let judged = stdout_of("grep -v '^verdict\\|^empty\$' ${run}.judged | tail -12")
+                println(if judged.trim().is_empty() { stdout_of("tail -6 ${run}") } else { judged })
             }
         }
         for a in s {
@@ -549,18 +551,34 @@ fn cheaper(a: Work, b: Work) -> bool { a.secs < b.secs || a.secs == b.secs && te
 
 // THE RUN
 
-/// One unit run under `sh -c`, its words kept in build/preflight/<name>.log.
+/// One unit run under `sh -c`, its words kept in build/preflight/<name>.log, judged by its status.
 fn step(u: Work) -> Ran {
+    let l = ran_line(u)
+    println(
+        "preflight: ${if l.status == 0 { "pass" } else { "FAIL" }} ${u.name} ${tenths(l.ms)} s${if l.status == 0 { "" } else { " — ${l.log}" }}",
+    )
+    if l.status != 0 { println(stdout_of("tail -15 ${l.log}")) }
+    Ran { name: u.name, held: l.status == 0, secs: l.ms / 1000 }
+}
+
+/// One unit whose verdict is judged after it, so its run says only how long it took.
+fn timed(u: Work) -> Ran {
+    let ms = ran_line(u).ms
+    println("preflight: ran ${u.name} ${tenths(ms)} s")
+    Ran { name: u.name, held: true, secs: ms / 1000 }
+}
+
+/// A unit's status, its milliseconds and its log.
+type Stepped = { status: int, ms: int, log: string }
+
+fn ran_line(u: Work) -> Stepped {
     let log = "build/preflight/${log_name(u.name)}.log"
     let began = host_ms()
     let st = status("mkdir -p build/preflight && { ${u.line}; } > ${log} 2>&1")
-    let ms = host_ms() - began
-    println(
-        "preflight: ${if st == 0 { "pass" } else { "FAIL" }} ${u.name} ${ms / 1000}.${ms % 1000 / 100} s${if st == 0 { "" } else { " — ${log}" }}",
-    )
-    if st != 0 { println(stdout_of("tail -15 ${log}")) }
-    Ran { name: u.name, held: st == 0, secs: ms / 1000 }
+    Stepped { status: st, ms: host_ms() - began, log: log }
 }
+
+fn tenths(ms: int) -> string { "${ms / 1000}.${ms % 1000 / 100}" }
 
 /// The one verdict: what ran, what refused, and the run's wall.
 fn ended(ran: List<Ran>, began: int, refused_before: List<string>) -> int {
