@@ -28,7 +28,7 @@ use @std.io.{
 use @std.text.{parse_int}
 use @std.time.{now_ms}
 use query_engine.{QueryDefinition, QueryEngine, query_engine, waits_said}
-use query_times.{QueryTimes, TimedSide}
+use query_times.{FamilyTime, QueryTimes, TimedSide, times_read, times_written}
 use hash_keyed_table.{HashKeyedTable, hash_keyed_table}
 use answer_record.{Question}
 
@@ -255,6 +255,7 @@ fn forked_for<T, R>(
         )
     }
     let finished = waited_for(group, work.process_count)
+    engine.kept_times()?.folded(cores_timed_taken(store, group, work.process_count))
     engine.kept_times()?.closed()
     if finished < work.process_count { cores_lost(work.process_count - finished, work.process_count) }
     true
@@ -318,6 +319,7 @@ fn cores_within<T, R>(
     let _ = meanwhile()
     wave_writes(false)
     let finished = waited_for(group, work.process_count)
+    engine.kept_times()?.folded(cores_timed_taken(store, group, work.process_count))
     engine.kept_times()?.closed()
     waves_forked().set(wave + 1)
     if finished < work.process_count { cores_lost(work.process_count - finished, work.process_count) }
@@ -386,6 +388,7 @@ fn within_and_gone<T, R>(
     wave_writes(true)
     let known_by = work.is_known
     let ask = work.ask
+    let before = engine.kept_times()?.families_now() ?? {}
     mut answered = 0
     mut turn = avra_cores_claimed(group)
     while turn < items.length {
@@ -398,6 +401,7 @@ fn within_and_gone<T, R>(
     engine.sets_published()
     let _ = store.saved_alone()
     if work.timed { eprintln("core ${core}: ${answered} answered within the build") }
+    core_timed(store, engine, group, core, before)
     let _ = avra_cores_leave(group, core, answered, 0)
 }
 
@@ -465,6 +469,7 @@ fn answered_and_gone<T, R>(
     wave_writes(true)
     let engine = query_engine(store, definitions)
     if timed { engine.time_queries() }
+    let before = engine.kept_times()?.families_now() ?? {}
     mut answered = 0
     mut turn = avra_cores_claimed(group)
     while turn < items.length {
@@ -478,6 +483,7 @@ fn answered_and_gone<T, R>(
     let _ = store.saved_alone()
     let times = engine.kept_times()
     if times != null { eprintln(core_times(core, answered, times!)) }
+    core_timed(store, engine, group, core, before)
     let _ = avra_cores_leave(group, core, answered, 0)
 }
 
@@ -618,3 +624,33 @@ fn edited_mid_build(wave: int) {
     )
 }
 
+/// Where the core `core` of the wave `group` leaves what it timed, beside the store it publishes to.
+fn times_at(store: LayeredStore, group: int, core: int) -> string { "${store.own.directory}/times-${group}-${core}" }
+
+/// What the forked `engine` timed of its own since its families were `before`, left for the process
+/// that forked it; nothing where it isn't timed.
+fn core_timed(
+    store: LayeredStore,
+    engine: QueryEngine,
+    group: int,
+    core: int,
+    before: Map<string, FamilyTime>,
+) {
+    let times? = engine.kept_times() else { return }
+    // LICENSED input.work_ahead: forked workers answer what this process would, never another answer
+    let _ = write_text(times_at(store, group, core), times_written(times.since(before)))
+}
+
+/// What each of the `count` cores of the wave `group` timed of its own, taken and its file let go.
+fn cores_timed_taken(store: LayeredStore, group: int, count: int) -> List<FamilyTime> {
+    // LICENSED input.work_ahead: forked workers answer what this process would, never another answer
+    [t for core in 0..count for t in core_times_taken(times_at(store, group, core))]
+}
+
+/// What one core left at `at`, taken and the file let go; none where it left nothing.
+fn core_times_taken(at: string) -> List<FamilyTime> {
+    // LICENSED input.work_ahead: forked workers answer what this process would, never another answer
+    let text = read_text(at) catch ""
+    let _ = remove(at)
+    times_read(text)
+}

@@ -4,6 +4,7 @@ use pass.{Pass}
 use answer_record.{ContentHash}
 use hash_keyed_table.{HashKeyedTable, hash_keyed_table}
 use sorted.{sorted_by}
+use @std.text.{parse_int}
 use @std.time.{now_ns}
 
 // LICENSED input.clock: a timing reads the clock, never an input of what is built
@@ -28,7 +29,7 @@ type OpenAsk = { family: string, side: TimedSide, began: int, nested: int, began
 /// One family's time, summed over its asks: inside them less their nested asks, and inside them
 /// whole, counted once while it stands open under itself — on the process's CPU clock; and inside them
 /// whole on the wall's, which counts the work they wait on in other processes too.
-export type FamilyTime = { family: string, side: TimedSide, own: int, whole: int, asks: int, whole_wall: int = 0, pass: Pass? = null }
+export type FamilyTime = { family: string, side: TimedSide, own: int, whole: int, asks: int, whole_wall: int = 0, pass: Pass? = null, cored: bool = false }
 
 /// The time of each family this process timed, from the process's start: what it spent before the
 /// clock was made is the family `START_UP`. An identity: every holder times through one.
@@ -62,12 +63,46 @@ export fn query_times() -> QueryTimes {
     QueryTimes { began: 0, open: open, families: families, worked: worked }
 }
 
+/// THE PROCESS'S ONE CLOCK: every engine a process times, and every phase timed outside them, times
+/// through this one, so its families are the whole process's from its start, and a forked process
+/// begins holding everything its parent timed before the fork.
+export once fn process_clock() -> QueryTimes { query_times() }
+
+/// The mark a family wears for the time processes forked from this one spent in it.
+export const CORES_MARK: string = " [cores]"
+
 /// The family of what a process spent before its clock was made, since the process began: its
 /// start, its store opened, and every earlier clock's span. A clock made mid-run counts all of that,
 /// never its own span alone.
 export const START_UP: string = "the process before this clock"
 
 impl QueryTimes {
+    /// Every family this clock has timed so far, by its name.
+    fn families_now() -> Map<string, FamilyTime> { self.families.get() }
+
+    /// What this clock's families hold beyond `before`, their copy taken earlier: what a forked
+    /// process timed of its own, never what it began holding.
+    fn since(before: Map<string, FamilyTime>) -> List<FamilyTime> {
+        [g! for f in self.families.get().values() for g in [grown_from(f, before.get(f.family))] if g != null]
+    }
+
+    /// Each of `cores`, what processes forked from this one timed, folded in under `CORES_MARK`.
+    fn folded(cores: List<FamilyTime>) {
+        for c in cores {
+            let name = c.family + CORES_MARK
+            let w? = self.families.get().get(name) else {
+                self.families.put(name, c with { family: name, cored: true })
+                continue
+            }
+            self
+                .families
+                .put(
+                    name,
+                    w with { own: w.own + c.own, whole: w.whole + c.whole, asks: w.asks + c.asks, whole_wall: w.whole_wall + c.whole_wall },
+                )
+        }
+    }
+
     /// Opens an ask of `family`, of the pass `pass`.
     fn opened(family: string, side: TimedSide, pass: Pass?) {
         self
@@ -145,14 +180,17 @@ impl QueryTimes {
     }
 
     /// The process's time since these began to be kept, split between the program layer's asks, the
-    /// phases timed outside it, and the rest: each by the time its asks spent as their own.
+    /// phases timed outside it, and the rest: each by the time its asks spent as their own; then the
+    /// time the processes it forked spent, which is no part of its own.
     fn split() -> string {
         // LICENSED input.clock: a timing reads the clock, never an input of what is built
         let all = avra_cpu_ns() - self.began
         let families = self.families.get().values()
-        let queries = families.filter(on_the_program_layer).fold(0, (sum, f) -> sum + f.own)
-        let outside = families.filter(!on_the_program_layer(it)).fold(0, (sum, f) -> sum + f.own)
-        "${seconds(all)} CPU: ${seconds(queries)} asking the program layer, ${seconds(outside)} in phases timed outside it, ${seconds(all - queries - outside)} in neither"
+        let here = families.filter(!it.cored)
+        let queries = here.filter(on_the_program_layer).fold(0, (sum, f) -> sum + f.own)
+        let outside = here.filter(!on_the_program_layer(it)).fold(0, (sum, f) -> sum + f.own)
+        let cores = families.filter(it.cored).fold(0, (sum, f) -> sum + f.own)
+        "${seconds(all)} CPU here: ${seconds(queries)} asking the program layer, ${seconds(outside)} in phases timed outside it, ${seconds(all - queries - outside)} in neither; ${seconds(cores)} more on the cores it forked"
     }
 }
 
@@ -176,3 +214,59 @@ fn seconds(ns: int) -> string { "${ns / 1000000000}.${ns / 100000000 % 10}s" }
 
 /// Whether a family is timed outside the engine.
 fn outside_side(side: TimedSide) -> bool { match side { .Outside -> true, .Query or .Reused or .Folded -> false } }
+
+/// What `now` holds beyond `was`, the same family's earlier time: all of it where there was none,
+/// nothing where no ask was added.
+fn grown_from(now: FamilyTime, was: FamilyTime?) -> FamilyTime? {
+    let w? = was else { return now }
+    if now.asks == w.asks { return null }
+    now with { own: now.own - w.own, whole: now.whole - w.whole, asks: now.asks - w.asks, whole_wall: now.whole_wall - w.whole_wall }
+}
+
+/// `times` as the lines a forked process writes and the process that forked it reads (`times_read`):
+/// a family, its side, its own, whole and wall time and its asks, by tabs.
+export fn times_written(times: List<FamilyTime>) -> string {
+    ["${t.family}\t${side_spelled(t.side)}\t${t.own}\t${t.whole}\t${t.whole_wall}\t${t.asks}" for t in times]
+        .join("\n")
+}
+
+/// The families `text` holds, as `times_written` writes them; a line it can't read is none.
+export fn times_read(text: string) -> List<FamilyTime> {
+    [t! for line in text.split("\n") for t in [time_line(line)] if t != null]
+}
+
+/// One line `times_written` wrote.
+fn time_line(line: string) -> FamilyTime? {
+    let parts = line.split("\t")
+    if parts.length != 6 { return null }
+    let side? = side_of(parts[1]) else { return null }
+    FamilyTime {
+        family: parts[0],
+        side: side,
+        own: parse_int(parts[2]) ?? 0,
+        whole: parse_int(parts[3]) ?? 0,
+        whole_wall: parse_int(parts[4]) ?? 0,
+        asks: parse_int(parts[5]) ?? 0,
+    }
+}
+
+/// A side as a line names it.
+fn side_spelled(side: TimedSide) -> string {
+    match side {
+        .Query -> "query",
+        .Reused -> "reused",
+        .Folded -> "folded",
+        .Outside -> "outside",
+    }
+}
+
+/// The side a line names, absent for a word no side is.
+fn side_of(word: string) -> TimedSide? {
+    match word {
+        "query" -> TimedSide.Query,
+        "reused" -> TimedSide.Reused,
+        "folded" -> TimedSide.Folded,
+        "outside" -> TimedSide.Outside,
+        _ -> null,
+    }
+}

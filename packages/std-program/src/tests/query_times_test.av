@@ -2,7 +2,7 @@
 use tests.support.store_in_memory.{StoreInMemory, store_in_memory}
 use answer_record.{question}
 use query_engine.{QueryDefinition, QueryEngine, query_engine}
-use query_times.{FamilyTime}
+use query_times.{CORES_MARK, FamilyTime, TimedSide, times_read, times_written}
 
 // LICENSED input.clock: a test burns a known stretch of CPU to see it charged
 extern fn avra_cpu_ns() -> int
@@ -63,14 +63,16 @@ spec "query_times — where a process's asks spend their time" {
         }
     }
     given "a later process over the same store" {
-        then "nothing is worked out again, so neither family is charged" {
+        then "nothing is worked out again, so neither family grows" {
             let store = store_in_memory()
             let first = timed_process(store)
             first.frontier_kept()
             let later = query_engine(store, burning())
             later.time_queries()
+            let before = later.kept_times()?.families_now() ?? {}
             let _ = later.answer_to(question("outer", "code", "x".bytes()))
-            family(later, "slow") == null && family(later, "outer") == null
+            let grew = later.kept_times()?.since(before) ?? []
+            !grew.any(it.family == "slow") && !grew.any(it.family == "outer")
         }
     }
     given "a process that times its asks" {
@@ -85,6 +87,48 @@ spec "query_times — where a process's asks spend their time" {
             let engine = timed_process(store_in_memory())
             engine.time_queries()
             family(engine, "slow") != null
+        }
+    }
+    given "what a process it forked timed" {
+        then "its families travel as lines and come back whole" {
+            let t = [
+                FamilyTime {
+                    family: "slow",
+                    side: TimedSide.Reused,
+                    own: 3,
+                    whole: 5,
+                    asks: 2,
+                    whole_wall: 7,
+                },
+            ]
+            let back = times_read(times_written(t))
+            back.length == 1 &&
+                back[0].family == "slow" &&
+                back[0].side == TimedSide.Reused &&
+                back[0].own == 3 &&
+                back[0].whole == 5 &&
+                back[0].asks == 2 &&
+                back[0].whole_wall == 7
+        }
+        then "they fold in apart, under the cores' mark, and the split names them the cores'" {
+            let engine = timed_process(store_in_memory())
+            let clock? = engine.kept_times() else { return false }
+            clock
+                .folded(
+                    [
+                        FamilyTime {
+                            family: "slow",
+                            side: TimedSide.Query,
+                            own: 3,
+                            whole: 5,
+                            asks: 2,
+                        },
+                    ],
+                )
+            let folded? = clock.families_now().get("slow" + CORES_MARK) else { return false }
+            folded.cored &&
+                folded.asks == 2 &&
+                clock.split().contains("more on the cores it forked")
         }
     }
     given "an engine that was never asked to time" {
