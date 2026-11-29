@@ -90,6 +90,18 @@ fn call_ptrs(l: Lowered) -> int {
     l.entry.ins.filter(it is .CallPtr).length
 }
 
+/// How many boxes the fn `name` builds and how many calls it makes through a pointer, as one count;
+/// -1 where the program has no such fn.
+fn boxed_calls_in(l: Lowered, name: string) -> int {
+    let b? = l.fns.find(it.name.ends_with(".${name}")) else { return -1 }
+    b.ins.filter(is_box_call(it) || it is .CallPtr).length
+}
+
+/// A walk whose lambda reads a capture, and one whose lambda writes through one.
+fn capture_walk(body: string) -> string {
+    "type Acc = { xs: List<string> }\nimpl Acc {\n    mut fn took(v: string) -> bool {\n        self.xs.push(v)\n        true\n    }\n}\nfn walked(path: string, xs: List<string>) -> bool {\n    mut a = Acc { xs: [] }\n    ${body}\n}\nwalked(\"a\", [\"a\"])"
+}
+
 /// Does every load in the entry wear a POINTER — the mut fn cell's
 /// witness: a call through the cell must load the box, not the
 /// call's own answer.
@@ -317,6 +329,17 @@ spec "compiler/lower" {
         then "every row names a distinct contract" {
             let names = [s.name for s in rt_sigs()]
             distinct(names).length == names.length
+        }
+    }
+    given "a walk asks its lambda in place, captures and all" {
+        then "a lambda reading what it captures builds no box and calls through no pointer" {
+            boxed_calls_in(
+                ir_of(capture_walk("xs.any((p) -> p == path || path.starts_with(p))")),
+                "walked",
+            ) == 0
+        }
+        then "a lambda writing through what it captures keeps its box, so the write lands in its copy" {
+            boxed_calls_in(ir_of(capture_walk("xs.any((v) -> a.took(v))")), "walked") == 2
         }
     }
     given "the dyn box and its indirect call (T3)" {

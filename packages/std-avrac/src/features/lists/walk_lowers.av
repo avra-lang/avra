@@ -11,8 +11,8 @@ use core.{
     Bound,
     ExprId,
     Layout,
-    LiftedBody,
     Lowering,
+    NameRead,
     OwnType,
     Param,
     Reg,
@@ -216,11 +216,16 @@ enum Stage {
 
 /// The walk `e` is, when it's a list's walk that hands it on: its receiver and its call.
 fn handed_on(cx: Lowering, e: ExprId) -> MethodCall? {
-    let m? = match cx.store.expr(cx.meaning_of(e)) {
+    let m? = method_call_at(cx, e) else { return null }
+    if !(walk_row(m.name.of)?.hands_on ?? false) || cx.type_at(m.subject)?.listed() == null { null } else { m }
+}
+
+/// The method call `e` means; absent for any other node.
+fn method_call_at(cx: Lowering, e: ExprId) -> MethodCall? {
+    match cx.store.expr(cx.meaning_of(e)) {
         .MethodCall(subject, name, args) -> MethodCall { subject: subject, name: name, args: args },
         rest -> null,
-    } else { return null }
-    if !(walk_row(m.name.of)?.hands_on ?? false) || cx.type_at(m.subject)?.listed() == null { null } else { m }
+    }
 }
 
 /// Whether every walk the receiver `e` hands on is a stage here, of one argument by position.
@@ -710,7 +715,7 @@ fn asked(mut cx: Lowering, f: ExprId, seats: int) -> Asked {
 /// `f` asked in place: a lambda of `seats` plain seats, none written through, capturing nothing, whose body is one
 /// expression with no `?`, `catch` or statement acting on the frame it would stand in. Absent for any
 /// other fn.
-fn in_place(mut cx: Lowering, f: ExprId, seats: int) -> Asked? {
+fn in_place(cx: Lowering, f: ExprId, seats: int) -> Asked? {
     let at = cx.meaning_of(f)
     let lam? = match cx.store.expr(at) {
         .Lambda(params, body) -> Lambda { params: params, body: body },
@@ -719,15 +724,32 @@ fn in_place(mut cx: Lowering, f: ExprId, seats: int) -> Asked? {
     let ty? = cx.type_at(at) else { return null }
     if lam.params.length != seats || lift_refusal(lam, ty) != null || ty.seats.any(it.mutable) { return null }
     let body? = inline_body(cx.store, lam.body) else { return null }
-    if !inline_safe(cx.store, body) || !captures_nothing(cx, lam, ty, at) { return null }
+    if !inline_safe(cx.store, body) || writes_a_capture(cx, at, body) { return null }
     Asked.InPlace(lam.params, [s.ty for s in ty.seats], body)
 }
 
-/// Whether the lambda `lam` at `at` reads nothing from further out: its body lowered as its own unit
-/// and set aside.
-fn captures_nothing(mut cx: Lowering, lam: Lambda, ty: SignedType, at: ExprId) -> bool {
-    let aside: Cell<List<LiftedBody>> = Cell.new([])
-    cx.lift(lam, ty, at, cx.program with { lifts: aside }).lanes.is_empty()
+/// Whether the lambda at `at`, of the body `body`, writes what it captures: a capture is the
+/// lambda's copy, which a body asked in place no longer stands in. Typing records each write it
+/// judges; a method a type the program declares has is judged by what lowering knows of it.
+fn writes_a_capture(cx: Lowering, at: ExprId, body: ExprId) -> bool {
+    let captured = cx.names.captured(at)
+    captured.any(it.writes) || method_writes_capture(cx, captured, body)
+}
+
+/// Whether `e` calls, on a place rooted in one of the `captured` reads, a method that may write it.
+fn method_writes_capture(cx: Lowering, captured: List<NameRead>, e: ExprId) -> bool {
+    let m = method_call_at(cx, e)
+    let root = if m == null { null } else { cx.store.place_root(m!.subject) }
+    let here = root != null && captured.any(it.at == root!.index) && may_write(cx, m!)
+    here || cx.store.walked(e).any((k) -> method_writes_capture(cx, captured, k))
+}
+
+/// Whether the method `m` calls may write its receiver: a declared one found writing, or one not found
+/// on a type the program declares. A verb the language owns writes where typing recorded it.
+fn may_write(cx: Lowering, m: MethodCall) -> bool {
+    let ty? = cx.type_at(m.subject) else { return true }
+    let callee? = cx.method(ty, m.name.of) ?? (cx.program.verb)(ty, m.name.of) else { return !(ty.head is .Owned) }
+    callee.writes
 }
 
 /// What `f` answers about `args`, a value of layout `l`.
