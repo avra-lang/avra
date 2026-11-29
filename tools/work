@@ -828,9 +828,9 @@ carry() {
 # THE DEFAULT BACKEND: a GitHub runner (.github/workflows/lane-run.yml). The worktree as it stands,
 # uncommitted files included, is one commit on `run/<lane>-<run>` whose message is the order; the push
 # starts the run, and this follows it to the command's status (the log's `lane-run: status <n>`).
-# EACH RUN HAS A REF OF ITS OWN, and so a concurrency group of its own: a lane runs as many at once as
-# it asks, its independent proofs never queued behind each other. The ref is deleted after; its
-# caches stay, keyed by the lane, so the next run is warm.
+# EACH RUN HAS A REF OF ITS OWN, so no run's ref is ever another's; a lane holds one live run at a time
+# all the same, the runners being the gates'. The ref is deleted after; its caches stay, keyed by the
+# lane, so the next run is warm.
 run_github() {
     minutes=15
     builder=""
@@ -853,6 +853,11 @@ run_github() {
     wf=lane-run.yml
     t0=$(date +%s)
     gh_calls="$(scratch_under "$work_tmp")/calls"; : > "$gh_calls"
+    # GITHUB'S RUNNERS ARE THE GATES': a lane runs its own checks in its own container, and holds at most one
+    # run here at a time, for what that container cannot run — a second while one of this lane's is live is refused
+    live=$(gh_counted run list --workflow "$wf" --limit 100 --json databaseId,status,headBranch \
+        -q "first(.[] | select(.status != \"completed\") | select(.headBranch | test(\"^run/$lane(-[0-9]+-[0-9a-f]{8})?\$\")) | \"\\(.databaseId) \\(.headBranch)\") // empty" 2>/dev/null) || live=
+    [ -z "$live" ] || { echo "work: BUSY — this lane's run ${live% *} is live on ${live#* }; GitHub's runners belong to the gates, one run a lane — \`gh run cancel ${live% *}\` ends it" >&2; exit 76; }
     gh_left=$(gh_counted api rate_limit -q .resources.core.remaining 2>/dev/null) || gh_left=
     case $gh_left in ("" | *[!0-9]*) gh_left= ;; esac
     bk=
