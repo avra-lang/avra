@@ -34,4 +34,4 @@ which only shrinks.
 
 | rules | documented | with a `@fixes` example |
 |---|---|---|
-| 74 | 74 | 19 |
+| 75 | 75 | 19 |
