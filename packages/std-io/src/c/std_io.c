@@ -243,7 +243,7 @@ int64_t avra_io_link(const char* from, const char* to) {
    that reads as careful. Committing is the deliberate act; dropping
    is the default.  */
 
-enum { IO_TEMPS = 64, IO_PATH = 4096 };
+enum { IO_TEMPS_FIRST = 64, IO_PATH = 4096 };
 
 typedef struct {
     int fd;                 /* -1 when the slot is free */
@@ -252,7 +252,10 @@ typedef struct {
     char target[IO_PATH];
 } IoTemp;
 
-static IoTemp g_io_temps[IO_TEMPS];
+/* GROWN, NEVER CAPPED: a process holds as many open temps as it asks for (a store keeps a draft open
+   per place it writes), and a handle is an index, so a grown table keeps every handle it gave. */
+static IoTemp* g_io_temps = NULL;
+static int g_io_room = 0;
 static int g_io_temps_armed = 0;
 
 /* A PROCESS MAY LEAVE ITS TEMPS TO AN HEIR it forks to finish them: while `g_io_temps_left_by`
@@ -266,7 +269,7 @@ static pid_t g_io_temps_heir_of = 0;
    what it was not given never writes a reused number through one. */
 static void temps_forgotten(void) {
     if (g_io_temps_left_by) { g_io_temps_heir_of = g_io_temps_left_by; return; }
-    for (int i = 0; i < IO_TEMPS; i++) {
+    for (int i = 0; i < g_io_room; i++) {
         if (g_io_temps[i].fd >= 0) close(g_io_temps[i].fd);
         g_io_temps[i].fd = -1;
     }
@@ -274,24 +277,39 @@ static void temps_forgotten(void) {
 
 static void temps_armed(void) {
     if (g_io_temps_armed) return;
-    for (int i = 0; i < IO_TEMPS; i++) g_io_temps[i].fd = -1;
+    for (int i = 0; i < g_io_room; i++) g_io_temps[i].fd = -1;
     pthread_atfork(NULL, NULL, temps_forgotten);
     g_io_temps_armed = 1;
 }
 
 static IoTemp* temp_at(int64_t h) {
-    return h >= 0 && h < IO_TEMPS && g_io_temps[h].fd >= 0 ? &g_io_temps[h] : NULL;
+    return h >= 0 && h < g_io_room && g_io_temps[h].fd >= 0 ? &g_io_temps[h] : NULL;
 }
 
 /* A free slot claimed for a temp at `temp`, to be published as
    `target`, or -errno. O_EXCL means a leftover from a crashed run of
    THIS pid is refused rather than silently reused, so it is removed and
    the open tried once more. */
+/* The table doubled, its new slots free: the first new slot's number, or -ENOMEM. */
+static int64_t temps_grown(void) {
+    int room = g_io_room ? g_io_room * 2 : IO_TEMPS_FIRST;
+    IoTemp* grown = realloc(g_io_temps, (size_t)room * sizeof *grown);
+    if (!grown) return -ENOMEM;
+    for (int i = g_io_room; i < room; i++) grown[i].fd = -1;
+    int64_t first = g_io_room;
+    g_io_temps = grown;
+    g_io_room = room;
+    return first;
+}
+
 static int64_t temp_claimed(const char* temp, const char* target) {
     temps_armed();
     int64_t h = -1;
-    for (int i = 0; i < IO_TEMPS && h < 0; i++) if (g_io_temps[i].fd < 0) h = i;
-    if (h < 0) return -EMFILE;
+    for (int i = 0; i < g_io_room && h < 0; i++) if (g_io_temps[i].fd < 0) h = i;
+    if (h < 0) {
+        h = temps_grown();
+        if (h < 0) return h;
+    }
     IoTemp* t = &g_io_temps[h];
     if (strlen(temp) >= IO_PATH || strlen(target) >= IO_PATH) return -ENAMETOOLONG;
     snprintf(t->temp, IO_PATH, "%s", temp);
@@ -344,7 +362,7 @@ int64_t avra_io_temps_leaving(void) {
    here, its file left where it lies. */
 int64_t avra_io_temps_left(int64_t gone) {
     if (gone) {
-        for (int i = 0; i < IO_TEMPS; i++) {
+        for (int i = 0; i < g_io_room; i++) {
             if (g_io_temps[i].fd >= 0) close(g_io_temps[i].fd);
             g_io_temps[i].fd = -1;
         }
@@ -393,7 +411,7 @@ int64_t avra_io_commit_to(int64_t h, const char* target) {
    half-written is ever left beside the target — and a committed one
    is already gone from the table, so this answers 0. */
 int64_t avra_io_drop(int64_t h) {
-    if (h < 0 || h >= IO_TEMPS) return -EBADF;
+    if (h < 0 || h >= g_io_room) return -EBADF;
     IoTemp* t = &g_io_temps[h];
     if (t->fd < 0 && t->committed) { t->committed = 0; return 0; }
     if (t->fd < 0) return 0;
