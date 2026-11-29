@@ -188,3 +188,10 @@ cache-writes-4
 ```
 gate/lane-cache-writes-4-306d76b5
 ```
+
+## Later hold (after handoff)
+- **set-lang** (lane/laws-fusion/set-lang 05d8d125c) is HELD, at the lead's word.
+  - Defect: `set(k, v)` on a Set checks clean, then segfaults natively.
+  - Fix: de18bd02, the `type.set_valued` refusal, on handoff/20261129-1807/laws-fusion.
+  - How it is held: the name `set-lang` is in queue.done, so the manager skips it (I didn't edit the running script).
+  - Release when the set-lang head contains de18bd02: delete the `set-lang` line from queue.done.
