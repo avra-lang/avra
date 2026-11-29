@@ -329,20 +329,38 @@ if [ "$slice" = pack ] && [ -d build/gate/builder-store ]; then
     for d in build/gate/builder-store/build/gate/*/machine; do [ ! -d "$d" ] || cp -R "$d/." "$AVRA_CACHE_DIR/"; done
     echo "fact builder-store laid ($laid part(s))" >>"$out/rows"
 fi
-# THE CONTAINER'S OWN ACCOUNTING: cgroup_cpu, its CPU-seconds used so far; measured <slice> <began>
-# <cpu-began>, a slice's wall and CPU-seconds and the container's peak MB so far, `-` where the machine keeps
-# no such count — what a slice's measured cost is read from.
+# THE CONTAINER'S OWN ACCOUNTING: cgroup_cpu, its CPU-seconds used so far; anon_watched <file>, the
+# container's anonymous memory sampled every 2 s while this shell lives, its largest MB kept in the file
+# (the kernel keeps a peak of all memory, page cache included, and none of the anonymous alone); measured
+# <slice> <began> <cpu-began>, a slice's wall and CPU-seconds, the container's peak MB so far and the
+# slice's anonymous peak, `-` where the machine keeps no such count — what a slice's measured cost is
+# read from.
 cgroup_cpu() {
     awk '$1 == "usage_usec" { print int($2 / 1000000) }' /sys/fs/cgroup/cpu.stat 2> /dev/null
+}
+anon_watched() {
+    [ -r /sys/fs/cgroup/memory.stat ] || return 0
+    aw_shell=$$
+    (
+        aw_most=0
+        while kill -0 "$aw_shell" 2> /dev/null; do
+            aw_now=$(awk '$1 == "anon" { print int($2 / 1048576) }' /sys/fs/cgroup/memory.stat 2> /dev/null)
+            if [ "${aw_now:-0}" -gt "$aw_most" ]; then aw_most=$aw_now; echo "$aw_most" > "$1"; fi
+            sleep 2
+        done
+    ) > /dev/null 2>&1 &
 }
 measured() {
     m_now=$(cgroup_cpu)
     m_cpu=-; [ -z "$3" ] || [ -z "$m_now" ] || m_cpu=$((m_now - $3))
     m_peak=$(awk '{ print int($1 / 1048576) }' /sys/fs/cgroup/memory.peak 2> /dev/null)
-    echo "gate: measured $1 wall=$(( $(date +%s) - $2 )) cpu=$m_cpu peak=${m_peak:--}"
+    m_anon=$(cat "$out/anon.peak" 2> /dev/null)
+    echo "gate: measured $1 wall=$(( $(date +%s) - $2 )) cpu=$m_cpu peak=${m_peak:--} anon=${m_anon:--}"
 }
 began=$(date +%s)
 cpu_began=$(cgroup_cpu)
+mkdir -p "$out"
+anon_watched "$out/anon.peak"
 rows=0
 failed=0
 failures=""
