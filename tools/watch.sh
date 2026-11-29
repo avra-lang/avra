@@ -343,7 +343,11 @@ fi
 # pgid, never on a ppid chain.
 slots="${AVRA_BUILD_SLOTS:-}"
 slot_mb="${AVRA_SLOT_MB:-3500}"
-slots_max="${AVRA_SLOTS_MAX:-8}"
+# the most slots the machine's memory could ever hold — 80% of it, the floor kept, at slot_mb each —
+# where AVRA_SLOTS_MAX does not say; memory_admits holds each one past the first to what is free now
+total_mb=$(awk '/^MemTotal:/ { print int($2 / 1024) }' /proc/meminfo 2> /dev/null || echo $(( $(sysctl -n hw.memsize 2> /dev/null || echo 0) / 1048576 )))
+slots_max="${AVRA_SLOTS_MAX:-$(( total_mb * 8 / 10 / slot_mb ))}"
+[ "$slots_max" -ge 1 ] || slots_max=1
 ramp_s="${AVRA_RAMP_S:-30}"
 lock="${AVRA_BUILD_LOCK:-/tmp/avra-build.lock}"
 floor="${AVRA_MEM_FLOOR:-20}"
