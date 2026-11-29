@@ -58,6 +58,8 @@ void avra_trap(const char* msg) __attribute__((noreturn));
 #define AVRA_SET_MAX_COMPILES "AVRA_MAX_COMPILES"
 // user.runtime.slot_dir: text, else unset
 #define AVRA_SET_SLOT_DIR "AVRA_SLOT_DIR"
+// user.runtime.slot_wait_said: a switch, off when unset
+#define AVRA_SET_SLOT_WAIT_SAID "AVRA_SLOT_WAIT_SAID"
 // debug.program.fold_off: a switch, off when unset
 #define AVRA_SET_FOLD_OFF "AVRA_FOLD_OFF"
 // debug.program.fold_check: a switch, off when unset
@@ -221,6 +223,7 @@ static inline int avra_setting_switch(const char* name, int unset) {
 }
 
 static inline int avra_set_qtrace(void) { return avra_setting_switch(AVRA_SET_QTRACE, 0); }
+static inline int avra_set_slot_wait_said(void) { return avra_setting_switch(AVRA_SET_SLOT_WAIT_SAID, 0); }
 static inline int avra_set_fold_off(void) { return avra_setting_switch(AVRA_SET_FOLD_OFF, 0); }
 static inline int avra_set_fold_check(void) { return avra_setting_switch(AVRA_SET_FOLD_CHECK, 0); }
 static inline int avra_set_held_questions_off(void) { return avra_setting_switch(AVRA_SET_HELD_QUESTIONS_OFF, 0); }

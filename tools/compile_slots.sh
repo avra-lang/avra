@@ -1,6 +1,7 @@
 #!/bin/sh
 # THE COMPILE SLOT, kept. A package-scale build, check or test takes one
-# of AVRA_MAX_COMPILES machine-wide slots and waits, saying so once,
+# of AVRA_MAX_COMPILES machine-wide slots and waits, saying so once (to a
+# terminal, or under AVRA_SLOT_WAIT_SAID, which this witness sets),
 # while every slot is held; a single file never waits; a process whose
 # parent holds a slot takes none; 0 turns the cap off. Waiters are served
 # in the order they began waiting and sleep in the kernel between: the
@@ -68,6 +69,8 @@ sets > "$sets_before"
 export AVRA_MAX_COMPILES=1
 # a private slot directory: another session's compile never holds these
 export AVRA_SLOT_DIR="$PWD/$D/slots"
+# the waiters write to files, where a wait is said only when asked
+export AVRA_SLOT_WAIT_SAID=1
 unset AVRA_COMPILE_SLOT
 
 "$D/holder" > "$D/held.out" &

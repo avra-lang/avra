@@ -557,6 +557,12 @@ static int slot_join(const char* dir, long n, int* mine, char* mine_path, char* 
 }
 #endif
 
+/* A wait for a slot, said to a person: on a terminal, or where AVRA_SLOT_WAIT_SAID asks. It is the
+   machine's, never the build's words, so a build read by another program says nothing of it. */
+static void slot_wait_said(long n) {
+    if (isatty(2) || avra_set_slot_wait_said()) fprintf(stderr, "avra: waiting for a compile slot (AVRA_MAX_COMPILES=%ld)\n", n);
+}
+
 int64_t avra_io_compile_slot(void) {
 #if defined(__wasm32__)
     // WASI has no semaphores and no machine-wide compile slots; only the compiler's
@@ -581,7 +587,7 @@ int64_t avra_io_compile_slot(void) {
         if (ahead >= 0) {
             // the clock: LOCK_NB answers at once, never waits
             if (flock(ahead, LOCK_EX | LOCK_NB) != 0) {
-                fprintf(stderr, "avra: waiting for a compile slot (AVRA_MAX_COMPILES=%ld)\n", n);
+                slot_wait_said(n);
                 said = 1;
                 // the clock: the compiler's own wait for a slot, before any program runs
                 flock(ahead, LOCK_EX);
@@ -594,7 +600,7 @@ int64_t avra_io_compile_slot(void) {
     struct sembuf try_take = { 0, -1, SEM_UNDO | IPC_NOWAIT };
     if (semop(counter, &try_take, 1) != 0) {
         if (errno != EAGAIN) { unlink(mine_path); close(mine); return -1; }
-        if (!said) fprintf(stderr, "avra: waiting for a compile slot (AVRA_MAX_COMPILES=%ld)\n", n);
+        if (!said) slot_wait_said(n);
         while (semop(counter, &take, 1) != 0) {
             if (errno != EINTR) { unlink(mine_path); close(mine); return -1; }
         }
