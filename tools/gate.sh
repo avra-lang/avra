@@ -717,11 +717,11 @@ export AVRA_CACHE_DIR="$out/machine"
 # answers; the build slice's timing rows alone leave the save to an heir, as a user's build does
 export AVRA_STORE_KEPT_HERE=1
 mkdir -p "$AVRA_CACHE_DIR"
-# THE SEED'S GENERATION 1 READS THE BUILDER'S OWN STORES where the landing kept them (gate.yml lays them at
-# build/gate/builder-store): the cli's in place, the machine's into this run's
+# THE SEED'S GENERATION 1 READS THE BUILDER'S MACHINE STORE where the landing kept it (gate.yml lays it at
+# build/gate/builder-store), into this run's; never the cli's own store, whose kept build can answer for a
+# tree whose std-avrac moved, so generation 1 is built from what this tree holds
 if [ "$slice" = pack ] && [ -d build/gate/builder-store ]; then
     laid=$(find build/gate/builder-store -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')
-    for d in build/gate/builder-store/packages/cli/.avra-cache; do [ ! -d "$d" ] || { mkdir -p packages/cli/.avra-cache && cp -R "$d/." packages/cli/.avra-cache/; }; done
     for d in build/gate/builder-store/build/gate/*/machine; do [ ! -d "$d" ] || cp -R "$d/." "$AVRA_CACHE_DIR/"; done
     echo "fact builder-store laid ($laid part(s))" >>"$out/rows"
 fi
