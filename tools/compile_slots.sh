@@ -1,8 +1,10 @@
 #!/bin/sh
 # THE COMPILE SLOT, kept. A package-scale build, check or test takes one
-# of AVRA_MAX_COMPILES machine-wide slots and waits, saying so once,
-# while every slot is held; a single file never waits; a process whose
-# parent holds a slot takes none; 0 turns the cap off. Waiters are served
+# of AVRA_MAX_COMPILES machine-wide slots and waits while every slot is
+# held, saying so once to a terminal and nothing where its words are kept;
+# a single file never waits; a process whose parent holds a slot takes
+# none; 0 turns the cap off. A wait is read from the slot directory, where
+# each process that joins the queue takes the counter's next ticket. Waiters are served
 # in the order they began waiting and sleep in the kernel between: the
 # witness counts a waiter's voluntary context switches over a two-second
 # wait, which a timer poll would run up and a block does not. A holder made
@@ -55,7 +57,13 @@ row() {
         fails=$((fails + 1))
     fi
 }
-waited() { grep -c "avra: waiting for a compile slot" "$1" | tr -d ' '; }
+# how many processes have joined the queue of the slot directory in force
+joined() { cat "$AVRA_SLOT_DIR/counter" 2>/dev/null || echo 0; }
+# how many times a run's words say it waits for a slot
+said() { grep -c "avra: waiting for a compile slot" "$1" | tr -d ' '; }
+# a command run with a terminal for its stderr
+on_tty() { if [ "$(uname)" = Darwin ]; then script -q /dev/null "$@"; else script -qec "$*" /dev/null; fi; }
+until_gone() { n=0; until eval "$1"; do n=$((n + 1)); [ "$n" -gt 400 ] && return 1; sleep 0.05; done; }
 
 # THE KERNEL'S SEMAPHORE TABLE IS BOUNDED AND A SET OUTLIVES ITS PROCESSES: the
 # keeper counts the sets it makes and removes them when it is done.
@@ -75,32 +83,47 @@ H=$!
 sleep 1
 row "the holder took slot 0" "$(cat "$D/held.out")" "0"
 
+b=$(joined)
 build/avra check packages/std-json/src/json.av > "$D/file.out" 2>&1
-row "a single file never waits" "$(waited "$D/file.out")" "0"
+row "a single file never joins the queue" "$(joined)" "$b"
 
 AVRA_COMPILE_SLOT=0 build/avra check packages/std-json > "$D/inherited.out" 2>&1
-row "a process whose parent holds a slot takes none" "$(waited "$D/inherited.out")" "0"
+row "a process whose parent holds a slot joins no queue" "$(joined)" "$b"
 
 AVRA_MAX_COMPILES=0 build/avra check packages/std-json > "$D/off.out" 2>&1
-row "a cap of 0 is off" "$(waited "$D/off.out")" "0"
+row "a cap of 0 is off" "$(joined)" "$b"
 
 build/avra check packages/std-json > "$D/package.out" 2>&1 &
 P=$!
+until_gone "[ \$(joined) -gt $b ]"
 sleep 1
+row "a package check waits while every slot is held" "$(kill -0 $P 2>/dev/null && echo waiting || echo ran)" "waiting"
 kill $H
 wait $H 2>/dev/null
 wait $P && s=0 || s=$?
-row "a package check waits while every slot is held, and says so once" "$(waited "$D/package.out")" "1"
 row "a package check that waited runs once the slot frees" "$s" "0"
+row "a wait off a terminal says nothing among the run's words" "$(said "$D/package.out")" "0"
+
+"$D/holder" > "$D/held2.out" &
+H=$!
+until_gone "[ -s '$D/held2.out' ]"
+b=$(joined)
+on_tty build/avra check packages/std-json > "$D/tty.out" 2>&1 &
+P=$!
+until_gone "[ \$(joined) -gt $b ]"
+sleep 1
+kill $H
+wait $H 2>/dev/null
+wait $P 2>/dev/null
+row "a wait on a terminal says so once" "$(said "$D/tty.out")" "1"
 
 # ARRIVAL ORDER, AND A WAIT THAT SLEEPS: one slot, a holder, five waiters begun one
-# after the other (each begun once the one before has said it waits); the holder
+# after the other (each begun once the one before has joined the queue); the holder
 # goes, then each acquirer in turn. The order they acquire in is the order they came.
 F="$D/fair"
 find "$F" -delete 2>/dev/null
 mkdir -p "$F"
 export AVRA_SLOT_DIR="$F/slots"
-until_gone() { n=0; until eval "$1"; do n=$((n + 1)); [ "$n" -gt 400 ] && return 1; sleep 0.05; done; }
 "$D/holder" 0 "$F/order" "$F/switches.0" > "$F/out.0" 2>&1 &
 HOLD=$!
 until_gone "[ -s '$F/order' ]"
@@ -108,7 +131,7 @@ pids=""
 for i in 1 2 3 4 5; do
     "$D/holder" $i "$F/order" "$F/switches.$i" > "$F/out.$i" 2>&1 &
     pids="$pids $!"
-    until_gone "grep -q 'waiting for a compile slot' '$F/out.$i'"
+    until_gone "[ \$(joined) -ge $((i + 1)) ]"
 done
 sleep 2
 kill $HOLD
