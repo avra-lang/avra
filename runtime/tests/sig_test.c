@@ -118,6 +118,39 @@ static void a_kind_is_the_platforms_number(void) {
     CHECK(avra_sig_number(8) == SIGCHLD, "kind 8 is SIGCHLD");
 }
 
+// A HELD SIGNAL IS THE PROGRAM'S BETWEEN WAITS: the first TERM wakes its waiter, a second arriving
+// while nobody waits neither ends the process nor is lost — the next wait takes it at once — and
+// letting the hold go gives the signal back.
+static int64_t g_held_claim = -99;
+static void* waits_term_once(void* self) {
+    (void)self;
+    avra_wait_sig(3, 0, 4);
+    avra_wait_until(in_ms(2000), 2, 9);
+    g_held_claim = avra_wait_park();
+    return answer(0);
+}
+static void a_held_signal_is_kept_between_waits(void) {
+    CHECK(avra_sig_hold(3) == 1, "SIGTERM is held");
+    g_held_claim = -99;
+    void* first = spawn1(waits_term_once, 0);
+    avra_fiber_sleep(20);
+    kill(getpid(), SIGTERM);
+    avra_fiber_sleep(20);
+    CHECK(arm_of(g_held_claim) == 0 && member_of(g_held_claim) == 4, "the first SIGTERM wakes its waiter");
+    joined(first);
+    kill(getpid(), SIGTERM);
+    avra_fiber_sleep(20);
+    CHECK(1, "a SIGTERM with nobody waiting leaves the process standing");
+    g_held_claim = -99;
+    int64_t began = now_ns();
+    void* second = spawn1(waits_term_once, 0);
+    avra_fiber_sleep(20);
+    CHECK(arm_of(g_held_claim) == 0 && member_of(g_held_claim) == 4, "the next wait takes the kept SIGTERM");
+    CHECK(now_ns() - began < 1000000000, "the kept SIGTERM answers at once, never by the timer");
+    joined(second);
+    avra_sig_let_go(3);
+}
+
 // THE DISPOSITION IS GIVEN BACK: once the last waiter leaves a signal,
 // its action is what it was before any wait — a child fork inherits none
 // of the ignore a wait spent. The prior action is remembered at entry,
@@ -145,6 +178,7 @@ int main(void) {
     a_kind_is_the_platforms_number();
     a_signal_wakes_the_member_that_answers_it();
     each_signal_is_its_own_member();
+    a_held_signal_is_kept_between_waits();
     the_disposition_is_given_back();
     printf("sig: %d checks, %d failed\n", g_checks, g_fails);
     return g_fails ? 1 : 0;

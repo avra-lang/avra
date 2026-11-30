@@ -811,6 +811,12 @@ static size_t g_fds_cap = 0;
 static Waiter* g_sig_head[NSIG];
 static Waiter* g_sig_tail[NSIG];
 static unsigned char g_sig_armed[NSIG];
+// A SIGNAL HELD stays Avra's while any hold stands, waited on or not (`avra_sig_hold`): a source a
+// program holds spends the disposition for its whole life, so a second signal mid-way through the
+// first's handling is an item, never the default action. One that arrives with no task waiting is
+// kept for the next wait.
+static int64_t g_sig_holds[NSIG];
+static int64_t g_sig_kept[NSIG];
 #if AVRA_HOSTED
 #elif AVRA_KQUEUE
 // The disposition each armed signal had before Avra spent it, given back
@@ -996,7 +1002,7 @@ static void waiter_out(Waiter* w) {
     if (w->prev) w->prev->next = w->next; else *head = w->next;
     if (w->next) w->next->prev = w->prev; else *tail = w->prev;
     w->next = w->prev = NULL;
-    if (w->kind == W_SIG && !g_sig_head[w->on.sig]) sig_disarm(w->on.sig);
+    if (w->kind == W_SIG && !g_sig_head[w->on.sig] && g_sig_holds[w->on.sig] == 0) sig_disarm(w->on.sig);
     if (w->kind == W_GATE) avra_rc_release(w->on.gate);
     else g_parked_fds--;
 }
@@ -1156,6 +1162,7 @@ int64_t avra_fiber_fd_ready(int64_t fd, int64_t writing) {
 // A SIGNAL'S WAITERS are claimed: every task filed on that signal, an
 // edge that came once, whoever waited when it came.
 static void sig_ready(int sig) {
+    if (!g_sig_head[sig] && g_sig_holds[sig] > 0) { g_sig_kept[sig] = 1; return; }
     while (g_sig_head[sig]) waiter_claims(g_sig_head[sig], BY_POLLER);
 }
 
@@ -2264,6 +2271,8 @@ static void waits_sig(Fiber* f, int64_t kind, int64_t arm, int64_t member) {
     // arming first spends it on the wait — the poller reports it, and the
     // waiter is filed before the scheduler next polls, so nothing is lost.
     if (!sig_arm((int)sig)) { set_claimed(f, (int32_t)arm, (int32_t)member, BY_POLLER); return; }
+    // a held signal that came while nobody waited is this wait's at once
+    if (g_sig_kept[sig]) { g_sig_kept[sig] = 0; set_claimed(f, (int32_t)arm, (int32_t)member, BY_POLLER); return; }
     Waiter* w = waiter_new(f, W_SIG, arm, member);
     w->on.sig = (int)sig;
     waiter_filed(w);
@@ -2381,6 +2390,27 @@ void avra_wait_until(int64_t at_ns, int64_t arm, int64_t member) { waits_until(g
 void avra_wait_gate(void* gate, int64_t arm, int64_t member) { waits_gate(g_current, gate, arm, member); }
 
 void avra_wait_sig(int64_t sig, int64_t arm, int64_t member) { waits_sig(g_current, sig, arm, member); }
+
+// Signal `kind` held for the program: its disposition spent until the hold is let go, whoever waits.
+// 1 when held, 0 where this platform cannot watch it (the hold then holds nothing).
+int64_t avra_sig_hold(int64_t kind) {
+    int64_t sig = avra_sig_number(kind);
+    if (sig <= 0 || sig >= NSIG) return 0;
+    poller_open();
+    if (!sig_arm((int)sig)) return 0;
+    g_sig_holds[sig]++;
+    return 1;
+}
+
+// A hold on signal `kind` let go: with none left and no task waiting, the signal is the process's
+// own again, and one kept for a wait that never came is dropped.
+void avra_sig_let_go(int64_t kind) {
+    int64_t sig = avra_sig_number(kind);
+    if (sig <= 0 || sig >= NSIG || g_sig_holds[sig] == 0) return;
+    if (--g_sig_holds[sig] > 0) return;
+    g_sig_kept[sig] = 0;
+    if (!g_sig_head[sig]) sig_disarm((int)sig);
+}
 
 void avra_wait_task(void* task, int64_t arm, int64_t member) { waits_gate(g_current, task, arm, member); }
 
@@ -3137,6 +3167,8 @@ void avra_fiber_forked(void) {
     memset(g_sig_head, 0, sizeof g_sig_head);
     memset(g_sig_tail, 0, sizeof g_sig_tail);
     memset(g_sig_armed, 0, sizeof g_sig_armed);
+    memset(g_sig_holds, 0, sizeof g_sig_holds);
+    memset(g_sig_kept, 0, sizeof g_sig_kept);
 #if AVRA_EPOLL
     if (g_signalfd >= 0) close(g_signalfd);
     g_signalfd = -1;
