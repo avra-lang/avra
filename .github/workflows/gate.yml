@@ -313,6 +313,43 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
+  # THE MACH-O LINK OF THIS TREE: its committed seed linked into a compiler against the runtime this
+  # tree's C makes, as a cold Mac tree does it (`make recover`), and run. The seed keeps every runtime
+  # row, so a symbol any row names and no program need define refuses here; a small program would
+  # never meet it, its linker stripping the code that names it. A codegen change only Mach-O refuses
+  # is compiler-macos.yml's to find, after the landing: the seed is the landed compiler's.
+  macos-link:
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 1 }
+      - name: toolchain
+        run: |
+          brew install llvm@22 || brew install llvm
+          p=$(brew --prefix llvm@22 2>/dev/null || brew --prefix llvm)
+          echo "LLVM_PREFIX=$p" >> "$GITHUB_ENV"
+      - name: macos-link
+        timeout-minutes: 30
+        run: |
+          mkdir -p gate-kept/verdict
+          began=$(date +%s)
+          if make -s recover > macos-link.log 2>&1 && build/avra --version >> macos-link.log 2>&1; then
+            v=PASS f=0
+          else
+            v=FAIL f=1
+            tail -40 macos-link.log
+          fi
+          echo "GATE macos-link $(echo "$GITHUB_SHA" | cut -c1-8) $v rows=1 failed=$f $(( $(date +%s) - began ))s" | tee gate-kept/verdict/macos-link
+          [ "$v" = PASS ]
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gate-verdict-macos-link
+          path: gate-kept/verdict/
+          retention-days: 7
+          if-no-files-found: ignore
+
   # THE CENSUS COMPILER, BUILT ONCE A GATE beside the slices: every share that counts unpacks it
   census:
     needs: [seed]
@@ -808,7 +845,7 @@ jobs:
     steps: *share-steps
 
   verdict:
-    needs: [seed, gen2, census, dev, cost-store, suites, share, share-late, share-stored, share-answers, share-last]
+    needs: [seed, gen2, macos-link, census, dev, cost-store, suites, share, share-late, share-stored, share-answers, share-last]
     if: always()
     runs-on: ubuntu-latest
     # an accept is a commit the verdict pushes, so this job alone writes
@@ -854,7 +891,7 @@ jobs:
           # the seed's slices, read as the JSON array they are; a list that is none, or names nothing, is no table
           slices=$(echo '${{ needs.seed.outputs.slices }}' | jq -r '.[]') || { echo "gate: the seed's slice list is no JSON array"; exit 1; }
           [ -n "$slices" ] || { echo "gate: the seed named no slice, so no verdict was read"; exit 1; }
-          for s in $slices $([ -n "$reuse" ] || echo gen2); do
+          for s in $slices $([ -n "$reuse" ] || echo gen2) macos-link; do
             case $s in cost-*) [ -z "$whole" ] ;; *) [ -z "$reuse" ] ;; esac || [ -f "verdicts/$s" ] || cp "reused/$s" "verdicts/$s" 2> /dev/null || :
             line=$(cat "verdicts/$s" 2>/dev/null || echo "GATE $s - FAIL rows=0 failed=0 0s (no verdict)")
             verdict=$(echo "$line" | awk '{ print $4 }')
