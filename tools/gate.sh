@@ -22,7 +22,7 @@
 #                                       census compiler.
 #   sh tools/gate.sh unpack <file>      seeds this tree from a pack, and holds its stamp to HEAD's: a
 #                                       seeded slice builds no compiler
-#   sh tools/gate.sh suites             build/gate/suites-<sha8>.tar.gz: std-avrac's and the cli's whole suites, made
+#   sh tools/gate.sh suites [<pkg>]     build/gate/suites-<pkg>-<sha8>.tar.gz: std-avrac's and the cli's whole suites, made
 #                                       once; a part that finds it runs its share of each and makes none
 #   sh tools/gate.sh peaks <file…>      one kind of the parts' .path-<kind> files folded, each path at the most any
 #                                       says: what a landing keeps beside the builder for the next gate's
@@ -279,9 +279,22 @@ lane_of() {
         cost-*) echo core0 ;;
     esac
 }
+# WHETHER A SLICE WAITS for what the gate makes beside the slices: the suites a std-avrac or cli part lays, and
+# the census compiler a counted cost part counts with. Every other slice starts once the seed is packed.
+waits() {
+    case $1 in
+        avrac-* | cli-*) return 0 ;;
+        cost-answers-gen2 | cost-matrix-*) return 1 ;;
+        cost-*) return 0 ;;
+    esac
+    return 1
+}
+# whether any of the slices named waits
+any_waits() { for s in "$@"; do ! waits "$s" || return 0; done; return 1; }
 shares() {
     n=${1:?gate: shares names how many}
-    slices | awk '{ print $1 }' | awk -v n="$n" '
+    waiting=$(slices | awk '{ print $1 }' | while read -r s; do ! waits "$s" || printf '%s ' "$s"; done)
+    slices | awk '{ print $1 }' | awk -v n="$n" -v waiting=" $waiting" '
         FILENAME == ARGV[1] { if ($0 !~ /^#/ && NF == 2) secs[$1] = $2; next }
         FILENAME == ARGV[2] { if ($0 !~ /^#/ && NF == 3) cores[$1] = $2; next }
         {
@@ -291,18 +304,24 @@ shares() {
             if (s == "cost-answers-gen2" || s ~ /^cost-matrix-.*laid/) g = "answers-gen2"
             if (s == "cost-rows-agree" || s == "cost-ledger-warm" || s == "cost-matrix-check-bare") g = "agree"
             if (!(g in gcpu)) { ng++; gname[ng] = g }
+            if (index(waiting, " " s " ")) late[g] = 1
             members[g] = members[g] " " s
             lane = (s == "cost-answers-gen2" || s ~ /^cost-matrix-.*laid/) ? "gen2" : (s ~ /^cost-matrix-/) ? "" : (s ~ /^cost-/) ? "core0" : ""
             if (lane == "core0") gzero[g] += w; else if (lane == "gen2") ggen[g] += w; else gcpu[g] += w * c
             if (!(g in gcpu)) gcpu[g] += 0
         }
         END {
-            for (i = 1; i <= ng; i++) { g = gname[i]; weight[i] = gzero[g] + ggen[g] + gcpu[g] / 4 }
+            for (i = 1; i <= ng; i++) { g = gname[i]; weight[i] = gzero[g] + ggen[g] + gcpu[g] / 4; if (g in late) wl += weight[i]; else we += weight[i] }
+            # THE SHARES THAT WAIT are the first `nl`, by what of the work waits; each pool has one
+            nl = (we + wl > 0) ? int(n * wl / (we + wl) + 0.5) : 0
+            if (wl > 0 && nl < 1) nl = 1
+            if (we > 0 && nl > n - 1) nl = n - 1
             for (i = 1; i <= ng; i++) for (j = i + 1; j <= ng; j++)
                 if (weight[j] > weight[i] || (weight[j] == weight[i] && gname[j] < gname[i])) { t = weight[i]; weight[i] = weight[j]; weight[j] = t; t = gname[i]; gname[i] = gname[j]; gname[j] = t }
             for (i = 1; i <= ng; i++) {
                 g = gname[i]; best = 0
-                for (b = 1; b <= n; b++) {
+                lo = (g in late) ? 1 : nl + 1; hi = (g in late) ? nl : n
+                for (b = lo; b <= hi; b++) {
                     z = zero[b] + gzero[g]; y = gen[b] + ggen[g]; u = (cpu[b] + gcpu[g]) / 4
                     t = (z > u) ? z : u; if (y > t) t = y
                     if (best == 0 || t < bt) { best = b; bt = t }
@@ -473,6 +492,7 @@ shift
 if [ "$slice" = list ]; then slices; exit 0; fi
 if [ "$slice" = jobs ]; then jobs; exit 0; fi
 if [ "$slice" = shares ]; then shares "$@"; exit 0; fi
+if [ "$slice" = waits ]; then any_waits "$@"; exit $?; fi
 if [ "$slice" = share ]; then share "$@"; fi
 if [ "$slice" = held ]; then held "$@"; exit $?; fi
 if [ "$slice" = pkgs-suites ]; then
@@ -710,13 +730,13 @@ builder_stores() {
 }
 
 # THE SUITES A GATE MAKES ONCE: each package's whole suite, made by `sh tools/gate.sh suites` before the
-# parts start and packed as build/gate/suites-<sha8>.tar.gz, is laid under the package `$1` after its
+# parts start and packed as build/gate/suites-<package>-<sha8>.tar.gz, is laid under the package `$1` after its
 # cold wipe, and its test rows then run their share of it. With no pack, a row makes the suite of its
 # own paths. Its suite is kept by its key, so a pack this tree does not match costs the part a make,
 # which the part's log says
 suites_laid() {
     suite_share=""
-    pack="build/gate/suites-$sha8.tar.gz"
+    pack="build/gate/suites-$1-$sha8.tar.gz"
     [ -f "$pack" ] || { echo "fact suites-laid $1 none" >>"$out/rows"; return 0; }
     if tar -xzf "$pack" "packages/$1/$SUITES_KEPT" 2>/dev/null; then
         suite_share=--whole-suite
@@ -750,21 +770,22 @@ peaks_left() {
     done
 }
 
-# THE SUITES SLICE: std-avrac's and the cli's whole suites, made once from cold and packed for every part,
+# THE SUITES SLICE: std-avrac's and the cli's whole suites, or the one package named, made once from cold and
+# packed for every part, a pack a package,
 # each beside the costs and peaks the last landing kept for it (build/gate/by-file/<package>.path-<kind>,
 # where laid)
 slice_suites() {
-    for p in std-avrac cli; do
+    for p in ${1:-std-avrac cli}; do
         cold "$p"
         row "suite-$p" build/avra test --suite-only "packages/$p" || return 1
         for kind in $BY_FILE; do
             [ ! -f "build/gate/by-file/$p.path-$kind" ] ||
                 { mkdir -p "packages/$p/$BY_FILE_DIR" && cp "build/gate/by-file/$p.path-$kind" "packages/$p/$BY_FILE_DIR/path-$kind"; }
         done
+        row "suites-pack-$p" tar -czf "build/gate/suites-$p-$sha8.tar.gz" "packages/$p/$SUITES_KEPT" \
+            $(for kind in $BY_FILE; do [ ! -f "packages/$p/$BY_FILE_DIR/path-$kind" ] || echo "packages/$p/$BY_FILE_DIR/path-$kind"; done) &&
+            echo "fact suites-pack $p $(du -k "build/gate/suites-$p-$sha8.tar.gz" | cut -f1) KB" >>"$out/rows"
     done
-    row suites-pack tar -czf "build/gate/suites-$sha8.tar.gz" "packages/std-avrac/$SUITES_KEPT" "packages/cli/$SUITES_KEPT" \
-        $(for p in std-avrac cli; do for kind in $BY_FILE; do [ ! -f "packages/$p/$BY_FILE_DIR/path-$kind" ] || echo "packages/$p/$BY_FILE_DIR/path-$kind"; done; done) &&
-        echo "fact suites-pack $(du -k "build/gate/suites-$sha8.tar.gz" | cut -f1) KB" >>"$out/rows"
 }
 
 # the std-avrac suite over `$@`, its paths under the package: one row for every path of std-avrac's
@@ -1482,7 +1503,7 @@ if compiler; then
             packed >"$out/files"
             row pack tar -czf "$tarball" -T "$out/files" && echo "pack: $tarball, $(wc -l <"$out/files" | tr -d ' ') files, $(du -k "$tarball" | cut -f1) KB" >>"$out/rows"
             ;;
-        suites) slice_suites ;;
+        suites) slice_suites "$@" ;;
         gen2)
             # GENERATION 2 IS GENERATION 1'S BYTES, or no verdict of this gate stands: the slices ran the
             # seed's generation 1 under a stamp held to generation 2, and this row is what holds it
