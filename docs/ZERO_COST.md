@@ -62,6 +62,7 @@ the classifier reads the other ten shapes.
 | packed lists of scalars | landed (batch 48) | a mark byte a cell, boxes per element |
 | strided lists of flat records | in progress (alloc) | a box per element |
 | nullable flat record as presence + words | designed (alloc (2), after the aggregate rewrite) | 2 boxes per `F?` |
+| fused chains: `s?.f ?? b` asks the subject once — `match s { v? -> v.f ?? b, null -> b }` (features/nullable/meanings.av's `coalesce`) — so no `F?` is made for `??` to ask again; found by the classifier's slot-box shape (`box slot by avra_array_sized` beside its `box list` in one fn) | done (lowering-quality, to land) | the `F?` a chain into a flat field makes per read — `FrontierChange.question_at` and `answer_at` minted 2.73 M boxes on a cold `check` of the cli |
 | static method tables | done (lowering-quality, to land) | N code-pointer pushes per `dyn` box: one table per type and trait, laid once as data; a box is its value and its table |
 | aggregates as leaf scalars, unfilled parts zeroed | in progress (parallel-main) | SelectionDAG fallbacks, undef words |
 | release rows | landed (batch 48) | release call sites |

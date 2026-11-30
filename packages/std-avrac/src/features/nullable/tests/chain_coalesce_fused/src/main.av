@@ -1,0 +1,51 @@
+// proves: `s?.f ?? b` asks the subject once and makes no absence of `f` — a flat record's field read
+// through a nullable subject mints no box (`question_at`, the shape of `@std/program`'s
+// `FrontierChange.question_at`) — and answers as `match s?.f { v? -> v, null -> b }` did on every
+// path: a subject present or absent, a field that is itself nullable and absent or present, a right
+// side run at most once, and a right side naming its own `v`; the same in either engine.
+use @std.avrac.testing.{ir_of}
+use @std.avrac.compiler.lower.{Body}
+use @std.avrac.core.{Ins}
+use @std.text.{from_codepoint}
+
+let lines = [
+    "type Hash = { high: int, low: int }",
+    "type Entry = { question: Hash, note: string? }",
+    "fn question_at(e: Entry?, base: Hash) -> Hash { e?.question ?? base }",
+    "question_at(null, Hash { high: 1, low: 2 }).low",
+]
+
+let fns = ir_of(lines.join(from_codepoint(10))).fns
+
+/// How many boxes the body whose name ends `name` makes.
+fn boxes(fns: List<Body>, name: string) -> int {
+    [i for b in fns if b.name.ends_with(name) for i in b.ins if made(i)].length
+}
+
+fn made(i: Ins) -> bool {
+    match i { .CallRt(_, callee, _) -> callee == "avra_array_sized", rest -> false }
+}
+
+type Hash = { high: int, low: int }
+
+type Entry = { question: Hash, note: string?, n: int }
+
+fn question_at(e: Entry?, base: Hash) -> Hash { e?.question ?? base }
+
+fn noted(e: Entry?) -> string { e?.note ?? "none" }
+
+fn counted(e: Entry?, asked: Cell<int>) -> int { e?.n ?? bumped(asked) }
+
+fn bumped(asked: Cell<int>) -> int {
+    asked.set(asked.get() + 1)
+    0 - 1
+}
+
+fn shadowed(e: Entry?, v: int) -> int { e?.n ?? v }
+
+let here = Entry { question: Hash { high: 3, low: 4 }, note: null, n: 7 }
+let named = Entry { question: Hash { high: 5, low: 6 }, note: "n", n: 8 }
+let base = Hash { high: 1, low: 2 }
+let asked: Cell<int> = Cell.new(0)
+let runs = [counted(here, asked), counted(null, asked), counted(named, asked)]
+"boxes ${boxes(fns, ".question_at")} present ${question_at(here, base).low} absent ${question_at(null, base).low} noted ${noted(here)} ${noted(named)} ${noted(null)} counted ${runs[0]} ${runs[1]} ${runs[2]} asked ${asked.get()} shadowed ${shadowed(null, 9)} ${shadowed(here, 9)}"
