@@ -4,7 +4,13 @@
 //! without running anything, and a recomputed answer that comes out the same leaves its readers
 //! standing. Nothing here knows what the queries are about.
 use settings.{program_settings}
-use answer_parts.{AnswerParts, part_hash_seen, part_hashes_worded, part_in_parts, part_in_saved_parts}
+use answer_parts.{
+    AnswerParts,
+    part_hash_seen,
+    part_hashes_worded,
+    part_in_parts,
+    part_in_saved_parts,
+}
 use @std.io.{env, exists, word_name}
 use @std.path.{dir_of}
 use @std.time.{now_ms}
@@ -766,7 +772,10 @@ impl QueryEngine {
         let stale = f.stale_places()
         if !changed.is_empty() && f.ranked() {
             let cleared: Cell<List<bool>> = Cell.new([false for _i in 0..f.length()])
-            let walk = WalkMarks { floor: Cell.new(0), reached: Cell.new([false for _i in 0..f.length()]) }
+            let walk = WalkMarks {
+                floor: Cell.new(0),
+                reached: Cell.new([false for _i in 0..f.length()]),
+            }
             self
                 .frontier
                 .set(
@@ -810,7 +819,13 @@ impl QueryEngine {
     }
 
     /// The frontier `f` open over what `changed` reaches, its suspects known.
-    fn opened_with(f: Frontier, changed: List<int>, suspects: List<bool>, cleared: Cell<List<bool>>, stale: List<bool>) {
+    fn opened_with(
+        f: Frontier,
+        changed: List<int>,
+        suspects: List<bool>,
+        cleared: Cell<List<bool>>,
+        stale: List<bool>,
+    ) {
         self.reached.set(suspects.filter(it).length)
         self.held.set(f.length())
         self
@@ -831,13 +846,16 @@ impl QueryEngine {
 
     /// The places `changed` reaches in `f`, walked in rank order from what moved, each decided place
     /// marked in `cleared` or `walk` as it is decided; absent where `f` can't be walked so.
-    fn walked_suspects(f: Frontier, changed: List<int>, cleared: Cell<List<bool>>, walk: WalkMarks) -> List<bool>? {
+    fn walked_suspects(f: Frontier, changed: List<int>, cleared: Cell<List<bool>>, walk: WalkMarks) -> List<
+        bool,
+    >? {
         let decided: HashKeyedTable<int> = hash_keyed_table()
+        let moves: HashKeyedTable<bool> = hash_keyed_table()
         f
             .walked(
                 changed,
                 (at) -> self.cut_at(f, at, decided),
-                (reader, by) -> self.met_in_columns(f, reader, by),
+                (reader, by) -> self.met_in_columns(f, reader, by, moves),
                 (at, reached) -> walk_decided(cleared, walk, at, reached),
                 (rank) -> walk_at(walk, rank),
             )
@@ -845,25 +863,38 @@ impl QueryEngine {
 
     /// WHETHER A CHANGE AT `by` MEETS ITS READER AT `reader`, read off the frontier's own columns:
     /// met where `by`'s answer moved and `reader` read it whole, or read a part of it whose hashes
-    /// moved — every part, where the bytes it was read from are kept no more. A reader that stands no
-    /// more is met without asking, and so is one whose reads don't lie within the frontier or don't
-    /// name `by`.
-    fn met_in_columns(f: Frontier, reader: int, by: int) -> bool {
+    /// moved — every part, where the bytes it was read from are kept no more. Whether `by` moved, and
+    /// whether each part of it did, is asked once a walk (`moves`). A reader that stands no more is
+    /// met without asking, and so is one whose reads don't name `by`.
+    fn met_in_columns(f: Frontier, reader: int, by: int, moves: HashKeyedTable<bool>) -> bool {
         self.meets_asked.set(self.meets_asked.get() + 1)
         if !f.stands(reader) { return true }
-        let entry = f.entry_at(reader)
-        let reads? = entry.reads() else { return true }
-        let parts = entry.read_parts()
-        let mine = [i for i, r in reads if r == by]
-        if mine.is_empty() { return true }
-        let question = f.question_at(by)
-        let was = f.answer_at(by)
+        if !self.moved_in(f, by, 0, moves) { return false }
+        let words = f.entry_at(reader).parts_reading(by)
+        words.is_empty() || words.any((w) -> w == 0 || self.moved_in(f, by, w, moves))
+    }
+
+    /// Whether the answer at `at` of `f` moved, read whole for `word` 0, else in the parts its names
+    /// fold to `word`: asked once a walk, kept in `moves`.
+    fn moved_in(f: Frontier, at: int, word: int, moves: HashKeyedTable<bool>) -> bool {
+        let known = moves.get_at(at, word)
+        if known != null { return known! }
+        let moved = self.moved_now(f, at, word, moves)
+        moves.put_at(at, word, moved)
+        moved
+    }
+
+    /// Whether the answer at `at` of `f` moved now, whole for `word` 0, else in the parts `word`
+    /// names; every part moved where the bytes the frontier's answer was read from are kept no more.
+    fn moved_now(f: Frontier, at: int, word: int, moves: HashKeyedTable<bool>) -> bool {
+        let question = f.question_at(at)
+        let was = f.answer_at(at)
         let now? = self.settled_now(question) else { return true }
-        if now.answer().same_as(was) { return false }
-        if mine.any(parts[it] == 0) { return true }
+        if word == 0 { return !now.answer().same_as(was) }
+        if !self.moved_in(f, at, 0, moves) { return false }
         let old? = self.store.answer_bytes(was) else { return true }
         let new? = self.settled_bytes(question, now.answer()) else { return true }
-        mine.any((i) -> !same_hashes(part_hashes_worded(old, parts[i]), part_hashes_worded(new, parts[i])))
+        !same_hashes(part_hashes_worded(old, word), part_hashes_worded(new, word))
     }
 
     /// Whether the store held a frontier for this binary.
