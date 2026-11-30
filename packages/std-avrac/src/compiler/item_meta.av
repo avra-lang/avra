@@ -472,13 +472,15 @@ fn instances_word(engine: QueryEngine, d: DeclaredName, word: string) -> bool {
         file_instances(engine, d.file).any(it.name == d.name && it.declared == word)
 }
 
-/// What a member's declaration answers for the `by` key `key`: its name, its module's last word, or
-/// the literal at `mark.args[i]` of the mark its gathering takes it by; absent for any other key.
+/// What a member's declaration answers for the `by` key `key`: its name, its module's last word, and
+/// of the mark its gathering takes it by, that mark's own name or the literal at `mark.args[i]`;
+/// absent for any other key.
 fn member_key(engine: QueryEngine, kind: CollectKind, d: DeclaredName, key: string) -> Literal? {
     if key == NAME_KEY { return Literal.Text(d.name) }
     if key == MODULE_KEY { return Literal.Text(short_module(d.file)) }
-    let at? = mark_arg_at(key) else { return null }
     let mark? = match kind { .Annotated(m) -> m, .Component(_) -> null } else { return null }
+    if key == MARK_NAME_KEY { return Literal.Text(mark) }
+    let at? = mark_arg_at(key) else { return null }
     let lits? = mark_literals(engine, d, mark) else { return null }
     if at < lits.length { lits[at] } else { null }
 }
@@ -538,6 +540,9 @@ const NAME_KEY: string = "name"
 
 /// The `by` key and projection word naming a member's module.
 const MODULE_KEY: string = "module"
+
+/// The `by` key naming the mark a member is gathered by.
+const MARK_NAME_KEY: string = "mark.name"
 
 /// What a `by` key naming a literal of a member's mark starts with.
 const MARK_ARGS: string = "mark.args["
@@ -617,8 +622,12 @@ fn member_payloads(engine: QueryEngine, m: DeclaredName, derived: List<TraitAt>)
     let item = read_item(engine, m.file, m.item)
     let readers = derived
     let carried = [p.name.text() for s in item.stmts if item.store.declared_name(s) == m.name for p in item.store.struct_parts(s)?.fields ?? [] if !faceted(p.marks, (mk) -> mark_binds(engine, m.file, readers, mk.name, CORE_FACET))]
-    [f for f in record_signature_written(engine, m.file, m.name)?.fields ?? [] if carried.contains(f.name)]
+    [slot_unknown(f) for f in record_signature_written(engine, m.file, m.name)?.fields ?? [] if carried.contains(f.name)]
 }
+
+/// A field as a payload's seat: one holding nothing, which the slot law refuses where its record
+/// stands, is a seat of no type, which no reader of the variant refuses again.
+fn slot_unknown(f: FieldSeat) -> FieldSeat { if f.ty != null && holds_nothing(f.ty!) { f with { ty: null } } else { f } }
 
 /// A record's field or a variant's payload `file` writes as a `Field`: its name, its type as written
 /// and that type's shape, a `Cell` of it for a field that is a `cell`, its marks, and the code its
