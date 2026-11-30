@@ -1279,7 +1279,7 @@ fn objects_keyed(engine: QueryEngine, asked: BinaryAsked) -> Result<KeyedObjects
             shape,
             hashes,
             objects_salt(engine, asked),
-            joined_path(asked.dir, "obj"),
+            objects_at(asked),
             asked.case,
         ),
     )
@@ -3819,6 +3819,8 @@ fn bucket_kept(
         .concat(if asked.fallback { [FALLBACK] } else { [] })
         .concat(if asked.shrunk { [SHRUNK] } else { [] })
     let kept = joined_path(asked.dir, "${digest_of(linking.join("\n"))}.bin")
+    // the binary is staged and kept in the build's own directory, whichever directory keeps its objects
+    let _ = make_dirs(asked.dir)
     if exists_at(kept) && file_placed(kept, held_beside(kept)) { return BuiltBinary.Linked(kept, shape.unlowered()) }
     let unemitted = objects_emitted(engine, asked, shape, hashes, made)
     if unemitted != null { return unemitted! }
@@ -3853,10 +3855,21 @@ fn bucket_kept(
     if twin.said != "" { eprintln(twin.said) }
     let unkept = kept_published(ready, kept, asked.layered)
     if unkept != null { return BuiltBinary.Unlinked(unkept!) }
-    kept_bounded(joined_path(asked.dir, "obj"), [o.obj for o in made], (name) -> true)
+    kept_bounded(objects_at(asked), [o.obj for o in made], (name) -> true)
     let made_twin? = twin.path else { return BuiltBinary.Linked(kept, shape.unlowered()) }
     if !published(made_twin, fallback_kept(kept)) { return BuiltBinary.Unlinked("the built fallback couldn't be kept: ${fallback_kept(kept)}") }
     BuiltBinary.Linked(kept, shape.unlowered())
+}
+
+/// WHERE A BUILD KEEPS ITS OBJECTS: its own directory's, but a program test's beside the machine's
+/// store where one stands, so every package's program tests — a package of tests importing the
+/// compiler each, among them — read the one object a key names. A key names an object's bytes
+/// whatever package asked for it.
+fn objects_at(asked: BinaryAsked) -> string {
+    let own = joined_path(asked.dir, "obj")
+    if asked.case == null || !cli_settings().debug.machine_store { return own }
+    let store? = machine_store_dir() else { return own }
+    joined_path(dir_of(store), "objects")
 }
 
 /// THE FILES A DIRECTORY KEEPS, BOUNDED: what a run that has ended left in `dir` let go, then the kept
@@ -4033,7 +4046,7 @@ fn objects_emitted(
         for o in owed { qtrace("Q\towed\t${owed_said(shape, o)}\n") }
     }
     if !owed.is_empty() {
-        let _ = make_dirs(joined_path(asked.dir, "obj"))
+        let _ = make_dirs(objects_at(asked))
         let seen = seen_bodies(engine, shape, asked.entry, asked.case)
         let emitted = timed_phase(
             engine,
