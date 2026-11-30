@@ -873,8 +873,8 @@ time (it resolves by lookup, not by position). Found writing `??`:
 the payload register was minted before the constant it indexes with.
 
 ```avra
-let one = cx.const_int(1)              // mint and emit, one call (style.raw_mint_emit)
-let carried = cx.array_get(sh, v, one) // the row's own typed method (style.raw_rt_call)
+let one = cx.const_int(1)                                         // mint and emit, one call
+let carried = cx.call_row(l, rt_sig_of("avra_array_get")!, [v, one]) // operands first, the answer last
 ```
 
 THE COMPOSITION COROLLARY (found collapsing the presence verbs,
