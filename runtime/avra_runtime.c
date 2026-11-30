@@ -3450,8 +3450,12 @@ void avra_slot_set_guarded(void* arr, int64_t i, int64_t v) {
     avra_slot_put(arr, i, v);
 }
 
+// A box stored into the slot that already owns it changes nothing: the
+// slot's one reference stands, and no count moves.
 void avra_slot_put_owned(void* arr, int64_t i, void* v) {
-    if (avra_packed((AvraArray*)arr)) packed_marked();
+    AvraArray* a = (AvraArray*)arr;
+    if (avra_box_flags(arr) == 0 && a->data[i] == (int64_t)(uintptr_t)v && (avra_mark_at(a, i) & MARK_OWNED)) return;
+    if (avra_packed(a)) packed_marked();
     avra_rc_retain(v);
     avra_slot_put(arr, i, (int64_t)(uintptr_t)v);
     ((AvraArray*)arr)->marks[i] = MARK_OWNED;
