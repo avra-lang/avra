@@ -37,7 +37,14 @@ use features.floats.{to_int_unseen}
 use diagnostics.{Voice}
 use compiler.resolve.{type_param_as_value}
 use features.fns.{hashed_unnamed, marked_unnamed}
-use features.lists.{walk_unknowable, enumerate_unpaired, scan_unvalued}
+use features.lists.{
+    walk_unknowable,
+    enumerate_unpaired,
+    scan_unvalued,
+    verb_receiver_unfit,
+    walk_unnumbered,
+}
+use features.cells.{cell_unlisted}
 use features.closures.{uncallable_value}
 use features.enums.{variant_unbuilt, variant_unenumed, variant_unwanted}
 use features.let_stmt.{let_unblocked}
@@ -131,8 +138,13 @@ enum Miss {
     /// A dot-call named by the keyword `name`: a grammar form that didn't match.
     Keyword(name: string)
     /// The language's own verb `verb` called on a value of `found`, a list whose elements it reads
-    /// none of: `elem` its element.
-    VerbUnfit(verb: string, found: string, elem: string)
+    /// none of: `elem` its element, `wants` the receiver its first seat names.
+    VerbUnfit(verb: string, found: string, elem: string, wants: string)
+    /// A verb that adds or ranks numbers over a walk whose elements are no number: the verb, what is
+    /// walked (a list or a map), and the element it holds.
+    Unnumbered(verb: string, walked: string, held: string)
+    /// A verb that works the list a cell holds, on a cell holding `held`, which is no list.
+    CellUnlisted(verb: string, held: string)
     /// A field a record literal leaves unwritten that no default fills.
     Unwritten(record: string, field: string)
     /// A field a record literal that spreads leaves unwritten, written or spread, that no default
@@ -197,8 +209,9 @@ enum Miss {
     Uninterned(target: string, means: string, lo: int, hi: int)
     /// A verb called on `[]`, whose elements nothing says.
     EmptyWalked(name: string)
-    /// A scan over a list whose elements compare by no value.
-    ScannedUnvalued(name: string, held: string)
+    /// A scan over a walk whose elements compare by no value: the scan, what is walked (a list or a
+    /// map), and the element it holds.
+    ScannedUnvalued(name: string, walked: string, held: string)
     /// `enumerate` where no paired `for` head walks it.
     EnumerateUnpaired
     /// A call of a value of a type that takes no arguments.
@@ -870,7 +883,7 @@ fn type_named_miss(
         }
         _ -> null
     } else { return [] }
-    [MissPlaced { at: at, miss: miss }]
+    [miss_placed(at, miss)]
 }
 
 /// Whether the record `d` names is a grammar's, whose calls are its doors.
@@ -1496,7 +1509,9 @@ fn list_verb_miss(engine: QueryEngine, t: TypedNodes, e: ExprId) -> List<MissPla
     if t.store.list_lit_values(m.subject)?.is_empty() ?? false && !ELEMENTLESS.contains(m.name) {
         return if m.name == FOLD { [] } else { [MissPlaced { at: t.store.expr_span(e), miss: Miss.EmptyWalked(m.name) }] }
     }
-    let elem? = (t.type_at)(m.subject.index)?.listed() else { return [] }
+    let subject? = (t.type_at)(m.subject.index) else { return [] }
+    let walk? = walk_of(engine, subject, m.name) else { return [] }
+    let elem? = walk.listed() else { return [] }
     if SCANS.contains(m.name) &&
         plain_known(elem) &&
         !(elem.head is .Parameter) &&
@@ -1504,7 +1519,7 @@ fn list_verb_miss(engine: QueryEngine, t: TypedNodes, e: ExprId) -> List<MissPla
         return [
             MissPlaced {
                 at: t.store.expr_span(e),
-                miss: Miss.ScannedUnvalued(m.name, elem.spelled()),
+                miss: Miss.ScannedUnvalued(m.name, walked_word(subject), elem.spelled()),
             },
         ]
     }
@@ -1608,6 +1623,23 @@ const ENUMERATE: string = "enumerate"
 /// What a list's verb walks, as its voice names it.
 const LISTED: string = "list"
 
+/// What a map's walk walks, as its voice names it.
+const MAPPED: string = "map"
+
+/// What the list verb `name` called on `subject` walks, as a list: a list itself; a map's entries,
+/// where `name` is a walk the map takes and its own verbs declare none of that name. Absent for any
+/// other subject.
+fn walk_of(engine: QueryEngine, subject: SignedType, name: string) -> SignedType? {
+    if subject.listed() != null { return subject }
+    let shape? = own_row_shape(subject) else { return null }
+    if subject.mapped() == null || method_row(avra().rows.methods, name, shape) == null { return null }
+    if own_verb(engine, "verbs/Map.av", name, null) != null { return null }
+    entries_walked(engine, subject)
+}
+
+/// What a walk over `subject` walks, as its voice names it.
+fn walked_word(subject: SignedType) -> string { if subject.mapped() != null { MAPPED } else { LISTED } }
+
 /// The subjects the paired `for` heads of `store` walk: where `enumerate` stands.
 fn paired_heads(store: SyntaxArena) -> List<ExprId> {
     [h! for s in store.stmt_ids() for h in [paired_head(store, s)] if h != null]
@@ -1656,6 +1688,10 @@ fn method_miss(
             // a verb the type declares that does not take this receiver is refused by its own law
             // (a list's element, a cell's map), never as a method the type does not have
             if own_verb(engine, "verbs/${word}.av", name, null) != null { return some_list(verb_unfit(engine, s, word, name, value_at)) }
+            // a walk a map takes that its own verbs declare none of walks its entries, under the list's law
+            let entries = if s.mapped() != null { walk_of(engine, s, name) } else { null }
+            let walked = if entries != null { entries_unfit(engine, s, entries!, name, value_at) } else { null }
+            if walked != null { return [walked!] }
             [
                 MissPlaced {
                     at: value_at,
@@ -1670,9 +1706,54 @@ fn method_miss(
 /// The language's own verb `name` called on a list `s`, of the type `word` names, whose elements it
 /// reads none of; absent where no verb of that name stands.
 fn verb_unfit(engine: QueryEngine, s: SignedType, word: string, name: string, at: Span?) -> MissPlaced? {
+    unfit_miss(own_verbs(engine, "verbs/${word}.av", name), s, s, name, LISTED, at)
+}
+
+/// The list verb `name` called on the map `m`, whose entries, `entries`, it walks and takes none of;
+/// absent where the list's verbs take them.
+fn entries_unfit(engine: QueryEngine, m: SignedType, entries: SignedType, name: string, at: Span?) -> MissPlaced? {
+    let verbs = own_verbs(engine, "verbs/List.av", name)
+    if verbs.any((v) -> takes_receiver(v, entries)) { return null }
+    unfit_miss(verbs, entries, m, name, MAPPED, at)
+}
+
+/// The miss `miss`, said at `at`.
+fn miss_placed(at: Span?, miss: Miss) -> MissPlaced { MissPlaced { at: at, miss: miss } }
+
+/// What `unfit_said` says, placed at `at`.
+fn unfit_miss(
+    verbs: List<SignedType>,
+    s: SignedType,
+    found: SignedType,
+    name: string,
+    walked: string,
+    at: Span?,
+) -> MissPlaced? {
+    let miss? = unfit_said(verbs, s, found, name, walked) else { return null }
+    miss_placed(at, miss)
+}
+
+/// What the verbs `verbs`, none of which takes the receiver `s` (what `found` walks), say of it: a
+/// cell holding no list where they work the list a cell holds; a walk holding no numbers where every
+/// one adds or ranks numbers; else the receiver each wants. Absent where no verb stands, or `s` is a
+/// cell another law judges.
+fn unfit_said(
+    verbs: List<SignedType>,
+    s: SignedType,
+    found: SignedType,
+    name: string,
+    walked: string,
+) -> Miss? {
+    let wants? = verbs.first()?.seats?.first()?.ty else { return null }
+    if s.owns(OwnType.Cell) {
+        if wants.args.first()?.listed() == null { return null }
+        return Miss.CellUnlisted(name, s.args.first()?.spelled() ?? s.spelled())
+    }
     let elem? = s.listed() else { return null }
-    if own_verb(engine, "verbs/${word}.av", name, null) == null { return null }
-    MissPlaced { at: at, miss: Miss.VerbUnfit(name, s.spelled(), elem.spelled()) }
+    if verbs.all(it.seats.first()?.ty?.listed()?.owns(OwnType.Int) ?? false) {
+        return Miss.Unnumbered(name, walked, elem.spelled())
+    }
+    Miss.VerbUnfit(name, found.spelled(), elem.spelled(), wants.spelled())
 }
 
 /// `[…]` on a value of `subject` that's no list — one that may be absent is none, a list's too.
@@ -2032,7 +2113,7 @@ fn list_verbs_missed(view: ItemView) -> List<Found> {
     misses_seen_in(
         view,
         (m: Miss) -> match m {
-            .ScannedUnvalued(name, held) -> ["scan", name, held],
+            .ScannedUnvalued(name, walked, held) -> ["scan", name, walked, held],
             .EnumerateUnpaired -> ["enumerate"],
             rest -> [],
         },
@@ -2569,7 +2650,7 @@ export law list_verb_reads_its_elements {
 }
 
 fn list_verb_words(a: List<string>) -> Voice {
-    match a[0] { "scan" -> scan_unvalued(a[1], LISTED, a[2]), _ -> enumerate_unpaired() }
+    match a[0] { "scan" -> scan_unvalued(a[1], a[2], a[3]), _ -> enumerate_unpaired() }
 }
 
 /// `code_hash` hashes a fn named where it is called
@@ -2861,15 +2942,76 @@ fn verbs_unfit(view: ItemView, verb: string) -> List<Found> {
     misses_seen_in(
         view,
         (m: Miss) -> match m {
-            .VerbUnfit(v, found, elem) -> if v == verb { [found, elem] } else { [] },
+            .VerbUnfit(v, found, elem, _wants) -> if v == verb { [found, elem] } else { [] },
             rest -> [],
         },
     )
 }
 
-fn bytes_unfit(view: ItemView) -> List<Found> { verbs_unfit(view, "bytes") }
+fn bytes_unfit(view: ItemView) -> List<Found> { verbs_unfit(view, BYTES) }
 
-fn join_unfit(view: ItemView) -> List<Found> { verbs_unfit(view, "join") }
+fn join_unfit(view: ItemView) -> List<Found> { verbs_unfit(view, JOIN) }
+
+const BYTES: string = "bytes"
+
+const JOIN: string = "join"
+
+/// The misses where a list verb no law of its own speaks for is called on a list it takes none of:
+/// the verb, the receiver it wants, and the list's type.
+fn receivers_unfit(view: ItemView) -> List<Found> {
+    misses_seen_in(
+        view,
+        (m: Miss) -> match m {
+            .VerbUnfit(v, found, _elem, wants) -> if v == BYTES || v == JOIN { [] } else { [v, wants, found] },
+            rest -> [],
+        },
+    )
+}
+
+/// The misses where a verb that adds or ranks numbers walks no numbers: the verb, what it walks, and
+/// the element it holds.
+fn walks_unnumbered(view: ItemView) -> List<Found> {
+    misses_seen_in(
+        view,
+        (m: Miss) -> match m { .Unnumbered(v, walked, held) -> [v, walked, held], rest -> [] },
+    )
+}
+
+/// The misses where a verb that works the list a cell holds is called on a cell holding none: the
+/// verb, and what the cell holds.
+fn cells_unlisted(view: ItemView) -> List<Found> {
+    misses_seen_in(view, (m: Miss) -> match m { .CellUnlisted(v, held) -> [v, held], rest -> [] })
+}
+
+/// a list verb takes the list its first seat names
+export law verb_takes_its_receiver {
+    kind: "type.list_element"
+    reads_view: receivers_unfit
+    voice: receiver_unfit_words
+    witness: "fn g() -> int { [1].flatten().length }\n"
+}
+
+fn receiver_unfit_words(a: List<string>) -> Voice { verb_receiver_unfit(a[0], a[1], a[2]) }
+
+/// a verb that adds or ranks numbers walks numbers
+export law walk_adds_numbers {
+    kind: "type.list_element"
+    reads_view: walks_unnumbered
+    voice: unnumbered_words
+    witness: "fn g(xs: List<string>) -> int { xs.sum() }\n"
+}
+
+fn unnumbered_words(a: List<string>) -> Voice { walk_unnumbered(a[0], a[1], a[2]) }
+
+/// a verb that works the list a cell holds is called on a cell holding a list
+export law cell_verb_works_a_list {
+    kind: "type.cell_list"
+    reads_view: cells_unlisted
+    voice: cell_unlisted_words
+    witness: "fn f() {\n    let c = Cell.new(1)\n    c.push(2)\n}\n"
+}
+
+fn cell_unlisted_words(a: List<string>) -> Voice { cell_unlisted(a[0], a[1]) }
 
 /// `bytes` reads a list of octets or of bytes
 export law bytes_reads_octets {
