@@ -53,61 +53,6 @@ use core.{fp, fp_list, fp_str}
 use diagnostics.{Diag, Voice, refusal, said_as}
 use @std.errors.{Loc}
 
-/// Resolve capabilities: an impl reports a name use — as a value
-/// (`use_name`), a callee (`use_call`), a type (`use_type`) or the
-/// receiver (`use_receiver`) — and opens the scopes it owns
-/// (`arm_scope` walks one match arm's guard and value under its own
-/// binds, the first scope an EXPRESSION opens; `block_scope`;
-/// `lambda_scope`).
-/// The statement spine walks (`walk`, `walk_under`), applies the
-/// binding law (`bind_checked`, `check_params`), opens its scopes
-/// (`scope_stmts`, `bound_scope`, `impl_stmts`) and speaks. The
-/// context IS the pass's state — the verbs are its methods, written
-/// where the walk lives — and the driver owns scopes, namespaces,
-/// suggestions, and diagnostics.
-export type ResolveCx = {
-    view: FileView,
-    facts: NameFacts,
-    keywords: List<string>,
-    // the file's `let` definitions and their names (the typo
-    // candidates); every open binding, the program scope's first and
-    // then each open overlay's in order, its key as two columns (each
-    // name, and the file that wrote it); and where each open overlay's
-    // bindings start
-    all_defs: List<Def>,
-    def_names: List<string>,
-    bind_names: List<Scoped>,
-    bind_origins: List<int>,
-    binds: List<Binding>,
-    overlays: List<int>,
-    // the open lambda frames; the open fn bodies' floors; one entry
-    // per open impl or trait body (inside, `self` names the receiver
-    // seat and the written params start at seat 1); the open fn
-    // body's seat contracts, by written position
-    lframes: List<LFrame>,
-    floors: List<int>,
-    receivers: List<SelfSeat>,
-    marks: List<List<SeatMark>>,
-    // a name resolves ONCE; a scoped binder never counts as a later
-    // definition
-    walked: SideTable<bool>,
-    scoped: SideTable<bool>,
-    // THE WALK'S STATE: the open fn body's seat names, and whether
-    // the statement in hand stands inside a block
-    scope_names: List<Scoped>,
-    scope_origins: List<int>,
-    in_block: bool,
-    /// Whether the walk is inside a named instance's value: a declaration's, which reads
-    /// declarations, so a run-time binding of the top level read there is refused as an instance's.
-    in_instance: bool = false,
-    // the type parameters the open declarations name, and each read of
-    // one no static call has seated yet
-    tnames: List<string>,
-    unseated: List<ExprId>,
-    // the two looks past the written file
-    elsewhere: Elsewhere,
-}
-
 /// The resolver's two looks PAST the written file. A name the
 /// written namespace lacks may be a GENERATED declaration of this
 /// file, materialized on demand (the two-tier lookup's second tier);
@@ -337,8 +282,6 @@ export type Deferred = { work: Deferral, depth: int, on_error: bool, cleanup: in
 /// over `Expr`: each record writes its own impl.
 @delegates(Expr)
 export trait Meaning {
-    fn resolve(mut cx: ResolveCx, e: ExprId)
-
     /// What the node means, written once as the template it expands to —
     /// read where it is written and never run on a program's values; null
     /// for a node that is no sugar, and an Err its own refusal, spoken where
@@ -357,19 +300,6 @@ export trait Meaning {
 /// itself and its span, the component its word names when the file's
 /// imports provide one, and the door a template it copies is minted by.
 export type MeanCx = { store: SyntaxArena, at: ExprId, span: Span?, provided: Provided? = null, door: Means = no_door }
-
-/// The per-pass behavior of one feature's STATEMENT kinds — the
-/// stmt-spine's twin of NodeSemantics. A driver calls the method on
-/// the `Stmt` VALUE and never matches Stmt kinds; a value-producing
-/// statement answers its register (lower), which the DRIVER records
-/// as the statement's slot; what a program SHOWS is its final
-/// expression statement's, read through the store.
-@delegates(Stmt)
-export trait StmtSemantics {
-    fn resolve_stmt(mut cx: ResolveCx, s: StmtId) {
-        nothing()
-    }
-}
 
 /// The written-out nothing — a pass method that deliberately does no
 /// work says so by calling this.
@@ -404,12 +334,6 @@ export fn declared_more_than_once(owner: string, member: string) -> Voice {
     }
 }
 
-/// A declaration that must live at the TOP LEVEL, refused where it
-/// was written. The namespaces are gathered from the program's own
-/// statements, so a nested declaration is invisible — and blaming
-/// the later USE ("`E` is not defined") hides the real mistake.
-export fn nested_decl(kind: string, v: Voice, at: Loc?) -> Diag { said_as(kind, at, v) }
-
 /// `what`, which lives at the top level, written inside a block.
 export fn declared_in_block(what: string) -> Voice {
     Voice {
@@ -433,25 +357,6 @@ export fn nested_blocks() -> Voice { declared_in_block("impl and trait blocks") 
 
 /// A use line written inside a block.
 export fn nested_uses() -> Voice { declared_in_block("use lines") }
-
-impl ResolveCx {
-    /// THE nested-declaration guard every declaring statement opens
-    /// with: inside a block it refuses and answers true, so the rule
-    /// returns; at the top level it answers false.
-    mut fn refuses_nested(s: StmtId, kind: string, v: Voice) -> bool {
-        if !self.in_block { return false }
-        self.emit(nested_decl(kind, v, self.stmt_loc(s)))
-        true
-    }
-
-    // ── The statement-value rituals: one verb per shape, so no rule
-    // ever spells the stmt_value-guard two-step. ──
-    /// Walk the statement's value expression, when it carries one.
-    mut fn walk_value(s: StmtId) {
-        let v: ExprId? = self.view.store.stmt_value(s)
-        if v != null { self.walk(v!) }
-    }
-}
 
 /// The parallel-capture mismatch, worded once — every zip builder
 /// that finds its lists disagreeing says exactly this, naming the
