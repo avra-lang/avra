@@ -38,6 +38,7 @@ use @avra.cli.commands.{
     toolchain_files,
     toolchain_with,
     unequipped,
+    WARM_END,
 }
 use @std.http_message.message.{Method}
 use @std.cli.{CliResult, Runnable, command, option, flag, arg}
@@ -57,7 +58,7 @@ use @std.io.{IoError, read_bytes, read_text, remove, stamp}
 use @std.io.watch.{Watch, watch}
 use @std.task.{signals, Signals as Supply}
 use @std.path.{dir_of, joined_path, file_name}
-use @std.process.{Tool, EnvPair, cmd, inherited}
+use @std.process.{Child, Ready, Tool, EnvPair, cmd, inherited}
 use @std.text.{parse_int}
 use @std.time.{Duration, ms, quiet, sleep, now_ms}
 
@@ -124,6 +125,7 @@ impl Runnable for DevCmd {
                     } else {
                         (stop: Task<bool>) -> {
                             p.tended(looked_every(args), stop)
+                            p.cooled()
                             p.backend?.stopped()
                         }
                     },
@@ -291,6 +293,19 @@ type Watched = { path: string, mark: Mark }
 
 // ── a page ──────────────────────────────────────────────────────
 
+/// What one build by the warm compiler said: its exit code, its lines on stdout before its end
+/// (the module's path last), and everything it said.
+type WarmSaid = { code: int, out: List<string>, words: string }
+
+/// No warm compiler yet.
+fn no_child() -> Child? { null }
+
+/// How long one build may take before the server lets its compiler go.
+fn build_bound() -> Duration { ms(600000) }
+
+/// What the server says of a warm compiler that ended mid-build.
+fn warm_gone(said: string) -> string { if said == "" { "avra dev: the compiler ended mid-build, saying nothing" } else { said } }
+
 /// What a page is served: the module as last built — named by its content
 /// — the number of the build that made it (0 until one
 /// succeeds), what the build said if it failed since, and the files the
@@ -348,6 +363,8 @@ export type Page = {
     moved: Bell,
     backend: Backend? = null,
     scripts: Cell<List<Hosted>>,
+    glue_marks: Cell<List<Watched>>,
+    warm: Cell<Child?>,
 }
 
 /// The page glue beside the compiler: `runtime/dom` in a checkout,
@@ -390,6 +407,8 @@ export fn page_of(root: string, tools: Toolchain, compiler: Tool, glue: string) 
         watched: Cell.new(none),
         moved: Bell {},
         scripts: Cell.new(glue_hosted(glue)),
+        glue_marks: Cell.new(glue_looked(glue)),
+        warm: Cell.new(no_child()),
     }
 }
 
@@ -469,6 +488,7 @@ impl Page {
     /// The stop signal waited on, and the server stopped after it.
     fn ended_by(stop: Task<bool>) {
         let _ = stop.await
+        self.cooled()
         self.backend?.stopped()
     }
 
@@ -520,14 +540,66 @@ impl Page {
         }
     }
 
-    /// `avra build` of the package, as a child: the module it wrote, or
-    /// everything the build said; what it read is saved at `reads_at`.
+    /// `avra build` of the package by the warm compiler: the module it wrote, or everything the
+    /// build said; what it read is saved at `reads_at`.
     fn built() -> Result<Bytes, string> {
         let _ = remove(self.reads_at())
+        let said = self.warm_said()?
+        if said.code != 0 { return .Err(said.words) }
+        let module_path = said.out.last() ?? ""
+        // LICENSED compiler.host_asked_directly: the module a build just wrote is read as it stands at this instant
+        match disk_host().octets(module_path) {
+            .Bytes(module) -> module,
+            .Missing -> .Err(IoError.NotFound(module_path).describe().message),
+            .Refused(why) -> .Err(why),
+        }
+    }
+
+    /// ONE BUILD BY THE WARM COMPILER, `avra build --kept_warm`: a child kept between builds, so
+    /// the process starts and the toolchain is asked once, while each build opens its own store and
+    /// engine. The standing child is asked by a line on its input; where none stands, or it is gone,
+    /// a new one is started, and its first build is its start. A child that ends mid-build is let
+    /// go with what it said, so a compiler that traps takes no server with it.
+    fn warm_said() -> Result<WarmSaid, string> {
+        mut child = self.warm_child()?
+        mut out: List<string> = []
+        while true {
+            let line? = child.read_line(build_bound()) else {
+                self.warm.set(no_child())
+                let _ = child.stop()
+                return .Err(
+                    warm_gone([out.join("\n").trim(), child.err.trim()].filter(it != "").join("\n")),
+                )
+            }
+            if line.starts_with(WARM_END) {
+                let said = WarmSaid {
+                    code: parse_int(line.substring(WARM_END.length, line.length)) ?? 1,
+                    out: out,
+                    words: [out.join("\n").trim(), child.err.trim()].filter(it != "").join("\n"),
+                }
+                child.err = ""
+                self.warm.set(child)
+                return said
+            }
+            out.push(line)
+        }
+        .Err(warm_gone(""))
+    }
+
+    /// The warm compiler asked for a build: the standing one where it takes the line, else one
+    /// started.
+    fn warm_child() -> Result<Child, string> {
+        let standing = self.warm.get()
+        if standing != null && standing!.is_alive() {
+            mut c = standing!
+            if !(c.write("\n") is .Err) { return c }
+            let _ = c.stop()
+        }
         let asked = cmd(
             self.compiler,
             [
                 "build",
+                "--kept_warm",
                 "--target",
                 self.tools.target,
                 "--wasm_reactor",
@@ -535,19 +607,20 @@ impl Page {
                 self.reads_at(),
                 self.root,
             ],
-        ) with { env: inherited() }
-        let o = match asked.outcome() {
-            .Ok(o) -> o,
-            .Err(e) -> { return .Err(e.describe().message) },
+        ) with { env: inherited(), stdin: .Open }
+        match asked.start(Ready.Started, ms(0)) {
+            .Ok(c) -> c,
+            .Err(e) -> .Err(e.describe().message),
         }
-        if status_of_exit(o.exit) != 0 { return .Err([o.out.stdout.trim(), o.out.stderr.trim()].filter(it != "").join("\n")) }
-        let module_path = o.out.stdout.trim().split("\n").last() ?? ""
-        // LICENSED compiler.host_asked_directly: the module a build just wrote is read as it stands at this instant
-        match disk_host().octets(module_path) {
-            .Bytes(module) -> module,
-            .Missing -> .Err(IoError.NotFound(module_path).describe().message),
-            .Refused(why) -> .Err(why),
-        }
+    }
+
+    /// The warm compiler let go: its input ended, so it ends once its build does.
+    fn cooled() {
+        let c? = self.warm.get() else { return }
+        self.warm.set(no_child())
+        mut held = c
+        held.close_stdin()
+        let _ = held.stop()
     }
 
     /// The standing moved to what the build begun at `began` answered, `built`, bundling the files
@@ -569,12 +642,20 @@ impl Page {
             .Err(report) -> was with { failure: report },
         }
         self.standing.set(now)
-        self.scripts.set(glue_hosted(self.glue))
+        self.glue_turned()
         self.backend?.told(self.page_env())
         if now.failure != "" { eprintln(now.failure) }
         // LICENSED input.clock: this turn's build duration is timing, never an input of what is built
         println(build_line(now, now_ms() - began))
         if now.number != was.number || now.failure != was.failure { self.moved.ring() }
+    }
+
+    /// The glue hosted again where one of the files it was last read from moved, as it stands now: a
+    /// file reaches the glue only through one it already holds, and that file moved.
+    fn glue_turned() {
+        if self.glue_marks.get().all(unmoved(it.path, it.mark, mark_of(it.path))) { return }
+        self.scripts.set(glue_hosted(self.glue))
+        self.glue_marks.set(glue_looked(self.glue))
     }
 
     // ── what a page is answered ─────────────────────────────────
@@ -722,6 +803,11 @@ fn dev_document(glue: string, module: string) -> string {
 /// turn — never a list kept by hand, and read again each build. Each is
 /// served plain under its own name, asked again each time and validated
 /// by its content.
+/// Each file of the glue standing in `glue` that a page fetches, as it stands now.
+fn glue_looked(glue: string) -> List<Watched> {
+    [Watched { path: joined_path(glue, name), mark: mark_of(joined_path(glue, name)) } for name in reached(glue, dev_document(glue, ""))]
+}
+
 fn glue_hosted(glue: string) -> List<Hosted> {
     [Hosted {
         name: name,
