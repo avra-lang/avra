@@ -81,7 +81,7 @@ what="a debug link builds";                                                    h
 what="a debug link is not handed the stripped module";                         held test "$(wc -c < "$wasm")" -gt "$(wc -c < "$work/stripped.wasm")"
 what="a reactor builds";                                                       held module --wasm_reactor
 what="a reactor is not handed the command module";                             held sh -c "! cmp -s '$wasm' '$work/stripped.wasm'"
-what="the command module, asked again, is the one first built";                held sh -c "'$avra' build --target '$target' '$pkg' >/dev/null 2>&1 && cmp -s '$wasm' '$work/stripped.wasm'"
+what="the command module, asked again, is the one first built";                held sh -c "'$avra' build --release --target '$target' '$pkg' >/dev/null 2>&1 && cmp -s '$wasm' '$work/stripped.wasm'"
 what="the host's program still runs";                                          held sh -c "'$avra' build '$pkg' >/dev/null 2>&1 && [ \"\$('$pkg/src/main')\" = 'the word 2' ]"
 
 echo "wasm-cache-attacks: $attacks attack(s), $fails failed"
