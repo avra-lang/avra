@@ -74,9 +74,9 @@ other=$(curl -s --max-time 10 -o /dev/null -w '%{http_code}' "${url}assets/00000
 # the store already holds included, which places the very file that stands. AND IT RUNS BESIDE THE
 # SERVER: dev's warm compiler rests between builds, holding none of the machine's memory pool, so a
 # build run while it stands ends while it still stands — never only once dev is gone.
-if timeout 300 "$avra" build --target wasm --wasm_reactor "$work/page" > /dev/null 2>&1; then
+if timeout 300 "$avra" build --target wasm --wasm_reactor "$work/page" > /dev/null 2> "$work/beside.err"; then
     kill -0 "$dev" 2>/dev/null && say "a build beside the standing dev server ended while the server stood" || fail "the build beside dev ended only once dev was gone"
-else fail "the page did not build again beside the standing dev server (300 s)"; fi
+else fail "the page did not build again beside the standing dev server (300 s): $(tail -1 "$work/beside.err")"; fi
 left=$(find "$work/page/src" -name '*.placing.*' | head -1)
 [ -z "$left" ] && say "the build left no file of its own beside the sources" || fail "the build left $left beside the sources"
 
