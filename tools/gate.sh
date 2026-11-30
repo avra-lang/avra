@@ -24,8 +24,9 @@
 #                                       seeded slice builds no compiler
 #   sh tools/gate.sh suites             build/gate/suites-<sha8>.tar.gz: std-avrac's and the cli's whole suites, made
 #                                       once; a part that finds it runs its share of each and makes none
-#   sh tools/gate.sh peaks <file…>      the parts' .path-peaks folded, each path at the most any says: what a landing
-#                                       keeps beside the builder for the next gate's suites to carry
+#   sh tools/gate.sh peaks <file…>      one kind of the parts' .path-<kind> files folded, each path at the most any
+#                                       says: what a landing keeps beside the builder for the next gate's
+#                                       suites to carry
 #   sh tools/gate.sh census             build/gate/census-<sha8>.tar.gz: the census compiler, built by the
 #                                       seed's compiler of generation 2, with its record. Run once after
 #                                       the seed; a cost slice that holds it builds no census compiler.
@@ -468,11 +469,11 @@ if [ "$slice" = pkgs-suites ]; then
     find "$out" -delete
     exit "$st"
 fi
-# THE PEAKS A LANDING KEEPS: each path the parts' .path-peaks files name, at the most any of them says, on
-# stdout. A part carries the peaks it was laid beside, so a peak never falls here: a file that grew less
-# keeps its old peak, and admission errs toward running fewer at once
+# WHAT A LANDING KEEPS BY SPEC FILE: each path one kind of the parts' .path-<kind> files name, at the most
+# any says, on stdout. A part carries what it was laid beside, so a number never falls here: a file that
+# grew less keeps its old peak, and admission errs toward running fewer at once
 if [ "$slice" = peaks ]; then
-    [ $# -ge 1 ] || { echo "gate: peaks names the parts' .path-peaks files it folds" >&2; exit 2; }
+    [ $# -ge 1 ] || { echo "gate: peaks names the parts' .path-<kind> files it folds, all of one kind" >&2; exit 2; }
     awk '{ n = $NF; $NF = ""; sub(/ $/, ""); if (!($0 in most) || n + 0 > most[$0] + 0) most[$0] = n } END { for (p in most) print p, most[p] }' "$@" | LC_ALL=C sort
     exit 0
 fi
@@ -710,37 +711,46 @@ suites_laid() {
     else
         echo "fact suites-laid $1 absent from the pack" >>"$out/rows"
     fi
-    if tar -xzf "$pack" "packages/$1/$PEAKS_KEPT" 2>/dev/null; then
-        echo "fact peaks-laid $1 $(grep -c . "packages/$1/$PEAKS_KEPT") file(s)" >>"$out/rows"
-    else
-        echo "fact peaks-laid $1 none — its shards admit by what they hold" >>"$out/rows"
-    fi
+    for kind in $BY_FILE; do
+        if tar -xzf "$pack" "packages/$1/$BY_FILE_DIR/path-$kind" 2>/dev/null; then
+            echo "fact $kind-laid $1 $(grep -c . "packages/$1/$BY_FILE_DIR/path-$kind") file(s)" >>"$out/rows"
+        else
+            echo "fact $kind-laid $1 none" >>"$out/rows"
+        fi
+    done
 }
 
 # where `avra test` keeps a package's made suites, under the package's root
 SUITES_KEPT=.avra-cache/tapes-build/suite
-# where `avra test` keeps the memory each spec file grew a shard by, under the package's root: what a
-# run's shards admit each unit against
-PEAKS_KEPT=.avra-cache/tapes-build/path-peaks
+# WHAT `avra test` KEEPS OF A SUITE'S LAST RUN BY SPEC FILE, under the package's root, as `path-<kind>`: how
+# long each file's cases took (the order its shards take them in) and the memory each grew a shard by (what
+# they admit each unit against)
+BY_FILE_DIR=.avra-cache/tapes-build
+BY_FILE="costs peaks"
 
-# WHAT A PART LEAVES OF ITS PEAKS: the package's peaks as its rows left them, at $out/<package>.path-peaks,
-# for the landing to fold (`sh tools/gate.sh peaks`) and the next gate's suites to carry
+# WHAT A PART LEAVES OF ITS SUITE'S RUN: the package's costs and peaks as its rows left them, at
+# $out/<package>.path-<kind>, for the landing to fold (`sh tools/gate.sh peaks`) and the next gate's suites
+# to carry
 peaks_left() {
-    [ ! -f "packages/$1/$PEAKS_KEPT" ] || cp "packages/$1/$PEAKS_KEPT" "$out/$1.path-peaks"
+    for kind in $BY_FILE; do
+        [ ! -f "packages/$1/$BY_FILE_DIR/path-$kind" ] || cp "packages/$1/$BY_FILE_DIR/path-$kind" "$out/$1.path-$kind"
+    done
 }
 
 # THE SUITES SLICE: std-avrac's and the cli's whole suites, made once from cold and packed for every part,
-# each beside the peaks the last landing kept for it (build/gate/peaks/<package>.path-peaks, where laid)
+# each beside the costs and peaks the last landing kept for it (build/gate/by-file/<package>.path-<kind>,
+# where laid)
 slice_suites() {
     for p in std-avrac cli; do
         cold "$p"
         row "suite-$p" build/avra test --suite-only "packages/$p" || return 1
-        if [ -f "build/gate/peaks/$p.path-peaks" ]; then
-            mkdir -p "packages/$p/$(dirname "$PEAKS_KEPT")" && cp "build/gate/peaks/$p.path-peaks" "packages/$p/$PEAKS_KEPT"
-        fi
+        for kind in $BY_FILE; do
+            [ ! -f "build/gate/by-file/$p.path-$kind" ] ||
+                { mkdir -p "packages/$p/$BY_FILE_DIR" && cp "build/gate/by-file/$p.path-$kind" "packages/$p/$BY_FILE_DIR/path-$kind"; }
+        done
     done
     row suites-pack tar -czf "build/gate/suites-$sha8.tar.gz" "packages/std-avrac/$SUITES_KEPT" "packages/cli/$SUITES_KEPT" \
-        $(for p in std-avrac cli; do [ ! -f "packages/$p/$PEAKS_KEPT" ] || echo "packages/$p/$PEAKS_KEPT"; done) &&
+        $(for p in std-avrac cli; do for kind in $BY_FILE; do [ ! -f "packages/$p/$BY_FILE_DIR/path-$kind" ] || echo "packages/$p/$BY_FILE_DIR/path-$kind"; done; done) &&
         echo "fact suites-pack $(du -k "build/gate/suites-$sha8.tar.gz" | cut -f1) KB" >>"$out/rows"
 }
 
