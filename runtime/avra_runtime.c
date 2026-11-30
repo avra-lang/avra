@@ -993,6 +993,39 @@ static void mem_ceiling_measure(int64_t taking) {
 
 AvraFrozen avra_frozen_range = { 0, 0 };
 
+// A FROZEN BOX'S COUNT IS ITS HEADER'S AS IT FORKED PLUS WHAT THIS PROCESS ADDED: one byte per
+// sixteen of the slab range, in pages of the process's own, so a count moves without writing the
+// page the box stands on. A byte that would leave its range sticks at DELTA_STUCK, and a box whose
+// byte stuck is held by more than one for the rest of the process.
+static int8_t* g_frozen_delta = NULL;
+#define DELTA_STUCK 127
+
+static inline int8_t* frozen_delta(const Header* h) {
+    return &g_frozen_delta[((uintptr_t)h - avra_frozen_range.lo) >> 4];
+}
+
+void avra_frozen_retained(Header* h) {
+    int8_t* d = frozen_delta(h);
+    if (*d != DELTA_STUCK) (*d)++;
+}
+
+void avra_frozen_released(Header* h) {
+    int8_t* d = frozen_delta(h);
+    if (*d == DELTA_STUCK) return;
+    *d = *d == INT8_MIN ? DELTA_STUCK : *d - 1;
+}
+
+void* avra_frozen_owned(void* p) {
+    avra_frozen_retained((Header*)p - 1);
+    return p;
+}
+
+int64_t avra_rc_of(const Header* h) {
+    if (!avra_frozen(h)) return h->rc;
+    int8_t d = *frozen_delta(h);
+    return d == DELTA_STUCK ? INT32_MAX : (int64_t)h->rc + d;
+}
+
 static void slab_frozen(void);
 
 // A process just forked: what it inherited is frozen.
@@ -1251,6 +1284,11 @@ static size_t slab_block(const void* b) { return slab_page_of(b)->size; }
 // no box it makes lands among the ones it inherited.
 static void slab_frozen(void) {
     if (g_slab_base == NULL) return;
+    if (g_frozen_delta == NULL) {
+        void* d = mmap(NULL, (size_t)(g_slab_end - g_slab_base) >> 4, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+        if (d == MAP_FAILED) return;
+        g_frozen_delta = d;
+    }
     avra_frozen_range.lo = (uintptr_t)g_slab_base;
     avra_frozen_range.len = (uintptr_t)(g_slab_top - g_slab_base);
     for (size_t i = 0; i < SLAB_SIZES; i++) g_slab_open[i] = NULL;
@@ -1846,7 +1884,7 @@ void avra_rc_dead_check(void* p, const char* what) {
 
 __attribute__((noinline, cold))
 void avra_retain_noted(void* p, Header* h) {
-    if (avra_frozen(h)) return;
+    if (avra_frozen(h)) { avra_frozen_retained(h); return; }
     h->rc++;
     rc_note(p, 1, AVRA_CALLER(), h->rc);
 }
@@ -1865,7 +1903,8 @@ void avra_release_guarded(void* p, Header* h) {
         }
         abort(); // LICENSED traps.defect: AVRA_RC_GUARD found a freed box released
     }
-    if (avra_kind(h) < 0 || avra_frozen(h)) return;
+    if (avra_kind(h) < 0) return;
+    if (avra_frozen(h)) { avra_frozen_released(h); return; }
     h->rc--;
     rc_note(p, -1, AVRA_CALLER(), h->rc);
     if (h->rc > 0) return;
@@ -1916,7 +1955,7 @@ static const char* shared(const char* p) {
 // A text or octet box the handed reference holds alone.
 static inline int sole_sized(const char* p) {
     Header* h = hdr((void*)p);
-    return h && (avra_kind(h) == KIND_STR || avra_kind(h) == KIND_BYTES) && h->rc == 1 && !avra_frozen(h);
+    return h && (avra_kind(h) == KIND_STR || avra_kind(h) == KIND_BYTES) && avra_rc_of(h) == 1;
 }
 
 static size_t block_size(Header* h) {
@@ -3298,7 +3337,7 @@ static int is_shared(void* p) {
     Header* h = hdr(p);
     if (h == NULL) return 0;
     if (IS_IMMORTAL(avra_kind(h))) return 1;
-    return avra_kind(h) >= 0 && (h->rc > 1 || avra_frozen(h));
+    return avra_kind(h) >= 0 && avra_rc_of(h) > 1;
 }
 
 // AVRA_ALIAS_LOG: one stderr line per ACTUAL uniquify clone (never
@@ -5052,7 +5091,7 @@ void* avra_array_slice(void* arr, int64_t lo, int64_t hi) {
 // A list box the handed reference holds alone — never an immortal one.
 static inline int sole_array(void* p) {
     Header* h = hdr(p);
-    return h && avra_kind(h) == KIND_ARRAY && h->rc == 1 && !avra_frozen(h);
+    return h && avra_kind(h) == KIND_ARRAY && avra_rc_of(h) == 1;
 }
 
 // `arr` cut to the slots from lo up to hi, in place when it is held
