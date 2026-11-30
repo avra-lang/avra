@@ -509,6 +509,7 @@ int64_t avra_proc_usage(int64_t who, int64_t what) {
    more, so that many children grow no further than the pool between them. 0 when the pool is
    turned off. */
 int64_t avra_pool_slots_sized(void);
+int64_t avra_pool_child_sampled(int64_t pid);
 
 int64_t avra_proc_memory_slots(void) { return avra_pool_slots_sized(); }
 
@@ -640,7 +641,12 @@ int64_t avra_proc_reap(int64_t h) {
     pid_t r;
     // the clock: not a wait on time — WNOHANG answers at once
     while ((r = waitpid(p->pid, &st, WNOHANG)) < 0 && errno == EINTR) {}
-    if (r == 0) return 0;
+    if (r == 0) {
+        // a child still running is sampled each turn its caller waits, its tree counted toward the
+        // compile that waits for it
+        (void)avra_pool_child_sampled(p->pid);
+        return 0;
+    }
     if (r < 0) return -errno;
     p->pid = -1;
     close_fd(&p->exit_fd);

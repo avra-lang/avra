@@ -41,7 +41,9 @@
 
 #if AVRA_MEASURES_MEMORY && !defined(__wasm32__)
 
-#include <sys/resource.h>
+#if defined(__APPLE__)
+#include <libproc.h>
+#endif
 
 enum { SLOT_BYTES = AVRA_POOL_SLOT_BYTES, MOST_SLOTS = AVRA_POOL_MOST_SLOTS, PATH_BYTES = 4096 };
 
@@ -91,10 +93,24 @@ static int64_t g_groups_peak = 0;
 // holding its slot: its memory is among that compile's, held by it, so it asks the pool nothing.
 static int g_inside = 0;
 
-// A forked child holds none of its parent's slots: its memory is its own, and the parent's copy
-// of each descriptor keeps the parent's lock. The child asks this itself, first, while the
-// numbers are still the slots'.
-static int64_t peak_of(int who);
+#if !defined(__APPLE__)
+// The bytes the process whose `/proc` entry is `dir` owns now, read off its `statm`: resident pages
+// past the ones it shares with a file; 0 where they can't be read.
+static int64_t statm_owned(const char* dir) {
+    char path[64];
+    snprintf(path, sizeof path, "/proc/%s/statm", dir);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    char text[96] = {0};
+    // the clock: the kernel answers a statm at once
+    ssize_t got = read(fd, text, sizeof text - 1);
+    close(fd);
+    if (got <= 0) return 0;
+    long long pages = 0, resident = 0, shared = 0;
+    if (sscanf(text, "%lld %lld %lld", &pages, &resident, &shared) != 3 || resident < shared) return 0;
+    return (int64_t)(resident - shared) * sysconf(_SC_PAGESIZE);
+}
+#endif
 
 // The bytes this process owns now — its anonymous memory, never the clean file pages it maps,
 // which the system takes back at will; 0 where they can't be read.
@@ -105,21 +121,59 @@ static int64_t owned_now(void) {
     if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count) != KERN_SUCCESS) return 0;
     return (int64_t)info.phys_footprint;
 #else
-    int fd = open("/proc/self/statm", O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return 0;
-    char text[96] = {0};
-    // the clock: the kernel answers this process's own statm at once
+    return statm_owned("self");
+#endif
+}
+
+// The most processes below one child a tree sample reads, and the deepest it goes.
+enum { TREE_MOST = 256, TREE_DEEPEST = 8 };
+
+// What the process `pid` and every process under it own now, `depth` levels below the child
+// sampled, `left` the processes still to be read: each as `owned_now` counts its own.
+static int64_t tree_owned(pid_t pid, int depth, int* left) {
+    if (*left <= 0) return 0;
+    (*left)--;
+#if defined(__APPLE__)
+    struct rusage_info_v2 info;
+    int64_t own = proc_pid_rusage(pid, RUSAGE_INFO_V2, (rusage_info_t*)&info) == 0 ? (int64_t)info.ri_phys_footprint : 0;
+    if (depth >= TREE_DEEPEST) return own;
+    pid_t kids[64];
+    int bytes = proc_listchildpids(pid, kids, (int)sizeof kids);
+    int count = bytes > 0 ? bytes / (int)sizeof(pid_t) : 0;
+    if (count > 64) count = 64;
+    for (int i = 0; i < count; i++) own += tree_owned(kids[i], depth + 1, left);
+    return own;
+#else
+    char dir[32];
+    snprintf(dir, sizeof dir, "%d", (int)pid);
+    int64_t own = statm_owned(dir);
+    if (depth >= TREE_DEEPEST) return own;
+    char path[64];
+    snprintf(path, sizeof path, "/proc/%d/task/%d/children", (int)pid, (int)pid);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return own;
+    char text[1024] = {0};
+    // the clock: the kernel answers a children list at once
     ssize_t got = read(fd, text, sizeof text - 1);
     close(fd);
-    if (got <= 0) return 0;
-    long long pages = 0, resident = 0, shared = 0;
-    if (sscanf(text, "%lld %lld %lld", &pages, &resident, &shared) != 3 || resident < shared) return 0;
-    return (int64_t)(resident - shared) * sysconf(_SC_PAGESIZE);
+    if (got <= 0) return own;
+    for (char* at = text; *at;) {
+        char* end;
+        long kid = strtol(at, &end, 10);
+        if (end == at) break;
+        if (kid > 0) own += tree_owned((pid_t)kid, depth + 1, left);
+        at = end;
+    }
+    return own;
 #endif
 }
 
 // The most this process has owned at any moment it was asked.
 static int64_t g_owned_peak = 0;
+
+// The most a child this process waited for owned, with every process under it, at any moment it
+// was sampled.
+static int64_t g_children_peak = 0;
 
 // What this process owns now, kept as its peak where it is the most yet.
 static int64_t owned_sampled(void) {
@@ -128,6 +182,9 @@ static int64_t owned_sampled(void) {
     return now;
 }
 
+// A forked child holds none of its parent's slots: its memory is its own, and the parent's copy
+// of each descriptor keeps the parent's lock. The child asks this itself, first, while the
+// numbers are still the slots'.
 static void pool_forked(void) {
     for (int i = 0; i < g_held_count; i++) close(g_held[i]);
     g_held_count = 0;
@@ -375,18 +432,6 @@ static void peak_kept(const char* path, int64_t bytes) {
     if (!whole || rename(staged, path) != 0) unlink(staged);
 }
 
-// The resident high-water mark of `who` (`RUSAGE_SELF`, or `RUSAGE_CHILDREN`: the largest child
-// waited for, a tool it ran among them), in bytes.
-static int64_t peak_of(int who) {
-    struct rusage u;
-    if (getrusage(who, &u) != 0) return 0;
-#if defined(__APPLE__)
-    return (int64_t)u.ru_maxrss;
-#else
-    return (int64_t)u.ru_maxrss * 1024;
-#endif
-}
-
 // The group standing, if any, folded into the heaviest: what the compile owned as it forked
 // the group beside every fork's growth, which each fork added as it ended.
 static void group_folded(void) {
@@ -398,8 +443,8 @@ static void group_folded(void) {
 
 // The peak this process reached, kept under its compile's key: a fork's growth past what it shared
 // of its parent added to its group's, a compile's as its tree — the most it owned when asked or its
-// heaviest group, whichever is heavier, and where it forked no group, its own beside the largest
-// tool it ran.
+// heaviest group, whichever is heavier, and where it forked no group, its own beside the heaviest
+// tool tree it ran, as its waits sampled it.
 static void peak_recorded(void) {
     if (!g_key[0]) return;
     if (g_child) {
@@ -414,7 +459,7 @@ static void peak_recorded(void) {
     owned_sampled();
     int64_t own = g_owned_peak;
     int64_t tree = own > g_groups_peak ? own : g_groups_peak;
-    int64_t tools = g_cores > 0 ? 0 : own + peak_of(RUSAGE_CHILDREN);
+    int64_t tools = g_cores > 0 ? 0 : own + g_children_peak;
     peak_kept(path, tree > tools ? tree : tools);
 }
 
@@ -484,6 +529,16 @@ static void pool_rested(void) {
     (void)avra_pool_let_go(owned_sampled());
 }
 
+// The child `pid`'s tree sampled while this process waits for it, where a compile is admitted: its
+// heaviest kept. Whether it was.
+static int64_t pool_child_sampled(int64_t pid) {
+    if (!g_key[0] || g_child || pid <= 0) return 0;
+    int left = TREE_MOST;
+    int64_t tree = tree_owned((pid_t)pid, 0, &left);
+    if (tree > g_children_peak) g_children_peak = tree;
+    return 1;
+}
+
 // One holder of the admission gone; the last one gone rests the process, so a process holding no
 // admission — no store open, nothing compiling — holds none of the pool.
 static void pool_released(void) {
@@ -517,6 +572,7 @@ static const AvraPool pool = {
     .admitted = pool_admitted,
     .released = pool_released,
     .cores = pool_cores,
+    .child_sampled = pool_child_sampled,
     .refused = pool_refused,
 };
 
