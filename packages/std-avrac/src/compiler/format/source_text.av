@@ -161,6 +161,9 @@ export fn render_expression(store: SyntaxArena, expr: ExprId) -> string {
 /// interpolation hole — where every group prints on one line.
 type SourceText = { store: SyntaxArena, trivia: List<Remark>, next: int, text: string?, unbroken: int = 0 }
 
+/// An `if` as printed, and whether a branch asked to be one line broke.
+type IfLaid = { text: string, broke: bool }
+
 /// A postfix `.` chain's own root (the first subject that is not
 /// itself a `.Prop`/`.MethodCall`) and its links, outermost last —
 /// `chain_walk`'s answer.
@@ -1839,14 +1842,29 @@ impl SourceText {
         }
     }
 
-    /// An `if`'s branches, one-line when the author wrote them so from the first branch's brace on;
-    /// an else-less guard ends at its first block.
+    /// An `if`'s branches, one-line when the author wrote them so from the first branch's brace on
+    /// and each still prints on one line; the branches of one `if` share one layout, so where
+    /// either breaks both do. An else-less guard ends at its first block.
     mut fn if_group(cond: ExprId, yes: ExprId, no: ExprId?, id: ExprId, depth: int, col: int = -1) -> string {
-        let one = self.body_flat(yes, end_of(self.store.expr_span(id)))
+        let from = self.next
+        let laid = self
+            .if_laid(cond, yes, no, depth, col, self.body_flat(yes, end_of(self.store.expr_span(id))))
+        if !laid.broke { return laid.text }
+        self.next = from
+        self.if_laid(cond, yes, no, depth, col, false).text
+    }
+
+    /// An `if` printed with its branches one-line where `one` asks, and whether a branch asked to
+    /// be one line broke all the same.
+    mut fn if_laid(cond: ExprId, yes: ExprId, no: ExprId?, depth: int, col: int, one: bool) -> IfLaid {
         let body = self.block(yes, one, depth)
         let head = "if ${self.braced_head(self.expression(cond, loosest_tier, depth, resolved_col(col, depth) + 3), cond, body == "{}")} ${body}"
-        let other? = no else { return head }
-        "${head} else ${self.if_group_else(other, one, depth)}"
+        let other? = no else { return IfLaid { text: head, broke: one && body.contains("\n") } }
+        let rest = self.if_group_else(other, one, depth)
+        IfLaid {
+            text: "${head} else ${rest}",
+            broke: one && (body.contains("\n") || rest.contains("\n")),
+        }
     }
 
     /// An if-EXPRESSION's else branch — chained straight into another
