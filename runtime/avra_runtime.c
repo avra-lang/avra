@@ -264,11 +264,15 @@ static const char* g_acc_name[ACC_KINDS] = {
     [ACC_HANDLE] = "handles",
 };
 static int64_t g_acc_live[ACC_KINDS];
-// A handle's last release, a clone refused, and the open handles said at
-// exit (the handles section, beside the mapping it was made for).
-static void handle_released(AvraHandle* hd);
-__attribute__((noreturn)) static void handle_cloned(AvraHandle* hd);
-static void handles_reported(void);
+// THE HANDLE HOOKS: a handle's death (its closer owed, then its box freed), its close where the
+// guard keeps the box, and the open handles said at exit. The first handle's open sets them, so a
+// program that opens none carries no handle code, and every path that frees calls one tail call.
+// They are the program's, never this file's alone: a hook the compiler could see whole would be
+// called inline, its code carried and its frame kept.
+void (*avra_handle_hook_died)(void* p) = NULL;
+void (*avra_handle_hook_closing)(void* p) = NULL;
+void (*avra_handle_hook_reported)(void) = NULL;
+__attribute__((noreturn)) static void handle_cloned(void);
 static int64_t g_acc_peak[ACC_KINDS];
 static int64_t g_acc_total_live = 0;
 static int64_t g_acc_total_peak = 0;
@@ -721,7 +725,7 @@ static void acc_report(void) {
         avra_say("mem:   %-13s peak %6lld MB, now %6lld MB\n", g_acc_name[k],
                 (long long)(g_acc_peak[k] >> 20), (long long)(g_acc_live[k] >> 20));
     }
-    handles_reported();
+    if (avra_handle_hook_reported) avra_handle_hook_reported();
     intptr_t slide = image_slide();
 #ifdef AVRA_CENSUS
     if (g_sites_census) {
@@ -1672,7 +1676,7 @@ void avra_release_guarded(void* p, Header* h) {
     rc_note(p, -1, AVRA_CALLER(), h->rc);
     if (h->rc > 0) return;
     int32_t kind = avra_kind(h);
-    if (kind == KIND_HANDLE) handle_released((AvraHandle*)p);
+    if (kind == KIND_HANDLE) avra_handle_hook_closing(p);
     guard_kept(p, h);
     if (kind == KIND_ARRAY) {
         int pushed = g_chain_len < 64;
@@ -1693,8 +1697,7 @@ void avra_release_dead(void* p, int32_t kind) {
     } else if (kind == KIND_MAP) {
         map_reclaim(p);
     } else if (kind == KIND_HANDLE) {
-        handle_released((AvraHandle*)p);
-        box_free(p);
+        avra_handle_hook_died(p);
     } else {
         box_free(p);
     }
@@ -4690,7 +4693,7 @@ __attribute__((unused)) static int empty_literal(void* p, const Header* h) {
 // of an empty literal apart from a copy.
 static void* box_clone(void* p) {
     Header* h = hdr(p);
-    if (h && KIND_SHAPE(avra_kind(h)) == KIND_HANDLE) handle_cloned((AvraHandle*)p);
+    if (h && KIND_SHAPE(avra_kind(h)) == KIND_HANDLE) handle_cloned();
     CENSUS(void* site = g_clone_site ? g_clone_site : AVRA_CALLER());
     CENSUS(if (empty_literal(p, h)) note_empty_open(site); else note_copy(site));
     return (h && KIND_SHAPE(avra_kind(h)) == KIND_MAP) ? map_clone((AvraMap*)p) : array_clone((AvraArray*)p);
@@ -5782,8 +5785,16 @@ static void closer_called(AvraHandle* hd) {
 // says the resource's C answers its null pointer for none, a zero is no
 // handle at all, and the answer is absent; a word resource's zero is a
 // real word, and is wrapped.
+static void handle_closed(AvraHandle* hd);
+static void handle_died(void* p);
+static void handle_closing(void* p);
+static void handles_reported(void);
+
 void* avra_handle_made(int64_t raw, const char* closer, const char* resource, int64_t absent_at_zero) {
     if (absent_at_zero && raw == 0) return NULL;
+    avra_handle_hook_died = handle_died;
+    avra_handle_hook_closing = handle_closing;
+    avra_handle_hook_reported = handles_reported;
     int64_t at = closer_placed(closer, resource);
     AvraHandle* hd = (AvraHandle*)box_alloc(sizeof(AvraHandle), KIND_HANDLE);
     hd->raw = raw;
@@ -5803,7 +5814,14 @@ static void handle_closed(AvraHandle* hd) {
     closer_called(hd);
 }
 
-static void handle_released(AvraHandle* hd) { handle_closed(hd); }
+// A handle's death: its closer owed, then its box freed.
+static void handle_died(void* p) {
+    handle_closed((AvraHandle*)p);
+    box_free(p);
+}
+
+// A handle's last release where the guard keeps the box: its closer owed.
+static void handle_closing(void* p) { handle_closed((AvraHandle*)p); }
 
 __attribute__((noinline, cold, noreturn))
 static void handle_used_closed(AvraHandle* hd) {
@@ -5813,10 +5831,8 @@ static void handle_used_closed(AvraHandle* hd) {
 }
 
 __attribute__((noinline, cold, noreturn))
-static void handle_cloned(AvraHandle* hd) {
-    static char words[256];
-    snprintf(words, sizeof words, "a `%s` is one resource and is never copied", hd->resource);
-    avra_trap(words); // LICENSED traps.defect: a handle has no place a write opens, so no path clones one
+static void handle_cloned(void) {
+    avra_trap(WORDS("a handle is one resource and is never copied")); // LICENSED traps.defect: a handle has no place a write opens, so no path clones one
 }
 
 // What the handle's resource answered, for the C that reads it; a handle
