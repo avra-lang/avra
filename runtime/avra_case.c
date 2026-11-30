@@ -241,6 +241,8 @@ static void shard_admitted(long long u) {
         }
         rss_said(mine, 0);
         struct timespec nap = { 0, 20000000 };
+        // the clock: a shard waits here between units, before any case of the next runs, so no task of
+        // this process is parked on a timer the wait could jump; each shard's clock is its own process's
         nanosleep(&nap, NULL);
     }
 }
