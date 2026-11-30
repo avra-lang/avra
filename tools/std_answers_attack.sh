@@ -6,7 +6,7 @@
 #       machine store says, its own store holding less than half of what that one's does;
 #   (2) two first checks at once on one fresh machine both say it, and leave every pack whole and
 #       no draft behind;
-#   (3) a compiler of another print lays nothing in;
+#   (3) a compiler of other bytes and the same queries lays the shipped answers in and says the same;
 #   (4) a machine store that can't stand, or a disk too small for the packs (where this machine can
 #       mount one), costs one line on stderr and nothing else: the check says what it says without;
 #   (5) the install's verdict stands only for the std it judged: an installed std file edited to a
@@ -92,8 +92,10 @@ ln -s "$root/packages" "$w/tc2/lib/avra/std"
 ln -s "$tc/lib/avra/answers" "$w/tc2/lib/avra/answers"
 checked "$w/tc2/bin/avra" "$w/m3" "$w/other"
 cmp -s "$w/cold" "$w/other" || fail "(3) the other compiler says otherwise: $(cat "$w/other" "$w/other.err")"
-for n in $(ls "$tc/lib/avra/answers"); do [ ! -e "$w/m3/tapes/$n" ] || fail "(3) a compiler of another print laid in $n"; done
-held "(3) a compiler of another print laid nothing in"
+laid3=0
+for n in $(ls "$tc/lib/avra/answers"); do [ ! -e "$w/m3/tapes/$n" ] || laid3=$((laid3 + 1)); done
+[ "$laid3" -gt 0 ] || fail "(3) a compiler of other bytes and the same queries laid nothing in"
+held "(3) a compiler of other bytes and the same queries: the same words, $laid3 pack(s) laid in"
 
 # (4)
 touch "$w/a-file"
