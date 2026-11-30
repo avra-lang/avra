@@ -1,7 +1,17 @@
 //! WHERE A COMPONENT'S SHAPE BREAKS ITS CONTRACT WITH THE COMPILER: its `check` answering other than
 //! `@std/meta`'s `List<Diagnostic>`, or taking a seat; a head spelled `Format` that names another type
 //! than `@std/meta`'s pattern. Read off the component's signature and its `check`'s.
-use core.{ComponentParts, ExprId, SignedType, StmtId, SyntaxArena, default_mark, flatten, some_list}
+use core.{
+    ComponentParts,
+    ExprId,
+    SignedType,
+    StmtId,
+    SyntaxArena,
+    default_mark,
+    flatten,
+    some_list,
+    gathered_under,
+}
 use compiler.laws.{Found, law}
 use diagnostics.{Voice}
 use features.components.{
@@ -91,7 +101,7 @@ fn rows_unkeyed(view: ItemView) -> List<Found> {
                 [store.stmts_exprs(body_of_loop(store, StmtId { index: i })) for i in 0..store.stmts.count()],
             ),
         )
-    let all = [r.index for x in made for r in rows_under(store, x)]
+    let all = [r.index for x in made for r in store.rows_under(x)]
     let rows = [i for j, i in all if !all.take(j).contains(i)]
     [Found { at: store.expr_span(e), args: [w] } for i in rows for e in [ExprId { index: i }] if store.home_of(e) == null for w in [store.instance_parts(e)?.word ?? ""] if keeps_state(view.engine, view.file, w)]
 }
@@ -104,15 +114,6 @@ fn turn_made(store: SyntaxArena, e: ExprId) -> List<ExprId> {
 /// The body a loop statement runs each turn; none for any other statement.
 fn body_of_loop(store: SyntaxArena, s: StmtId) -> List<StmtId> {
     match store.stmt(s) { .While(_, stmts) or .ForEach(_, _, _, stmts) -> stmts, rest -> [] }
-}
-
-/// The unkeyed instances one turn makes at and under `e`: never into a fn it hands on, a nested
-/// comprehension — its own turn — or a keyed instance, whose key tells what is under it apart.
-fn rows_under(store: SyntaxArena, e: ExprId) -> List<ExprId> {
-    if store.lambda_parts(e) != null || store.repeats(e) { return [] }
-    if store.instance_parts(e) == null { return flatten([rows_under(store, k) for k in store.reached(e)]) }
-    if store.keyed(e) { return [] }
-    [e].concat(flatten([rows_under(store, k) for k in store.walked(e)]))
 }
 
 /// Whether the component `word` names from `file` keeps state of its own.
@@ -202,11 +203,15 @@ type SelfRead = { at: ExprId, field: string }
 
 /// Every `self.<field>` read at and under `e`.
 fn self_reads(store: SyntaxArena, e: ExprId) -> List<SelfRead> {
-    let own = match store.expr(e) {
-        .Prop(subject, name) -> if store.expr(subject) is .Receiver { [SelfRead { at: e, field: name.of }] } else { [] },
-        _ -> [],
+    gathered_under(e, (k: ExprId) -> store.walked(k), (k: ExprId) -> self_read_at(store, k))
+}
+
+/// The `self.<field>` read `e` is, where it is one.
+fn self_read_at(store: SyntaxArena, e: ExprId) -> SelfRead? {
+    match store.expr(e) {
+        .Prop(subject, name) -> if store.expr(subject) is .Receiver { SelfRead { at: e, field: name.of } } else { null },
+        _ -> null,
     }
-    own.concat(flatten([self_reads(store, k) for k in store.walked(e)]))
 }
 
 /// a component member's default reads only the component's plain inputs, once, as the instance is made
