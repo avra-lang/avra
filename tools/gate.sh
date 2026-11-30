@@ -260,6 +260,78 @@ unpacked() {
 # cold sample runs one slice again with none (`cold_sample`)
 stands_cold() { case $1 in cost-* | idioms-* | *@cold) return 0 ;; esac; return 1; }
 
+# THE STD ANSWERS IN PARTS: the std packages tools/std_answers.sh judges for a checkout, dealt into `$1`
+# parts, one a line — the heaviest package a part of its own, every other one, heaviest first, to the
+# lightest part of the rest; a package weighs its sources' bytes, so every runner deals alike
+answers_parts() {
+    for p in "$root"/packages/std-*; do
+        [ -f "$p/avra.toml" ] || continue
+        case " std-http-fuzz std-http-soak std-ui_gallery " in *" $(basename "$p") "*) continue ;; esac
+        echo "$(find "$p/src" -type f -name '*.av' -exec cat {} + 2> /dev/null | wc -c | tr -d ' ') $(basename "$p")"
+    done | LC_ALL=C sort -k1,1rn -k2,2 | awk -v n="$1" '
+        n < 2 { part[1] = part[1] " " $2; next }
+        NR == 1 { part[1] = $2; next }
+        { b = 2; for (i = 3; i <= n; i++) if (load[i] < load[b]) b = i; load[b] += $1; part[b] = part[b] " " $2 }
+        END { for (i = 1; i <= (n < 2 ? 1 : n); i++) { sub(/^ /, "", part[i]); print part[i] } }'
+}
+
+# WHAT A SLICE MAKES FOR OTHER SLICES, by the input's name: a part of the std answers, a package's suites,
+# the dev server
+made_by() {
+    case $1 in
+        std-answers-*of*) echo answers ;;
+        make-suites-*) echo "${1#make-}" ;;
+        make-dev) echo dev ;;
+    esac
+}
+# WHAT A SLICE WAITS FOR, by name, one a line: the std answers unless it stands cold, the suites a std-avrac or
+# cli part lays, the dev server a page is served by and the dev package's suite drives, and from the build
+# runner the census compiler a counted cost part counts with, the warm store and the snapshot's answers. A
+# maker waits for nothing, and a slice starts the moment what it names stands
+needs_of() {
+    case $1 in std-answers-*of* | make-*) return 0 ;; esac
+    stands_cold "$1" || echo answers
+    s=${1%@cold}
+    case $s in
+        avrac-*) echo suites-std-avrac ;;
+        cli-*) echo suites-cli ;;
+        ui-board | ui-browser | storyboard | pkgs-dev-*) echo dev ;;
+        cost-matrix-*laid*) echo cost-answers ;;
+        cost-matrix-*) ;;
+        cost-*laid*) echo census; echo cost-answers ;;
+        cost-warm-edits-*) echo census; echo store ;;
+        cost-*) echo census ;;
+    esac
+}
+# THE MAKERS, dealt onto the shares on stdin (`share-<k> <slice>…` a line) and said the same way: each share
+# makes one part of the std answers, the heaviest part on the first share past the cost pool's, where any
+# slice lays them and no earlier run kept them (`$1` is that run, or empty); the suites a std-avrac or cli part
+# lays and the dev server, where a slice wants them, each on a share of its own from the last back. A maker
+# leads its share, so it starts with nothing ahead of it
+with_makers() {
+    kept=$1
+    lines=$(cat)
+    n=$(printf '%s\n' "$lines" | grep -c '^share-')
+    [ "$n" -gt 0 ] || { printf '%s\n' "$lines"; return 0; }
+    slices_of=$(printf '%s\n' "$lines" | cut -d' ' -f2- | tr ' ' '\n')
+    wants() { for s in $slices_of; do needs_of "$s"; done | grep -qx "$1"; }
+    parts=0
+    [ -n "$kept" ] || ! wants answers || parts=$n
+    i=0
+    printf '%s\n' "$lines" | while read -r name rest; do
+        i=$((i + 1))
+        lead=
+        if [ "$parts" -gt 0 ]; then
+            k=$((i - 1)); [ "$k" -gt 0 ] || k=$n
+            lead="std-answers-${k}of$n"
+        fi
+        [ "$i" != "$n" ] || ! wants suites-std-avrac || lead="$lead make-suites-std-avrac"
+        [ "$i" != $((n > 1 ? n - 1 : 1)) ] || ! wants suites-cli || lead="$lead make-suites-cli"
+        [ "$i" != $((n > 2 ? n - 2 : 1)) ] || ! wants dev || lead="$lead make-dev"
+        echo "$name $lead $rest" | tr -s ' ' | sed 's/ $//'
+    done
+}
+
 # THE COLD SAMPLE: one slice a gate, by HEAD's sha, run a second time with no std answers beside its compiler,
 # its rows' verdicts held to the laid run's — so the answers never change what a slice finds unseen. A slice
 # that stands cold, or runs alone, is never the sample
@@ -301,6 +373,69 @@ jobs() {
         }' "$root/tools/gate/slice.seconds" -
 }
 
+
+# WHAT A SHARE'S JOB FETCHES AND UPLOADS for its slices `$@`, as `key=value` lines: `make_<input>=1` for what a
+# maker of it makes, `need_<input>=1` for what a slice of it waits for that another runner makes (the std
+# answers where the shares make them in parts, all of which the share joins: `parts=<n>`)
+holds_said() {
+    needs=$(for s in "$@"; do needs_of "$s"; done | LC_ALL=C sort -u)
+    makes=$(for s in "$@"; do made_by "$s"; done | LC_ALL=C sort -u)
+    for x in answers suites-std-avrac suites-cli dev census store cost-answers; do
+        k=$(echo "$x" | tr '-' '_')
+        ! printf '%s\n' "$makes" | grep -qx "$x" || echo "make_$k=1"
+        printf '%s\n' "$needs" | grep -qx "$x" || continue
+        case $x in
+            answers) printf '%s\n' "$makes" | grep -qx answers || continue ;;
+            *) ! printf '%s\n' "$makes" | grep -qx "$x" || continue ;;
+        esac
+        echo "need_$k=1"
+    done
+    for s in "$@"; do case $s in std-answers-*of*) echo "part=${s#std-answers-}" | sed 's/of[0-9]*$//'; echo "parts=${s#*of}" ;; esac; done
+}
+# AN ARTIFACT OF THIS RUN, waited for by the API: `$1` its name, or with a trailing `*` the names it begins, `$2`
+# of them. 0 once they stand; 1 once the maker of the input `$3` said it never will (an artifact
+# `gate-never-<$3>-…`), once the build runner ended without it where `$4` is `build`, or past 150 minutes
+awaited() {
+    api="https://api.github.com/repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+    asked() { curl -fsS --retry 3 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" "$1"; }
+    named() {
+        pg=1
+        while [ "$pg" -le 10 ]; do
+            page=$(asked "$api/artifacts?per_page=100&page=$pg" | jq -r '.artifacts[].name') || return 1
+            [ -n "$page" ] || break
+            printf '%s\n' "$page"
+            pg=$((pg + 1))
+        done
+    }
+    from=$(date +%s)
+    while :; do
+        all=$(named) || all=
+        case $1 in
+            *'*') have=$(printf '%s\n' "$all" | grep -c "^${1%\*}") ;;
+            *) have=$(printf '%s\n' "$all" | grep -cx "$1") ;;
+        esac
+        [ "$have" -lt "$2" ] || { echo "wait: $1 made, after $(( $(date +%s) - from )) s"; return 0; }
+        ! printf '%s\n' "$all" | grep -q "^gate-never-$3-" || { echo "wait: $3 was never made — its maker said so"; return 1; }
+        if [ "${4:-}" = build ]; then
+            state=$(asked "$api/jobs?per_page=100" | jq -r '[.jobs[] | select(.name == "build")][0].status // "none"') || state=
+            [ "$state" != completed ] || { echo "wait: the build runner ended without making $1"; return 1; }
+        fi
+        [ $(( $(date +%s) - from )) -lt 9000 ] || { echo "wait: $1 not made in 150 min"; return 1; }
+        sleep 10
+    done
+}
+# WHAT THIS SHARE'S MAKER OF THE INPUT `$1` MADE, waited for: 0 once it stands in gate-kept/made, 1 once it
+# failed or the share ended without it
+made_waited() {
+    from=$(date +%s)
+    while :; do
+        [ ! -e "gate-kept/made/$1.done" ] || { echo "made: $1, after $(( $(date +%s) - from )) s"; return 0; }
+        [ ! -e "gate-kept/made/$1.failed" ] || { echo "made: $1 failed — its slice's verdict says why"; return 1; }
+        [ ! -e gate-kept/share.status ] || { echo "made: the share ended without $1"; return 1; }
+        kill -0 "$(cat gate-kept/share.pid 2> /dev/null)" 2> /dev/null || [ -e gate-kept/share.status ] || { echo "made: the share's runner is gone without $1"; return 1; }
+        sleep 5
+    done
+}
 
 # THE SHARES: the slices dealt into `$1` runner jobs that each run their slices side by side (`share`). A
 # slice weighs its measured seconds (tools/gate/slice.seconds; 300 where unnamed) times its cores
@@ -448,22 +583,62 @@ share() {
     find "$sd" -mindepth 1 -delete 2> /dev/null || :
     mkdir -p "$sd" gate-kept/verdict gate-kept/failed
     cp -a . "$sd/pristine"
-    # THE STD ANSWERS, laid once into the tree every slice copies; a slice that stands cold has them taken out of its own
+    t0=$(date +%s)
+    # WHAT THE SLICES WAIT FOR (`needs_of`), laid into the tree every slice copies as each stands: what a maker of
+    # this share made (gate-kept/made/<input>, which gate.yml uploads), or what the job's steps fetched from the
+    # share or the build runner that made it (build/gate/in/<input>, said `.done`, or `.never` where it was not
+    # made). Once the steps fetched all they will (build/gate/in/.all), an input not laid is never made
+    in="$work/build/gate/in" made_dir="$work/gate-kept/made"
+    mkdir -p "$in" "$made_dir"
+    laid=" " never=" "
+    # THE STD ANSWERS: an earlier run's of their key, laid at once; else the parts the shares make, joined as
+    # they all stand; else none, and every slice stands cold. A slice that stands cold has them taken out of its own
     answers=$(ls build/gate/std-answers-*.tar.gz 2> /dev/null | head -1)
     if [ -n "$answers" ]; then
         rm -rf "$sd/pristine/build/answers"
         tar -xzf "$answers" -C "$sd/pristine/build"
         echo "gate: $name lays the std answers ($answers) beside its slices' compiler"
+        laid=" answers "
+    elif printf '%s\n' $members | grep -q '^std-answers-[0-9]*of[0-9]*$'; then
+        answers=parts
+        echo "gate: $name joins the std answers' parts as the shares make them"
     else
         echo "gate: $name holds no std answers (build/gate/std-answers-*.tar.gz): every slice stands cold"
+        laid=" answers "
     fi
     # the cold sample, where this share holds it: its twin runs beside it, cold
     sample=$(cold_sample)
     case "$members " in *" $sample "*) [ -z "$answers" ] || members="$members $sample@cold" ;; esac
+    # an input that stands, laid where the slices copy it from: 1 where it holds nothing to lay
+    lay() {
+        from="$in/$1"; [ -e "$from.done" ] || from="$made_dir/$1"
+        case $1 in
+            answers) answers_merged "$sd/pristine/build/answers" "$from"/*.tar.gz &&
+                tar -czf "$work/build/gate/std-answers-$(git rev-parse --short=8 HEAD).tar.gz" -C "$sd/pristine/build" answers ;;
+            suites-* | dev) mkdir -p "$sd/pristine/build/gate" && cp "$from"/*.tar.gz "$sd/pristine/build/gate/" ;;
+            census) tar -xzf "$from"/census-*.tar.gz -C "$sd/pristine" ;;
+            store) cp "$from"/cost-store.tar.gz "$sd/pristine/build/" ;;
+            cost-answers) tar -tzf "$from"/cost-answers.tar.gz | awk '$0 !~ /^cost-answers(\/|$)/ { bad = 1 } END { exit bad }' &&
+                rm -rf "$sd/pristine/build/cost-answers" && tar -xzf "$from"/cost-answers.tar.gz -C "$sd/pristine/build" ;;
+        esac
+    }
+    arrive() {
+        for x in answers suites-std-avrac suites-cli dev census store cost-answers; do
+            case "$laid$never" in *" $x "*) continue ;; esac
+            # the std answers stand once every part does, which the job's steps fetch whole, this share's own among them
+            if [ -e "$in/$x.done" ] || { [ "$x" != answers ] && [ -e "$made_dir/$x.done" ]; }; then
+                if lay "$x"; then laid="$laid$x "; echo "gate: $name — $x laid, $(( $(date +%s) - t0 ))s in"; continue; fi
+                echo "gate: $name — $x stands and could not be laid"
+            elif [ ! -e "$in/$x.never" ] && [ ! -e "$made_dir/$x.failed" ] && [ ! -e "$in/.all" ]; then
+                continue
+            fi
+            never="$never$x "
+            echo "gate: $name — $x was never made, $(( $(date +%s) - t0 ))s in: every slice waiting for it fails"
+        done
+    }
     cores_max=4 mb_max=14000
-    demand() { awk -v s="${1%@cold}" -v f="$2" '$1 == s { print (f == 1 ? $2 : $3); found = 1 } END { if (!found) print (f == 1 ? 1 : 4000) }' "$work/tools/gate/slice.demand"; }
+    demand() { awk -v s="$(echo "${1%@cold}" | sed 's/^std-answers-[0-9]*of[0-9]*$/std-answers-part/')" -v f="$2" '$1 == s { print (f == 1 ? $2 : $3); found = 1 } END { if (!found) print (f == 1 ? 1 : 4000) }' "$work/tools/gate/slice.demand"; }
     alone_slice() { case $1 in keepers-alone* | keepers-clock* | keepers-heavy*) return 0 ;; esac; return 1; }
-    lays() { case $1 in cost-answers) ;; *laid*) echo cost-answers ;; esac; }
     echo "gate: $name —$members"
     pending=$members running= failed_any=0
     while [ -n "$pending$running" ]; do
@@ -487,13 +662,14 @@ share() {
                 ;;
             esac
             [ "$(cat "$sd/$s.status")" = 0 ] || failed_any=1
-            # what it made, laid where every slice after it and the job's uploads read it
-            for made in cost-answers; do
-                [ "$s" = "$made" ] && [ -d "$sd/$s/build/$made" ] || continue
-                rm -rf "$sd/pristine/build/$made" "$work/build/$made"
-                cp -a "$sd/$s/build/$made" "$sd/pristine/build/$made"
-                cp -a "$sd/$s/build/$made" "$work/build/$made"
-            done
+            # what a maker made, kept for the job's upload and for this share's own slices
+            x=$(made_by "$s")
+            if [ -n "$x" ]; then
+                case $x in answers) pat='std-answers-part-*' ;; *) pat="$x-*" ;; esac
+                mkdir -p "$made_dir/$x"
+                for f in "$sd/$s"/build/gate/$pat.tar.gz; do [ ! -f "$f" ] || cp "$f" "$made_dir/$x/"; done
+                if [ "$(cat "$sd/$s.status")" = 0 ] && ls "$made_dir/$x"/*.tar.gz > /dev/null 2>&1; then touch "$made_dir/$x.done"; else touch "$made_dir/$x.failed"; fi
+            fi
             find "$sd/$s" -delete
             done_list="${done_list:-} $s"
         done
@@ -507,8 +683,7 @@ share() {
         for s in $pending; do
             [ "$alone" = 0 ] || break
             unmade=
-            # a need dealt to another share is made there, and laid before this one began
-            for need in $(lays "$s"); do case "$members " in *" $need "*) case " ${done_list:-} " in *" $need "*) ;; *) unmade=1 ;; esac ;; esac; done
+            for need in $(needs_of "$s"); do case "$laid" in *" $need "*) ;; *) unmade=1 ;; esac; done
             [ -z "$unmade" ] || continue
             c=$(demand "$s" 1) m=$(demand "$s" 2)
             l=$(lane_of "$s"); if [ -n "$l" ]; then case " $lanes " in *" $l "*) continue ;; esac; fi
@@ -538,9 +713,20 @@ share() {
                 AVRA_MEM_POOL_MB=0 AVRA_COMPILE_SLOT="held:$c" sh tools/gate.sh "${s%@cold}" $base > gate.out 2>&1 || st=$?
                 echo "$st" > "$sd/$s.status"
             ) &
-            echo "gate: $s started ($c core(s), $m MB; beside it:$(echo " $running " | sed "s/ $s / /" | sed "s/^ *\$/ nothing/"))"
+            echo "gate: $s started $(( $(date +%s) - t0 ))s in ($c core(s), $m MB; beside it:$(echo " $running " | sed "s/ $s / /" | sed "s/^ *\$/ nothing/"))"
         done
         [ -n "$running$pending" ] || break
+        arrive
+        # a slice waiting for what was never made is judged failed, and never starts
+        for s in $pending; do
+            for need in $(needs_of "$s"); do
+                case "$never" in *" $need "*) ;; *) continue ;; esac
+                pending=$(echo " $pending " | sed "s/ $s / /" | tr -s ' '); pending=${pending# }; pending=${pending% }
+                case $s in *@cold) ;; *) echo "GATE $s $(git rev-parse --short=8 HEAD) FAIL rows=0 failed=1 0s (it waits for $need, which was never made)" | tee "$work/gate-kept/verdict/$s" ;; esac
+                failed_any=1
+                break
+            done
+        done
         sleep 5
     done
     wait
@@ -642,6 +828,11 @@ fi
 if [ "$slice" = list ]; then slices; exit 0; fi
 if [ "$slice" = jobs ]; then jobs; exit 0; fi
 if [ "$slice" = shares ]; then shares "$@"; exit 0; fi
+if [ "$slice" = with-makers ]; then with_makers "${1:-}"; exit 0; fi
+if [ "$slice" = holds ]; then holds_said "$@"; exit 0; fi
+if [ "$slice" = awaited ]; then awaited "$@"; exit $?; fi
+if [ "$slice" = made-waited ]; then made_waited "$@"; exit $?; fi
+if [ "$slice" = answers-parts ]; then answers_parts "${1:?gate: answers-parts names how many}"; exit 0; fi
 if [ "$slice" = waits ]; then any_waits "$@"; exit $?; fi
 if [ "$slice" = tier ]; then tier "$@"; exit 0; fi
 if [ "$slice" = share ]; then share "$@"; fi
@@ -681,7 +872,7 @@ if [ "$slice" = unpack ]; then unpacked "$@"; fi
 ladder_cache=
 if [ "$slice" = seed ] && [ "${1:-}" = --ladder-cache ]; then ladder_cache=$(cd "${2:?gate: --ladder-cache names a directory}" && pwd); shift 2; fi
 [ "$slice" = seed ] && slice=pack
-[ "$slice" = pack ] || [ "$slice" = census ] || [ "$slice" = suites ] || [ "$slice" = gen2 ] || [ "$slice" = dev ] || [ "$slice" = cost-store ] || every_slice | awk '{ print $1 }' | grep -qx "$slice" || { echo "gate: no slice \`$slice\` — \`sh tools/gate.sh list\` names them" >&2; exit 2; }
+[ -n "$(made_by "$slice")" ] || [ "$slice" = pack ] || [ "$slice" = census ] || [ "$slice" = suites ] || [ "$slice" = gen2 ] || [ "$slice" = dev ] || [ "$slice" = cost-store ] || every_slice | awk '{ print $1 }' | grep -qx "$slice" || { echo "gate: no slice \`$slice\` — \`sh tools/gate.sh list\` names them" >&2; exit 2; }
 
 sha8=$(git rev-parse --short=8 HEAD)
 # THE WALL BUDGET: the slice runs again inside it, under tools/bounded.sh; past it, the slice is named.
@@ -942,6 +1133,37 @@ peaks_left() {
     for kind in $BY_FILE; do
         [ ! -f "packages/$1/$BY_FILE_DIR/path-$kind" ] || cp "packages/$1/$BY_FILE_DIR/path-$kind" "$out/$1.path-$kind"
     done
+}
+
+# A PART OF THE STD ANSWERS (`<k>of<n>`, `answers_parts`), made as the whole are, by the pack's own compiler
+# over its packages, and packed for every share to join with the rest (`answers_merged`)
+answers_part() {
+    k=${1%of*} n=${1#*of}
+    named=$(answers_parts "$n" | sed -n "${k}p")
+    echo "fact std-answers part $k of $n: ${named:-no package}" >>"$out/rows"
+    [ -n "$named" ] || return 0
+    rm -rf build/answers
+    # shellcheck disable=SC2086
+    row std-answers-part env STD_ANSWERS_COMPILER=1 STD_ANSWERS_JOBS=3 sh tools/std_answers.sh "$root/build/avra" "$root/packages" "$root/build/answers" $named || return 1
+    grep '^std_answers: [^ ]* took [0-9]*s$' "$out/std-answers-part.log" | sed 's/^std_answers: /fact std-answers-took /' >>"$out/rows"
+    row std-answers-pack tar -czf "build/gate/std-answers-part-$k-$sha8.tar.gz" -C build answers
+}
+# THE STD ANSWERS' PARTS AS ONE, at `$1`: every part's packs and kept files, the verdicts each made of its own
+# packages joined, and the vouch written again over them all by the compiler that made them
+answers_merged() {
+    dest=$1; shift
+    rm -rf "$dest"; mkdir -p "$dest"
+    scratch_dir am
+    for t in "$@"; do
+        find "$am" -mindepth 1 -delete
+        tar -xzf "$t" -C "$am" || return 1
+        for f in "$am"/answers/*; do
+            [ -f "$f" ] || continue
+            b=${f##*/}
+            case $b in verdict-*) cat "$f" >>"$dest/$b" ;; vouch-* | inputs) ;; *) [ -e "$dest/$b" ] || cp "$f" "$dest/$b" ;; esac
+        done
+    done
+    "$root/build/avra" cache vouch "$dest" >/dev/null
 }
 
 # THE SUITES SLICE: std-avrac's and the cli's whole suites, or the one package named, made once from cold and
@@ -1769,6 +1991,8 @@ if compiler; then
             row pack tar -czf "$tarball" -T "$out/files" && echo "pack: $tarball, $(wc -l <"$out/files" | tr -d ' ') files, $(du -k "$tarball" | cut -f1) KB" >>"$out/rows"
             ;;
         suites) slice_suites "$@" ;;
+        std-answers-*of*) answers_part "${slice#std-answers-}" ;;
+        make-suites-*) slice_suites "${slice#make-suites-}" ;;
         gen2)
             # GENERATION 2 IS GENERATION 1'S BYTES, or no verdict of this gate stands: the slices ran the
             # seed's generation 1 under a stamp held to generation 2, and this row is what holds it
@@ -1798,7 +2022,7 @@ if compiler; then
             census_made || { echo "GATE $slice $sha8 FAIL rows=$rows failed=$failed $(( $(date +%s) - began ))s"; exit 1; }
             row census-pack tar -czf "build/gate/census-$sha8.tar.gz" build/avra.census build/.avra.census-built-from
             ;;
-        dev)
+        dev | make-dev)
             # THE DEV SERVER IS ONE BUILD A GATE: every slice that serves a page lays the one this job made
             row dev-build make -s -o avra dev || { echo "GATE $slice $sha8 FAIL rows=$rows failed=$failed $(( $(date +%s) - began ))s"; exit 1; }
             # with the print it was built from, which a share's hand-off holds it to, and the server's package
