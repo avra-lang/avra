@@ -12,6 +12,14 @@
 #include "avra_box.h"
 #include "avra_platform.h"
 
+// A LEAF THE CENSUS INLINES NAMES NO SITE: inlined, its own return address is its caller's caller.
+// The runtime's instrument it calls reads its own return address instead, which is inside the
+// fn the leaf was inlined into (`note_retain`, avra_runtime.c).
+#ifdef AVRA_CENSUS_INLINED
+#undef AVRA_CALLER
+#define AVRA_CALLER() ((void*)0)
+#endif
+
 #ifdef AVRA_CENSUS
 #define CENSUS(x) x
 extern int64_t g_rc_retains, g_rc_releases, g_rc_frees, g_list_gets, g_list_pushes;
@@ -20,11 +28,13 @@ void note_release(void* box, void* site);
 void note_push(void* site);
 // THE QUIET MARK: while it is open, and for the whole life of a box made under it, the census
 // counts nothing — an instrument's own work is never the work it measures.
-extern int64_t g_census_quiet_depth, g_census_quiet_boxes;
-int avra_census_quiet_box(const void* payload);
-static inline int avra_census_quieted(const void* payload) {
-    return g_census_quiet_depth > 0 || (g_census_quiet_boxes > 0 && avra_census_quiet_box(payload));
-}
+extern int64_t g_census_quiet_depth, g_census_quiet_boxes, g_quiet_far_n;
+extern uint64_t* g_quiet_bits;
+extern const char *g_quiet_lo, *g_quiet_hi;
+// The quiet boxes past the slabs, by header, probed linearly from a box's slot.
+#define QUIET_FAR (1 << 16)
+extern const Header* g_quiet_far[QUIET_FAR];
+__attribute__((always_inline)) static inline int avra_census_quieted(const void* payload);
 #define COUNTED(box, x) do { if (!avra_census_quieted(box)) { x; } } while (0)
 #else
 #define CENSUS(x)
@@ -45,6 +55,37 @@ static inline Header* avra_hdr(void* p) {
     Header* h = (Header*)p - 1;
     return h->tag == AVRA_TAG ? h : 0;
 }
+
+#ifdef AVRA_CENSUS
+// Where a quiet box past the slabs is filed first in the far table.
+static inline uint64_t avra_quiet_far_slot(const Header* h) {
+    return (((uint64_t)(uintptr_t)h >> 4) * 0x9E3779B97F4A7C15ull >> 48) & (QUIET_FAR - 1);
+}
+
+// A quiet box's slot in the far table, or -1 where it holds none.
+__attribute__((noinline)) static int64_t avra_quiet_far_find(const Header* h) {
+    for (uint64_t i = avra_quiet_far_slot(h), step = 0; step < QUIET_FAR; i = (i + 1) & (QUIET_FAR - 1), step++) {
+        if (g_quiet_far[i] == h) return (int64_t)i;
+        if (g_quiet_far[i] == 0) return -1;
+    }
+    return -1;
+}
+
+// Whether the census keeps quiet about `payload`: the mark is open, or the box was made under it. A
+// slab box's mark is a bit read here, every counted leaf reading it inline; only a box past the slabs
+// probes the far table, and only while that table holds one.
+__attribute__((always_inline)) static inline int avra_census_quieted(const void* payload) {
+    if (g_census_quiet_depth > 0) return 1;
+    if (g_census_quiet_boxes == 0) return 0;
+    const char* h = (const char*)avra_hdr((void*)payload);
+    if (h == 0) return 0;
+    if (h >= g_quiet_lo && h < g_quiet_hi) {
+        uint64_t at = (uint64_t)(h - g_quiet_lo) >> 4;
+        return (int)((g_quiet_bits[at >> 6] >> (at & 63)) & 1);
+    }
+    return g_quiet_far_n > 0 && avra_quiet_far_find((const Header*)h) >= 0;
+}
+#endif
 
 // A box's flags byte: 0 for a box no site observed, OBSERVED for one a
 // site did, every bit for the binary's own data (runtime/avra_box.h).

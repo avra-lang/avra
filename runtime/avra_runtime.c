@@ -411,8 +411,9 @@ static void note_appended(int64_t n) {
     if (s) s->made += n;
 }
 
-void note_push(void* site) {
+__attribute__((noinline)) void note_push(void* site) {
     if (!g_sites_census) return;
+    if (site == NULL) site = AVRA_CALLER();
     Site* s = site_in(g_push_sites, &g_push_slots, site);
     if (s) s->made++;
 }
@@ -529,16 +530,18 @@ static Site g_retain_sites[SITES];
 static int64_t g_retain_slots = 0;
 
 
-void note_retain(void* box, void* site) {
+__attribute__((noinline)) void note_retain(void* box, void* site) {
     if (!g_sites_census) return;
+    if (site == NULL) site = AVRA_CALLER();
     g_retained_box = box;
     g_retained_at = site;
     Site* s = site_in(g_retain_sites, &g_retain_slots, site);
     if (s) s->made++;
 }
 
-void note_release(void* box, void* site) {
+__attribute__((noinline)) void note_release(void* box, void* site) {
     if (!g_sites_census) return;
+    if (site == NULL) site = AVRA_CALLER();
     if (box == g_retained_box) pair_in(g_move_pairs, SITE_PAIRS, &g_move_slots, g_retained_at, site, 0);
     g_retained_box = NULL;
 }
@@ -1274,22 +1277,17 @@ static inline void slab_relieve(void) {}
 // quiet box, is quiet for its whole life. A slab box's mark is one bit per sixteen bytes of the
 // range; a box past the slabs is filed in a table of its own.
 int64_t g_census_quiet_boxes = 0;
-static uint64_t* g_quiet_bits = NULL;
-#define QUIET_FAR (1 << 16)
-static const Header* g_quiet_far[QUIET_FAR];
-static int64_t g_quiet_far_n = 0;
+// The marks' range and table, and how many boxes the far table holds, are read inline by every
+// counted leaf (`avra_census_quieted`, avra_hot.h).
+uint64_t* g_quiet_bits = NULL;
+const char* g_quiet_lo = NULL;
+const char* g_quiet_hi = NULL;
+const Header* g_quiet_far[QUIET_FAR];
+int64_t g_quiet_far_n = 0;
 
-static uint64_t quiet_far_slot(const Header* h) {
-    return (((uint64_t)(uintptr_t)h >> 4) * 0x9E3779B97F4A7C15ull >> 48) & (QUIET_FAR - 1);
-}
+static uint64_t quiet_far_slot(const Header* h) { return avra_quiet_far_slot(h); }
 
-static int64_t quiet_far_find(const Header* h) {
-    for (uint64_t i = quiet_far_slot(h), step = 0; step < QUIET_FAR; i = (i + 1) & (QUIET_FAR - 1), step++) {
-        if (g_quiet_far[i] == h) return (int64_t)i;
-        if (g_quiet_far[i] == NULL) return -1;
-    }
-    return -1;
-}
+static int64_t quiet_far_find(const Header* h) { return avra_quiet_far_find(h); }
 
 static int quiet_of(const Header* h) {
 #if AVRA_SLABS
@@ -1339,6 +1337,8 @@ static int quiet_born(const Header* h) {
             void* r = mmap(NULL, (size_t)(g_slab_end - g_slab_base) / 16 / 8, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
             if (r == MAP_FAILED) { g_quiet_unmarked++; return 0; }
             g_quiet_bits = (uint64_t*)r;
+            g_quiet_lo = g_slab_base;
+            g_quiet_hi = g_slab_end;
         }
         uint64_t at = (uint64_t)((const char*)h - g_slab_base) >> 4;
         g_quiet_bits[at >> 6] |= (uint64_t)1 << (at & 63);
