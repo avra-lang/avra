@@ -9,6 +9,8 @@
 . "$(dirname "$0")/lib/scratch.sh"
 set -u
 cd "$(dirname "$0")/.."
+# every case stands in a pool of its own, outside any grant this run was started inside
+unset AVRA_COMPILE_SLOT
 probe_dir=tools/pool
 scratch_dir pools
 ./avra build "$PWD/$probe_dir" >/dev/null 2>"$pools/build.log" || { cat "$pools/build.log"; echo "pool: the probe does not build"; exit 1; }
