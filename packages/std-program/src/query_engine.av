@@ -329,6 +329,10 @@ export type QueryEngine = {
     /// are never counted, as `worked_count` counts no input.
     query_reads: Cell<int>,
     heaviest: Cell<QueryReads>,
+    /// The questions this process worked out, and the query of each one it worked out again: a
+    /// question settles once in a process, so each is rework.
+    worked_questions: HashKeyedTable<bool>,
+    recomputed: Cell<List<string>>,
     /// The query each answer this process folded forward belongs to, in the order they were folded.
     folded: Cell<List<string>>,
     /// The kept records this process checked to reuse an answer: what an edit's cost is counted in.
@@ -437,6 +441,8 @@ export fn query_engine(
         computed: computed,
         query_reads: Cell.new(0),
         heaviest: Cell.new(QueryReads { query_name: "", reads: 0 }),
+        worked_questions: hash_keyed_table(),
+        recomputed: Cell.new([]),
         folded: folded,
         records_checked: Cell.new(0),
         rechecked: Cell.new([0 for _p in 0..every_pass().length]),
@@ -1054,6 +1060,9 @@ impl QueryEngine {
     /// The computed question that made the most reads, and how many; reads 0 with none computed.
     fn heaviest_worked() -> QueryReads { self.heaviest.get() }
 
+    /// The query of each question this process worked out again, in the order it did.
+    fn recomputed_queries() -> List<string> { self.recomputed.get() }
+
     /// The pass the query named `query_name` belongs to, as its definition names it; absent for one
     /// this engine doesn't define, or a definition written by hand.
     fn pass_named(query_name: string) -> Pass? { self.definitions.get().get(query_name)?.pass }
@@ -1117,6 +1126,8 @@ impl QueryEngine {
 
     /// Runs the query, folded forward where it folds, keeps what came out, and answers its hash.
     fn worked_out(asked: Question) -> ContentHash {
+        if !self.definition_of(asked).is_input &&
+            !self.worked_questions.first_put(asked.known_as, true) { self.recomputed.push(asked.query_name) }
         let run = self.checked_fold(asked, self.folded_run(asked)) ?? self.full_run(asked)
         let bytes = run.bytes
         let answer = content_hash(bytes)
