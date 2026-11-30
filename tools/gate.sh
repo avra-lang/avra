@@ -777,14 +777,33 @@ rows=0
 failed=0
 failures=""
 
-# one row: `$1` its name, the rest its command, bounded; its words at $out/<name>.log
+# one row: `$1` its name, the rest its command, bounded; its words at $out/<name>.log. A row
+# tools/gate/rows.owed names is owed: it runs as any row, its words kept, and red is its line's debt —
+# green fails until the line is struck, and a line with no owner or reason fails as it stands
 row() {
     name=$1; shift
     rows=$((rows + 1))
     t0=$(date +%s)
     echo "$name" >"$out/.running"
+    owed=$(awk -v r="$name" '!/^#/ && $1 == r { print; exit }' "$root/tools/gate/rows.owed" 2>/dev/null)
+    if [ -n "$owed" ] && [ "$(echo "$owed" | wc -w)" -lt 3 ]; then
+        failed=$((failed + 1))
+        failures="$failures $name"
+        echo "row $name FAIL 0s (its tools/gate/rows.owed line names no owner or no reason)" >>"$out/rows"
+        return 1
+    fi
     if sh tools/bounded.sh "$ROW_SECS" "$@" >"$out/$name.log" 2>&1; then
+        if [ -n "$owed" ]; then
+            failed=$((failed + 1))
+            failures="$failures $name"
+            echo "row $name FAIL $(( $(date +%s) - t0 ))s (passes, and tools/gate/rows.owed still owes it — strike its line)" >>"$out/rows"
+            return 1
+        fi
         echo "row $name pass $(( $(date +%s) - t0 ))s" >>"$out/rows"
+        return 0
+    fi
+    if [ -n "$owed" ]; then
+        echo "row $name OWED $(( $(date +%s) - t0 ))s (${owed#* })" >>"$out/rows"
         return 0
     fi
     failed=$((failed + 1))
