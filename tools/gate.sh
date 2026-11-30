@@ -289,6 +289,7 @@ shares() {
             g = s
             if (s == "cost-answers" || (s ~ /laid/ && s !~ /^cost-matrix-/)) g = "answers"
             if (s == "cost-answers-gen2" || s ~ /^cost-matrix-.*laid/) g = "answers-gen2"
+            if (s == "cost-rows-agree" || s == "cost-ledger-warm" || s == "cost-matrix-check-bare") g = "agree"
             if (!(g in gcpu)) { ng++; gname[ng] = g }
             members[g] = members[g] " " s
             lane = (s == "cost-answers-gen2" || s ~ /^cost-matrix-.*laid/) ? "gen2" : (s ~ /^cost-matrix-/) ? "" : (s ~ /^cost-/) ? "core0" : ""
@@ -335,7 +336,9 @@ share() {
     cores_max=4 mb_max=14000
     demand() { awk -v s="$1" -v f="$2" '$1 == s { print (f == 1 ? $2 : $3); found = 1 } END { if (!found) print (f == 1 ? 1 : 4000) }' "$work/tools/gate/slice.demand"; }
     alone_slice() { case $1 in keepers-alone* | keepers-clock* | keepers-heavy*) return 0 ;; esac; return 1; }
-    lays() { case $1 in cost-matrix-*laid*) echo cost-answers-gen2 ;; cost-answers | cost-answers-gen2) ;; *laid*) echo cost-answers ;; esac; }
+    lays() { case $1 in cost-rows-agree) echo cost-ledger-warm cost-matrix-check-bare ;; cost-matrix-*laid*) echo cost-answers-gen2 ;; cost-answers | cost-answers-gen2) ;; *laid*) echo cost-answers ;; esac; }
+    # the runs a slice compares instead of making again, each kept where the slice that made it ends
+    keeps_run() { case $1 in cost-ledger-warm | cost-matrix-check-bare) return 0 ;; esac; return 1; }
     echo "gate: $name —$members"
     pending=$members running= failed_any=0
     while [ -n "$pending$running" ]; do
@@ -360,6 +363,9 @@ share() {
                 cp -a "$sd/$s/build/$made" "$sd/pristine/build/$made"
                 cp -a "$sd/$s/build/$made" "$work/build/$made"
             done
+            if keeps_run "$s" && [ -d "$sd/$s/build/cost" ]; then
+                mkdir -p "$sd/pristine/build/cost-made" && cp -a "$sd/$s/build/cost" "$sd/pristine/build/cost-made/$s"
+            fi
             find "$sd/$s" -delete
             done_list="${done_list:-} $s"
         done
@@ -372,8 +378,9 @@ share() {
         done
         for s in $pending; do
             [ "$alone" = 0 ] || break
-            need=$(lays "$s")
-            if [ -n "$need" ]; then case " ${done_list:-} " in *" $need "*) ;; *) continue ;; esac; fi
+            unmade=
+            for need in $(lays "$s"); do case " ${done_list:-} " in *" $need "*) ;; *) unmade=1 ;; esac; done
+            [ -z "$unmade" ] || continue
             c=$(demand "$s" 1) m=$(demand "$s" 2)
             l=$(lane_of "$s"); if [ -n "$l" ]; then case " $lanes " in *" $l "*) continue ;; esac; fi
             if alone_slice "$s"; then [ -z "$running" ] || continue; fi
@@ -1075,6 +1082,20 @@ slice_uncounted_measured() {
 
 # build/avra of generation 2, this tree's compiler built by this tree's compiler — as it stands where it
 # is already: a seed unpacked from the release of a tree of the same compiler source takes it as it is
+# THE MATRIX'S PASS ROWS ARE EVERY COMPILER'S ALIKE, read from runs other slices made: the census
+# compiler's cold check of the cli (cost-ledger-warm's `ledger-check-cli`) and generation 2's (the cold
+# cell cost-matrix-check-bare starts from), every pass row of one the other's
+rows_agree_kept() {
+    grep '^pass-row' "$1/ledger-check-cli.out" > "$out/agree-census.rows" 2> /dev/null || :
+    census_rows=$(grep -c . "$out/agree-census.rows")
+    [ "$census_rows" != 0 ] || { echo "rows-agree: the census compiler's cold check kept no pass row ($1)"; return 1; }
+    cmp -s "$out/agree-census.rows" "$2/matrix-check-bare-cold.rows" || {
+        echo "rows-agree: the matrix's pass rows are not every compiler's alike — census against generation 2:"
+        diff "$out/agree-census.rows" "$2/matrix-check-bare-cold.rows" | head -20
+        return 1
+    }
+    echo "rows-agree: the matrix's $census_rows pass rows alike, read from the runs that made them"
+}
 gen2_made() {
     read -r _h _a gen _ < build/.avra-built-from 2> /dev/null || gen=1
     [ "${gen:-1}" -ge 2 ] || row compiler-gen2 env AVRA_PROGRAM_NET=0 AVRA_STD_ANSWERS=0 make avra
@@ -1530,6 +1551,10 @@ if compiler; then
             row cost-answers-gen2 env COST_PART=answers sh tools/cost.sh --uncounted
             ;;
         cost-rows-agree)
+            if [ -d build/cost-made/cost-ledger-warm ] && [ -d build/cost-made/cost-matrix-check-bare ]; then
+                row cost-rows-agree rows_agree_kept build/cost-made/cost-ledger-warm build/cost-made/cost-matrix-check-bare
+                return
+            fi
             gen2_made
             census_stands || census_made || { judged census 1; return; }
             row cost-rows-agree env COST_PART=agree COST_COMPILER=build/avra.census sh tools/cost.sh
