@@ -184,7 +184,10 @@ typedef struct { const void* code; const char* site; } AvraSiteRow;
 // `census_counted`). `made` is how often the site ran, `bytes` what it was charged, `kind` what it
 // counts, `label` its words and `fn` the fn it stands in. The census reads the section at exit.
 typedef struct { int64_t made; int64_t bytes; int64_t kind; const char* label; const void* fn; } AvraCensusRow;
-enum { AVRA_CENSUS_ROWCALL = 1, AVRA_CENSUS_BOX = 2 };
+// A record of a total (READS and on) counts a call toward that total, in a census that counts by its
+// records (AVRA_CENSUS_TYPES=records): the compiler's `CensusTotal`, by `total_code`
+// (compiler/backend/llvm_emit.av).
+enum { AVRA_CENSUS_ROWCALL = 1, AVRA_CENSUS_BOX = 2, AVRA_CENSUS_READS = 3, AVRA_CENSUS_RETAINS = 4, AVRA_CENSUS_RELEASES = 5 };
 #define AVRA_CENSUS_MACHO_SEGMENT "__DATA"
 #define AVRA_CENSUS_MACHO_SECTION "__avra_census"
 #define AVRA_CENSUS_ELF_SECTION "avra_census"

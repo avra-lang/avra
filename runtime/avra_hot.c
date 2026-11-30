@@ -7,23 +7,26 @@
 // callee, compiled once, computes its own.
 #include "avra_hot.h"
 
+// A RETAIN IS COUNTED AS A CALL, as a census site's record counts the call it stands at: what the
+// code asked for, whatever the value turned out to be.
 void avra_rc_retain(void* p) {
+    COUNTED(p, g_rc_retains++);
     Header* h = avra_hdr(p);
     if (h == 0 || avra_kind(h) < 0) return;
-    COUNTED(p, g_rc_retains++; note_retain(p, AVRA_CALLER()));
+    COUNTED(p, note_retain(p, AVRA_CALLER()));
     if (__builtin_expect(avra_rc_guard_on, 0)) { avra_retain_noted(p, h); return; }
     h->rc++;
 }
 
 void avra_rc_release(void* p) {
+    COUNTED(p, g_rc_releases++);
     Header* h = avra_hdr(p);
     if (h == 0) return;
     if (__builtin_expect(avra_rc_guard_on, 0)) { avra_release_guarded(p, h); return; }
     if (avra_kind(h) < 0) return;
-    COUNTED(p, g_rc_releases++; note_release(p, AVRA_CALLER()));
+    COUNTED(p, note_release(p, AVRA_CALLER()));
     h->rc--;
     if (__builtin_expect(h->rc > 0, 1)) return;
-    COUNTED(p, g_rc_frees++);
     // The kind is read FIRST — a slot's release below may reclaim
     // this box's neighbours, and the header goes with the box — so
     // it is READ HERE and HANDED to the reclaim, which is out of
@@ -81,7 +84,7 @@ void* avra_array_get_owned(void* arr, int64_t i) {
     if (__builtin_expect(i < 0 || i >= a->len, 0)) avra_trap_bounds(i, a->len);
     void* v = (void*)(uintptr_t)a->data[i];
     Header* h = avra_hdr(v);
-    if (h != 0 && avra_kind(h) >= 0) { COUNTED(v, g_rc_retains++); h->rc++; }
+    if (h != 0 && avra_kind(h) >= 0) h->rc++;
     return v;
 }
 
@@ -100,7 +103,6 @@ void* avra_slot_get_owned(void* box, int64_t i) {
     Header* h = avra_hdr(v);
     if (h != 0 && avra_kind(h) >= 0) {
         if (__builtin_expect(avra_rc_guard_on, 0)) { avra_retain_noted(v, h); return v; }
-        COUNTED(v, g_rc_retains++);
         h->rc++;
     }
     return v;

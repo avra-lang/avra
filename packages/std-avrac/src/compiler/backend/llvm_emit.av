@@ -1,6 +1,19 @@
 //! The instruction emitter: `impl Emit`, one arm per IR instruction.
 //! The module/declaration/entry machinery lives in llvm.av.
-use core.{Ins, Reg, BinOp, UnOp, RtFlag, flag_symbol, rounding_code, Layout, RtKind, RtSig, retires}
+use core.{
+    Ins,
+    Reg,
+    BinOp,
+    UnOp,
+    RtFlag,
+    flag_symbol,
+    rounding_code,
+    Layout,
+    RtKind,
+    RtSig,
+    CensusTotal,
+    retires,
+}
 use features.{nothing, absent_tag}
 
 /// LLVMRealPredicate codes (llvm-c/Core.h), by name. `!=` is UNE: unordered,
@@ -139,10 +152,12 @@ impl Emit {
             .Un(_, op, src) -> self.define(self.un_value(op, self.vals[src.index])),
             .CallRtVoid(callee, args) -> {
                 self.census_row(callee)
+                self.census_totals(callee)
                 self.void_rt_call(callee, args)
             },
             .CallRt(dst, callee, args) -> {
                 self.census_row(callee)
+                self.census_totals(callee)
                 self.define(self.call_rt_value(dst, callee, args))
             },
             .Pack(dst, elems) -> self.define(self.pack_value(dst, elems)),
@@ -392,6 +407,17 @@ impl Emit {
     /// A census build counts each runtime row a body reaches, by the body's own call site.
     fn census_row(label: string) {
         if self.census { avra_llvm_build_census_row(self.b, self.m, label) }
+    }
+
+    /// The totals the row `callee` feeds, counted at this call where a census counts by records.
+    fn census_totals(callee: string) {
+        let row? = self.rt.get(callee) else { return }
+        for t in row.counts { self.census_total(t) }
+    }
+
+    /// One call counted toward total `t` by this site's record, where a census counts by records.
+    fn census_total(t: CensusTotal) {
+        if self.by_records { avra_llvm_build_census_total(self.b, self.m, total_label(t), total_code(t)) }
     }
 
     /// What a census names the box `dst` holds by: its type where the body carries types, else its
@@ -688,7 +714,7 @@ impl Emit {
         }
     }
 
-    fn released(r: Reg) { self.counted_by(tagged_release, "avra_rc_release", r) }
+    fn released(r: Reg) { self.counted_by(tagged_release, "avra_rc_release", CensusTotal.Releases, r) }
 
     /// Each of `rs` released, in order: those released by their pointer go to the runtime a row of
     /// up to four at a call, a value enum's word by its tag alone between them.
@@ -715,15 +741,19 @@ impl Emit {
         if row.is_empty() { return }
         let _ = self
             .call(if row.length == 1 { "avra_rc_release" } else { "avra_rc_release${row.length}" }, row)
+        // a run of several is released by a C row, which counts its own
+        if row.length == 1 { self.census_total(CensusTotal.Releases) }
     }
 
-    fn retained(r: Reg) { self.counted_by(tagged_retain, "avra_rc_retain", r) }
+    fn retained(r: Reg) { self.counted_by(tagged_retain, "avra_rc_retain", CensusTotal.Retains, r) }
 
     /// `r`'s count moved: a value enum's word by `by_tag` when its tag's variant carries a pointer,
-    /// any other value's pointer by `row`.
-    fn counted_by(by_tag: string, row: string, r: Reg) {
+    /// any other value's pointer by `row`, the leaf a census counts toward `total` (a tagged word goes
+    /// to a C row, which counts its own).
+    fn counted_by(by_tag: string, row: string, total: CensusTotal, r: Reg) {
         let mask? = self.layouts[r.index].tag_mask() else {
             let _ = self.call(row, [self.counted(self.vals[r.index], self.layouts[r.index])])
+            self.census_total(total)
             return
         }
         self.counted_by_tag(by_tag, self.vals[r.index], mask)
@@ -913,3 +943,13 @@ const tagged_release: string = "avra_rc_release_tagged"
 
 /// How many pointers the widest release row takes.
 const RELEASE_ROW: int = 4
+
+/// The words a total's record carries.
+fn total_label(t: CensusTotal) -> string {
+    match t { .Reads -> "list read", .Retains -> "retain", .Releases -> "release" }
+}
+
+/// The record kind of total `t`: runtime/avra_box.h's AVRA_CENSUS_READS and its siblings.
+fn total_code(t: CensusTotal) -> int {
+    match t { .Reads -> 3, .Retains -> 4, .Releases -> 5 }
+}

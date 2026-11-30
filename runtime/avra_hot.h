@@ -35,7 +35,10 @@ extern const char *g_quiet_lo, *g_quiet_hi;
 #define QUIET_FAR (1 << 16)
 extern const Header* g_quiet_far[QUIET_FAR];
 __attribute__((always_inline)) static inline int avra_census_quieted(const void* payload);
-#define COUNTED(box, x) do { if (!avra_census_quieted(box)) { x; } } while (0)
+// A COUNT IS GATED BY THE MARK'S DEPTH ALONE, as a census site's record is: what runs under the mark
+// moves no count, whatever box it touches. A quiet box's bytes, peak and death stay its own
+// (`avra_census_quieted`).
+#define COUNTED(box, x) do { (void)(box); if (g_census_quiet_depth == 0) { x; } } while (0)
 #else
 #define CENSUS(x)
 #define COUNTED(box, x)

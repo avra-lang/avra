@@ -595,6 +595,23 @@ static Site* record_sites(int64_t kind, int by_label, int64_t* n) {
     return rows;
 }
 
+// THE TOTALS A CENSUS COUNTS BY RECORDS, folded into the counters once at exit: each call a site's
+// record counted toward its total, beside what the C counted of its own.
+static void records_folded(void) {
+    size_t n = 0;
+    AvraCensusRow* r = census_records(&n);
+    for (size_t i = 0; i < n; i++) {
+        switch (r[i].kind) {
+            case AVRA_CENSUS_READS: g_list_gets += r[i].made; break;
+            case AVRA_CENSUS_RETAINS: g_rc_retains += r[i].made; break;
+            case AVRA_CENSUS_RELEASES: g_rc_releases += r[i].made; break;
+            case AVRA_CENSUS_ROWCALL: break;
+            case AVRA_CENSUS_BOX: break;
+            default: break;
+        }
+    }
+}
+
 // `n` sites, heaviest first, at most `limit` said under `name`; the list is freed.
 static void sites_said(const char* name, Site* rows, int64_t n, int limit, intptr_t slide) {
     if (!rows) return;
@@ -748,6 +765,7 @@ static int64_t acc_process(void) {
 static void acc_report(void) {
     if (acc_process() != g_acc_pid) return;
 #ifdef AVRA_CENSUS
+    records_folded();
     avra_say("rc: %lld retains, %lld releases, %lld reclaims\n",
             (long long)g_rc_retains, (long long)g_rc_releases, (long long)g_rc_frees);
     avra_say("rc: %lld empty lists made, %lld grown\n", (long long)g_empty_made, (long long)g_empty_grown);
@@ -1881,6 +1899,8 @@ void avra_release_guarded(void* p, Header* h) {
 
 __attribute__((noinline))
 void avra_release_dead(void* p, int32_t kind) {
+    // a reclaim is counted where it happens, so a release the census inlines counts it as one it calls
+    COUNTED(p, g_rc_frees++);
     CENSUS(int loud = !avra_census_quieted(p));
     CENSUS(if (loud) cascade_opened(__builtin_return_address(0)));
     if (kind == KIND_ARRAY) {

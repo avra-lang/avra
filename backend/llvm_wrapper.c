@@ -507,13 +507,23 @@ int64_t avra_llvm_census_types(void) {
     return v && *v && strcmp(v, "0") != 0;
 }
 
+// Whether that census counts its totals by each site's record (AVRA_CENSUS_TYPES=records): the
+// shipping leaves inlined, each a copy of the module's own so no call of one reaches the counting
+// runtime, and each call a leaf serves counted by its site (`avra_llvm_build_census_total`). Every
+// other census inlines leaves that count.
+int64_t avra_llvm_census_records(void) {
+    const char* v = getenv("AVRA_CENSUS_TYPES");
+    return v && strcmp(v, "records") == 0;
+}
+
 static int stores_tracked(void) { return getenv("FORGE_TRACK_STORES") != NULL; }
 
 // THE WAYS THIS PROCESS EMITS THAT ITS ENVIRONMENT CHOOSES, one bit each: frame pointers kept, boxes
 // counted by type, stores tracked. Each makes another object of the same code, so an object's key
 // holds them all (the build's `objects_salt`); read where each is read, so the key and the code agree.
 int64_t avra_llvm_emit_modes(void) {
-    return (int64_t)frame_pointers_wanted() | (avra_llvm_census_types() << 1) | ((int64_t)stores_tracked() << 2);
+    return (int64_t)frame_pointers_wanted() | (avra_llvm_census_types() << 1) | ((int64_t)stores_tracked() << 2)
+        | (avra_llvm_census_records() << 3);
 }
 
 // THE CENSUS'S PER-SITE RECORDS (AvraCensusRow, avra_box.h). A counted site owns a record — what it
@@ -586,6 +596,11 @@ static void census_placed(LLVMModuleRef m, const char* triple) {
 // The box a runtime row just minted, counted where it was minted by its label.
 void avra_llvm_build_census_box(LLVMBuilderRef b, LLVMModuleRef m, const char* label) {
     census_counted(b, m, label, AVRA_CENSUS_BOX, 1);
+}
+
+// One call counted toward the census total `total` (AVRA_CENSUS_READS and on) by this site's record.
+void avra_llvm_build_census_total(LLVMBuilderRef b, LLVMModuleRef m, const char* label, int64_t total) {
+    census_counted(b, m, label, total, 0);
 }
 
 // The runtime row the next call reaches, counted where it is called by its name.
@@ -1573,10 +1588,14 @@ static int hot_keep(const char* name) {
 // The leaves a module inlines: the counting ones where boxes are counted by type (the census's
 // build, which links the census runtime they count into), the shipping ones everywhere else.
 static const unsigned char* hot_leaves(size_t* n) {
-    if (avra_llvm_census_types()) { *n = (size_t)avra_hot_census_bc_len; return avra_hot_census_bc; }
+    if (avra_llvm_census_types() && !avra_llvm_census_records()) { *n = (size_t)avra_hot_census_bc_len; return avra_hot_census_bc; }
     *n = (size_t)avra_hot_bc_len;
     return avra_hot_bc;
 }
+
+// At most as many leaves as `hot_keep` names are a module's own copies.
+#define HOT_OWNED 16
+static void leaves_owned(LLVMModuleRef m, char names[][64], int n);
 
 static void hot_linked(LLVMModuleRef m) {
     size_t n = 0;
@@ -1588,6 +1607,11 @@ static void hot_linked(LLVMModuleRef m) {
     int bad = LLVMParseBitcodeInContext2(ctx, buf, &hot);
     LLVMDisposeMemoryBuffer(buf);
     if (bad) return;
+    // under a census that counts by records, each kept leaf joins the module as a copy of its own,
+    // and every call of the leaf the module declares is pointed at that copy (`leaves_owned`)
+    int owned = avra_llvm_census_records() != 0;
+    char names[HOT_OWNED][64];
+    int n_owned = 0;
     LLVMValueRef f = LLVMGetFirstFunction(hot);
     while (f) {
         LLVMValueRef next = LLVMGetNextFunction(f);
@@ -1605,12 +1629,32 @@ static void hot_linked(LLVMModuleRef m) {
         // A counting leaf is bigger than the one it counts for, and the census times the work it counts:
         // every kept leaf is inlined there, where the inliner's budget would leave some a call.
         if (!local && avra_llvm_census_types()) LLVMAddAttributeAtIndex(f, LLVMAttributeFunctionIndex, enum_attr(ctx, "alwaysinline"));
-        if (LLVMGetLinkage(f) == LLVMExternalLinkage) LLVMSetLinkage(f, LLVMAvailableExternallyLinkage);
+        if (LLVMGetLinkage(f) == LLVMExternalLinkage && owned && n_owned < HOT_OWNED) {
+            // linked under its own name, so the module's declaration of it becomes this definition
+            snprintf(names[n_owned++], sizeof names[0], "%s", LLVMGetValueName(f));
+        } else if (LLVMGetLinkage(f) == LLVMExternalLinkage) {
+            LLVMSetLinkage(f, LLVMAvailableExternallyLinkage);
+        }
         f = next;
     }
     LLVMSetTarget(hot, LLVMGetTarget(m));
     LLVMSetDataLayout(hot, LLVMGetDataLayoutStr(m));
     LLVMLinkModules2(m, hot);
+    leaves_owned(m, names, n_owned);
+}
+
+// Every kept leaf `m` now defines made the module's own copy (`<leaf>.census`, local): each call the
+// module makes of it is a call of that copy, inlined or left, and none reaches the runtime's counting
+// leaf, whose count the site's record already made.
+static void leaves_owned(LLVMModuleRef m, char names[][64], int n) {
+    for (int i = 0; i < n; i++) {
+        LLVMValueRef leaf = LLVMGetNamedFunction(m, names[i]);
+        if (!leaf || LLVMIsDeclaration(leaf)) continue;
+        char copy[80];
+        snprintf(copy, sizeof copy, "%s.census", names[i]);
+        LLVMSetValueName2(leaf, copy, strlen(copy));
+        LLVMSetLinkage(leaf, LLVMInternalLinkage);
+    }
 }
 
 // WHETHER THE LINKER DROPS UNREACHED CODE BY ATOM (Mach-O, every symbol a
