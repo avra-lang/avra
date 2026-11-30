@@ -51,7 +51,8 @@ cp "$tmp/edited.av" "$tmp/new/$edited"
 tested 1 new warm
 lowered=$(grep "^worked:" "$tmp/new.err" | grep -o "lowered_case [0-9]*" | awk '{ s += $2 } END { print s + 0 }')
 [ "$lowered" = 1 ] || missed "one case edited, $lowered cases lowered again"
-cp "$tmp/new.said" "$tmp/warm.said"
+# a verdict kept warm says " (kept)" where the cold run says it again; the two agree on everything else
+sed 's/ (kept):/:/' "$tmp/new.said" >"$tmp/warm.said"
 tested 1 cold edited
 cmp -s "$tmp/warm.said" "$tmp/cold.said" || { missed "the edited suite tested warm says otherwise than tested cold"; diff "$tmp/warm.said" "$tmp/cold.said" >&2; }
 
