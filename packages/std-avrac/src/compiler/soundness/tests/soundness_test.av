@@ -80,6 +80,14 @@ fn leak_ins() -> List<Ins> {
     [Ins.ScopeEnter(Level.Application), new_list(reg(0)), Ins.ScopeExit(null), Ins.Ret(0)]
 }
 
+/// A fresh box packed with no `Retain` after the pack, so the pack holds the box's one reference;
+/// `released_after` releases the part as well, which the pack already spent.
+fn moved_pack_ins(released_after: bool) -> List<Ins> {
+    [Ins.ScopeEnter(Level.Application), new_list(reg(0)), Ins.Pack(reg(1), [reg(0)])]
+        .concat(if released_after { [Ins.Release([reg(0)])] } else { [] })
+        .concat([Ins.Release([reg(1)]), Ins.ScopeExit(null), Ins.Ret(0)])
+}
+
 /// The same box released twice — the second `Release` reads a
 /// register this walk already brought to zero.
 fn double_release_ins() -> List<Ins> {
@@ -245,6 +253,13 @@ spec "compiler/soundness" {
         }
     }
     given "the callee marks map reaches the checker — a consuming seat spends, a borrowed one still leaks" {
+        then "a pack no Retain follows holds its part's reference, never a leak" {
+            witness("moved_pack", moved_pack_ins(false), 2).is_empty()
+        }
+        then "a part released after a pack took its reference is read after release" {
+            let ds = witness("moved_pack_twice", moved_pack_ins(true), 2)
+            !ds.is_empty() && words(ds).contains("r0")
+        }
         then "a box moved into a callee's CONSUMING seat is spent, never leaked" {
             let ds = witness_with(
                 "consumed",

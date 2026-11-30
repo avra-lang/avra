@@ -490,12 +490,11 @@ fn memory_ins(
             // VIEW and owns nothing, which `managed_dst` says.
             .Pack(dst, elems) -> {
                 out.push(i)
-                if tallying() &&
-                    layouts[dst.index].counted() &&
-                    part_dies(open_scopes, life, elems, at) {
-                    noted("candidate: a flat record's pack of a part dying there", 1)
-                }
-                if layouts[dst.index].counted() {
+                let mover = if layouts[dst.index].counted() { packed_mover(layouts, open_scopes, life, elems, at) } else { null }
+                if mover != null {
+                    noted("moved: a part into its pack", 1)
+                    disowns(open_scopes, mover!)
+                } else if layouts[dst.index].counted() {
                     noted("retain: a flat record's pack", 1)
                     out.push(Ins.Retain(dst))
                 }
@@ -2177,9 +2176,19 @@ fn answers_stood(callee: string) -> bool {
 }
 
 /// Whether one of `elems` is owned by the innermost scope and dies at `at`.
-fn part_dies(open_scopes: Stack<Scope>, life: Lives, elems: List<Reg>, at: int) -> bool {
-    for r in elems { if owned_top(open_scopes, r) && life.dies_at(r, at) { return true } }
-    false
+/// The part a counted pack at `at` takes the reference of: its one counted part, where that part dies
+/// at the pack and the innermost scope owns it. Absent where it has more than one, or none moves.
+fn packed_mover(
+    layouts: List<Layout>,
+    open_scopes: Stack<Scope>,
+    life: Lives,
+    elems: List<Reg>,
+    at: int,
+) -> Reg? {
+    let counted = [r for r in elems if layouts[r.index].counted()]
+    if counted.length != 1 { return null }
+    let part = counted[0]
+    if owned_top(open_scopes, part) && life.dies_at(part, at) { part } else { null }
 }
 
 /// `placed`, each retain tallied whose release of the same register follows before any bracket or
