@@ -21,7 +21,6 @@
 #include "../avra_fiber.h"
 #include "../avra_runtime.h"
 #include "../avra_platform.h"
-#include "../avra_settings.h"
 #include <sys/stat.h>
 #include <termios.h>
 
@@ -676,8 +675,6 @@ int main(int argc, char** argv) {
         if (pid == 0) {
             setenv("AVRA_MEM_POOL_DIR", pool, 1);
             setenv("AVRA_MEM_POOL_MB", "1024", 1);
-            // a pool of its own, so no grant the run stands inside
-            unsetenv(AVRA_SET_COMPILE_SLOT);
             execl(g_self, g_self, "pool-case", (char*)NULL);
             _exit(3);
         }

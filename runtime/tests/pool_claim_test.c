@@ -9,8 +9,6 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#include "../avra_settings.h"
-
 int64_t avra_pool_allowed(int64_t in_use);
 int64_t avra_pool_free_bytes(void);
 
@@ -77,15 +75,7 @@ static void deadlocked(int first, int second, int codes[2]) {
     }
 }
 
-int main(int argc, char** argv) {
-    (void)argc;
-    // a pool of its own, so no grant the run stands inside: the pool reads one as the process loads,
-    // so the test starts again without it
-    if (getenv(AVRA_SET_COMPILE_SLOT)) {
-        unsetenv(AVRA_SET_COMPILE_SLOT);
-        execv(argv[0], argv);
-        return 1;
-    }
+int main(void) {
     char dir[] = "/tmp/avra-pool-claim-XXXXXX";
     if (!mkdtemp(dir)) return 1;
     setenv("AVRA_MEM_POOL_DIR", dir, 1);
