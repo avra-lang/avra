@@ -2,11 +2,16 @@
 //! computed, stands outside the package, names a package this one doesn't reach, or names a file
 //! that isn't there, is reached through a link, or isn't the text `embed` answers. Judged at the
 //! literal by the one embed place (`embed_file`), the file read as the build's own input.
-use core.{scoped, EmbedBase, ExprId, Scoped, SyntaxArena, STD_META}
+use core.{flatten, scoped, EmbedBase, ExprId, Scoped, SyntaxArena, STD_META}
 use compiler.laws.{Found, law}
 use diagnostics.{Voice}
 use features.{EmbedFault, embed_file}
-use features.fns.{embed_computed_voice, embed_fault_kind, embed_fault_voice}
+use features.fns.{
+    embed_computed_voice,
+    embed_fault_kind,
+    embed_fault_voice,
+    provided_unkinded_voice,
+}
 use @std.program.address.{SourceFileAddress}
 use @std.program.query_engine.{QueryDefinition, QueryEngine}
 use @std.program.saved_query.{definitions_of, ListedQuery, query, query_definition}
@@ -87,11 +92,22 @@ fn embedding_base(
     callee: Scoped,
 ) -> EmbedBase? {
     let base? = embedding_fns().find(it.name == callee)?.base else { return null }
+    if of_meta(engine, file, store, e, callee) { base } else { null }
+}
+
+/// Whether the name `callee`, called at `e`, resolves to a declaration of `@std/meta`.
+fn of_meta(
+    engine: QueryEngine,
+    file: SourceFileAddress,
+    store: SyntaxArena,
+    e: ExprId,
+    callee: Scoped,
+) -> bool {
     for f in read_from(engine, file, store.home_of(e)) {
         let named? = resolved(engine, f, Space.Value, callee.text()).named() else { continue }
-        return if STD_META.is(named.file.package_name) { base } else { null }
+        return STD_META.is(named.file.package_name)
     }
-    null
+    false
 }
 
 /// An embedding fn of `@std/meta` by its name, and where it reads its file from.
@@ -102,7 +118,7 @@ type EmbeddingFn = { name: Scoped, base: EmbedBase }
 once fn embedding_fns() -> List<EmbeddingFn> {
     [
         EmbeddingFn { name: scoped("embed"), base: EmbedBase.Beside },
-        EmbeddingFn { name: scoped("provided"), base: EmbedBase.Root },
+        EmbeddingFn { name: provided_named(), base: EmbedBase.Root },
     ]
 }
 
@@ -191,6 +207,47 @@ export law embed_computed {
     reads: paths_computed
     voice: computed_said
     witness: "use @std.meta.{embed}\nfn read(p: string) -> string { embed(p) }\n"
+}
+
+/// `@std/meta`'s fn that hands a file of the package to a kind, by its name.
+fn provided_named() -> Scoped { scoped("provided") }
+
+/// Whether the refusal placed at `at` in the item `view` reads stands at a call of `@std/meta`'s
+/// `provided`.
+fn provided_at(view: ItemView, at: FindingAt?) -> bool {
+    let held? = at else { return false }
+    (0..view.item.store.expr_count())
+        .any((k) -> provided_called(view, ExprId { index: k }, held.lo))
+}
+
+/// Whether `e` is a call of `@std/meta`'s `provided` that starts at `lo`.
+fn provided_called(view: ItemView, e: ExprId, lo: int) -> bool {
+    let store = view.item.store
+    let call? = store.call_parts(e) else { return false }
+    store.expr_span(e)?.lo == lo &&
+        call.callee == provided_named() &&
+        of_meta(view.engine, view.file, store, e, call.callee)
+}
+
+/// Each call of `@std/meta`'s `provided` in `view` that names no kind: a type parameter it leaves
+/// filled by nothing, which the file's octets do not fill.
+fn kinds_unnamed(view: ItemView) -> List<Found> {
+    flatten(
+        [match r.seat {
+            .Unpinned(_, _) -> if provided_at(view, r.at) { found_saying(r, []) } else { [] },
+            _ -> [],
+        } for r in refused_seen(view)],
+    )
+}
+
+fn unkinded_said(_a: List<string>) -> Voice { provided_unkinded_voice() }
+
+/// a `provided` call names its kind: the file's octets do not choose it
+export law provided_names_kind {
+    kind: "type.provided_kind"
+    reads_view: kinds_unnamed
+    voice: unkinded_said
+    witness: "use @std.meta.{provided, Provider}\ntype K = { n: int }\nimpl Provider for K {\n    static fn provide(path: string, octets: Bytes, digest: string) -> K? { null }\n}\nconst A = provided(\"x.txt\")\n"
 }
 
 /// The words a finding keeps for where a literal is read from.
