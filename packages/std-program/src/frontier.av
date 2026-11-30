@@ -27,9 +27,10 @@ use answer_record.{
     HASH_WORDS,
     hash_in,
     hashes_in,
-    packed_part,
+    ReadParts,
     parts_packed,
     place_keyed_by,
+    read_parts_of,
     runs_hash,
     sorted_by_hash,
     words_of,
@@ -87,15 +88,14 @@ export fn chain_takes(base: int, links: int, chain: int, change: int) -> bool {
 export type FrontierEntry = { question: ContentHash, answer: ContentHash, reads: List<int>, input: bool, root: bool }
 
 /// An answer a process will keep: its question, its answer, the questions it read as their words,
-/// whether it's an input and whether a root, and the part each read was of, one for one with the
-/// reads and packed (`parts_packed`; none known reads as every read whole).
+/// whether it's an input and whether a root, and the part each read was of.
 export type HeldEntry = {
     question: ContentHash,
     answer: ContentHash,
     reads: List<int>,
     input: bool,
     root: bool,
-    read_parts: List<int> = [],
+    read_parts: ReadParts,
 }
 
 impl HeldEntry {
@@ -259,8 +259,8 @@ impl LaidColumns {
 
     /// The part each read of the answer at `index` is of, one for one with its reads and packed
     /// (`parts_packed`).
-    fn read_parts_at(index: int) -> List<int> {
-        parts_packed([self.part_at(at) for at in self.reads_from(index)..self.reads_to(index)])
+    fn read_parts_at(index: int) -> ReadParts {
+        read_parts_of([self.part_at(at) for at in self.reads_from(index)..self.reads_to(index)])
     }
 
     /// The part the read at `at` is of, its word four to an int (`parts_packed`): 0, a whole read,
@@ -443,7 +443,7 @@ impl EntryAt {
     fn read_count() -> int { self.columns.read_count_at(self.index) }
 
     /// The part each of its reads is of, one for one with `reads`.
-    fn read_parts() -> List<int> { self.columns.read_parts_at(self.index) }
+    fn read_parts() -> ReadParts { self.columns.read_parts_at(self.index) }
 
     /// The part of each of its reads that names `place`.
     fn parts_reading(place: int) -> List<int> { self.columns.parts_reading(self.index, place) }
@@ -1043,9 +1043,9 @@ impl FrontierChange {
     }
 
     /// The part each read of the answer at `at` is of, one for one with its reads where known.
-    fn read_parts_at(at: int) -> List<int> {
+    fn read_parts_at(at: int) -> ReadParts {
         let index = self.written_at[at]
-        if index == 0 { self.state?.entry_at(at)?.read_parts() ?? [] } else { self.written[index - 1].read_parts }
+        if index == 0 { self.state?.entry_at(at)?.read_parts() ?? ReadParts.Whole } else { self.written[index - 1].read_parts }
     }
 
     /// Whether the place `at` stands once it's laid over the state, before it marks anything stale.
@@ -1519,7 +1519,7 @@ type ColumnSource = {
     root: fn(int) -> bool,
     read_count: fn(int) -> int,
     reads: fn(int) -> List<int>,
-    read_parts: fn(int) -> List<int>,
+    read_parts: fn(int) -> ReadParts,
 }
 
 /// The answers `source` reads, as columns.
@@ -1534,7 +1534,7 @@ fn columns_from(source: ColumnSource) -> FrontierColumns {
         read_starts: starts_of([(source.read_count)(at) for at in 0..source.count]),
         reads: [r for at in 0..source.count for r in (source.reads)(at)],
         read_parts: parts_packed(
-            [p for at in 0..source.count for p in parts_unpacked((source.read_parts)(at), (source.read_count)(at))],
+            [p for at in 0..source.count for p in (source.read_parts)(at).words((source.read_count)(at))],
         ),
     }
 }
@@ -1550,7 +1550,7 @@ fn columns_of(entries: List<FrontierEntry>) -> FrontierColumns {
             root: (at: int) -> entries[at].root,
             read_count: (at: int) -> entries[at].reads.length,
             reads: (at: int) -> entries[at].reads,
-            read_parts: (_at: int) -> [],
+            read_parts: (_at: int) -> ReadParts.Whole,
         },
     )
 }
@@ -1729,10 +1729,4 @@ export fn frontier_folded(f: Frontier) -> Frontier? {
             },
         ],
     )
-}
-
-/// The `count` words `packed` holds (`parts_packed`), where it holds them; else every read whole.
-fn parts_unpacked(packed: List<int>, count: int) -> List<int> {
-    let aligned = packed.length == (count + 3) / 4
-    [if aligned { packed_part(packed, at) } else { 0 } for at in 0..count]
 }
