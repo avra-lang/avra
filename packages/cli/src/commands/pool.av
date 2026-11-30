@@ -1,10 +1,13 @@
+//! `avra pool --peaks` — the peaks this machine measured, as the demand table's rows: one `run <word>
+//! <package> <cores> <MB>` for each command word and package a compile was keyed by, its heaviest.
+//!
 //! `avra pool --hold <MB> [--cores <n>] -- <command…>` — A RUN HELD BY THE MACHINE'S MEMORY POOL:
 //! `<MB>` of the pool taken for the command, waiting in turn while the pool cannot give it, and the
 //! command run under that grant, every compile in it working ahead across `<n>` cores and taking
 //! none of the pool itself. The grant is let go when the command ends, and this answers the
 //! command's own status.
-use @std.cli.{CliResult, Runnable, command, arg, option}
-use @std.io.{PoolRefusal, held_slot, pool_held}
+use @std.cli.{CliResult, Runnable, command, arg, flag, option}
+use @std.io.{PoolRefusal, held_slot, pool_held, pool_peaks_said}
 use @std.process.{cmd, inherited}
 use @std.text.{parse_int}
 
@@ -12,6 +15,7 @@ type PoolCmd = {}
 
 impl Runnable for PoolCmd {
     fn run(args: CliResult) -> int {
+        if args.has_flag("peaks") { return peaks_said() }
         let words = args.args_of("words")
         let mb? = parse_int(args.option("hold")) else { return hold_unread(args.option("hold")) }
         let cores_said = if args.option("cores") == "" { "1" } else { args.option("cores") }
@@ -21,6 +25,13 @@ impl Runnable for PoolCmd {
         match pool_held(mb) { .Ok(_) -> {}, .Err(why) -> { return hold_refused(mb, why) } }
         held_ran(words, cores)
     }
+}
+
+/// The demand rows this machine's peaks make, on stdout: exit 0, or 1 with no pool.
+fn peaks_said() -> int {
+    // LICENSED input.compile_slot: the peaks a pool kept are said, never an input of what is built
+    let _said? = pool_peaks_said() else { return no_pool() }
+    0
 }
 
 /// `words` run at the terminal under a grant of `cores` cores: its status.
@@ -42,12 +53,17 @@ export option cores {
     description: "the cores every compile under the hold works ahead across (default 1)"
 }
 
+export flag peaks {
+    description: "say the peaks this machine measured, as demand rows: `run <word> <package> <cores> <MB>`"
+}
+
 export command pool {
-    description: "Run a command holding part of the machine's memory pool, its compiles inside the grant"
+    description: "Run a command holding part of the machine's memory pool, or say the peaks it measured"
+    flags: [peaks]
     options: [hold, cores]
     arg words {
         description: "the command to run under the hold, after `--`"
-        required: true
+        required: false
         variadic: true
     }
     run: PoolCmd {}
@@ -63,6 +79,13 @@ fn hold_unread(text: string) -> int {
 fn cores_unread(text: string) -> int {
     eprintln("avra pool: `--cores` takes a whole number of cores above 0, found `${text}`")
     2
+}
+
+fn no_pool() -> int {
+    eprintln(
+        "avra pool: no memory pool stands on this machine (AVRA_MEM_POOL_MB), so no peak was kept",
+    )
+    1
 }
 
 fn nothing_held() -> int {

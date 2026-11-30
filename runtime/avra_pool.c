@@ -18,6 +18,7 @@
 // so when no slot is free and every held one is marked, the smallest holder (the higher process id
 // among equals) refuses at once instead of at the end of its wait. The same judgement twice, a nap
 // apart, is what it acts on, so a holder leaving between two reads is never taken for a deadlock.
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -94,6 +95,11 @@ static int64_t g_groups_peak = 0;
 static int g_inside = 0;
 // The cores a held grant gives every compile under it (`AVRA_COMPILE_SLOT=held:<n>`); 0 outside one.
 static int64_t g_held_cores = 0;
+// The command word and the package (its manifest's name; empty where none stands) a compile's key
+// names, and the directory the compiler stands in.
+static char g_word[64];
+static char g_package[256];
+static char g_self_dir[PATH_BYTES];
 
 #if !defined(__APPLE__)
 // The bytes the process whose `/proc` entry is `dir` owns now, read off its `statm`: resident pages
@@ -427,8 +433,9 @@ static void peak_kept(const char* path, int64_t bytes) {
     snprintf(staged, sizeof staged, "%s.%d.tmp", path, (int)getpid());
     int fd = open(staged, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     if (fd < 0) return;
-    char text[32];
-    int n = snprintf(text, sizeof text, "%lld\n", (long long)bytes);
+    int64_t cores = g_cores > 0 ? g_cores : 1;
+    char text[PATH_BYTES];
+    int n = snprintf(text, sizeof text, "%lld %lld %s %s\n", (long long)bytes, (long long)cores, g_word[0] ? g_word : "-", g_package[0] ? g_package : "-");
     int whole = write(fd, text, (size_t)n) == n;
     close(fd);
     if (!whole || rename(staged, path) != 0) unlink(staged);
@@ -468,6 +475,51 @@ static void peak_recorded(void) {
 int64_t avra_selfhost_argc(void);
 const char* avra_selfhost_get_arg_cstr(int64_t i);
 
+// The name the manifest of the package whose store is at `where` declares — the root above its
+// `.avra-cache` — written to `out`; empty where no manifest names one.
+static void package_named(const char* where, char* out, size_t room) {
+    out[0] = 0;
+    char path[PATH_BYTES];
+    snprintf(path, sizeof path, "%s", where);
+    char* cache = strstr(path, "/.avra-cache");
+    if (!cache) return;
+    snprintf(cache, sizeof path - (size_t)(cache - path), "/avra.toml");
+    FILE* f = fopen(path, "r");
+    if (!f) return;
+    char line[512];
+    int in_package = 0;
+    while (fgets(line, sizeof line, f)) {
+        char* at = line;
+        while (*at == ' ' || *at == '\t') at++;
+        if (*at == '[') { in_package = strncmp(at, "[package]", 9) == 0; continue; }
+        if (!in_package || strncmp(at, "name", 4) != 0) continue;
+        char* open_quote = strchr(at, '"');
+        char* close_quote = open_quote ? strchr(open_quote + 1, '"') : NULL;
+        if (!close_quote) continue;
+        snprintf(out, room, "%.*s", (int)(close_quote - open_quote - 1), open_quote + 1);
+        break;
+    }
+    fclose(f);
+}
+
+// THE DEMAND TABLE, read: the bytes its row `run <word> <package> <cores> <MB>` names for this
+// compile, in `tools/gate/demand` beside the compiler's own directory; 0 where no row names it.
+static int64_t demand_read(void) {
+    if (!g_package[0] || !g_self_dir[0]) return 0;
+    char path[PATH_BYTES + 32];
+    snprintf(path, sizeof path, "%s/../tools/gate/demand", g_self_dir);
+    FILE* f = fopen(path, "r");
+    if (!f) return 0;
+    char line[512], word[64], package[256];
+    long long cores = 0, mb = 0, found = 0;
+    while (fgets(line, sizeof line, f)) {
+        if (sscanf(line, "run %63s %255s %lld %lld", word, package, &cores, &mb) != 4) continue;
+        if (strcmp(word, g_word) == 0 && strcmp(package, g_package) == 0 && mb > found) found = mb;
+    }
+    fclose(f);
+    return (int64_t)found * 1048576;
+}
+
 // This process keyed as the compile its command word and `where` name, by this compiler, its peak
 // recorded under that key as it exits. Whether it was.
 static int pool_keyed(const char* where) {
@@ -480,6 +532,14 @@ static int pool_keyed(const char* where) {
     struct stat self;
     long long size = 0, at = 0;
     if (exe[0] && stat(exe, &self) == 0) { size = (long long)self.st_size; at = (long long)self.st_mtime; }
+    char resolved[PATH_BYTES];
+    if (exe[0] && realpath(exe, resolved)) {
+        char* slash = strrchr(resolved, '/');
+        if (slash) *slash = 0;
+        snprintf(g_self_dir, sizeof g_self_dir, "%s", resolved);
+    }
+    snprintf(g_word, sizeof g_word, "%s", word ? word : "");
+    package_named(where, g_package, sizeof g_package);
     char key[PATH_BYTES];
     snprintf(key, sizeof key, "%s %s %lld-%lld", word ? word : "", where, size, at);
     char dir[PATH_BYTES + 8];
@@ -513,7 +573,8 @@ static int64_t pool_admit(const char* where) {
     char path[PATH_BYTES + 64];
     peak_name(path, sizeof path, g_key, "");
     int64_t pool_bytes = (int64_t)g_slot_count * SLOT_BYTES;
-    int64_t peak = peak_read(path);
+    int64_t peak = demand_read();
+    if (peak <= 0) peak = peak_read(path);
     if (peak <= 0) peak = pool_bytes / 2;
     g_floor = peak < pool_bytes ? peak : pool_bytes - SLOT_BYTES;
     g_admitted_floor = g_floor;
@@ -562,6 +623,69 @@ static int64_t pool_hold(int64_t bytes) {
     return avra_pool_allowed(0);
 }
 
+// One row of the demand table: a compile by its command word and package, the cores it worked
+// across and the most it was measured at.
+typedef struct { char word[64]; char package[256]; int64_t cores; int64_t bytes; } DemandRow;
+
+// Rows in the order `run <word> <package> <cores>` sorts them.
+static int row_order(const void* a, const void* b) {
+    const DemandRow* x = (const DemandRow*)a;
+    const DemandRow* y = (const DemandRow*)b;
+    int by_word = strcmp(x->word, y->word);
+    if (by_word != 0) return by_word;
+    int by_package = strcmp(x->package, y->package);
+    if (by_package != 0) return by_package;
+    return x->cores < y->cores ? -1 : x->cores > y->cores;
+}
+
+// The most rows a listing holds.
+enum { ROWS_MOST = 1024 };
+
+// THE PEAKS THIS MACHINE MEASURED, AS DEMAND ROWS on stdout: one `run <word> <package> <cores> <MB>`
+// for each command word and package a compile was keyed by, its heaviest kept, the cores of that
+// one, the megabytes rounded up. A peak naming no package (a compile outside one, or kept by an older
+// compiler) is no row. How many rows, or -1 with no pool.
+static int64_t pool_peaks_said(void) {
+    pool_settled();
+    if (g_slot_count <= 0) return -1;
+    char dir[PATH_BYTES + 8];
+    snprintf(dir, sizeof dir, "%s/peaks", g_dir);
+    DIR* listing = opendir(dir);
+    if (!listing) return 0;
+    static DemandRow rows[ROWS_MOST];
+    int count = 0;
+    struct dirent* entry;
+    while ((entry = readdir(listing)) != NULL) {
+        if (entry->d_name[0] == '.' || strchr(entry->d_name, '.')) continue;
+        char path[PATH_BYTES + 300];
+        snprintf(path, sizeof path, "%s/%s", dir, entry->d_name);
+        FILE* f = fopen(path, "r");
+        if (!f) continue;
+        DemandRow row;
+        long long bytes = 0, cores = 0;
+        int read = fscanf(f, "%lld %lld %63s %255s", &bytes, &cores, row.word, row.package);
+        fclose(f);
+        if (read != 4 || strcmp(row.package, "-") == 0 || strcmp(row.word, "-") == 0) continue;
+        row.bytes = bytes;
+        row.cores = cores;
+        int at = 0;
+        while (at < count && (strcmp(rows[at].word, row.word) != 0 || strcmp(rows[at].package, row.package) != 0)) at++;
+        if (at == count) {
+            if (count == ROWS_MOST) continue;
+            rows[count++] = row;
+        } else if (row.bytes > rows[at].bytes) {
+            rows[at] = row;
+        }
+    }
+    closedir(listing);
+    qsort(rows, (size_t)count, sizeof(DemandRow), row_order);
+    for (int i = 0; i < count; i++)
+        printf("run %s %s %lld %lld\n", rows[i].word, rows[i].package, (long long)rows[i].cores,
+               (long long)((rows[i].bytes + 1048575) / 1048576));
+    fflush(stdout);
+    return count;
+}
+
 // The cores the grant this process runs under gives it; 0 outside one.
 static int64_t pool_held_cores(void) { return g_held_cores; }
 
@@ -601,6 +725,7 @@ static const AvraPool pool = {
     .child_sampled = pool_child_sampled,
     .hold = pool_hold,
     .held_cores = pool_held_cores,
+    .peaks_said = pool_peaks_said,
     .refused = pool_refused,
 };
 
