@@ -11,6 +11,9 @@
 #       mount one), costs one line on stderr and nothing else: the check says what it says without;
 #   (5) the install's verdict stands only for the std it judged: an installed std file edited to a
 #       type error is judged again, and the program's check refuses it.
+#   (6) answers whose key is unmoved but a file of which is gone are made again, whole;
+#   (7) a set laid beside the answers (a census) and taken back takes back what it laid and nothing
+#       of theirs, and a check after it stands by the vouch.
 #   sh tools/std_answers_attack.sh [compiler]     (default build/avra-try)
 . "$(dirname "$0")/lib/scratch.sh"
 set -u
@@ -114,6 +117,33 @@ if mount -t tmpfs -o size=64k tmpfs "$w/tiny" 2>/dev/null; then
 else
     held "(4) a full disk: not attacked, this machine mounts no small disk"
 fi
+# (6)
+ans="$tc/lib/avra/answers"
+remade() { sh "$root/tools/std_answers.sh" "$tc/bin/avra" "$tc/lib/avra/std" "$ans" std-text std-prelude std-meta 2>&1; }
+case "$(remade)" in *unchanged*) ;; *) fail "(6) answers standing whole were not taken as they stood" ;; esac
+vouch=$(ls "$ans" | grep '^vouch-')
+[ -n "$vouch" ] || fail "(6) the toolchain ships no vouch"
+rm -f "$ans/$vouch"
+case "$(remade)" in *unchanged*) fail "(6) answers missing their vouch stood as unchanged" ;; esac
+[ -f "$ans/$vouch" ] || fail "(6) the vouch was not made again"
+held "(6) the answers' vouch gone under an unmoved key: made again"
+# (7)
+whole=$(ls "$ans")
+cp -R "$ans" "$w/twin"
+sh "$root/tools/std_answers.sh" --lay "$w/twin" "$ans" "$w/laid-in"
+[ ! -s "$w/laid-in" ] || fail "(7) a set of the same names laid over the answers: $(cat "$w/laid-in")"
+sh "$root/tools/std_answers.sh" --unlay "$w/laid-in" "$ans"
+[ "$(ls "$ans")" = "$whole" ] || fail "(7) a set of the same names taken back took the answers' own"
+mkdir -p "$w/beside"
+ln "$ans/$vouch" "$w/beside/vouch-laid-beside"
+sh "$root/tools/std_answers.sh" --lay "$w/beside" "$ans" "$w/laid-in"
+[ -f "$ans/vouch-laid-beside" ] || fail "(7) a set of other names was not laid beside the answers"
+sh "$root/tools/std_answers.sh" --unlay "$w/laid-in" "$ans"
+[ "$(ls "$ans")" = "$whole" ] || fail "(7) a set of other names taken back left the answers otherwise: $(ls "$ans")"
+find "$w/p" -name .avra-cache -prune -exec find {} -delete \;
+stood=$(AVRA_CACHE_DIR="$w/m7" "$tc/bin/avra" check --counts "$w/p" 2>&1 | sed -n 's/^vouch: \([0-9]*\) records stood by the vouch.*/\1/p')
+[ "${stood:-0}" -gt 0 ] || fail "(7) after a set was laid beside the answers and taken back, no record stood by the vouch"
+held "(7) a set laid beside the answers and taken back: theirs alone, and $stood records stand by the vouch after"
 # (5)
 src=$(ls "$tc/lib/avra/std/std-text/src"/*.av | head -1)
 printf '\nexport fn broken_by_the_attack() -> int { "text" }\n' >> "$src"

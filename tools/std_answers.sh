@@ -12,9 +12,10 @@
 # compiler is a program's import (cli's), so STD_ANSWERS_COMPILER=1 judges std-avrac too. Prints one
 # line: how many packages, how many packs, how many kilobytes.
 # THE ANSWERS ARE KEYED BY WHAT MADE THEM: the compiler's bytes, this writer's, where std and `out`
-# stand, and every file of the packages judged. Where `out` holds answers of that key, they stand as they are and
-# nothing is worked out; any of it moved, and every package is judged again, since a package's
-# verdict reads the packages it uses.
+# stand, and every file of the packages judged. Where `out` holds answers of that key, and every file
+# `inputs` names beside the key stands with the bytes it was written with, they stand as they are and
+# nothing is worked out; any of it moved or missing, and every package is judged again, since a
+# package's verdict reads the packages it uses.
 # A PACKAGE ITS OWN COMPILER REFUSES fails an install; STD_ANSWERS_REFUSED=skip (a checkout, whose std
 # may be mid-edit) keeps its answers, which are held to what they read, and leaves it no verdict, so a
 # program judges its files.
@@ -53,6 +54,32 @@ if [ "${1:-}" = --one ]; then
     esac
     exit 0
 fi
+# the files a set of answers is: what `out` keeps, and what a lay or an unlay moves
+PUBLISHED='^(pack|kept|verdict|vouch)-'
+# whether every file `$1/inputs` names stands in `$1` with the bytes it was written with: a set its key
+# names and one of whose files is gone or changed is not those answers
+intact() {
+    [ "$(tail -n +2 "$1/inputs" | grep -c ' pack-')" -gt 0 ] || return 1
+    tail -n +2 "$1/inputs" | (cd "$1" && sha256sum -c --quiet --status) 2> /dev/null
+}
+# LAID BESIDE ANOTHER SET, TAKEN BACK WHOLE AND ALONE: `--lay <from> <into> <record>` links each of
+# `from`'s files into `into` where `into` holds none of that name, and names those in `record`;
+# `--unlay <record> <into>` removes from `into` what `record` names, and nothing `into` held before
+if [ "${1:-}" = --lay ]; then
+    mkdir -p "$3"
+    : > "$4"
+    for n in $(ls "$2" | grep -E "$PUBLISHED"); do
+        [ ! -e "$3/$n" ] || continue
+        { ln "$2/$n" "$3/$n" 2> /dev/null || cp "$2/$n" "$3/$n"; } && echo "$n" >> "$4"
+    done
+    exit 0
+fi
+if [ "${1:-}" = --unlay ]; then
+    [ -f "$2" ] || exit 0
+    while read -r n; do rm -f "$3/$n"; done < "$2"
+    rm -f "$2"
+    exit 0
+fi
 [ $# -ge 3 ] || { sed -n 2,10p "$0"; exit 2; }
 avra=$1; std=$2; out=$3
 shift 3
@@ -89,9 +116,12 @@ keyed() {
     } | sha256sum | cut -c1-64
 }
 key=$(keyed)
-if [ "$(cat "$out/inputs" 2> /dev/null)" = "$key" ]; then
-    echo "std answers: unchanged, $(ls "$out" | grep -c '^pack-') packs, $(du -sk "$out" | cut -f1) KB in $out"
-    exit 0
+if [ "$(head -n 1 "$out/inputs" 2> /dev/null)" = "$key" ]; then
+    if intact "$out"; then
+        echo "std answers: unchanged, $(ls "$out" | grep -c '^pack-') packs, $(du -sk "$out" | cut -f1) KB in $out"
+        exit 0
+    fi
+    echo "std answers: a file of the answers keyed so is gone or changed in $out — made again" >&2
 fi
 scratch_dir scratch
 mkdir -p "$out"
@@ -151,5 +181,5 @@ for v in "$scratch"/*/verdict/verdict-*; do [ ! -f "$v" ] || cat "$v" >> "$out/$
 # the packs, the kept files naming every question in them (so a store's compaction keeps them), the
 # verdict, the vouch
 find "$out" -mindepth 1 ! -name 'pack-*' ! -name 'kept-*' ! -name 'verdict-*' ! -name 'vouch-*' -delete
-echo "$key" > "$out/inputs"
+{ echo "$key"; (cd "$out" && ls | grep -E "$PUBLISHED" | LC_ALL=C sort | xargs sha256sum); } > "$out/inputs.next" && mv "$out/inputs.next" "$out/inputs"
 echo "std answers: $n packages, $(ls "$out" | wc -l | tr -d ' ') packs, $(du -sk "$out" | cut -f1) KB in $out"
