@@ -6,7 +6,7 @@
 # then put back each recheck no more with the vouch than where it was set aside from the cold check
 # on, and the check finds the same. A TWIN of the compiler (`<twin>`: its queries' code laid out as
 # this one's, built otherwise — the census compiler is one) stands records by the answers this one
-# laid, and a compiler whose queries moved (`<other>`) stands none by them. The
+# laid, and a compiler whose code, shapes or runtime moved (`<other>`) stands none by them. The
 # answers are laid beside the compiler first where they aren't (std_answers.sh, keyed, so laid ones
 # stand; its scratch beside them, since it links into them), and taken away after where none stood
 # before.
@@ -63,7 +63,7 @@ if [ -n "$twin" ]; then
 fi
 if [ -n "$other" ]; then
     moved=$(checked other "$other")
-    check "${moved:-0}" 0 "a compiler whose queries moved stands none by them"
+    check "${moved:-0}" 0 "a compiler whose code, shapes or runtime moved stands none by them"
 fi
 # a check of the cli as the warm-edit matrix runs one (tools/cost.sh's `cell`): one core, the machine
 # store under `$1`'s cache, the package's store beside it; its rechecks, summed over its passes, on stdout
