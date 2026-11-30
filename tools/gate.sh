@@ -1685,6 +1685,9 @@ part_of() {
             # the plant proves the keeper, one program in every part: the first part plants it
             [ "$2" != 1 ] || planted_row runtime-mutations
             ;;
+        keepers-determinism) keeper_make="PART=$2/$3" keepers_run determinism ;;
+        # a family `splits` names with no arm here would run nothing and pass
+        *) judged "part-$slice" 1 ;;
     esac
 }
 
@@ -1809,7 +1812,6 @@ if compiler; then
         keepers-wasm) keepers_list KEEPERS_WASM; planted_row wasm-refuses ;;
         keepers-heavy-1) [ -x build/avra-try ] || cp build/avra build/avra-try; row witness-place-kill env AVRA_NO_SUPERVISOR_TESTS=1 sh tools/witness_place_kill.sh; planted_row witness-place-kill ;;
         keepers-heavy-2) [ -x build/avra-try ] || cp build/avra build/avra-try; row witness-machine-store env AVRA_NO_SUPERVISOR_TESTS=1 sh tools/witness_machine_store.sh; planted_row witness-machine-store ;;
-        keepers-determinism) keeper_make="PART=$2/$3" keepers_run determinism ;;
         keepers-seat-mutants) keepers_run seat-mutants ;;
         keepers-clock)
             keepers_run clock-holds
