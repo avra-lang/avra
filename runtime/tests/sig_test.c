@@ -130,7 +130,8 @@ static void* waits_term_once(void* self) {
     return answer(0);
 }
 static void a_held_signal_is_kept_between_waits(void) {
-    CHECK(avra_sig_hold(3) == 1, "SIGTERM is held");
+    int64_t hold = avra_sig_hold(3);
+    CHECK(hold == 4, "SIGTERM is held, its token the kind plus one");
     g_held_claim = -99;
     void* first = spawn1(waits_term_once, 0);
     avra_fiber_sleep(20);
@@ -148,7 +149,7 @@ static void a_held_signal_is_kept_between_waits(void) {
     CHECK(arm_of(g_held_claim) == 0 && member_of(g_held_claim) == 4, "the next wait takes the kept SIGTERM");
     CHECK(now_ns() - began < 1000000000, "the kept SIGTERM answers at once, never by the timer");
     joined(second);
-    avra_sig_let_go(3);
+    avra_sig_let_go(hold);
 }
 
 // THE DISPOSITION IS GIVEN BACK: once the last waiter leaves a signal,

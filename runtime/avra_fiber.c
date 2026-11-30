@@ -2392,20 +2392,22 @@ void avra_wait_gate(void* gate, int64_t arm, int64_t member) { waits_gate(g_curr
 void avra_wait_sig(int64_t sig, int64_t arm, int64_t member) { waits_sig(g_current, sig, arm, member); }
 
 // Signal `kind` held for the program: its disposition spent until the hold is let go, whoever waits.
-// 1 when held, 0 where this platform cannot watch it (the hold then holds nothing).
+// The hold's token — the kind plus one, which `avra_sig_let_go` is handed back — or 0 where this
+// platform cannot watch the signal, so a hold is a handle and none is no handle at all.
 int64_t avra_sig_hold(int64_t kind) {
     int64_t sig = avra_sig_number(kind);
     if (sig <= 0 || sig >= NSIG) return 0;
     poller_open();
     if (!sig_arm((int)sig)) return 0;
     g_sig_holds[sig]++;
-    return 1;
+    return kind + 1;
 }
 
-// A hold on signal `kind` let go: with none left and no task waiting, the signal is the process's
-// own again, and one kept for a wait that never came is dropped.
-void avra_sig_let_go(int64_t kind) {
-    int64_t sig = avra_sig_number(kind);
+// The hold `token` let go: with none left on its signal and no task waiting, the signal is the
+// process's own again, and one kept for a wait that never came is dropped.
+void avra_sig_let_go(int64_t token) {
+    if (token <= 0) return;
+    int64_t sig = avra_sig_number(token - 1);
     if (sig <= 0 || sig >= NSIG || g_sig_holds[sig] == 0) return;
     if (--g_sig_holds[sig] > 0) return;
     g_sig_kept[sig] = 0;

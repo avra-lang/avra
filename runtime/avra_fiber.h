@@ -121,7 +121,7 @@ void avra_wait_gate(void* gate, int64_t arm, int64_t member);
 // watching several files each.
 void avra_wait_sig(int64_t sig, int64_t arm, int64_t member);
 int64_t avra_sig_hold(int64_t kind);
-void avra_sig_let_go(int64_t kind);
+void avra_sig_let_go(int64_t token);
 // The platform's signal number for a portable signal KIND (the `Sig`
 // variant index): the one currency a portable Avra enum and the C share.
 int64_t avra_sig_number(int64_t kind);
