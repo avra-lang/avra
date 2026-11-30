@@ -58,6 +58,7 @@ jobs:
       measured: ${{ steps.slices.outputs.measured }}
       shares: ${{ steps.slices.outputs.shares }}
       late_shares: ${{ steps.slices.outputs.late_shares }}
+      stored_shares: ${{ steps.slices.outputs.stored_shares }}
       dev: ${{ steps.slices.outputs.dev }}
       answers_shares: ${{ steps.slices.outputs.answers_shares }}
       last_shares: ${{ steps.slices.outputs.last_shares }}
@@ -235,6 +236,7 @@ jobs:
           pooled() { want=$1; printf '%s\n' "$dealt" | while read -r l; do [ -n "$l" ] || continue; set -- $l; shift; [ "$(sh tools/gate.sh tier "$@")" != "$want" ] || echo "$l"; done; }
           echo "shares=$(pooled seed | lines)" >> "$GITHUB_OUTPUT"
           echo "late_shares=$(pooled made | lines)" >> "$GITHUB_OUTPUT"
+          echo "stored_shares=$(pooled stored | lines)" >> "$GITHUB_OUTPUT"
           ! printf '%s\n' "$dealt" | grep -qE ' (ui-board|ui-browser|storyboard)( |$)' || echo "dev=1" >> "$GITHUB_OUTPUT"
           echo "answers_shares=$(pooled answers-made | lines)" >> "$GITHUB_OUTPUT"
           echo "last_shares=$(pooled answers | lines)" >> "$GITHUB_OUTPUT"
@@ -370,6 +372,38 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
+  # THE WARM STORE, MADE ONCE A GATE once the census is: the cli's cold check and its settle by the census
+  # compiler, the census quiet, packed for every warm-edits part to lay (tools/gate.sh `cost-store`)
+  cost-store:
+    needs: [seed, census]
+    if: ${{ !cancelled() && needs.seed.outputs.stored_shares != '[]' && needs.census.result == 'success' }}
+    runs-on: ubuntu-latest
+    container: *gate-image
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 2 }
+      - name: safe directory
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - uses: actions/download-artifact@v4
+        with: { name: gate-pack, path: pack }
+      - name: unpack
+        run: sh tools/gate.sh unpack pack/compiler-${{ needs.seed.outputs.sha8 }}.tar.gz
+      - uses: actions/download-artifact@v4
+        with: { name: gate-census, path: census }
+      - name: warm store
+        run: |
+          tar -xzf census/census-${{ needs.seed.outputs.sha8 }}.tar.gz
+          sh tools/gate.sh cost-store && exit 0
+          find build/gate/cost-store -type f -exec sh -c 'echo "== $1"; tail -60 "$1"' _ {} \;
+          exit 1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gate-cost-store
+          path: build/cost-store.tar.gz
+          retention-days: 3
+          if-no-files-found: error
+
   # THE DEV SERVER, BUILT ONCE A GATE beside the slices: every share that serves a page lays it
   dev:
     needs: [seed]
@@ -497,6 +531,7 @@ jobs:
           [ -z "$(printf '%s\n' "$held" | grep -E '^cost-' | grep -vE '^cost-(matrix-.*|answers-gen2)$')" ] || echo "census=1" >> "$GITHUB_OUTPUT"
           ! holds '^keepers-(b|wasm|tw)(-|$)' || echo "browser=1" >> "$GITHUB_OUTPUT"
           ! holds '^(ui-board|ui-browser|storyboard)$' || echo "dev=1" >> "$GITHUB_OUTPUT"
+          ! holds '^cost-warm-edits-' || echo "store=1" >> "$GITHUB_OUTPUT"
           ! holds '^cost-answers$' || echo "answers=1" >> "$GITHUB_OUTPUT"
           ! holds '^cost-answers-gen2$' || echo "gen2=1" >> "$GITHUB_OUTPUT"
           [ "$(sh tools/gate.sh tier "$@")" != answers ] || echo "lays=1" >> "$GITHUB_OUTPUT"
@@ -507,6 +542,9 @@ jobs:
       - if: steps.holds.outputs.dev == '1'
         uses: actions/download-artifact@v4
         with: { name: gate-dev, path: build/gate }
+      - if: steps.holds.outputs.store == '1'
+        uses: actions/download-artifact@v4
+        with: { name: gate-cost-store, path: build }
       - name: census compiler
         if: steps.holds.outputs.census == '1'
         run: tar -xzf census/census-${{ needs.seed.outputs.sha8 }}.tar.gz
@@ -711,6 +749,20 @@ jobs:
         share: ${{ fromJSON(needs.seed.outputs.late_shares) }}
     steps: *share-steps
 
+  # THE SHARES THAT LAY THE WARM STORE, once the cost-store job has made it
+  share-stored:
+    name: ${{ matrix.share.name }}
+    needs: [seed, census, cost-store]
+    if: ${{ !cancelled() && needs.seed.result == 'success' && needs.seed.outputs.stored_shares != '[]' && needs['cost-store'].result == 'success' }}
+    runs-on: ubuntu-latest
+    container: *gate-image
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        share: ${{ fromJSON(needs.seed.outputs.stored_shares) }}
+    steps: *share-steps
+
   # THE ANSWERS' SHARE: the slices that make the snapshot's std answers, once the census is made
   share-answers:
     name: ${{ matrix.share.name }}
@@ -740,7 +792,7 @@ jobs:
     steps: *share-steps
 
   verdict:
-    needs: [seed, gen2, census, dev, suites, share, share-late, share-answers, share-last]
+    needs: [seed, gen2, census, dev, cost-store, suites, share, share-late, share-stored, share-answers, share-last]
     if: always()
     runs-on: ubuntu-latest
     # an accept is a commit the verdict pushes, so this job alone writes

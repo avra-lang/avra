@@ -70,6 +70,7 @@ cost-rows-agree COST_PART=agree: the matrix's cold cell by the census compiler a
 cost-cold-a make cost, COST_PART=cold-a: the census compiler (built here by this tree's of generation 2) over the record under cost/'s snapshot — build-cli; every count within 0.05% of its row
 cost-cold-b make cost, COST_PART=cold-b: check-program, and the cli's check over an empty store, the store's fill
 cost-laid  make cost, COST_PART=laid: the cli's cold check over the std answers the census compiler makes of the snapshot's std, laid into an empty store
+cost-warm  make cost, COST_PART=warm: the cli's cold check, counted, and the noop check over the store it left
 cost-ledger-cold-a make cost, COST_PART=ledger-cold-a: the pass ledger of cold-a's run, made again uncounted beside it; each pass's asks and asks per unit within 0.05% of its row
 cost-ledger-cold-b make cost, COST_PART=ledger-cold-b: the same of cold-b's runs
 cost-ledger-warm make cost, COST_PART=ledger-warm: the pass ledger of the cli's cold check and every warm edit, made again uncounted beside cost-warm; asks per moved item
@@ -170,7 +171,7 @@ needs|6|witness_program_needs over every package and refusal witness, dealt in t
 witness-b|5|the witnesses and attacks of witness_b_rows, dealt in turn
 idioms|4|check --baseline tools/idioms.baseline on every package root the manifests name but std-avrac and cli, dealt in turn; a root tools/gate/checks.owed names is judged by its line
 pkgs|2|test every package's suite no slice above names, of the packages the diff from <base> reaches (tools/affected_packages.sh; every one where there is no <base>), dealt by their measured seconds; an owed one (tools/gate/suites.owed) judged by its line
-cost-warm|1|make cost, COST_PART=warm: the cli's cold check once, then every warm edit over the store it leaves, each meeting the store the one before it left
+cost-warm-edits|2|make cost, COST_PART=warm-edits: the warm edits dealt in turn, each part over the warm store the gate made once (`cost-store`, COST_PART=warm-store), each edit meeting the store the one before it in its part left
 cost-matrix-build-bare|1|cost.sh --uncounted, COST_PART=matrix-build-bare: the warm-edit matrix met by a warm build — the cold build once, then every edit over the store it leaves
 cost-matrix-check-laid|1|cost.sh --uncounted, COST_PART=matrix-check-laid: the warm-edit matrix met by a warm check, generation 2's std answers (cost-answers-gen2) laid beside it — the cold check once, then every edit
 cost-matrix-build-laid|1|cost.sh --uncounted, COST_PART=matrix-build-laid: the same met by a warm build, generation 2's std answers laid — the cold build once, then every edit
@@ -287,6 +288,8 @@ waits() {
     esac
     return 1
 }
+# WHETHER A SLICE LAYS THE WARM STORE, which the gate's cost-store job makes once the census is
+stores() { case $1 in cost-warm-edits-*) return 0 ;; esac; return 1; }
 # whether any of the slices named waits
 any_waits() { for s in "$@"; do ! waits "$s" || return 0; done; return 1; }
 # THE SLICES THAT MAKE THE SNAPSHOT'S STD ANSWERS, a share of their own once the census is made, and those
@@ -294,12 +297,12 @@ any_waits() { for s in "$@"; do ! waits "$s" || return 0; done; return 1; }
 answers_maker() { case $1 in cost-answers | cost-answers-gen2) return 0 ;; esac; return 1; }
 lays_answers() { case $1 in cost-answers | cost-answers-gen2) return 1 ;; cost-matrix-*laid* | cost-*laid*) return 0 ;; esac; return 1; }
 # WHAT A SHARE WAITS FOR, by the most any of its slices waits: `seed`, `made` (the census and the suites),
-# `answers` (the answers' share) or `answers-made` (it is the answers' share)
+# `stored` (the warm store), `answers` (the answers' share) or `answers-made` (it is the answers' share)
 tier() {
     t=seed
     for s in "$@"; do
         if answers_maker "$s"; then t=answers-made; break; fi
-        if lays_answers "$s"; then t=answers; elif waits "$s" && [ "$t" = seed ]; then t=made; fi
+        if lays_answers "$s"; then t=answers; elif stores "$s" && [ "$t" != answers ]; then t=stored; elif waits "$s" && [ "$t" = seed ]; then t=made; fi
     done
     echo "$t"
 }
@@ -308,9 +311,10 @@ shares() {
     target=${2:-0}
     waiting=$(slices | awk '{ print $1 }' | while read -r s; do ! waits "$s" || printf '%s ' "$s"; done)
     laying=$(slices | awk '{ print $1 }' | while read -r s; do ! lays_answers "$s" || printf '%s ' "$s"; done)
+    storing=$(slices | awk '{ print $1 }' | while read -r s; do ! stores "$s" || printf '%s ' "$s"; done)
     makers=$(slices | awk '{ print $1 }' | while read -r s; do ! answers_maker "$s" || printf ' %s' "$s"; done)
     [ -z "$makers" ] || echo "share-0$makers"
-    slices | awk '{ print $1 }' | while read -r s; do answers_maker "$s" || echo "$s"; done | awk -v n="$n" -v target="$target" -v waiting=" $waiting" -v laying=" $laying" '
+    slices | awk '{ print $1 }' | while read -r s; do answers_maker "$s" || echo "$s"; done | awk -v n="$n" -v target="$target" -v waiting=" $waiting" -v laying=" $laying" -v storing=" $storing" '
         FILENAME == ARGV[1] { if ($0 !~ /^#/ && NF == 2) secs[$1] = $2; next }
         FILENAME == ARGV[2] { if ($0 !~ /^#/ && NF == 3) cores[$1] = $2; next }
         {
@@ -319,6 +323,7 @@ shares() {
             if (s == "cost-rows-agree" || s == "cost-ledger-warm" || s == "cost-matrix-check-bare") g = "agree"
             if (!(g in gcpu)) { ng++; gname[ng] = g }
             if (index(laying, " " s " ")) last[g] = 1
+            else if (index(storing, " " s " ")) stored[g] = 1
             else if (index(waiting, " " s " ")) late[g] = 1
             members[g] = members[g] " " s
             lane = (s == "cost-answers-gen2" || s ~ /^cost-matrix-.*laid/) ? "gen2" : (s ~ /^cost-matrix-/) ? "" : (s ~ /^cost-/) ? "core0" : ""
@@ -326,24 +331,25 @@ shares() {
             if (!(g in gcpu)) gcpu[g] += 0
         }
         END {
-            # THE POOLS: what lays the answers, a share each, then what waits for the census or the suites and
-            # what waits for nothing, each its part of the shares left by its part of the work, at least one
+            # THE POOLS: what lays the answers, a share each, then what lays the warm store, what waits for the
+            # census or the suites and what waits for nothing, each its part of the shares left by its part of
+            # the work, at least one
             for (i = 1; i <= ng; i++) {
                 g = gname[i]; weight[i] = gzero[g] + ggen[g] + gcpu[g] / 4
-                pool[g] = (g in last) ? 3 : (g in late) ? 2 : 1; pw[pool[g]] += weight[i]; groups[pool[g]]++
+                pool[g] = (g in last) ? 3 : (g in stored) ? 4 : (g in late) ? 2 : 1; pw[pool[g]] += weight[i]; groups[pool[g]]++
             }
             # THE TARGET LENGTH (`$2`, seconds; 0 for none) is the dial: each pool takes the shares its work
             # needs at that length, and the count `$1` caps the runners; a cap that leaves a share past the
             # target says so, and deals its runners as if no target were set
-            all = pw[1] + pw[2] + pw[3]; used = 0
+            all = pw[1] + pw[2] + pw[3] + pw[4]; used = 0
             if (target > 0) {
-                for (q = 1; q <= 3; q++) { k[q] = (pw[q] > 0) ? int((pw[q] + target - 1) / target) : 0; if (q == 3) k[q] = groups[3]; used += k[q] }
+                for (q = 1; q <= 4; q++) { k[q] = (pw[q] > 0) ? int((pw[q] + target - 1) / target) : 0; if (q == 3) k[q] = groups[3]; used += k[q] }
                 if (k[1] < 1) { k[1] = 1; used++ }
             }
             if (target <= 0 || used > n) {
                 if (target > 0) printf "gate: %d s of work at %d s a share wants %d shares, past the %d runners — some run longer\n", all, target, used, n > "/dev/stderr"
                 left = n
-                for (q = 3; q >= 2; q--) {
+                for (q = 4; q >= 2; q--) {
                     k[q] = (all > 0) ? int(n * pw[q] / all + 0.5) : 0
                     if (pw[q] > 0 && k[q] < 1) k[q] = 1
                     # what lays the answers starts last, so each runs on a share of its own
@@ -353,8 +359,8 @@ shares() {
                 }
                 k[1] = left
             }
-            n = k[1] + k[2] + k[3]
-            first[3] = 1; first[2] = k[3] + 1; first[1] = k[3] + k[2] + 1
+            n = k[1] + k[2] + k[3] + k[4]
+            first[3] = 1; first[4] = k[3] + 1; first[2] = k[3] + k[4] + 1; first[1] = k[3] + k[4] + k[2] + 1
             for (i = 1; i <= ng; i++) for (j = i + 1; j <= ng; j++)
                 if (weight[j] > weight[i] || (weight[j] == weight[i] && gname[j] < gname[i])) { t = weight[i]; weight[i] = weight[j]; weight[j] = t; t = gname[i]; gname[i] = gname[j]; gname[j] = t }
             for (i = 1; i <= ng; i++) {
@@ -1467,7 +1473,7 @@ part_of() {
         refusal) row refusal-witness sh tools/witness_program_refusal.sh build/avra $(sh tools/witness_program_refusal.sh --cases | dealt "$(($2 - 1))" "$3") ;;
         needs) row needs-witness sh tools/witness_program_needs.sh build/avra $(sh tools/witness_program_needs.sh --cases | dealt "$(($2 - 1))" "$3") ;;
         witness-b) rows_dealt witness_b_rows "$2" "$3" ;;
-        cost-warm) slice_cost warm "$2/$3" ;;
+        cost-warm-edits) slice_cost warm-edits "$2/$3" ;;
         cost-matrix-build-bare | cost-matrix-build-laid | cost-matrix-check-laid) slice_uncounted "${1#cost-}" "$2/$3" ;;
         keepers-b)
             planted_enough KEEPERS_B "$3" || return
@@ -1627,6 +1633,13 @@ if compiler; then
             echo "fact keeper speed-ratchet not run: the record under cost/ holds no speed:ci-warm row for its phases" >>"$out/rows"
             ;;
         cost-cold-a) slice_cost cold-a ;;
+        cost-warm) slice_cost warm ;;
+        cost-store)
+            # THE WARM STORE IS ONE RUN A GATE: the cli's cold check and its settle, made by the census
+            # compiler with the census quiet, packed for every warm-edits part to lay
+            census_stands || census_made || { echo "GATE $slice $sha8 FAIL rows=$rows failed=$failed $(( $(date +%s) - began ))s"; exit 1; }
+            row warm-store env COST_PART=warm-store COST_COMPILER=build/avra.census sh tools/cost.sh
+            ;;
         cost-reads) slice_cost reads ;;
         cost-proofs) slice_cost proofs ;;
         cost-cold-b) slice_cost cold-b ;;
