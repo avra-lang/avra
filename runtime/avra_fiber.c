@@ -2729,14 +2729,14 @@ void avra_task_settle_all(void* list) {
 // ending its life), and a copy's earlier release joins nothing.
 void avra_task_release(void* task) {
     if (!task || task_cells(task)[GATE_OPEN]) return;
-    if (((const Header*)task - 1)->rc != 2) return;
+    if (((const Header*)task - 1)->rc != 2 || avra_frozen((const Header*)task - 1)) return;
     avra_task_settle(task);
 }
 
 // The same for a list of tasks released by its last handle: each member is
 // its own owner, so each is joined.
 void avra_tasks_release(void* list) {
-    if (!list || ((const Header*)list - 1)->rc != 1) return;
+    if (!list || ((const Header*)list - 1)->rc != 1 || avra_frozen((const Header*)list - 1)) return;
     avra_task_settle_all(list);
 }
 
@@ -4041,6 +4041,7 @@ static int64_t program_under(int64_t schedule, int64_t* choices) {
     pid_t pid = fork();
     if (pid < 0) avra_trap("a program test cannot fork its schedule");
     if (pid == 0) {
+        avra_heap_forked();
         avra_pool_forked();
         close(told[0]);
         int64_t made = 0;

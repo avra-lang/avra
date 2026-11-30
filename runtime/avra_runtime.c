@@ -991,6 +991,13 @@ static void mem_ceiling_measure(int64_t taking) {
 }
 #endif
 
+AvraFrozen avra_frozen_range = { 0, 0 };
+
+static void slab_frozen(void);
+
+// A process just forked: what it inherited is frozen.
+void avra_heap_forked(void) { slab_frozen(); }
+
 // A core, just forked: what it holds now is its parent's to answer for.
 void avra_mem_forked(void) {
 #if AVRA_MEASURES_MEMORY
@@ -1229,6 +1236,7 @@ static void slab_page_changed(SlabPage* pg) {
 }
 
 static void slab_free(void* b) {
+    if (avra_frozen(b)) return;
     SlabPage* pg = slab_page_of(b);
     *(void**)b = pg->free;
     pg->free = b;
@@ -1238,7 +1246,20 @@ static void slab_free(void* b) {
 
 // A block's size as its allocator gave it.
 static size_t slab_block(const void* b) { return slab_page_of(b)->size; }
+
+// A forked child: every page its parent had cut is frozen, and the child cuts its own past them, so
+// no box it makes lands among the ones it inherited.
+static void slab_frozen(void) {
+    if (g_slab_base == NULL) return;
+    avra_frozen_range.lo = (uintptr_t)g_slab_base;
+    avra_frozen_range.len = (uintptr_t)(g_slab_top - g_slab_base);
+    for (size_t i = 0; i < SLAB_SIZES; i++) g_slab_open[i] = NULL;
+    g_slab_pool = NULL;
+    g_slab_pooled = 0;
+    g_slab_bare = NULL;
+}
 #else
+static inline void slab_frozen(void) {}
 static inline int is_slab(const void* p) { (void)p; return 0; }
 static inline size_t slab_block(const void* b) { (void)b; return 0; }
 static inline void slab_relieve(void) {}
@@ -1825,6 +1846,7 @@ void avra_rc_dead_check(void* p, const char* what) {
 
 __attribute__((noinline, cold))
 void avra_retain_noted(void* p, Header* h) {
+    if (avra_frozen(h)) return;
     h->rc++;
     rc_note(p, 1, AVRA_CALLER(), h->rc);
 }
@@ -1843,7 +1865,7 @@ void avra_release_guarded(void* p, Header* h) {
         }
         abort(); // LICENSED traps.defect: AVRA_RC_GUARD found a freed box released
     }
-    if (avra_kind(h) < 0) return;
+    if (avra_kind(h) < 0 || avra_frozen(h)) return;
     h->rc--;
     rc_note(p, -1, AVRA_CALLER(), h->rc);
     if (h->rc > 0) return;
@@ -1894,7 +1916,7 @@ static const char* shared(const char* p) {
 // A text or octet box the handed reference holds alone.
 static inline int sole_sized(const char* p) {
     Header* h = hdr((void*)p);
-    return h && (avra_kind(h) == KIND_STR || avra_kind(h) == KIND_BYTES) && h->rc == 1;
+    return h && (avra_kind(h) == KIND_STR || avra_kind(h) == KIND_BYTES) && h->rc == 1 && !avra_frozen(h);
 }
 
 static size_t block_size(Header* h) {
@@ -3276,7 +3298,7 @@ static int is_shared(void* p) {
     Header* h = hdr(p);
     if (h == NULL) return 0;
     if (IS_IMMORTAL(avra_kind(h))) return 1;
-    return avra_kind(h) >= 0 && h->rc > 1;
+    return avra_kind(h) >= 0 && (h->rc > 1 || avra_frozen(h));
 }
 
 // AVRA_ALIAS_LOG: one stderr line per ACTUAL uniquify clone (never
@@ -5030,7 +5052,7 @@ void* avra_array_slice(void* arr, int64_t lo, int64_t hi) {
 // A list box the handed reference holds alone — never an immortal one.
 static inline int sole_array(void* p) {
     Header* h = hdr(p);
-    return h && avra_kind(h) == KIND_ARRAY && h->rc == 1;
+    return h && avra_kind(h) == KIND_ARRAY && h->rc == 1 && !avra_frozen(h);
 }
 
 // `arr` cut to the slots from lo up to hi, in place when it is held

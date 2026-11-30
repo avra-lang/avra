@@ -1,0 +1,50 @@
+// A forked process reads and writes what it inherited as its own: a copy written stays apart from what
+// it was copied from, a `Cell` stays one identity, and nothing reaches the parent.
+use @std.io.{read_text, remove}
+use worked_ahead.{each_apart}
+
+/// Where item `i` of the case `name` keeps what it answered.
+fn kept_at(name: string, i: int) -> string { "${scratch(name)}/item-${i}" }
+
+/// A holder of an inherited cell, made in the child.
+type Holder = { cell: Cell<int> }
+
+/// An inherited list read, copied and the copy written: the read, the copy and the cell, as lengths.
+fn copied_apart(held: Cell<List<int>>) -> Bytes {
+    let read = held.get()
+    mut copy = read
+    copy.push(9)
+    "${read.length} ${copy.length} ${held.get().length}".bytes()
+}
+
+/// An inherited cell written through a holder the child made, then read through the cell.
+fn written_through(cell: Cell<int>) -> Bytes {
+    let holder = Holder { cell: cell }
+    holder.cell.set(5)
+    "${cell.get()}".bytes()
+}
+
+/// A list the child builds whole, summed.
+fn built_here() -> Bytes {
+    mut xs: List<int> = []
+    for i in 0..20000 { xs.push(i) }
+    "${xs.fold(0, (a: int, x: int) -> a + x)}".bytes()
+}
+
+spec "forked work — what a child inherited is its own to read and write" {
+    given "a list, a cell and a fresh list worked in two forked processes" {
+        then "each answers as unforked work would, and the parent's values stand" {
+            let held: Cell<List<int>> = Cell.new([1, 2, 3])
+            let cell: Cell<int> = Cell.new(0)
+            for i in 0..3 { let _ = remove(kept_at("frozen", i)) }
+            let answers = [
+                (_i: int) -> copied_apart(held),
+                (_i: int) -> written_through(cell),
+                (_i: int) -> built_here(),
+            ]
+            let ran = each_apart(null, 3, 2, (i) -> (answers[i])(i), (i) -> kept_at("frozen", i))
+            let said = [read_text(kept_at("frozen", i)) catch "" for i in 0..3]
+            ran && said == ["3 4 3", "5", "199990000"] && held.get().length == 3 && cell.get() == 0
+        }
+    }
+}

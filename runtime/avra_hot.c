@@ -9,7 +9,7 @@
 
 void avra_rc_retain(void* p) {
     Header* h = avra_hdr(p);
-    if (h == 0 || avra_kind(h) < 0) return;
+    if (h == 0 || avra_kind(h) < 0 || avra_frozen(h)) return;
     COUNTED(p, g_rc_retains++; note_retain(p, AVRA_CALLER()));
     if (__builtin_expect(avra_rc_guard_on, 0)) { avra_retain_noted(p, h); return; }
     h->rc++;
@@ -19,7 +19,7 @@ void avra_rc_release(void* p) {
     Header* h = avra_hdr(p);
     if (h == 0) return;
     if (__builtin_expect(avra_rc_guard_on, 0)) { avra_release_guarded(p, h); return; }
-    if (avra_kind(h) < 0) return;
+    if (avra_kind(h) < 0 || avra_frozen(h)) return;
     COUNTED(p, g_rc_releases++; note_release(p, AVRA_CALLER()));
     h->rc--;
     if (__builtin_expect(h->rc > 0, 1)) return;
@@ -81,7 +81,7 @@ void* avra_array_get_owned(void* arr, int64_t i) {
     if (__builtin_expect(i < 0 || i >= a->len, 0)) avra_trap_bounds(i, a->len);
     void* v = (void*)(uintptr_t)a->data[i];
     Header* h = avra_hdr(v);
-    if (h != 0 && avra_kind(h) >= 0) { COUNTED(v, g_rc_retains++); h->rc++; }
+    if (h != 0 && avra_kind(h) >= 0 && !avra_frozen(h)) { COUNTED(v, g_rc_retains++); h->rc++; }
     return v;
 }
 
@@ -98,7 +98,7 @@ void* avra_slot_get_owned(void* box, int64_t i) {
     COUNTED(box, g_list_gets++);
     void* v = (void*)(uintptr_t)((AvraArray*)box)->data[i];
     Header* h = avra_hdr(v);
-    if (h != 0 && avra_kind(h) >= 0) {
+    if (h != 0 && avra_kind(h) >= 0 && !avra_frozen(h)) {
         if (__builtin_expect(avra_rc_guard_on, 0)) { avra_retain_noted(v, h); return v; }
         COUNTED(v, g_rc_retains++);
         h->rc++;
@@ -226,7 +226,7 @@ void* avra_slot_unique(void* arr, int64_t i) {
     Header* h = avra_hdr(p);
     if (h == 0) return p;
     int32_t k = avra_kind(h);
-    if (__builtin_expect(IS_IMMORTAL(k) || (k >= 0 && h->rc > 1), 0)) return avra_slot_opened(arr, i);
+    if (__builtin_expect(IS_IMMORTAL(k) || (k >= 0 && (h->rc > 1 || avra_frozen(h))), 0)) return avra_slot_opened(arr, i);
     return p;
 }
 

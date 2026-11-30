@@ -143,6 +143,7 @@ int64_t avra_clock_jumped(int64_t at);
 // again.
 void avra_clock_hold(int64_t by);
 void avra_mem_forked(void);
+void avra_heap_forked(void);
 // The memory pool's slots this process no longer fills, given back.
 void avra_mem_settle(void);
 void avra_descriptors_forgotten(void);
