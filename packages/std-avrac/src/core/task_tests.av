@@ -42,33 +42,36 @@ export type TaskTest = {
 @derive(Saved)
 export type Noted = { at: int, notes: List<string> }
 
-/// A body with its tests placed: its instructions, each register's layout, and its notes.
-export type Placed = { ins: List<Ins>, layouts: List<Layout>, missing: List<string> }
+/// A body with its tests placed: its instructions, each register's layout, its notes, and its registers
+/// holding a fn value's box, each with the box's type.
+export type Placed = { ins: List<Ins>, layouts: List<Layout>, missing: List<string>, boxed: List<BoxedValue> }
 
 /// Which of `tests` `kept` answers for, in their order.
 export fn tests_chosen(tests: List<TaskTest>, kept: fn(TestSite) -> bool) -> List<bool> { [kept(t.site) for t in tests] }
 
-/// A body of `ins`, `layouts` and `missing`, holding `tests`, with the `j`th test placed where
+/// A body of `ins`, `layouts`, `missing` and `boxed`, holding `tests`, with the `j`th test placed where
 /// `keep[j]` says. In a program that can't unwind, no scheduler being linked to meet a cancel or a
 /// passed limit, a test placed calls none of the rows only an unwind reads.
 export fn tests_kept(
     ins: List<Ins>,
     layouts: List<Layout>,
     missing: List<string>,
+    boxed: List<BoxedValue>,
     tests: List<TaskTest>,
     keep: List<bool>,
     unwinds: bool = true,
 ) -> Placed {
-    if tests.is_empty() { return Placed { ins: ins, layouts: layouts, missing: missing } }
+    if tests.is_empty() { return Placed { ins: ins, layouts: layouts, missing: missing, boxed: boxed } }
     let placing = [if unwinds { t } else { t with { ins: t.ins.filter((i) -> !unwind_only(i)) } } for j, t in tests if keep[j]]
     let spliced = Placed {
         ins: spliced_ins(ins, placing),
         layouts: layouts,
         missing: notes_kept(missing, [Noted { at: t.missed_at, notes: t.missing } for t in tests], keep),
+        boxed: boxed,
     }
     if placing.length == tests.length { return spliced }
     let index = renumbering(layouts.length, [t for j, t in tests if !keep[j]])
-    spliced with { ins: [remapped(i, (r: Reg) -> renumbered(index, r)) for i in spliced.ins], layouts: [l for at, l in layouts if index[at] >= 0] }
+    spliced with { ins: [remapped(i, (r: Reg) -> renumbered(index, r)) for i in spliced.ins], layouts: [l for at, l in layouts if index[at] >= 0], boxed: [b with { reg: index[b.reg] } for b in boxed if index[b.reg] >= 0] }
 }
 
 /// `ins` with each of `tests` spliced in where it stood.
@@ -133,7 +136,7 @@ impl LiftedBody {
     /// The lambda's body with the `j`th test placed where `keep[j]` says, in a program that `unwinds`
     /// or not.
     fn placed_keeping(keep: List<bool>, unwinds: bool) -> LiftedBody {
-        let p = tests_kept(self.ins, self.layouts, [], self.tests, keep, unwinds)
-        self with { ins: p.ins, layouts: p.layouts, tests: [] }
+        let p = tests_kept(self.ins, self.layouts, [], self.boxed, self.tests, keep, unwinds)
+        self with { ins: p.ins, layouts: p.layouts, boxed: p.boxed, tests: [] }
     }
 }
