@@ -1,0 +1,98 @@
+// THE VOUCH: a record whose (question, answer) pair a verdict's vouch holds stands with none of its reads
+// asked; a record of the same question with another answer — one made over other bytes — stands read
+// by read; with no vouch held, every record does.
+use tests.support.store_in_memory.{StoreInMemory, store_in_memory}
+use answer_record.{ContentHash, question}
+use pass.{Pass}
+use query_engine.{QueryDefinition, QueryEngine, query_engine}
+use vouch.{vouch_at, vouch_from, vouch_key, vouch_let_go, vouch_written}
+use @std.io.{read_text, write_text}
+use @std.time.{stamp}
+
+fn vt_text(engine: QueryEngine, query_name: string, argument: string) -> string {
+    engine.answer_to(question(query_name, "code", argument.bytes())).copied().text() ?? ""
+}
+
+/// `source` is an input; `is_long`, a resolve, reads it; `summary`, a law, reads `is_long`.
+fn vt_definitions(world: Cell<string>) -> List<QueryDefinition> {
+    [
+        QueryDefinition {
+            query_name: "source",
+            code_hash: "code",
+            is_input: true,
+            compute: (_e, _a) -> world.get().bytes(),
+            pass: Pass.Tape,
+        },
+        QueryDefinition {
+            query_name: "is_long",
+            code_hash: "code",
+            is_input: false,
+            compute: (e, a) -> "${vt_text(e, "source", a.text() ?? "").length > 5}".bytes(),
+            pass: Pass.Resolve,
+        },
+        QueryDefinition {
+            query_name: "summary",
+            code_hash: "code",
+            is_input: false,
+            compute: (e, a) -> "long: ${vt_text(e, "is_long", a.text() ?? "")}".bytes(),
+            pass: Pass.Laws,
+        },
+    ]
+}
+
+/// The question `summary` is asked of `a` by.
+fn vt_summary() -> ContentHash { question("summary", "code", "a".bytes()).known_as }
+
+/// A store a first engine filled: `summary` of `a` answered once over `world`.
+fn vt_filled(world: Cell<string>) -> StoreInMemory {
+    let store = store_in_memory()
+    let _ = vt_text(query_engine(store, vt_definitions(world)), "summary", "a")
+    store
+}
+
+/// A vouch holding `keys`, held by this process from here on.
+fn vt_vouching(keys: List<ContentHash>) {
+    let path = "/tmp/avra-vouch-test-${stamp()}-${keys.length}"
+    let _ = vouch_written(path, keys)
+    vouch_from(vouch_at(path), [])
+}
+
+/// What a later engine over `store` answers `summary` of `a`, and how many records stood by the vouch
+/// and how many read by read, the vouch let go after.
+fn vt_later(store: StoreInMemory, world: Cell<string>) -> string {
+    let later = query_engine(store, vt_definitions(world))
+    let answer = vt_text(later, "summary", "a")
+    vouch_let_go()
+    "${answer} ${later.vouched_count()} ${later.records_checked_count()}"
+}
+
+spec "the vouch — a verdict's answers stand without their reads" {
+    given "a store a first engine filled, and nothing changed" {
+        then "a record whose pair the vouch holds stands by it, no read of it checked" {
+            let world = Cell.new("unchanged text")
+            let store = vt_filled(world)
+            vt_vouching([vouch_key(vt_summary(), r.answer) for r in store.records_of(vt_summary())])
+            vt_later(store, world) == "long: true 1 0"
+        }
+        then "a record whose answer the vouch doesn't hold — made over other bytes — stands read by read" {
+            let world = Cell.new("unchanged text")
+            let store = vt_filled(world)
+            let other = vt_filled(Cell.new("abc")).records_of(vt_summary())
+            vt_vouching([vouch_key(vt_summary(), r.answer) for r in other])
+            vt_later(store, world) == "long: true 0 2"
+        }
+        then "with no vouch held, every record stands read by read" {
+            let world = Cell.new("unchanged text")
+            vouch_let_go()
+            vt_later(vt_filled(world), world) == "long: true 0 2"
+        }
+    }
+    given "no vouch file, or one whose body isn't the one its head names" {
+        then "each vouches for nothing" {
+            let torn = "/tmp/avra-vouch-test-torn-${stamp()}"
+            let _ = vouch_written(torn, [vouch_key(vt_summary(), vt_summary())])
+            let _ = write_text(torn, "${read_text(torn) catch ""}x")
+            vouch_at("/tmp/avra-vouch-test-absent-${stamp()}") == null && vouch_at(torn) == null
+        }
+    }
+}

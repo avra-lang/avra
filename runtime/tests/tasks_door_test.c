@@ -19,6 +19,11 @@
 #include "../avra_fiber.h"
 #include "../avra_runtime.h"
 
+// Text the binary carries, laid as the backend lays a literal: a STATIC header, sixteen-aligned, its
+// length beside it. A bare C literal is no box, and whatever sits sixteen bytes before it is read
+// as its header.
+#define SITE(text) (__extension__({ static _Alignas(16) const struct { Header h; char s[sizeof(text)]; } site_ = { { AVRA_TAG, -1, 0, sizeof(text) - 1 }, text }; site_.s; }))
+
 static int g_checks = 0;
 static int g_fails = 0;
 #define CHECK(cond, what) do { g_checks++; if (!(cond)) { g_fails++; fprintf(stderr, "tasks_door_test: FAILED %s (%s:%d)\n", what, __FILE__, __LINE__); } } while (0)
@@ -112,14 +117,14 @@ static void* spins(void* self) {
 }
 
 static void* rests_in_a_scan(void* self) {
-    if (avra_wait_enter("pkg/main.av:12") != 0) return NULL;
+    if (avra_wait_enter(SITE("pkg/main.av:12")) != 0) return NULL;
     avra_wait_gate(cap(self), 0, 0);
     avra_wait_until(avra_now_ns() + 90000LL * 1000000, 1, 0);
     avra_wait_rest();
     return NULL;
 }
 static void* rests_then_sleeps(void* self) {
-    if (avra_wait_enter("pkg/main.av:20") != 0) return NULL;
+    if (avra_wait_enter(SITE("pkg/main.av:20")) != 0) return NULL;
     avra_wait_gate(cap(self), 0, 0);
     avra_wait_rest();
     avra_fiber_sleep(60000);

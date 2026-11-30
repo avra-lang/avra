@@ -1,0 +1,127 @@
+//! THE VOUCH: answers that stand by a verdict, never read by read. The toolchain's writer works out
+//! its std's answers over the std's own bytes, and beside the packs it ships it writes the key of
+//! every (question, answer) pair a record of those packs holds (`vouch-<print>`). THE LAW, A PACKAGE AT A
+//! TIME: a std package's verdict holds for a program where this compiler's print made it, every file of
+//! the package it names stands with the digest it judged, the package is unpinned, and the program
+//! reads no file of it the verdict doesn't name; a kept record whose (question, answer) pair the vouch
+//! holds, and every package its answer read holding its verdict, stands without a read of it being
+//! asked, since the vouch says what those bytes answer and those bytes stand now. A package whose
+//! verdict breaks holds no answer that read it, and those stand read by read again. A record made over other bytes (by
+//! another tree, before an edit) stands by the vouch only where its answer is the vouched one, which
+//! is the answer the standing bytes give; any other is read by read.
+//! AN ANSWER STOOD BY THE VOUCH IS KEPT WITH ITS OWN READS, settled from the records the vouch holds
+//! before a frontier is kept, none of them asked (`QueryEngine.vouched_reads_settled`): so a frontier
+//! holds it and all it read, and an edit reaches the answers that read the edited file, and those alone.
+//! A KEY IS 128 BITS, the first sixteen octets of BLAKE3 over the pair's four words written as
+//! `<question high>:<question low> <answer high>:<answer low>`: four numbers, so no word can move
+//! between them.
+use answer_record.{ContentHash, content_hash, place_keyed_by, sorted_by_hash}
+use @std.io.{drafted, read_bytes, word_hex}
+use @std.meta.{derive}
+use saved_derive.{Saved}
+use saved_layout.{SavedList, SavedSource, saved_root_record}
+
+/// Every vouched pair's key, sorted by hash: their high words, and beside them their low words.
+@derive(Saved)
+type VouchedKeys = { highs: List<int>, lows: List<int> }
+
+/// The key of the pair (`question`, `answer`).
+export fn vouch_key(question: ContentHash, answer: ContentHash) -> ContentHash { content_hash("${question.held_key()} ${answer.held_key()}".bytes()) }
+
+/// The vouch read where it lies: its keys' high words, sorted, and their low words beside them.
+export type VouchTable = { source: SavedSource, highs: SavedList, lows: SavedList }
+
+impl VouchTable {
+    /// Whether the vouch holds the pair (`question`, `answer`).
+    fn holds(question: ContentHash, answer: ContentHash) -> bool {
+        place_keyed_by(
+            self.source,
+            self.highs,
+            vouch_key(question, answer),
+            (at) -> self.lows.number_at(self.source, at),
+        ) != null
+    }
+
+    /// How many pairs the vouch holds.
+    fn length() -> int { self.highs.length }
+}
+
+/// What a vouch file starts with: its name and version, then its body's hash, then a newline. A file
+/// of another version, or one whose body isn't the one its head names, vouches for nothing.
+const VOUCH_SEAL: string = "avravouch01"
+
+/// The length of a vouch file's head: the seal, a space, two words of sixteen hex digits, a newline.
+const VOUCH_HEAD_LENGTH: int = 45
+
+/// The head a vouch file whose body is `body` starts with.
+fn vouch_head(body: Bytes) -> string {
+    let h = content_hash(body)
+    "${VOUCH_SEAL} ${word_hex(h.high_word)}${word_hex(h.low_word)}\n"
+}
+
+/// The keys `keys` written at `path` as a vouch, whole or not at all: how many it holds, or -1 where
+/// it couldn't be written.
+export fn vouch_written(path: string, keys: List<ContentHash>) -> int {
+    let sorted = sorted_by_hash(keys, (k) -> k)
+    let body = VouchedKeys {
+        highs: [k.high_word for k in sorted],
+        lows: [k.low_word for k in sorted],
+    }
+        .saved_bytes()
+    let draft? = match drafted(path) { .Ok(d) -> d, .Err(_) -> null } else { return -1 }
+    if (draft.write(vouch_head(body).bytes().concat(body)) catch -1) < 0 {
+        draft.dropped()
+        return -1
+    }
+    if (draft.published(path) catch "") == "" {
+        draft.dropped()
+        return -1
+    }
+    sorted.length
+}
+
+/// The vouch at `path`, absent where there's none or its body isn't the one its head names.
+export fn vouch_at(path: string) -> VouchTable? {
+    // LICENSED input.store_io: the toolchain's own vouch, never an input of what is answered
+    let octets = read_bytes(path) catch "".bytes()
+    if octets.length < VOUCH_HEAD_LENGTH { return null }
+    let body = octets.slice(VOUCH_HEAD_LENGTH, octets.length)
+    if octets.slice(0, VOUCH_HEAD_LENGTH).text() ?? "" != vouch_head(body) { return null }
+    let source = SavedSource.InMemory(body)
+    let root = saved_root_record(source, body.length)
+    let highs = VouchedKeys.highs_in_place(source, root)
+    let lows = VouchedKeys.lows_in_place(source, root)
+    if highs.length != lows.length { return null }
+    VouchTable { source: source, highs: highs, lows: lows }
+}
+
+/// A vouch in force: its keys, and each std package whose verdict holds.
+type HeldVouch = { keys: VouchTable, holding: Map<string, bool> }
+
+/// The vouch this process stands answers by: none until a verdict is found to hold.
+once fn vouch_held() -> Cell<HeldVouch?> {
+    let held: Cell<HeldVouch?> = Cell.new(null)
+    held
+}
+
+/// This process stands answers by `vouch` from here on, where every package they read is one of
+/// `holding`, the std packages whose verdict holds; where `vouch` is none, by their reads alone.
+export fn vouch_from(vouch: VouchTable?, holding: List<string>) {
+    let keys? = vouch else {
+        vouch_let_go()
+        return
+    }
+    mut held: Map<string, bool> = {}
+    for p in holding { held.set(p, true) }
+    vouch_held().set(HeldVouch { keys: keys, holding: held })
+}
+
+/// This process stands answers by their reads alone from here on.
+export fn vouch_let_go() { vouch_held().set(null) }
+
+/// Whether the vouch this process holds vouches for an answer `answer` to `question` that read
+/// `packages`: never without one, nor where a package it read holds no verdict.
+export fn vouched(question: ContentHash, answer: ContentHash, packages: List<string>) -> bool {
+    let held? = vouch_held().get() else { return false }
+    packages.all((p) -> held.holding.has(p)) && held.keys.holds(question, answer)
+}

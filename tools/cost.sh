@@ -523,7 +523,8 @@ matrix() {
     if [ "$lay" = laid ]; then store=laid; laid; else unlaid; fi
     cell_said=""
     cell "matrix-$verb-$lay-cold" "$verb" --passes --passes-rows packages/cli
-    rm -f "${out:?}/matrix-${verb:?}-${lay:?}-cold.out"
+    # the cold cell's rows, kept apart from the workloads, are what cost-rows-agree reads of generation 2
+    mv "$out/matrix-$verb-$lay-cold.out" "$out/matrix-$verb-$lay-cold.rows" 2> /dev/null || :
     sed -i "/^matrix-$verb-$lay-cold\$/d" "$out/workloads"
     printf '\n#### %s %s — %s cold, `%s packages/cli`\n\n| edit | warm | taken back |\n|---|---|---|\n' \
         "$verb" "$lay" "$(walled "$cell_ms")" "$verb" >> "$out/ledger.md"

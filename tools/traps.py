@@ -68,7 +68,7 @@ malloc_zone_statistics memchr memcmp memcpy memmem memmove memset mkdir mmap mun
 opendir pipe pread proc_pidinfo pwrite qsort raise read readdir realloc sched_getaffinity sched_yield setjmp snprintf strchr
 strcmp strerror strlen strtod strtoll sysconf sysctlbyname utimes va_arg va_end va_start waitpid
 write
-AVRA_CALLER CENSUS CPU_COUNT IS_IMMORTAL KIND_IMMORTAL KIND_SHAPE MB S_ISDIR S_ISLNK S_ISREG
+AVRA_CALLER CENSUS COUNTED CPU_COUNT IS_IMMORTAL KIND_IMMORTAL KIND_SHAPE MB S_ISDIR S_ISLNK S_ISREG
 WEXITSTATUS WIFEXITED WIFSIGNALED WTERMSIG volatile
 text source call avra_handle_hook_died avra_handle_hook_closing avra_handle_hook_reported avra_unwind_running avra_shield_entered avra_shield_left
 WORDS allowed let_go spare_at held free_bytes forked refused

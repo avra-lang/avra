@@ -754,6 +754,11 @@ build/runtime-tests/%: runtime/tests/%.c $(RUNTIME_OBJS)
 build/runtime-tests/io_fork_test: runtime/tests/io_fork_test.c $(RUNTIME_OBJS) build/std_io.o
 	@mkdir -p build/runtime-tests
 	@cc -O2 -Wall -Werror $(STACK_PROBES) -o $@ $< $(RUNTIME_OBJS) build/std_io.o
+# The census's own test runs over a census runtime: its counted objects compiled in, the rest shared.
+CENSUS_COUNTED = -DAVRA_CENSUS -fno-omit-frame-pointer
+build/runtime-tests/census_quiet_test: runtime/tests/census_quiet_test.c runtime/avra_runtime.c runtime/avra_hot.c $(RUNTIME_OBJS)
+	@mkdir -p build/runtime-tests
+	@cc -O2 -Wall -Werror $(STACK_PROBES) $(CENSUS_COUNTED) -o $@ $< runtime/avra_runtime.c runtime/avra_hot.c $(filter-out build/avra_runtime.o build/avra_hot.o,$(RUNTIME_OBJS))
 runtime-tests: $(RUNTIME_TESTS)
 	@for t in $(RUNTIME_TESTS); do $$t || exit 1; done
 # one runtime test alone (`make runtime-test-pool_claim_test`): the gate's rows, each timed apart
