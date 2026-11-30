@@ -112,6 +112,7 @@ static void group_free(Group* gr) {
 // handle, or -errno.
 int64_t avra_cores_group(int64_t n) {
     if (n < 1 || n > 4096) return -EINVAL;
+    avra_pool_cores(n);
     Group* gr = calloc(1, sizeof(Group) + (size_t)n * sizeof(gr->core[0]));
     if (!gr) return -ENOMEM;
     gr->n = n;
