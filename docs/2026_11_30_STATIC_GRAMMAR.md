@@ -2,12 +2,9 @@
 
 ## Where it stands
 
-The settlement is undone: Avra's assembly is a `once fn` (`avra_assembly`) again, made once a
-process, while `Assembly` and `language_of(features, assembly)` stay. Settling it walks every body
-the assembly reaches, and the walk records each body's steps among the settlement's own reads:
-20,069 questions on a cold check of the cli, past the reads cap of 3,000. The const comes back once
-a settlement's reads scale with the files it reaches rather than its bodies. What follows is the
-settled design, as it stood.
+The assembly is a settled const. Its settlement once read every body it reached among its own reads,
+20,069 questions past the reads cap of 3,000, and was a `once fn` while that held; a settlement's
+reads now grow with the files it reaches (docs/2026_11_30_SETTLEMENT_READS.md), and it reads 1,269.
 
 Every compiler process assembled Avra's grammar the first time it lexed a
 file. It composed and merged the features' fragments, bound them to the node

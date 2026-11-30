@@ -59,6 +59,20 @@ wave's keys. Those are new questions, asked once, as today's per-body questions 
 Warm (cse_01F8zAGbwfE5X4Bhnysoo7f1) compares the frontier's re-asks on the edit matrix before and
 after; the slice is READY only where they don't grow.
 
+## As built
+
+- `walk_steps(file, calls)` (item_program.av) steps the program walk: `walked` takes its queue a wave
+  at a time (`wave_keys`), asks each wave's step query per file, and reads it WHOLE once. The asker
+  took every call in it, so a part that moves meets it exactly as that part's own read would. A
+  met body is read by its step's `BodyAsked` unrecorded (`taken_body`); a call whose generic unit
+  the walk replaced by a lesser spelling of it reads as before.
+- The const value loop walks too. `consts_read` (item_typed.av) went body by body through
+  `declared_read`, `fn_body` and `methods_run`; it now asks `consts_steps(file, bodies,
+  through_bodies)` per file per wave in the same order, each part one body's consts and the
+  bodies it runs next.
+- Measured, cold `check packages/cli --read-lists`: `const_settlement` 1,269 with the assembly
+  settled (20,069 before), `consts_steps` 506 at most, `walk_steps` 150 at most.
+
 ## The churn to measure
 
 An edit that changes one body's CALLS moves which calls fall in which wave for every file reached
