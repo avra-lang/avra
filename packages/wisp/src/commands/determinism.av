@@ -13,6 +13,7 @@ use @std.cli.{CliResult, Runnable, command, option}
 use @std.io.{append_bytes, exists, make_dirs, read_text, write_text}
 use @std.path.{joined_path}
 use @std.process.{Env, cmd, minimal, tool, tool_at}
+use @std.text.{parse_int}
 use @std.time.{mins, secs, sleep}
 
 /// Where every leg stands: the place a path inside the tree is read from is part of what a check
@@ -60,6 +61,25 @@ const LEGS: List<WitnessLeg> = [
     WitnessLeg { name: "longer", spread: Spread.Machine, longer: true },
 ]
 
+/// Which legs a run holds: the `k`th of `n` parts of every leg after the first, and the first, which each
+/// part is held to.
+type Part = { k: int, n: int }
+
+/// The part `word` names, `k/n`; the whole for an empty word, absent where it names none.
+fn part_named(word: string) -> Part? {
+    if word.is_empty() { return Part { k: 1, n: 1 } }
+    let halves = word.split("/")
+    if halves.length != 2 { return null }
+    let k? = parse_int(halves[0]) else { return null }
+    let n? = parse_int(halves[1]) else { return null }
+    if n < 1 || k < 1 || k > n { return null }
+    Part { k: k, n: n }
+}
+
+/// Whether the `at`th leg is the part's: the first always, every other in its block of the legs after the
+/// first, so a leg's peer — the first leg spreading as it does — stands in its part.
+fn part_holds(p: Part, at: int) -> bool { at == 0 || (at - 1) / ((LEGS.length - 1 + p.n - 1) / p.n) == p.k - 1 }
+
 /// What a leg said: its name, then the lines its cold check and its warm check kept, or why it said
 /// nothing.
 type LegSaid = { leg: string, spread: Spread, lines: List<string>, failed: string }
@@ -69,9 +89,10 @@ type DeterminismCmd = {}
 impl Runnable for DeterminismCmd {
     fn run(args: CliResult) -> int {
         let plants? = plants_named(args.option("plant")) else { return plant_unnamed(args.option("plant")) }
+        let part? = part_named(args.option("part")) else { return part_unnamed(args.option("part")) }
         let avra = args.option("avra")
         if !exists(avra) { return no_compiler(avra) }
-        let said = [leg_said(avra, l, at, plants) for at, l in LEGS]
+        let said = [leg_said(avra, l, at, plants) for at, l in LEGS if part_holds(part, at)]
         let kept = args.option("kept")
         if !kept.is_empty() { legs_kept(kept, said) }
         let failed = said.filter(!it.failed.is_empty())
@@ -95,6 +116,9 @@ export command determinism {
     }
     option plant {
         description: "`reverse-deal`, `hash-seed`, or both comma-separated: an axis every leg varies on purpose"
+    }
+    option part {
+        description: "`k/n`: the first leg and the kth of n parts of the rest, so the legs run as n runs beside each other"
     }
     run: DeterminismCmd {}
 }
@@ -293,6 +317,11 @@ fn plant_unnamed(word: string) -> int {
     eprintln(
         "determinism: `--plant` is `reverse-deal`, `hash-seed` or both comma-separated, not `${word}`",
     )
+    2
+}
+
+fn part_unnamed(word: string) -> int {
+    eprintln("determinism: `--part` is `k/n`, a part from 1 to n, not `${word}`")
     2
 }
 
