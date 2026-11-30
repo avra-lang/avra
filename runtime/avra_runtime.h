@@ -145,6 +145,12 @@ void avra_mem_forked(void);
 void avra_mem_settle(void);
 void avra_descriptors_forgotten(void);
 void avra_pool_forked(void);
+// This process admitted, once, as the compile its command word and `where` name: the pool held for
+// the peak that compile was measured at, every process it forks counted among it; what it holds in
+// bytes, 0 with no pool.
+int64_t avra_pool_admitted(const char* where);
+// A group of `n` cores about to be forked, counted toward this process's peak.
+void avra_pool_cores(int64_t n);
 // THE MACHINE'S MEMORY POOL as the runtime asks it: the pool's member installs its table when a
 // build links it (`avra_pool_linked` names it), and a process with none answers to its own
 // ceiling alone.
@@ -155,6 +161,8 @@ typedef struct {
     int64_t (*held)(void);
     int64_t (*free_bytes)(void);
     void (*forked)(void);
+    int64_t (*admitted)(const char* where);
+    void (*cores)(int64_t n);
     // The words of a refusal `allowed` answered (a negative code), one format over the MB in use.
     const char* (*refused)(int64_t code);
 } AvraPool;
