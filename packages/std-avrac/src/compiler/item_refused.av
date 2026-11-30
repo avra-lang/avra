@@ -39,6 +39,8 @@ use core.{
     some_list,
     STD_META,
     template_home,
+    template_file,
+    ForeignOrigin,
 }
 use compiler.laws.{Aside, Found, FoundFix, law, sees_no_item}
 use diagnostics.{Voice}
@@ -228,6 +230,7 @@ type RefusedSeat = {
     spread: bool = false,
     instance: string? = null,
     item: ItemId? = null,
+    elsewhere: string? = null,
 }
 
 /// What the sugar a refused node's operator means says of itself, where it stands.
@@ -260,7 +263,7 @@ type ConstSeated = { at: FindingAt?, name: string, seat: string }
 /// the read is written where it stands rather than copied from a template, and the item it is said
 /// in where that is another.
 @derive(Saved)
-type UnreadName = { at: FindingAt?, name: string, read: ReadAs, written_here: bool, item: ItemId? = null }
+type UnreadName = { at: FindingAt?, name: string, read: ReadAs, written_here: bool, item: ItemId? = null, elsewhere: string? = null }
 
 /// A typed body beside the store its nodes stand in.
 type StoredBody = { store: SyntaxArena, typed: TypedBody }
@@ -477,8 +480,8 @@ fn named_sited(
     placed: UnreadName,
 ) -> UnreadName {
     if generated_at(engine, file, at) == null { return placed }
-    let homed? = homed_in_file(engine, file, store, ExprId { index: u.at }) else { return placed }
-    placed with { at: homed.at, item: homed.item }
+    let homed? = template_place(engine, file, store, ExprId { index: u.at }) else { return placed }
+    placed with { at: homed.at, item: homed.item, elsewhere: homed.elsewhere }
 }
 
 /// `placed`, the refusal `r` of the item `at` of `file` read in `store`, said where its site wrote it
@@ -497,8 +500,8 @@ fn sited(
     if generated_at(engine, file, at) == null { return placed }
     let setting = setting_sited(engine, file, at, store, r, placed)
     if setting != null { return setting! }
-    let homed? = homed_in_file(engine, file, store, ExprId { index: r.at }) else { return placed }
-    placed with { at: homed.at, item: homed.item }
+    let homed? = template_place(engine, file, store, ExprId { index: r.at }) else { return placed }
+    placed with { at: homed.at, item: homed.item, elsewhere: homed.elsewhere }
 }
 
 /// `placed` said at the setting the site of the generated item `at` writes, where `r` refused a copy
@@ -880,12 +883,20 @@ fn innermost_instance(store: SyntaxArena, e: ExprId) -> ExprId? {
     instances.find((x) -> !instances.any((o) -> o != x && store.every_expr(x).contains(o)))
 }
 
+/// A refused seat said where it stands — its place, the item that place counts from, the file it
+/// stands in — its voice handed `args`.
+fn seat_found(r: RefusedSeat, args: List<string>) -> Found { Found { at: span_of(r.at), item: r.item, elsewhere: r.elsewhere, args: args } }
+
+/// A name nothing answers said where it is read — its place, the item that place counts from, the
+/// file it stands in — its voice handed `args`.
+fn name_found(u: UnreadName, args: List<string>) -> Found { Found { at: span_of(u.at), item: u.item, elsewhere: u.elsewhere, args: args } }
+
 /// A refusal as its law's voice is handed it: the seat's own words, then what it wants and what it
 /// found.
-fn found_in(r: RefusedSeat, words: List<string>) -> Found { Found { at: span_of(r.at), item: r.item, args: words.concat([r.want, r.found]) } }
+fn found_in(r: RefusedSeat, words: List<string>) -> Found { seat_found(r, words.concat([r.want, r.found])) }
 
 /// The refusal `r` said where it stands, its voice handed `words`.
-fn found_saying(r: RefusedSeat, words: List<string>) -> List<Found> { [Found { at: span_of(r.at), item: r.item, args: words }] }
+fn found_saying(r: RefusedSeat, words: List<string>) -> List<Found> { [seat_found(r, words)] }
 
 /// A kept place as a span.
 fn span_of(at: FindingAt?) -> Span? {
@@ -901,7 +912,7 @@ fn arguments_refused(view: ItemView) -> List<Found> {
 
 /// Each argument an instance's expansion hands to a seat it does not fill, in the instance's words.
 fn instance_seats_unfilled(view: ItemView) -> List<Found> {
-    [Found { at: span_of(r.at), item: r.item, args: [r.instance!, r.want, r.found] } for r in refused_seen(view) if r.instance != null]
+    [seat_found(r, [r.instance!, r.want, r.found]) for r in refused_seen(view) if r.instance != null]
 }
 
 /// what an instance is written with fills the seat its expansion hands it to
@@ -1292,13 +1303,7 @@ fn holes_refused(view: ItemView) -> List<Found> {
 
 fn hole_words(r: RefusedSeat) -> List<Found> {
     match r.seat {
-        .Hole(kind) -> [
-            Found {
-                at: span_of(r.at),
-                item: r.item,
-                args: [kind.position_word(), kind.takes_word(), r.found],
-            },
-        ],
+        .Hole(kind) -> [seat_found(r, [kind.position_word(), kind.takes_word(), r.found])],
         .Argument(_, _) or .Method(_, _, _) or .Field(_) or .Setting(_) or .Payload(_, _) or .Binding(_) or .Return(_) or .Body(_) or .Condition(_) or .FieldDefault(_) or .AnnotationSeat(_) or .SeatDefault(_) or .Pronoun or .Index or .Element or .MapKey or .MapValue or .Keyed(_, _, _) or .KeyUnfiled or .Uncovered(_, _) or .Catchless(_) or .Refutable(_) or .Unmatchable or .Repeated(_) or .Unbinding(_, _) or .Arity(_, _, _) or .BindsTwice(_) or .ElementsApart(_) or .SpreadUnlike(_) or .SpreadPlace(_, _) or .Restless(_) or .VariantCount(_, _, _, _) or .Misshapen(_, _, _) or .OrBinds(_, _, _) or .PayloadOutside or .Isolated(_, _, _) or .Sealed(_, _, _) or .Computed(_, _) or .Walk(_, _, _, _) or .Unwalked(_, _, _) or .Unwritten(_, _) or .Valued(_) or .Unvaried(_, _, _, _) or .Handed(_, _, _, _) or .Unwaited(_) or .Nameless(_, _) or .Operand(_, _) or .Negated or .Compared(_, _) or .TwoNames or .Unnamed or .KeptArm or .Arm(_) or .Lambda(_) or .Unenumed(_, _, _) or .Unmatched or .Unasked or .Fnless(_) or .Bare(_) or .Shaped or .Unlistable(_) or .CellUnmapped(_) or .ExternValue(_, _, _) or .SeatNamed(_, _, _, _) or .CompUnwalked(_) or .NotOffered(_, _, _) or .Unwaitable(_) or .ArmBinder(_, _, _) or .SpentArm or .SelectFault(_) or .HoleFault(_) or .Fateless(_) or .Miscounted(_, _, _, _, _, _, _, _) or .OneFn(_, _) or .WalkSeats(_, _) or .Block(_, _, _) or .Unpredicated(_, _, _) or .Assigned(_, _) or .ArmApart(_) or .BranchesApart or .WhenApart or .FieldRepeated(_) or .Uncalled(_, _) or .FailureUnpromised(_, _) or .AbsenceUnpromised(_, _) or .FailuresApart(_, _) or .Raised(_) or .RangeBound(_) or .Caught(_) or .CaughtArm or .Voided or .Within(_) or .Guarantee(_) or .ForUnwalked(_) or .Literal(_) or .Unimplemented or .Folded(_) or .Pinned(_, _, _) or .Unpinned(_, _) or .CompBound(_) or .NullPin(_, _) or .TypeHole(_) or .Unprojected(_) or .Unknowable(_) or .CellHolds or .DefaultUnimplemented(_) or .StaticUnpinned(_, _) or .Heard(_) or .LiteralUnpinned(_, _, _, _) -> [],
     }
 }
@@ -1361,7 +1366,7 @@ fn conditions_refused(view: ItemView) -> List<Found> {
 
 fn condition_words(r: RefusedSeat) -> List<Found> {
     match r.seat {
-        .Condition(of) -> [Found { at: span_of(r.at), item: r.item, args: [of.subject(), of.decides(), r.found] }],
+        .Condition(of) -> [seat_found(r, [of.subject(), of.decides(), r.found])],
         .Argument(_, _) or .Method(_, _, _) or .Field(_) or .Setting(_) or .Payload(_, _) or .Binding(_) or .Return(_) or .Body(_) or .Hole(_) or .FieldDefault(_) or .AnnotationSeat(_) or .SeatDefault(_) or .Pronoun or .Index or .Element or .MapKey or .MapValue or .Keyed(_, _, _) or .KeyUnfiled or .Uncovered(_, _) or .Catchless(_) or .Refutable(_) or .Unmatchable or .Repeated(_) or .Unbinding(_, _) or .Arity(_, _, _) or .BindsTwice(_) or .ElementsApart(_) or .SpreadUnlike(_) or .SpreadPlace(_, _) or .Restless(_) or .VariantCount(_, _, _, _) or .Misshapen(_, _, _) or .OrBinds(_, _, _) or .PayloadOutside or .Isolated(_, _, _) or .Sealed(_, _, _) or .Computed(_, _) or .Walk(_, _, _, _) or .Unwalked(_, _, _) or .Unwritten(_, _) or .Valued(_) or .Unvaried(_, _, _, _) or .Handed(_, _, _, _) or .Unwaited(_) or .Nameless(_, _) or .Operand(_, _) or .Negated or .Compared(_, _) or .TwoNames or .Unnamed or .KeptArm or .Arm(_) or .Lambda(_) or .Unenumed(_, _, _) or .Unmatched or .Unasked or .Fnless(_) or .Bare(_) or .Shaped or .Unlistable(_) or .CellUnmapped(_) or .ExternValue(_, _, _) or .SeatNamed(_, _, _, _) or .CompUnwalked(_) or .NotOffered(_, _, _) or .Unwaitable(_) or .ArmBinder(_, _, _) or .SpentArm or .SelectFault(_) or .HoleFault(_) or .Fateless(_) or .Miscounted(_, _, _, _, _, _, _, _) or .OneFn(_, _) or .WalkSeats(_, _) or .Block(_, _, _) or .Unpredicated(_, _, _) or .Assigned(_, _) or .ArmApart(_) or .BranchesApart or .WhenApart or .FieldRepeated(_) or .Uncalled(_, _) or .FailureUnpromised(_, _) or .AbsenceUnpromised(_, _) or .FailuresApart(_, _) or .Raised(_) or .RangeBound(_) or .Caught(_) or .CaughtArm or .Voided or .Within(_) or .Guarantee(_) or .ForUnwalked(_) or .Literal(_) or .Unimplemented or .Folded(_) or .Pinned(_, _, _) or .Unpinned(_, _) or .CompBound(_) or .NullPin(_, _) or .TypeHole(_) or .Unprojected(_) or .Unknowable(_) or .CellHolds or .DefaultUnimplemented(_) or .StaticUnpinned(_, _) or .Heard(_) or .LiteralUnpinned(_, _, _, _) -> [],
     }
 }
@@ -1417,7 +1422,7 @@ fn refused_voice(message: string, want: string, found: string) -> Voice {
 
 /// The pronoun's own lambda in a seat that takes no fn: the seat's type.
 fn pronouns_starved(view: ItemView) -> List<Found> {
-    [Found { at: span_of(r.at), item: r.item, args: [r.want] } for r in refused_seen(view) if r.seat is .Pronoun]
+    [seat_found(r, [r.want]) for r in refused_seen(view) if r.seat is .Pronoun]
 }
 
 /// `it` handed to a seat that takes no fn has no element
@@ -1433,7 +1438,7 @@ fn starved_words(a: List<string>) -> Voice { pronoun_without_element(a[0]) }
 /// Each lambda, and each call of a value, the written item `at` of `file` holds refused for a fault
 /// `chosen` takes: at the node, its voice handed the words `chosen` gives.
 fn lambdas_faulted(view: ItemView, chosen: fn(LambdaFault) -> List<string>?) -> List<Found> {
-    [Found { at: span_of(r.at), item: r.item, args: words! } for r in refused_seen(view) for f in some_list(lambda_fault(r.seat)) for words in [chosen(f)] if words != null]
+    [seat_found(r, words!) for r in refused_seen(view) for f in some_list(lambda_fault(r.seat)) for words in [chosen(f)] if words != null]
 }
 
 /// The fault a lambda's refusal names; absent for any other seat.
@@ -1542,7 +1547,7 @@ fn pinned_words(a: List<string>) -> Voice { fn_value_pinned(a[0]) }
 
 /// Each `select` shape no lowering stands for: what it is.
 fn selects_unwaited(view: ItemView) -> List<Found> {
-    [Found { at: span_of(r.at), item: r.item, args: [what] } for r in refused_seen(view) for what in some_list(unwaited_what(r.seat))]
+    [seat_found(r, [what]) for r in refused_seen(view) for what in some_list(unwaited_what(r.seat))]
 }
 
 /// What a `select` shape refused for no lowering is, where `seat` refused one.
@@ -1568,8 +1573,8 @@ fn receivers_refused(view: ItemView) -> List<Found> {
 
 fn receiver_words(r: RefusedSeat) -> List<Found> {
     match r.seat {
-        .Unwritten(root, verb) -> [Found { at: span_of(r.at), item: r.item, args: [root, verb] }],
-        .Valued(verb) -> [Found { at: span_of(r.at), item: r.item, args: [verb] }],
+        .Unwritten(root, verb) -> [seat_found(r, [root, verb])],
+        .Valued(verb) -> [seat_found(r, [verb])],
         .Argument(_, _) or .Method(_, _, _) or .Field(_) or .Setting(_) or .Payload(_, _) or .Binding(_) or .Return(_) or .Body(_) or .Hole(_) or .Condition(_) or .FieldDefault(_) or .AnnotationSeat(_) or .SeatDefault(_) or .Pronoun or .Index or .Element or .MapKey or .MapValue or .Keyed(_, _, _) or .KeyUnfiled or .Uncovered(_, _) or .Catchless(_) or .Refutable(_) or .Unmatchable or .Repeated(_) or .Unbinding(_, _) or .Arity(_, _, _) or .BindsTwice(_) or .ElementsApart(_) or .SpreadUnlike(_) or .SpreadPlace(_, _) or .Restless(_) or .VariantCount(_, _, _, _) or .Misshapen(_, _, _) or .OrBinds(_, _, _) or .PayloadOutside or .Isolated(_, _, _) or .Sealed(_, _, _) or .Computed(_, _) or .Walk(_, _, _, _) or .Unwalked(_, _, _) or .Unvaried(_, _, _, _) or .Handed(_, _, _, _) or .Unwaited(_) or .Nameless(_, _) or .Operand(_, _) or .Negated or .Compared(_, _) or .TwoNames or .Unnamed or .KeptArm or .Arm(_) or .Lambda(_) or .Unenumed(_, _, _) or .Unmatched or .Unasked or .Fnless(_) or .Bare(_) or .Shaped or .Unlistable(_) or .CellUnmapped(_) or .ExternValue(_, _, _) or .SeatNamed(_, _, _, _) or .CompUnwalked(_) or .NotOffered(_, _, _) or .Unwaitable(_) or .ArmBinder(_, _, _) or .SpentArm or .SelectFault(_) or .HoleFault(_) or .Fateless(_) or .Miscounted(_, _, _, _, _, _, _, _) or .OneFn(_, _) or .WalkSeats(_, _) or .Block(_, _, _) or .Unpredicated(_, _, _) or .Assigned(_, _) or .ArmApart(_) or .BranchesApart or .WhenApart or .FieldRepeated(_) or .Uncalled(_, _) or .FailureUnpromised(_, _) or .AbsenceUnpromised(_, _) or .FailuresApart(_, _) or .Raised(_) or .RangeBound(_) or .Caught(_) or .CaughtArm or .Voided or .Within(_) or .Guarantee(_) or .ForUnwalked(_) or .Literal(_) or .Unimplemented or .Folded(_) or .Pinned(_, _, _) or .Unpinned(_, _) or .CompBound(_) or .NullPin(_, _) or .TypeHole(_) or .Unprojected(_) or .Unknowable(_) or .CellHolds or .DefaultUnimplemented(_) or .StaticUnpinned(_, _) or .Heard(_) or .LiteralUnpinned(_, _, _, _) -> [],
     }
 }
@@ -1592,13 +1597,7 @@ fn variants_refused(view: ItemView) -> List<Found> {
 
 fn variant_words(r: RefusedSeat) -> List<Found> {
     match r.seat {
-        .Unvaried(owner, variant, variants, asked) -> [
-            Found {
-                at: span_of(r.at),
-                item: r.item,
-                args: [owner, variant, "${asked}"].concat(variants),
-            },
-        ],
+        .Unvaried(owner, variant, variants, asked) -> [seat_found(r, [owner, variant, "${asked}"].concat(variants))],
         .Argument(_, _) or .Method(_, _, _) or .Field(_) or .Setting(_) or .Payload(_, _) or .Binding(_) or .Return(_) or .Body(_) or .Hole(_) or .Condition(_) or .FieldDefault(_) or .AnnotationSeat(_) or .SeatDefault(_) or .Pronoun or .Index or .Element or .MapKey or .MapValue or .Keyed(_, _, _) or .KeyUnfiled or .Uncovered(_, _) or .Catchless(_) or .Refutable(_) or .Unmatchable or .Repeated(_) or .Unbinding(_, _) or .Arity(_, _, _) or .BindsTwice(_) or .ElementsApart(_) or .SpreadUnlike(_) or .SpreadPlace(_, _) or .Restless(_) or .VariantCount(_, _, _, _) or .Misshapen(_, _, _) or .OrBinds(_, _, _) or .PayloadOutside or .Isolated(_, _, _) or .Sealed(_, _, _) or .Computed(_, _) or .Walk(_, _, _, _) or .Unwalked(_, _, _) or .Unwritten(_, _) or .Valued(_) or .Handed(_, _, _, _) or .Unwaited(_) or .Nameless(_, _) or .Operand(_, _) or .Negated or .Compared(_, _) or .TwoNames or .Unnamed or .KeptArm or .Arm(_) or .Lambda(_) or .Unenumed(_, _, _) or .Unmatched or .Unasked or .Fnless(_) or .Bare(_) or .Shaped or .Unlistable(_) or .CellUnmapped(_) or .ExternValue(_, _, _) or .SeatNamed(_, _, _, _) or .CompUnwalked(_) or .NotOffered(_, _, _) or .Unwaitable(_) or .ArmBinder(_, _, _) or .SpentArm or .SelectFault(_) or .HoleFault(_) or .Fateless(_) or .Miscounted(_, _, _, _, _, _, _, _) or .OneFn(_, _) or .WalkSeats(_, _) or .Block(_, _, _) or .Unpredicated(_, _, _) or .Assigned(_, _) or .ArmApart(_) or .BranchesApart or .WhenApart or .FieldRepeated(_) or .Uncalled(_, _) or .FailureUnpromised(_, _) or .AbsenceUnpromised(_, _) or .FailuresApart(_, _) or .Raised(_) or .RangeBound(_) or .Caught(_) or .CaughtArm or .Voided or .Within(_) or .Guarantee(_) or .ForUnwalked(_) or .Literal(_) or .Unimplemented or .Folded(_) or .Pinned(_, _, _) or .Unpinned(_, _) or .CompBound(_) or .NullPin(_, _) or .TypeHole(_) or .Unprojected(_) or .Unknowable(_) or .CellHolds or .DefaultUnimplemented(_) or .StaticUnpinned(_, _) or .Heard(_) or .LiteralUnpinned(_, _, _, _) -> [],
     }
 }
@@ -1620,7 +1619,7 @@ fn walks_refused(view: ItemView) -> List<Found> {
 
 fn walk_words(r: RefusedSeat) -> List<Found> {
     match r.seat {
-        .Walk(_, name, _, _) -> [Found { at: span_of(r.at), item: r.item, args: [name, r.found] }],
+        .Walk(_, name, _, _) -> [seat_found(r, [name, r.found])],
         .Argument(_, _) or .Method(_, _, _) or .Field(_) or .Setting(_) or .Payload(_, _) or .Binding(_) or .Return(_) or .Body(_) or .Hole(_) or .Condition(_) or .FieldDefault(_) or .AnnotationSeat(_) or .SeatDefault(_) or .Pronoun or .Index or .Element or .MapKey or .MapValue or .Keyed(_, _, _) or .KeyUnfiled or .Uncovered(_, _) or .Catchless(_) or .Refutable(_) or .Unmatchable or .Repeated(_) or .Unbinding(_, _) or .Arity(_, _, _) or .BindsTwice(_) or .ElementsApart(_) or .SpreadUnlike(_) or .SpreadPlace(_, _) or .Restless(_) or .VariantCount(_, _, _, _) or .Misshapen(_, _, _) or .OrBinds(_, _, _) or .PayloadOutside or .Isolated(_, _, _) or .Sealed(_, _, _) or .Computed(_, _) or .Unwalked(_, _, _) or .Unwritten(_, _) or .Valued(_) or .Unvaried(_, _, _, _) or .Handed(_, _, _, _) or .Unwaited(_) or .Nameless(_, _) or .Operand(_, _) or .Negated or .Compared(_, _) or .TwoNames or .Unnamed or .KeptArm or .Arm(_) or .Lambda(_) or .Unenumed(_, _, _) or .Unmatched or .Unasked or .Fnless(_) or .Bare(_) or .Shaped or .Unlistable(_) or .CellUnmapped(_) or .ExternValue(_, _, _) or .SeatNamed(_, _, _, _) or .CompUnwalked(_) or .NotOffered(_, _, _) or .Unwaitable(_) or .ArmBinder(_, _, _) or .SpentArm or .SelectFault(_) or .HoleFault(_) or .Fateless(_) or .Miscounted(_, _, _, _, _, _, _, _) or .OneFn(_, _) or .WalkSeats(_, _) or .Block(_, _, _) or .Unpredicated(_, _, _) or .Assigned(_, _) or .ArmApart(_) or .BranchesApart or .WhenApart or .FieldRepeated(_) or .Uncalled(_, _) or .FailureUnpromised(_, _) or .AbsenceUnpromised(_, _) or .FailuresApart(_, _) or .Raised(_) or .RangeBound(_) or .Caught(_) or .CaughtArm or .Voided or .Within(_) or .Guarantee(_) or .ForUnwalked(_) or .Literal(_) or .Unimplemented or .Folded(_) or .Pinned(_, _, _) or .Unpinned(_, _) or .CompBound(_) or .NullPin(_, _) or .TypeHole(_) or .Unprojected(_) or .Unknowable(_) or .CellHolds or .DefaultUnimplemented(_) or .StaticUnpinned(_, _) or .Heard(_) or .LiteralUnpinned(_, _, _, _) -> [],
     }
 }
@@ -1642,7 +1641,7 @@ fn walk_elements_refused(view: ItemView) -> List<Found> {
 
 fn walk_element_words(r: RefusedSeat) -> List<Found> {
     match r.seat {
-        .Unwalked(name, element, _) -> [Found { at: span_of(r.at), item: r.item, args: [name, element, r.found] }],
+        .Unwalked(name, element, _) -> [seat_found(r, [name, element, r.found])],
         .Argument(_, _) or .Method(_, _, _) or .Field(_) or .Setting(_) or .Payload(_, _) or .Binding(_) or .Return(_) or .Body(_) or .Hole(_) or .Condition(_) or .FieldDefault(_) or .AnnotationSeat(_) or .SeatDefault(_) or .Pronoun or .Index or .Element or .MapKey or .MapValue or .Keyed(_, _, _) or .KeyUnfiled or .Uncovered(_, _) or .Catchless(_) or .Refutable(_) or .Unmatchable or .Repeated(_) or .Unbinding(_, _) or .Arity(_, _, _) or .BindsTwice(_) or .ElementsApart(_) or .SpreadUnlike(_) or .SpreadPlace(_, _) or .Restless(_) or .VariantCount(_, _, _, _) or .Misshapen(_, _, _) or .OrBinds(_, _, _) or .PayloadOutside or .Isolated(_, _, _) or .Sealed(_, _, _) or .Computed(_, _) or .Walk(_, _, _, _) or .Unwritten(_, _) or .Valued(_) or .Unvaried(_, _, _, _) or .Handed(_, _, _, _) or .Unwaited(_) or .Nameless(_, _) or .Operand(_, _) or .Negated or .Compared(_, _) or .TwoNames or .Unnamed or .KeptArm or .Arm(_) or .Lambda(_) or .Unenumed(_, _, _) or .Unmatched or .Unasked or .Fnless(_) or .Bare(_) or .Shaped or .Unlistable(_) or .CellUnmapped(_) or .ExternValue(_, _, _) or .SeatNamed(_, _, _, _) or .CompUnwalked(_) or .NotOffered(_, _, _) or .Unwaitable(_) or .ArmBinder(_, _, _) or .SpentArm or .SelectFault(_) or .HoleFault(_) or .Fateless(_) or .Miscounted(_, _, _, _, _, _, _, _) or .OneFn(_, _) or .WalkSeats(_, _) or .Block(_, _, _) or .Unpredicated(_, _, _) or .Assigned(_, _) or .ArmApart(_) or .BranchesApart or .WhenApart or .FieldRepeated(_) or .Uncalled(_, _) or .FailureUnpromised(_, _) or .AbsenceUnpromised(_, _) or .FailuresApart(_, _) or .Raised(_) or .RangeBound(_) or .Caught(_) or .CaughtArm or .Voided or .Within(_) or .Guarantee(_) or .ForUnwalked(_) or .Literal(_) or .Unimplemented or .Folded(_) or .Pinned(_, _, _) or .Unpinned(_, _) or .CompBound(_) or .NullPin(_, _) or .TypeHole(_) or .Unprojected(_) or .Unknowable(_) or .CellHolds or .DefaultUnimplemented(_) or .StaticUnpinned(_, _) or .Heard(_) or .LiteralUnpinned(_, _, _, _) -> [],
     }
 }
@@ -1679,10 +1678,7 @@ fn matches_uncovered(view: ItemView) -> List<Found> {
 }
 
 fn uncovered_words(r: RefusedSeat) -> List<Found> {
-    match r.seat {
-        .Uncovered(owner, variant) -> [Found { at: span_of(r.at), item: r.item, args: [owner, variant] }],
-        rest -> [],
-    }
+    match r.seat { .Uncovered(owner, variant) -> [seat_found(r, [owner, variant])], rest -> [] }
 }
 
 /// a `match` on an enum that handles none of its arms one of its variants
@@ -1990,12 +1986,7 @@ fn externs_valued(view: ItemView) -> List<Found> {
 fn extern_valued_words(engine: QueryEngine, file: SourceFileAddress, r: RefusedSeat) -> List<Found> {
     match r.seat {
         .ExternValue(name, types, mutable) -> [
-            Found {
-                at: span_of(r.at),
-                item: r.item,
-                args: [extern_wrapper(name, types, mutable)],
-                aside: extern_declared(engine, file, name),
-            },
+            seat_found(r, [extern_wrapper(name, types, mutable)]) with { aside: extern_declared(engine, file, name) },
         ],
         _ -> [],
     }
@@ -2124,7 +2115,7 @@ fn misbound_refused(a: List<string>) -> Voice { arm_binder_said(a[0], a[1], a[2]
 
 /// A `select` arm waiting on a list of tasks inside a loop.
 fn arms_spent(view: ItemView) -> List<Found> {
-    [Found { at: span_of(r.at), item: r.item, args: [] } for r in refused_seen(view) if r.seat is .SpentArm]
+    [seat_found(r, []) for r in refused_seen(view) if r.seat is .SpentArm]
 }
 
 /// a list arm is taken once
@@ -2229,7 +2220,7 @@ fn fateless_refused(a: List<string>) -> Voice { fate_unnamed(a[0]) }
 /// law says nothing of it: a count is said once.
 fn miscounts_in(view: ItemView, spoken: fn(Seating) -> List<string>) -> List<Found> {
     let said = [m.at! for m in misses_seen(view).rows if m.miss.counts() && m.at != null]
-    [Found { at: span_of(r.at), item: r.item, args: a } for r in refused_seen(view) if !said.any(it.lo == r.at?.lo && it.hi == r.at?.hi) for a in [spoken(r.seat)] if !a.is_empty()]
+    [seat_found(r, a) for r in refused_seen(view) if !said.any(it.lo == r.at?.lo && it.hi == r.at?.hi) for a in [spoken(r.seat)] if !a.is_empty()]
 }
 
 /// A fn's or a verb's call miscounted, or a member's whose seats have defaults: the callee, the
@@ -3207,14 +3198,7 @@ fn misshapen_found(view: ItemView, kinds: List<string>) -> List<Found> {
 fn misshapen_words(r: RefusedSeat, kinds: List<string>) -> List<Found> {
     match r.seat {
         .Misshapen(kind, name, found) -> if kinds.contains(kind) {
-            [
-                Found {
-                    at: span_of(r.at),
-                    item: r.item,
-                    args: [kind, name, found],
-                    aside: noted_aside(r.note),
-                },
-            ]
+            [seat_found(r, [kind, name, found]) with { aside: noted_aside(r.note) }]
         } else {
             []
         },
@@ -3374,8 +3358,8 @@ fn map_keys_refused(view: ItemView) -> List<Found> {
 /// map's key type — what it is, then what the map's keys are.
 fn key_words(r: RefusedSeat) -> List<Found> {
     match r.seat {
-        .KeyUnfiled -> [Found { at: span_of(r.at), item: r.item, args: [r.found] }],
-        .MapKey -> [Found { at: span_of(r.at), item: r.item, args: [r.found, r.want] }],
+        .KeyUnfiled -> [seat_found(r, [r.found])],
+        .MapKey -> [seat_found(r, [r.found, r.want])],
         rest -> [],
     }
 }
@@ -3412,14 +3396,7 @@ fn operands_refused(view: ItemView) -> List<Found> {
 
 fn operand_words(r: RefusedSeat) -> List<Found> {
     match r.seat {
-        .Operand(op, _) -> [
-            Found {
-                at: span_of(r.at),
-                item: r.item,
-                args: [op, r.want, r.found],
-                aside: noted_aside(r.note),
-            },
-        ],
+        .Operand(op, _) -> [seat_found(r, [op, r.want, r.found]) with { aside: noted_aside(r.note) }],
         rest -> [],
     }
 }
@@ -3596,7 +3573,7 @@ fn handed_refused(view: ItemView, how: Unhanded) -> List<Found> {
 
 fn handed_words(r: RefusedSeat, how: Unhanded) -> Found? {
     match r.seat {
-        .Handed(callee, place, root, why) -> if why == how { Found { at: span_of(r.at), item: r.item, args: [callee, "${place}", root] } } else { null },
+        .Handed(callee, place, root, why) -> if why == how { seat_found(r, [callee, "${place}", root]) } else { null },
         .Argument(_, _) or .Method(_, _, _) or .Field(_) or .Setting(_) or .Payload(_, _) or .Binding(_) or .Return(_) or .Body(_) or .Hole(_) or .Condition(_) or .FieldDefault(_) or .AnnotationSeat(_) or .SeatDefault(_) or .Pronoun or .Index or .Element or .MapKey or .MapValue or .Keyed(_, _, _) or .KeyUnfiled or .Uncovered(_, _) or .Catchless(_) or .Refutable(_) or .Unmatchable or .Repeated(_) or .Unbinding(_, _) or .Arity(_, _, _) or .BindsTwice(_) or .ElementsApart(_) or .SpreadUnlike(_) or .SpreadPlace(_, _) or .Restless(_) or .VariantCount(_, _, _, _) or .Misshapen(_, _, _) or .OrBinds(_, _, _) or .PayloadOutside or .Isolated(_, _, _) or .Sealed(_, _, _) or .Computed(_, _) or .Walk(_, _, _, _) or .Unwalked(_, _, _) or .Unwritten(_, _) or .Valued(_) or .Unvaried(_, _, _, _) or .Unwaited(_) or .Nameless(_, _) or .Operand(_, _) or .Negated or .Compared(_, _) or .TwoNames or .Unnamed or .KeptArm or .Arm(_) or .Lambda(_) or .Unenumed(_, _, _) or .Unmatched or .Unasked or .Fnless(_) or .Bare(_) or .Shaped or .Unlistable(_) or .CellUnmapped(_) or .ExternValue(_, _, _) or .SeatNamed(_, _, _, _) or .CompUnwalked(_) or .NotOffered(_, _, _) or .Unwaitable(_) or .ArmBinder(_, _, _) or .SpentArm or .SelectFault(_) or .HoleFault(_) or .Fateless(_) or .Miscounted(_, _, _, _, _, _, _, _) or .OneFn(_, _) or .WalkSeats(_, _) or .Block(_, _, _) or .Unpredicated(_, _, _) or .Assigned(_, _) or .ArmApart(_) or .BranchesApart or .WhenApart or .FieldRepeated(_) or .Uncalled(_, _) or .FailureUnpromised(_, _) or .AbsenceUnpromised(_, _) or .FailuresApart(_, _) or .Raised(_) or .RangeBound(_) or .Caught(_) or .CaughtArm or .Voided or .Within(_) or .Guarantee(_) or .ForUnwalked(_) or .Literal(_) or .Unimplemented or .Folded(_) or .Pinned(_, _, _) or .Unpinned(_, _) or .CompBound(_) or .NullPin(_, _) or .TypeHole(_) or .Unprojected(_) or .Unknowable(_) or .CellHolds or .DefaultUnimplemented(_) or .StaticUnpinned(_, _) or .Heard(_) or .LiteralUnpinned(_, _, _, _) -> null,
     }
 }
@@ -3617,7 +3594,7 @@ fn seats_twice(view: ItemView) -> List<Found> { handed_refused(view, Unhanded.Tw
 
 /// An extern's argument a seat name names: the extern and the name.
 fn externs_named(view: ItemView) -> List<Found> {
-    [Found { at: span_of(r.at), item: r.item, args: [n.callee, n.label] } for r in refused_seen(view) for n in some_list(named_extern(r.seat))]
+    [seat_found(r, [n.callee, n.label]) for r in refused_seen(view) for n in some_list(named_extern(r.seat))]
 }
 
 /// The extern and the name a `Nameless` seat carries; absent for any other seat.
@@ -3736,13 +3713,14 @@ collect listed_refusal_facts: List<ListedQuery> = @query_definition in self as L
 /// The queries a seat's refusals are read through, for a process to hand its engine.
 export fn refusal_fact_definitions() -> List<QueryDefinition> { definitions_of(listed_refusal_facts) }
 
-/// Where a generated item's node `e` stands in `file`, where a template `file` itself wrote holds
-/// it: its own place, or for a node made with none — a hole's fill — the innermost such node holding
-/// it; the item of `file` that holds the place, and the place in its offsets. Absent for a node no
-/// such template wrote.
-fn homed_in_file(engine: QueryEngine, file: SourceFileAddress, store: SyntaxArena, e: ExprId) -> PlaceInItem? {
+/// Where a generated item's node `e` stands as a template wrote it: its own place, or for a node
+/// made with none — a hole's fill — the innermost templated node holding it. In `file` itself, the
+/// item holding the place and the place in its offsets; in another file, that file as a path from
+/// `file` (`file_from`) and the place counted from its start. Absent for a node no template wrote,
+/// and for one written in a file `file` names no path to.
+fn template_place(engine: QueryEngine, file: SourceFileAddress, store: SyntaxArena, e: ExprId) -> TemplatePlace? {
     let here = template_home(file)
-    let homed = (x: ExprId) -> store.foreign_of(x)?.path == here && store.expr_span(x) != null
+    let homed = (x: ExprId) -> store.expr_span(x) != null && templated_at(store.foreign_of(x), here)
     let holders = if store.foreign_of(e) != null {
         [e]
     } else {
@@ -3751,5 +3729,24 @@ fn homed_in_file(engine: QueryEngine, file: SourceFileAddress, store: SyntaxAren
     let inner? = holders
         .find((x) -> homed(x) && !holders.any((o) -> o != x && store.every_expr(x).contains(o))) else { return null }
     let span? = store.expr_span(inner) else { return null }
-    placed_in_item(engine, file, FindingAt { lo: span.lo, hi: span.hi })
+    let at = FindingAt { lo: span.lo, hi: span.hi }
+    let origin? = template_file(store.foreign_of(inner)!.path) else { return null }
+    if origin == file {
+        let p? = placed_in_item(engine, file, at) else { return null }
+        return TemplatePlace { at: p.at, item: p.item }
+    }
+    let path? = file_from(engine, file, origin) else { return null }
+    TemplatePlace { at: at, elsewhere: path }
 }
+
+/// Whether a node of `origin` is a template's, spanned in its template's file: this file's own, or
+/// another's whose offsets it keeps.
+fn templated_at(origin: ForeignOrigin?, here: string) -> bool {
+    let o? = origin else { return false }
+    !o.path.is_empty() && (o.path == here || o.spanned_home)
+}
+
+/// Where a templated node stands: a place, the item of `file` it counts from, or the other file it
+/// stands in.
+type TemplatePlace = { at: FindingAt, item: ItemId? = null, elsewhere: string? = null }
+
