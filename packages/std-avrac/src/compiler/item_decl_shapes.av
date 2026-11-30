@@ -32,7 +32,7 @@ use core.{
     same_stmt,
 }
 use compiler.laws.{Found, law, no_findings}
-use compiler.resolve.{builtin_named, index_as_element}
+use compiler.resolve.{builtin_named, index_as_element, value_unbound}
 use diagnostics.{Voice}
 use features.{
     build_reads_itself,
@@ -874,10 +874,11 @@ fn indexed_range(c: CompClause) -> List<ExprId> {
     }
 }
 
-/// Every `collect enum` the written item `view` shows declares that gathers no member.
+/// Every `collect enum` the written item `view` shows declares, parsed whole, that gathers no member.
 fn enums_gathering_nothing(view: ItemView) -> List<Found> {
     let item = view.item
     [Found { at: item.store.stmt_span(s), args: [c!.name] } for s in item.stmts for c in [item.store.collect_enum_parts(s)] if c != null &&
+        !item.store.refused_within(s) &&
         gathers_lawfully(view.engine, view.file, c!) &&
         enum_signature(view.engine, view.file, c!.name)?.variants?.is_empty() ?? false]
 }
@@ -886,10 +887,23 @@ fn enums_gathering_nothing(view: ItemView) -> List<Found> {
 /// other than a trait: at the word, its voice handed the enum and the word. A word naming nothing is
 /// resolve's to refuse.
 fn enum_traits_untraited(view: ItemView) -> List<Found> {
+    [Found { at: w.at, args: [w.owner, w.word] } for w in enum_trait_words(view) if names_no_trait(view.engine, view.file, w.word)]
+}
+
+/// Every trait a `collect enum` of the written item `view` is written over that names nothing: at the
+/// word, its voice handed the word.
+fn enum_traits_unnamed(view: ItemView) -> List<Found> {
+    [Found { at: w.at, args: [w.word] } for w in enum_trait_words(view) if resolved(view.engine, view.file, Space.Type, w.word).named() == null]
+}
+
+/// A trait word a `collect enum` is written over: where it stands, the enum and the word.
+type EnumTraitWord = { at: Span?, owner: string, word: string }
+
+/// Every trait word each `collect enum` of the written item `view` is written over.
+fn enum_trait_words(view: ItemView) -> List<EnumTraitWord> {
     // the item is in hand: a statement that is no `collect enum` is passed over, and nothing is read
-    let item = view.item
-    let store = item.store
-    [Found { at: store.expr_span(t), args: [c!.name, word!] } for s in item.stmts for c in [store.collect_enum_parts(s)] if c != null for t in c!.traits for word in [store.ident_name(t)] if word != null && names_no_trait(view.engine, view.file, word!)]
+    let store = view.item.store
+    [EnumTraitWord { at: store.expr_span(t), owner: c!.name, word: word! } for s in view.item.stmts for c in [store.collect_enum_parts(s)] if c != null for t in c!.traits for word in [store.ident_name(t)] if word != null]
 }
 
 /// Every declaration of the written item `view` a `collect enum` of its package gathers that writes
@@ -1480,6 +1494,16 @@ export law collect_enum_over_a_trait {
     voice: untraited_words
     witness: "type Nope = {}\ntype Dot = {}\ncollect enum Shape: Nope = @numbered in self by it.mark.args[0] dense\n"
 }
+
+/// a collected enum's trait names a declaration
+export law collect_enum_trait_unresolved {
+    kind: "resolve.unresolved"
+    reads_view: enum_traits_unnamed
+    voice: unnamed_trait_words
+    witness: "type Dot = {}\ncollect enum Shape: Nope =  in self by it.mark.args[0] dense\n"
+}
+
+fn unnamed_trait_words(a: List<string>) -> Voice { value_unbound(a[0]) }
 
 /// each member of a collected enum implements the traits it is written over
 export law collect_enum_member_implements {
