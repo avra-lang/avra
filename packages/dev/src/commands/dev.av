@@ -545,15 +545,24 @@ impl Page {
     /// build said; what it read is saved at `reads_at`.
     fn built() -> Result<Bytes, string> {
         let _ = remove(self.reads_at())
-        let said = if self.warm.get() == null && self.standing.get().number == 0 { self.once_said()? } else { self.warm_said()? }
+        let first = self.warm.get() == null && self.standing.get().number == 0
+        let said = if first { self.once_said()? } else { self.warm_said()? }
         if said.code != 0 { return .Err(said.words) }
         let module_path = said.out.last() ?? ""
         // LICENSED compiler.host_asked_directly: the module a build just wrote is read as it stands at this instant
-        match disk_host().octets(module_path) {
+        let module = match disk_host().octets(module_path) {
             .Bytes(module) -> module,
-            .Missing -> .Err(IoError.NotFound(module_path).describe().message),
-            .Refused(why) -> .Err(why),
+            .Missing -> { return .Err(IoError.NotFound(module_path).describe().message) },
+            .Refused(why) -> { return .Err(why) },
         }
+        if first { self.primed() }
+        module
+    }
+
+    /// The warm compiler started over the store the first build left, its own first build a warm
+    /// one, so the first edit finds it standing.
+    fn primed() {
+        let _ = self.warm_said()
     }
 
     /// ONE BUILD BY THE WARM COMPILER, `avra build --kept_warm`: a child kept between builds, so
@@ -589,7 +598,7 @@ impl Page {
 
     /// THE FIRST BUILD IS A CHILD OF ITS OWN, which ends: it is the cold one, the heaviest a page
     /// asks, and a warm compiler that made it would stand holding that memory while the page is
-    /// served. The warm compiler starts with the first edit, whose build is small.
+    /// served. The warm compiler starts after it, over the store it left.
     fn once_said() -> Result<WarmSaid, string> {
         let asked = cmd(self.compiler, self.build_words(false)) with { env: inherited() }
         // LICENSED input.live_process: the first build is a process this server runs, never an input of what is built
