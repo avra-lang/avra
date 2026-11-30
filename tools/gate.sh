@@ -769,6 +769,10 @@ kept_slice() {
         [ ! -f "$b" ] || { mkdir -p "$kd/by-file" && cp "$b" "$kd/by-file/$s--$(basename "$b")"; }
     done
     if [ "$3" != 0 ]; then [ ! -d "build/gate/$s" ] || cp -a "build/gate/$s" "$kd/failed/$s"; fi
+    # THE VERDICTS ITS TESTS KEPT, by package, for the next gate to lay (a landing publishes them beside the builder)
+    find packages -path '*/.avra-cache/verdicts' -type d -prune | while read -r v; do
+        mkdir -p "$kd/verdicts-kept/$v" && cp -Rn "$v/." "$kd/verdicts-kept/$v/"
+    done
 }
 
 # held <package> <log> <status>: whether a suite run of `package` that exited `status` holds as a gate's
@@ -1021,7 +1025,18 @@ judged() {
 
 # every store under the packages named emptied — a nested package's and a program test's too — so the
 # rows after read them cold
-cold() { for p in "$@"; do find "packages/$p" -name .avra-cache -prune -exec find {} -delete \; ; done; return 0; }
+# A package stands cold with its kept verdicts: each is keyed by the objects its test's program is built from,
+# so it stands only while they do, and a cold store asks them again
+cold() {
+    for p in "$@"; do
+        for c in $(find "packages/$p" -name .avra-cache -type d -prune); do
+            [ ! -d "$c/verdicts" ] || mv "$c/verdicts" "$c.verdicts-kept"
+            find "$c" -delete
+            [ ! -d "$c.verdicts-kept" ] || { mkdir -p "$c" && mv "$c.verdicts-kept" "$c/verdicts"; }
+        done
+    done
+    return 0
+}
 
 # build/avra as HEAD's compiler: kept when it was built from this tree's compiler source, else made in
 # ONE generation — from the committed seed's link where no compiler stands, else from the one that does
