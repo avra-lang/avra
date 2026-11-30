@@ -168,9 +168,9 @@ witness-b|5|the witnesses and attacks of witness_b_rows, dealt in turn
 idioms|4|check --baseline tools/idioms.baseline on every package root the manifests name but std-avrac and cli, dealt in turn; a root tools/gate/checks.owed names is judged by its line
 pkgs|2|test every package's suite no slice above names, of the packages the diff from <base> reaches (tools/affected_packages.sh; every one where there is no <base>), dealt by their measured seconds; an owed one (tools/gate/suites.owed) judged by its line
 cost-warm|1|make cost, COST_PART=warm: the cli's cold check once, then every warm edit over the store it leaves, each meeting the store the one before it left
-cost-matrix-build-bare|4|cost.sh --uncounted, COST_PART=matrix-build-bare: the warm-edit matrix met by a warm build, each part the cold build and a share of the edits (COST_EDITS) dealt in turn
-cost-matrix-check-laid|2|cost.sh --uncounted, COST_PART=matrix-check-laid: the warm-edit matrix met by a warm check, generation 2's std answers (cost-answers-gen2) laid beside it, each part the cold check and a share of the edits (COST_EDITS) dealt in turn
-cost-matrix-build-laid|4|cost.sh --uncounted, COST_PART=matrix-build-laid: the same, generation 2's std answers laid
+cost-matrix-build-bare|1|cost.sh --uncounted, COST_PART=matrix-build-bare: the warm-edit matrix met by a warm build — the cold build once, then every edit over the store it leaves
+cost-matrix-check-laid|1|cost.sh --uncounted, COST_PART=matrix-check-laid: the warm-edit matrix met by a warm check, generation 2's std answers (cost-answers-gen2) laid beside it — the cold check once, then every edit
+cost-matrix-build-laid|1|cost.sh --uncounted, COST_PART=matrix-build-laid: the same met by a warm build, generation 2's std answers laid — the cold build once, then every edit
 keepers-b|4|every keeper of KEEPERS_B no other slice runs, a row each, dealt in turn, the browser's libraries beside it
 keepers-tw|4|tool-witnesses, a share of its witnesses each (TOOL_WITNESS_SHARD), every witness its seconds
 keepers-alone|2|KEEPERS_ALONE, held to a clock and alone on its runner: runtime-mutations' part (MUTATION_SHARD); the runtime tests are program's rows
