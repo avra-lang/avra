@@ -29,6 +29,7 @@ use defect.{defect}
 use hash_keyed_table.{HashKeyedTable, ReadTable, hash_keyed_table, read_table}
 use interned.{hash_word, text_key}
 use query_times.{QueryTimes, TimedSide, query_times}
+use census.{quiet_closed, quiet_opened}
 use saved_layout.{SavedBytes, SavedList, SavedSlots, SavedSource}
 use answer_record.{
     AnswerRecord,
@@ -528,7 +529,7 @@ impl QueryEngine {
         let definition = self.definition_of(asked)
         if definition.is_input || definition.code_hash.is_empty() { return null }
         let timed = self.times.get()
-        if timed != null { timed!.opened(asked.query_name, TimedSide.Reused, self.definition_of(asked).pass) }
+        if timed != null { self.timing_opened(timed!, asked, TimedSide.Reused) }
         let answer = self.standing_answer(asked)
         self.times.get()?.closed()
         if answer != null {
@@ -1018,6 +1019,13 @@ impl QueryEngine {
     /// Where this process's asks spent their time, absent while they aren't timed.
     fn kept_times() -> QueryTimes? { self.times.get() }
 
+    /// The timing of `asked` opened, its family and pass read under the quiet mark.
+    fn timing_opened(timed: QueryTimes, asked: Question, side: TimedSide) {
+        quiet_opened()
+        timed.opened(asked.query_name, side, self.definition_of(asked).pass)
+        quiet_closed()
+    }
+
     /// Whether this process worked the question `asked` out while its asks were timed.
     fn worked_here(asked: Question) -> bool {
         let times? = self.times.get() else { return false }
@@ -1130,8 +1138,10 @@ impl QueryEngine {
                 // LICENSED input.clock: a timing reads the clock, never an input of what is built
                 let waited = now_ms() - from
                 if self.times.get() != null {
+                    quiet_opened()
                     waits()
                         .put(asked.query_name, (waits().get().get(asked.query_name) ?? 0) + waited)
+                    quiet_closed()
                 }
                 let reused = self.reused_answer(asked)
                 if reused != null { return reused! }
@@ -1140,8 +1150,8 @@ impl QueryEngine {
         }
         let timed = self.times.get()
         if timed != null {
-            timed!.opened(asked.query_name, TimedSide.Query, self.definition_of(asked).pass)
-            timed!.worked.put(asked.known_as, true)
+            self.timing_opened(timed!, asked, TimedSide.Query)
+            timed!.worked_as(asked.known_as)
         }
         let answer = self.worked_out(asked)
         self.times.get()?.closed()
@@ -1390,8 +1400,8 @@ impl QueryEngine {
         let outer = self.opened(asked, reads)
         let timed = self.times.get()
         if timed != null {
-            timed!.opened(asked.query_name, TimedSide.Folded, self.definition_of(asked).pass)
-            timed!.worked.put(asked.known_as, true)
+            self.timing_opened(timed!, asked, TimedSide.Folded)
+            timed!.worked_as(asked.known_as)
         }
         let bytes = step(self, asked.arguments, last, [m! for m in moved])
         self.times.get()?.closed()

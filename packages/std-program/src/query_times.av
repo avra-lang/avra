@@ -5,6 +5,7 @@ use answer_record.{ContentHash}
 use hash_keyed_table.{HashKeyedTable, hash_keyed_table}
 use sorted.{sorted_by}
 use @std.time.{now_ns}
+use census.{quiet_closed, quiet_opened}
 
 // LICENSED input.clock: a timing reads the clock, never an input of what is built
 extern fn avra_cpu_ns() -> int
@@ -41,7 +42,15 @@ export type QueryTimes = {
     worked: HashKeyedTable<bool>,
 }
 
+/// A clock made under the census's quiet mark, so its tables are quiet for their whole life.
 export fn query_times() -> QueryTimes {
+    quiet_opened()
+    let times = clock_made()
+    quiet_closed()
+    times
+}
+
+fn clock_made() -> QueryTimes {
     let open: Cell<List<OpenAsk>> = Cell.new([])
     // LICENSED input.clock: a timing reads the clock, never an input of what is built
     let before = avra_cpu_ns()
@@ -68,8 +77,10 @@ export fn query_times() -> QueryTimes {
 export const START_UP: string = "the process before this clock"
 
 impl QueryTimes {
-    /// Opens an ask of `family`, of the pass `pass`.
+    /// Opens an ask of `family`, of the pass `pass`, under the quiet mark: a timing is never the work
+    /// it times.
     fn opened(family: string, side: TimedSide, pass: Pass?) {
+        quiet_opened()
         self
             .open
             .push(
@@ -84,10 +95,25 @@ impl QueryTimes {
                     pass: pass,
                 },
             )
+        quiet_closed()
     }
 
-    /// Closes the innermost ask, charging its time to its family and to whoever asked it.
+    /// Files `known_as` among the questions this process worked out, under the quiet mark.
+    fn worked_as(known_as: ContentHash) {
+        quiet_opened()
+        self.worked.put(known_as, true)
+        quiet_closed()
+    }
+
+    /// Closes the innermost ask under the quiet mark.
     fn closed() {
+        quiet_opened()
+        self.charged()
+        quiet_closed()
+    }
+
+    /// The innermost ask closed, its time charged to its family and to whoever asked it.
+    fn charged() {
         let open = self.open.get()
         let ask? = open.last() else { return }
         // LICENSED input.clock: a timing reads the clock, never an input of what is built
