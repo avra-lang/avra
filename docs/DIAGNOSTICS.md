@@ -6928,6 +6928,26 @@ error[type.cell_map]: `put` inserts into the map a cell holds, and this cell hol
 help: put values in through a `Cell<Map<string, V>>`
 ```
 
+## type.cell_list
+
+`push`, `set_at` and `taken_at` need a cell holding a list
+
+```avra
+let c = Cell.new(1)
+c.push(2)
+1
+```
+
+```
+error[type.cell_list]: `push` works the list a cell holds, and this cell holds `int`
+  ╭─[<source>:2:1]
+2 │ c.push(2)
+  · ┬
+  · ╰── not a list
+──╯
+help: hold the elements in a `Cell<List<T>>`
+```
+
 ## type.interp_hole
 
 an interpolation hole prints as a scalar or string
