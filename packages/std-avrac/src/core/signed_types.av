@@ -399,7 +399,6 @@ impl SignedType {
     /// Whether `found` fills every type parameter this type names.
     fn fills_all(found: Map<string, SignedType>) -> bool { self.parameters().all((at) -> found.has("${at}")) }
 
-    /// The places of the type parameters this type names, each once per naming.
     /// Whether a type parameter stands anywhere in this type: its head, its arguments, its seats,
     /// its answer or its alternatives. Binding or filling a type that names none answers it as it is.
     fn mentions_parameter() -> bool {
@@ -411,14 +410,28 @@ impl SignedType {
             self.alternatives.any(it.mentions_parameter())
     }
 
+    /// The places of the type parameters a fill can pin in this type, each once per naming: those
+    /// its `pinning_parts` name, never one only a union's member names. A substitution reaches a
+    /// union's members too — that is `mentions_parameter`'s question, not this one.
     fn parameters() -> List<int> {
-        let own = match self.head { .Parameter(index, _) -> [index], rest -> [] }
-        let parts = self
-            .args
-            .concat([s.ty for s in self.seats])
-            .concat(if self.answer == null { [] } else { [self.answer!] })
-        own.concat(flatten([p.parameters() for p in parts]))
+        gathered_under(
+            self,
+            (t: SignedType) -> t.pinning_parts(),
+            (t: SignedType) -> t.parameter_index(),
+        )
     }
+
+    /// The type parameter place this type is, where it is one.
+    fn parameter_index() -> int? {
+        match self.head { .Parameter(index, _) -> index, rest -> null }
+    }
+
+    /// The types a fill can pin a parameter through, which `unifies` walks: its arguments, a fn
+    /// type's seats and answer, and never a union's members, which no fill pins.
+    fn pinning_parts() -> List<SignedType> { self.args.concat([s.ty for s in self.seats]).concat(some_list(self.answer)) }
+
+    /// Every type this one is made of: what a fill pins through, and a union's members.
+    fn parts() -> List<SignedType> { self.pinning_parts().concat(self.alternatives) }
 
     /// One past the highest type parameter place this type names.
     fn parameters_named() -> int {
@@ -454,13 +467,11 @@ impl SignedType {
 
     /// Each type parameter any part of this type names, as the type it is.
     fn parameter_types() -> List<SignedType> {
-        let own = match self.head { .Parameter(_, _) -> [self with { nulls: 0 }], rest -> [] }
-        let parts = self
-            .args
-            .concat([s.ty for s in self.seats])
-            .concat(some_list(self.answer))
-            .concat(self.alternatives)
-        own.concat(flatten([p.parameter_types() for p in parts]))
+        gathered_under(
+            self,
+            (t: SignedType) -> t.parts(),
+            (t: SignedType) -> if t.head is .Parameter { t with { nulls: 0 } } else { null },
+        )
     }
 
     /// Whether any part of this type is one the body decides.
