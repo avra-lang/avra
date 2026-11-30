@@ -83,8 +83,8 @@ case $plant in
         word='planted_read.av'
         ;;
     externs)
-        printf 'extern fn avra_planted_width(n: int) -> int\n' >packages/cli/src/commands/planted_extern.av
-        word='avra_planted_width'
+        printf 'extern fn avra_planted_ptr() -> ptr\n' >packages/cli/src/commands/planted_extern.av
+        word='avra_planted_ptr'
         ;;
     layers)
         printf 'use compiler.{analyze}\n' >packages/std-avrac/src/core/planted_layer.av

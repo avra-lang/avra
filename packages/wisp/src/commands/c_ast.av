@@ -1,0 +1,199 @@
+//! THE C A BODY CHECK READS, AS CLANG RESOLVED IT. `clang -ast-dump` prints each declaration as an
+//! indented tree; a call names its callee by the declaration clang bound (`Function 0x… 'getenv'`)
+//! and an argument names the parameter it reads by its own (`ParmVar 0x… 'name'`). So what a body
+//! calls, and which of its seats it hands over, is read by identity, never by its spelling.
+use @std.text.{lines, parse_int}
+
+/// One function a C file defines: its parameters, its answer's type, each call it makes and each
+/// callee whose answer it returns.
+export type CBody = {
+    name: string,
+    file: string,
+    line: int,
+    answer: string,
+    params: List<CParam>,
+    calls: List<CCall>,
+    returned: List<string>,
+}
+
+/// One parameter: the declaration clang names it by, its name and its type as written.
+export type CParam = { id: string, name: string, ty: string }
+
+/// One call: the function it names, and for each argument the parameters (by position) it reads.
+export type CCall = { callee: string, args: List<List<int>> }
+
+/// One line of the dump: how deep it stands and what it says.
+type Node = { depth: int, text: string }
+
+/// Every function the dump of `main` defines in `main` itself, in the order it defines them.
+export fn c_bodies(main: string, dump: string) -> List<CBody> {
+    let nodes = lines(dump).map(node_of(it))
+    mut file = ""
+    mut out: List<CBody> = []
+    for i, n in nodes {
+        let own = if n.depth == 1 { decl_file(n.text) ?? file } else { file }
+        file = last_file(n.text) ?? file
+        if n.depth == 1 && n.text.starts_with("FunctionDecl ") && own == main {
+            let body? = body_at(nodes, i, own) else { continue }
+            out.push(body)
+        }
+    }
+    out
+}
+
+/// The node a line says: its depth is the width of its tree prefix, two characters a level.
+fn node_of(line: string) -> Node {
+    let b = line.bytes()
+    let at = [i for i in 0..b.length].find((i) -> !tree_mark(b.at(i))) ?? b.length
+    Node { depth: at / 2, text: line.substring(at, line.length) }
+}
+
+/// Whether an octet is part of the tree's drawing: a space, `|`, `` ` `` or `-`.
+fn tree_mark(c: int) -> bool { c == 32 || c == 124 || c == 96 || c == 45 }
+
+/// The body of the function declared at `i`, when it has one.
+fn body_at(nodes: List<Node>, i: int, file: string) -> CBody? {
+    let end = subtree_end(nodes, i)
+    if ![k for k in i + 1..end]
+        .any(nodes[it].depth == 2 && nodes[it].text.starts_with("CompoundStmt ")) {
+        return null
+    }
+    let params = [param_of(nodes[k].text) for k in i + 1..end if nodes[k].depth == 2 && nodes[k].text.starts_with("ParmVarDecl ")]
+    let ids = params.map(it.id)
+    CBody {
+        name: decl_name(nodes[i].text),
+        file: file,
+        line: decl_line(nodes[i].text),
+        answer: answer_of(quoted(nodes[i].text) ?? ""),
+        params: params,
+        calls: [call_at(nodes, k, ids) for k in i..end if nodes[k].text.starts_with("CallExpr ")],
+        returned: [c for k in i..end if nodes[k].text.starts_with("ReturnStmt ") for c in some_text(returned_call(nodes, k))],
+    }
+}
+
+/// The index just past the subtree of the node at `i`.
+fn subtree_end(nodes: List<Node>, i: int) -> int {
+    let d = nodes[i].depth
+    [k for k in i + 1..nodes.length].find(nodes[it].depth <= d) ?? nodes.length
+}
+
+/// The children of the node at `i`, in order.
+fn children(nodes: List<Node>, i: int) -> List<int> {
+    [k for k in i + 1..subtree_end(nodes, i) if nodes[k].depth == nodes[i].depth + 1]
+}
+
+/// A call: its callee is the first function its first child names, and each later child is an
+/// argument, read for the parameters it names.
+fn call_at(nodes: List<Node>, k: int, ids: List<string>) -> CCall {
+    let kids = children(nodes, k)
+    let first = kids.first() ?? k
+    CCall {
+        callee: [f for n in first..subtree_end(nodes, first) for f in some_text(function_named(nodes[n].text))]
+            .first() ?? "",
+        args: [read_params(nodes, a, ids) for a in kids.drop(1)],
+    }
+}
+
+/// The positions of the parameters the subtree at `a` reads.
+fn read_params(nodes: List<Node>, a: int, ids: List<string>) -> List<int> {
+    [j for n in a..subtree_end(nodes, a) for id in some_text(param_read(nodes[n].text)) for j in [ids.index_of(id)] if j >= 0]
+}
+
+/// The function a `return` answers the call of, through casts and parentheses.
+fn returned_call(nodes: List<Node>, k: int) -> string? {
+    let child? = children(nodes, k).first() else { return null }
+    let t = nodes[child].text
+    if t.starts_with("ImplicitCastExpr ") ||
+        t.starts_with("CStyleCastExpr ") ||
+        t.starts_with("ParenExpr ") {
+        return returned_call(nodes, child)
+    }
+    if !t.starts_with("CallExpr ") { return null }
+    call_at(nodes, child, []).callee
+}
+
+/// A parameter declaration's id, name and type.
+fn param_of(text: string) -> CParam {
+    let words = text.split(" ")
+    let named = decl_name(text)
+    CParam {
+        id: words[1],
+        name: if named.contains(":") || named == "used" || named == "referenced" { "" } else { named },
+        ty: quoted(text) ?? "",
+    }
+}
+
+/// The name a declaration line gives: the last word before its first quoted type.
+fn decl_name(text: string) -> string {
+    let head = text.substring(0, before(text, "'")).trim()
+    head.split(" ").last() ?? ""
+}
+
+/// The 1-based line a declaration's name stands on: its `line:N:C` word, else 0.
+fn decl_line(text: string) -> int {
+    let head = text.substring(0, before(text, "'"))
+    let at? = head.split(" ").filter(it.starts_with("line:")).last() else { return 0 }
+    parse_int(at.split(":")[1]) ?? 0
+}
+
+/// The first single-quoted text on a line.
+fn quoted(text: string) -> string? {
+    let open = text.index_of("'")
+    if open < 0 { return null }
+    let rest = text.substring(open + 1, text.length)
+    let close = rest.index_of("'")
+    if close < 0 { return null }
+    rest.substring(0, close)
+}
+
+/// A function type's answer: what stands before its parameter list.
+fn answer_of(ty: string) -> string { ty.substring(0, before(ty, "(")).trim() }
+
+/// The function a reference names: `… Function 0x… 'name' …`.
+fn function_named(text: string) -> string? { named_after(text, " Function 0x") }
+
+/// The parameter a reference reads: `… ParmVar 0x… 'name' …`, by its declaration's id.
+fn param_read(text: string) -> string? {
+    let at = text.index_of(" ParmVar 0x")
+    if at < 0 { return null }
+    text.substring(at + 9, text.length).split(" ").first()
+}
+
+/// The quoted name after `mark` and the id that follows it.
+fn named_after(text: string, mark: string) -> string? {
+    let at = text.index_of(mark)
+    if at < 0 { return null }
+    quoted(text.substring(at + mark.length, text.length))
+}
+
+/// The file a declaration's range opens in, when its first location names one.
+fn decl_file(text: string) -> string? {
+    let open = text.index_of("<")
+    if open < 0 { return null }
+    file_of(text.substring(open + 1, text.length).split(",").first() ?? "")
+}
+
+/// The file the last location on a line names, which every later `line:` location is in.
+fn last_file(text: string) -> string? { [f for w in location_words(text) for f in some_text(file_of(w))].last() }
+
+/// The words of a line that may be locations.
+fn location_words(text: string) -> List<string> { text.split(" ").map(it.replace("<", "").replace(">", "").replace(",", "")) }
+
+/// The file a location word names: `path:L:C`, never `line:L:C` or `col:C`.
+fn file_of(word: string) -> string? {
+    let parts = word.split(":")
+    if parts.length < 3 || parts[0] == "line" || parts[0] == "col" || parts[0].is_empty() { return null }
+    parts.take(parts.length - 2).join(":")
+}
+
+/// A text as a list of none or one, for a comprehension to read.
+fn some_text(t: string?) -> List<string> {
+    let held? = t else { return [] }
+    [held]
+}
+
+/// Where `mark` first stands in `text`, or its end where it stands nowhere.
+fn before(text: string, mark: string) -> int {
+    let at = text.index_of(mark)
+    if at < 0 { text.length } else { at }
+}
