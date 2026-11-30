@@ -65,6 +65,7 @@ jobs:
       answers_run: ${{ steps.answers_keyed.outputs.run }}
       makers: ${{ steps.slices.outputs.makers }}
       cost_slices: ${{ steps.slices.outputs.cost_slices }}
+      cost_shares: ${{ steps.slices.outputs.cost_shares }}
       parts: ${{ steps.slices.outputs.parts }}
     steps:
       - uses: actions/checkout@v4
@@ -265,7 +266,10 @@ jobs:
           else dealt=$(sh tools/gate.sh shares "$GATE_SHARES" "$GATE_SHARE_SECONDS"); fi
           # the snapshot answers' maker runs on the build runner, so it is no share's
           dealt=$(printf '%s\n' "$dealt" | grep -vE '^share-0+ ' || :)
-          # THE COST SLICES run on the cost job's four places, never in a share
+          # THE COST SHARES: the shares the dealer gave the cost pool, run beside the test shares and told, never waited for
+          costed=$(printf '%s\n' "$dealt" | awk 'NF > 1 { all = 1; for (i = 2; i <= NF; i++) if ($i !~ /^cost-/) all = 0; if (all) print }')
+          echo "cost_shares=$(printf '%s\n' "$costed" | lines)" >> "$GITHUB_OUTPUT"
+          printf '%s\n' "$costed" | sed 's/^/gate: cost share /'
           dealt=$(printf '%s\n' "$dealt" | awk '{ l = $1; for (i = 2; i <= NF; i++) if ($i !~ /^cost-/) l = l " " $i; if (l != $1) print l }')
           echo "cost_slices=$(sh tools/gate.sh list | awk '$1 ~ /^cost-/ && $1 != "cost-answers" { printf "%s ", $1 }')" >> "$GITHUB_OUTPUT"
           # THE MAKERS lead the shares: a part of the std answers each, where no run kept them, and the suites and
@@ -288,7 +292,7 @@ jobs:
           retention-days: 3
           if-no-files-found: error
   # THE COST RUNNER: the census compiler, the snapshot's answers and the warm store, made once by the pack's
-  # generation 1, then every cost slice on four places. Told, never waited for. The std answers,
+  # generation 1 for the cost shares, which wait for each by name. Told, never waited for. The std answers,
   # the suites and the dev server are the shares' own makers, and a slice waits for what it lays alone.
   cost:
     needs: [seed]
@@ -456,18 +460,6 @@ jobs:
       - if: needs.seed.outputs.whole == '' && needs.seed.outputs.measured == '1' && contains(fromJSON(needs.seed.outputs.slices), 'cost-warm-edits-1')
         uses: actions/upload-artifact@v4
         with: { name: gate-cost-store, path: build/cost-store.tar.gz, retention-days: 3, if-no-files-found: error }
-      # THE COST SLICES, on this runner's four places once the census, the snapshot's answers and the warm store
-      # stand (tools/cost.sh: a cold part takes any free place on its core, what lays measures at /tmp/avra-cost)
-      - if: needs.seed.outputs.cost_slices != ''
-        name: cost slices
-        timeout-minutes: 90
-        run: |
-          mkdir -p build/gate/in/census build/gate/in/store build/gate/in/cost-answers
-          cp build/gate/census-*.tar.gz build/gate/in/census/ && touch build/gate/in/census.done
-          [ ! -f build/cost-store.tar.gz ] || { cp build/cost-store.tar.gz build/gate/in/store/ && touch build/gate/in/store.done; }
-          [ ! -d build/cost-answers ] || { tar -czf build/gate/in/cost-answers/cost-answers.tar.gz -C build cost-answers && touch build/gate/in/cost-answers.done; }
-          touch build/gate/in/.all
-          sh tools/gate.sh share cost ${{ needs.seed.outputs.cost_slices }}
       - if: always()
         uses: actions/upload-artifact@v4
         with: { name: gate-cost-verdicts, path: gate-kept/verdict/, retention-days: 7, if-no-files-found: ignore }
@@ -765,6 +757,45 @@ jobs:
         with: { name: gate-suites-std-avrac, path: build/gate/in/suites-std-avrac }
       - if: ${{ !cancelled() && steps.holds.outputs.need_suites_std_avrac == '1' }}
         run: mkdir -p build/gate/in && if [ '${{ steps.get_suites_std_avrac.outcome }}' = success ]; then touch build/gate/in/suites-std-avrac.done; else touch build/gate/in/suites-std-avrac.never; fi
+      - if: ${{ !cancelled() && steps.holds.outputs.need_census == '1' }}
+        id: wait_census
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: sh tools/gate.sh awaited 'gate-census' 1 census cost
+      - if: ${{ !cancelled() && steps.wait_census.outcome == 'success' }}
+        id: get_census
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with: { name: gate-census, path: build/gate/in/census }
+      - if: ${{ !cancelled() && steps.holds.outputs.need_census == '1' }}
+        run: mkdir -p build/gate/in && if [ '${{ steps.get_census.outcome }}' = success ]; then touch build/gate/in/census.done; else touch build/gate/in/census.never; fi
+      - if: ${{ !cancelled() && steps.holds.outputs.need_store == '1' }}
+        id: wait_store
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: sh tools/gate.sh awaited 'gate-cost-store' 1 store cost
+      - if: ${{ !cancelled() && steps.wait_store.outcome == 'success' }}
+        id: get_store
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with: { name: gate-cost-store, path: build/gate/in/store }
+      - if: ${{ !cancelled() && steps.holds.outputs.need_store == '1' }}
+        run: mkdir -p build/gate/in && if [ '${{ steps.get_store.outcome }}' = success ]; then touch build/gate/in/store.done; else touch build/gate/in/store.never; fi
+      - if: ${{ !cancelled() && steps.holds.outputs.need_cost_answers == '1' }}
+        id: wait_cost_answers
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: sh tools/gate.sh awaited 'gate-cost-answers-made' 1 cost-answers cost
+      - if: ${{ !cancelled() && steps.wait_cost_answers.outcome == 'success' }}
+        id: get_cost_answers
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with: { name: gate-cost-answers-made, path: build/gate/in/cost-answers }
+      - if: ${{ !cancelled() && steps.holds.outputs.need_cost_answers == '1' }}
+        run: mkdir -p build/gate/in && if [ '${{ steps.get_cost_answers.outcome }}' = success ]; then touch build/gate/in/cost-answers.done; else touch build/gate/in/cost-answers.never; fi
       - name: ${{ steps.holds.outputs.name }}
         if: ${{ !cancelled() }}
         timeout-minutes: 85
@@ -831,6 +862,22 @@ jobs:
           if-no-files-found: ignore
 
   # THE SHARES THAT WAIT: the same steps over the shares a slice of which lays the suites or counts with the census
+  # THE COST SHARES: the cost slices dealt to shares of their own, each starting the moment the cost runner's census,
+  # snapshot answers or warm store it waits for stands. Told, never waited for: no verdict needs them
+  cost-share:
+    name: ${{ matrix.share.name }}
+    needs: [seed]
+    if: ${{ !cancelled() && needs.seed.result == 'success' && needs.seed.outputs.cost_shares != '[]' && needs.seed.outputs.cost_shares != '' }}
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    container: *gate-image
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        share: ${{ fromJSON(needs.seed.outputs.cost_shares) }}
+    steps: *share-steps
+
   verdict:
     needs: [seed, gen2, macos-link, share]
     if: always()
