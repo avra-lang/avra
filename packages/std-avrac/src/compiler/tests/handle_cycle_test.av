@@ -1,0 +1,53 @@
+// A handle never stands in a cycle: a type that holds a `Handle<R>` and can reach itself — through a
+// fn, or through a cell whose content reaches it again — is refused where it is declared, and a type
+// that holds a handle and neither is not.
+use @std.avrac.testing.{judged, refused_with, shown}
+
+/// A resource, and `body` declaring what holds it.
+fn holding(body: string) -> string { "type Mapping = { }\n\n" + body + "\n1" }
+
+spec "compiler/handle_cycle — a handle in a type that can reach itself" {
+    given "refusals" {
+        then "a record holding a handle and a fn" {
+            refused_with(
+                holding("type Store = { mapping: Handle<Mapping>, verify: fn() -> bool }"),
+                "`Store` holds `Handle<Mapping>` through `mapping`, and can reach itself through `verify`, a fn",
+            )
+        }
+        then "a record whose cell holds the record again" {
+            refused_with(
+                holding("type Node = { mapping: Handle<Mapping>?, next: Cell<Node?> }"),
+                "`Node` holds `Handle<Mapping>` through `mapping`, and can reach itself through `next`, a `Cell` that holds it again",
+            )
+        }
+        then "a handle and a fn each a level down" {
+            refused_with(
+                holding(
+                    "type Inner = { mapping: Handle<Mapping> }\ntype Outer = { inner: Inner, hooks: List<fn(int) -> int> }",
+                ),
+                "`Outer` holds `Handle<Mapping>` through `inner`, and can reach itself through `hooks`, a fn",
+            )
+        }
+        then "an enum with a handle in one variant and a fn in another" {
+            refused_with(
+                holding("enum Held { Open(m: Handle<Mapping>), Waiting(then: fn() -> int) }"),
+                "`Held` holds `Handle<Mapping>` through `Open`, and can reach itself through `Waiting`, a fn",
+            )
+        }
+    }
+    given "twins that stand" {
+        then "a tree of handles holds no cell and no fn" {
+            shown(holding("type Tree = { mapping: Handle<Mapping>, kids: List<Tree> }")) == "1"
+        }
+        then "a cell that never reaches back" {
+            shown(holding("type Counted = { mapping: Handle<Mapping>, n: Cell<int> }")) == "1"
+        }
+        then "a fn with no handle" { shown(holding("type Plain = { f: fn() -> int }")) == "1" }
+    }
+    given "the rendering" {
+        then "the refusal names the law and what to hold the handle in" {
+            judged(holding("type Store = { mapping: Handle<Mapping>, verify: fn() -> bool }"))
+                .report() == "error[type.handle_cycle]: `Store` holds `Handle<Mapping>` through `mapping`, and can reach itself through `verify`, a fn\n  ╭─[<source>:3:1]\n3 │ type Store = { mapping: Handle<Mapping>, verify: fn() -> bool }\n  · ┬\n  · ╰── declared here\n──╯\nhelp: counting never frees a cycle, so the handle would never close — hold it in a type that holds no fn and no cell reaching back"
+        }
+    }
+}
