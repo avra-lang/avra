@@ -544,7 +544,12 @@ fn memory_ins(
                     out.push(i)
                 } else {
                     noted("moved: into a row that keeps it", 1)
-                    moves_on(open_scopes, parted, life, args.last()!, at)
+                    let mover = life.mover(open_scopes, at)!
+                    if same_reg(mover, args.last()!) {
+                        moves_on(open_scopes, parted, life, mover, at)
+                    } else {
+                        disowns(open_scopes, mover)
+                    }
                     out.push(Ins.CallRtVoid(moving!, args))
                 }
             },
@@ -1636,13 +1641,39 @@ impl Lives {
         Handover.Emptied(slot)
     }
 
-    /// The MOVING twin a slot write at `at` takes: its row has one, its
-    /// value is managed, dies there, and the innermost scope owns it.
+    /// The MOVING twin a slot write at `at` takes: its row has one, and a reference moves there.
     fn moved_into(open_scopes: Stack<Scope>, at: int) -> string? {
-        let v? = stored_value(self.ins[at]) else { return null }
         let callee? = moving_callee(self.ins[at]) else { return null }
-        if !self.layouts[v.index].counted() || !self.moves(open_scopes, v, at) { return null }
+        if self.mover(open_scopes, at) == null { return null }
         rt_moving_twin(callee)
+    }
+
+    /// The register whose reference a slot write at `at` moves: its managed value where that moves
+    /// there, else the box that value is the very box of (`!` on a counted box) where the value is
+    /// read for the last time there and the box dies there too, its own scope's alone.
+    fn mover(open_scopes: Stack<Scope>, at: int) -> Reg? {
+        let v? = stored_value(self.ins[at]) else { return null }
+        if !self.layouts[v.index].counted() { return null }
+        if self.moves(open_scopes, v, at) { return v }
+        let s? = self.aliased_source(v) else { return null }
+        if self.last[v.index] == at &&
+            self.death[s.index] == at &&
+            owned_top(open_scopes, s) &&
+            level_span(self.ins, self.defs[s.index], at) {
+            s
+        } else {
+            null
+        }
+    }
+
+    /// The box `v` is where a lending row answers its first seat's own box.
+    fn aliased_source(v: Reg) -> Reg? {
+        let d = self.defs[v.index]
+        if d < 0 { return null }
+        match self.ins[d] {
+            .CallRt(_, callee, args) -> if !rt_owns(callee) && rt_aliased_seats(callee).contains(0) { args.first() } else { null },
+            rest -> null,
+        }
     }
 
     /// Whether a store's value MOVES into the cell: it dies at the store and the innermost scope owns
