@@ -6,10 +6,9 @@
 #   1 an unrecorded read whose key doesn't cover its miss: faced_signature, the machine store poisoned
 #   2 orphans kept by a write: a new answer nothing reaches, written standing
 #   3 a directory listing that names the store beside its sources: a neighbour's save works again
-#   4 the stale-reader meet: what a reader that stands no more read, asked and written back — taken
-#     back WITH 5, which makes any place that comes back a root and so leaves the meet's ask
-#     harmless; the fuzzer's seat, seat, seat (a method's defaulted seat added, renamed twice) holds
-#     with 4 alone taken back and fails with both
+#   4 the stale reader: a place that stands no more proved from the frontier, what it read asked and
+#     written back — taken back WITH 5, which makes any place that comes back a root and so leaves
+#     that ask harmless
 #   5 a place that comes back not made a root: a record checked read by read works a lost answer out
 #     again, written standing where no root reaches it
 #   6 a rebased chain's roots: a root a delta made, rewritten as no root, lost over the base alone
