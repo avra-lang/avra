@@ -1,4 +1,4 @@
-//! The vocabulary a build links with: clang's words for a link, and the binary
+//! The vocabulary a build links with: a linker's words for a link, and the binary
 //! a source names.
 use compiler.backend.{
     unreached_dropped,
@@ -8,6 +8,7 @@ use compiler.backend.{
     host_kept_words,
     link_named,
 }
+use @std.path.{joined_path}
 
 /// WHERE A WASM MODULE'S OWN DATA BEGINS: past the low 64 KiB, which the runtime reads as holding no
 /// box (`AVRA_NULL_PAGE`, runtime/avra_hot.h). A static box laid lower is taken for none, so an open
@@ -15,26 +16,36 @@ use compiler.backend.{
 /// lay data unasked — from 1024, or after the stack — so the link says it.
 export const DATA_BASE: int = 65536
 
-/// The words a wasm link for `target` starts with: the driver's own target, which names crt1 and a
-/// libc; the binary's own data laid from `DATA_BASE`; its debug sections stripped unless `debug`; a
-/// reactor's entry where `reactor`; the host fns and the function table exported.
-export fn wasm_link_head(target: string, reactor: bool, debug: bool) -> List<string> {
-    ["-w", "--target=${target}", "-Wno-deprecated", "-Wl,--global-base=${DATA_BASE}"]
-        .concat(if debug { [] } else { ["-Wl,--strip-all"] })
-        .concat(if reactor { ["-mexec-model=reactor"].concat(reactor_entry_words()) } else { [] })
+/// THE WORDS A WASM LINK STARTS WITH, as `wasm-ld` itself reads them — no C compiler's driver
+/// between, which costs a process and a load of LLVM each link and adds only what is named here: the
+/// target's memory model, the WASI libc's directory `libc` and its start file — a reactor's, entered
+/// at `_initialize`, else a command's; the binary's own data laid from `DATA_BASE`; its debug sections
+/// stripped unless `debug`; a reactor's entry where `reactor`; the host fns and the function table
+/// exported.
+export fn wasm_link_head(target: string, reactor: bool, debug: bool, libc: string) -> List<string> {
+    ["-m", if target.starts_with("wasm64") { "wasm64" } else { "wasm32" }, "-L${libc}"]
+        .concat(
+            if reactor { [joined_path(libc, "crt1-reactor.o"), "--entry", "_initialize"] } else { [joined_path(libc, "crt1-command.o")] },
+        )
+        .concat(["--global-base=${DATA_BASE}"])
+        .concat(if debug { [] } else { ["--strip-all"] })
+        .concat(if reactor { reactor_entry_words() } else { [] })
         .concat(host_export_words())
         .concat(table_export_words())
 }
 
 /// The words a wasm link ends with: the wasm runtime archive `runtime`, the libraries WASI emulates
-/// and `setjmp`, and the module it writes at `out`.
-export fn wasm_link_tail(runtime: string, out: string) -> List<string> {
+/// and `setjmp`, the libc and the compiler's own builtins archive `builtins`, and the module it writes
+/// at `out`.
+export fn wasm_link_tail(runtime: string, builtins: string, out: string) -> List<string> {
     [
         runtime,
         "-lwasi-emulated-mman",
         "-lwasi-emulated-signal",
         "-lwasi-emulated-getpid",
         "-lsetjmp",
+        "-lc",
+        builtins,
         "-o",
         out,
     ]

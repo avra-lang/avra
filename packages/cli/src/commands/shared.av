@@ -59,7 +59,7 @@ fn triples_of(spelled: string) -> List<string> {
 }
 
 /// A C compiler and a triple it links a wasm module for.
-type WasmTools = { linker: Stamp, target: string }
+type WasmTools = { linker: Stamp, target: string, libc: string }
 
 /// Where a package manager puts an LLVM that carries a WASI libc, asked when
 /// `LLVM_PREFIX` names none: the system's own clang has none on macOS. One of two
@@ -139,10 +139,21 @@ fn fast_linker(look: ToolLookup, host: Stamp) -> Stamp? {
 /// Whether `clang` links a module for `triple`: where it says that target's
 /// startup object stands is a file. A clang with no libc for the target
 /// answers the bare name.
-fn links_wasm(clang: Tool, triple: string) -> bool {
-    match cmd(clang, ["--target=${triple}", "-print-file-name=crt1.o"]).outcome() {
-        .Ok(o) -> is_absolute(o.out.stdout.trim()) && exists(o.out.stdout.trim()),
-        .Err(_) -> false,
+fn links_wasm(clang: Tool, triple: string) -> bool { wasm_libc(clang, triple) != null }
+
+/// The directory of the WASI libc `clang` links for `triple`: where its start file stands; absent
+/// where it has none.
+fn wasm_libc(clang: Tool, triple: string) -> string? {
+    let crt? = printed_by(clang, triple, "-print-file-name=crt1.o") else { return null }
+    if !is_absolute(crt) || !exists(crt) { return null }
+    dir_of(crt)
+}
+
+/// What `clang` prints for `triple` asked `word`, absent where it ran unclean or printed nothing.
+fn printed_by(clang: Tool, triple: string, word: string) -> string? {
+    match cmd(clang, ["--target=${triple}", word]).outcome() {
+        .Ok(o) -> if status_of_exit(o.exit) == 0 && o.out.stdout.trim() != "" { o.out.stdout.trim() } else { null },
+        .Err(_) -> null,
     }
 }
 
@@ -151,14 +162,19 @@ fn links_wasm(clang: Tool, triple: string) -> bool {
 fn ran(s: Stamp) -> Tool { tool_at(s.path, s.path) }
 
 /// THE WASM TOOLCHAIN THIS MACHINE HAS: the first C compiler, of those that
-/// may link, with a WASI libc for one of the triples `spelled` may mean — or
-/// what was asked of which, so the refusal says what to point where.
+/// may link, with a WASI libc for one of the triples `spelled` may mean, each
+/// asked in turn until one has — or what was asked of which, so the refusal
+/// says what to point where.
 fn wasm_tools(look: ToolLookup, spelled: string) -> Result<WasmTools, string> {
     let triples = triples_of(spelled)
     let linkers = wasm_linkers(look)
-    let fits = [WasmTools { linker: clang, target: triple } for clang in linkers for triple in triples if links_wasm(ran(clang), triple)]
-    let first? = fits.first() else { return .Err(no_wasm_toolchain([l.path for l in linkers], triples)) }
-    first
+    for clang in linkers {
+        for triple in triples {
+            let libc? = wasm_libc(ran(clang), triple) else { continue }
+            return WasmTools { linker: clang, target: triple, libc: libc }
+        }
+    }
+    .Err(no_wasm_toolchain([l.path for l in linkers], triples))
 }
 
 /// Paths under the binary's directory, normalized.
@@ -450,11 +466,19 @@ export fn toolchain_with(
     }
     let wasm_opt? = (look.tool)(chosen(look, "WASM_OPT", "wasm-opt")) else { return .Err(unequipped(no_wasm_opt())) }
     if !exists(wasm_runtime_library()) { return .Err(unequipped(no_wasm_runtime(wasm_runtime_library()))) }
+    let clang = ran(wasm.linker)
+    let linker? = (look.tool)(
+        printed_by(clang, wasm.target, "-print-prog-name=wasm-ld") ?? "wasm-ld",
+    ) else { return .Err(unequipped(no_wasm_ld(wasm.linker.path))) }
+    let builtins = printed_by(clang, wasm.target, "-print-libgcc-file-name") ?? ""
+    if !exists(builtins) { return .Err(unequipped(no_wasm_builtins(wasm.linker.path))) }
     Toolchain {
         opt: default_opt(wasm.target),
         runtime: wasm_runtime_library(),
-        linker: wasm.linker.path,
-        tools: [wasm.linker, wasm_opt],
+        linker: linker.path,
+        tools: [wasm.linker, linker, wasm_opt],
+        libc: wasm.libc,
+        builtins: builtins,
         target: wasm.target,
         reactor: reactor,
         debug: debug,
@@ -624,6 +648,10 @@ fn no_apple_sdk(sdk: string) -> string {
 fn no_apple_runtime(at: string, sdk: string) -> string {
     "no ${sdk} runtime archive at ${at} — `make apple-runtime APPLE_SDK=${sdk}` builds it"
 }
+
+fn no_wasm_ld(clang: string) -> string { "a wasm link runs `wasm-ld` itself, and ${clang} names none it carries — install LLVM's lld beside it" }
+
+fn no_wasm_builtins(clang: string) -> string { "a wasm link names the compiler's builtins archive, and ${clang} names none for this target — install its compiler-rt for wasm" }
 
 fn no_wasm_opt() -> string {
     "a wasm build needs `wasm-opt` (binaryen) — set `WASM_OPT` or install it; the artifact must not depend on which machine built it"
