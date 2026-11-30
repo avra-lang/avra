@@ -31,9 +31,10 @@ env:
   # THE CAP: the most runners a gate deals its slices across, beside its seed and its verdict — one gate
   # in flight at a time takes them all; the dealer's "wants N shares" line says how far it may fall
   GATE_SHARES: 50
-  # THE DIAL: a share's target length in seconds; each pool takes as many shares as its work needs at it,
+  # THE DIAL: a share's target length in seconds, the time a pool has between its start and the path's end
+  # (seed → census → the answers' slices); each pool takes as many shares as its work needs at it,
   # GATE_SHARES the runners it may take at most
-  GATE_SHARE_SECONDS: 300
+  GATE_SHARE_SECONDS: 900
 
 jobs:
   seed:
@@ -258,7 +259,7 @@ jobs:
           echo "late_shares=$(pooled made | lines)" >> "$GITHUB_OUTPUT"
           echo "stored_shares=$(pooled stored | lines)" >> "$GITHUB_OUTPUT"
           ! printf '%s\n' "$dealt" | grep -qE ' (ui-board|ui-browser|storyboard|pkgs-dev-[0-9]+)( |$)' || echo "dev=1" >> "$GITHUB_OUTPUT"
-          echo "answers_shares=$(pooled answers-made | lines)" >> "$GITHUB_OUTPUT"
+          echo "answers_shares=$(pooled answers-made | lines | jq -c 'map(select(.slices != "cost-answers"))')" >> "$GITHUB_OUTPUT"
           echo "last_shares=$(pooled answers | lines)" >> "$GITHUB_OUTPUT"
           echo "browser_shares=$(printf '%s\n' "$dealt" | { grep -E ' keepers-(b|wasm|tw)( |-|$)' || :; } | lines | jq -c 'map(.name)')" >> "$GITHUB_OUTPUT"
           printf '%s\n' "$dealt" | sed 's/^/gate: share /'
@@ -390,7 +391,7 @@ jobs:
     if: needs.seed.outputs.whole == '' && needs.seed.outputs.measured == '1'
     runs-on: ubuntu-latest
     container: *gate-image
-    timeout-minutes: 20
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 2 }
@@ -459,6 +460,93 @@ jobs:
           path: build/gate/census-*.tar.gz
           retention-days: 7
           if-no-files-found: ignore
+
+      # THE SNAPSHOT'S STD ANSWERS ARE MADE HERE, beside the census compiler that makes them: the answers'
+      # slice (`cost-answers`) runs on this runner as share-0, so no runner starts, unpacks and lays the
+      # census again before the slices that lay the answers can begin
+      - if: needs.seed.outputs.whole == '' && contains(fromJSON(needs.seed.outputs.slices), 'cost-answers')
+        name: census compiler laid
+        run: tar -xzf build/gate/census-${{ needs.seed.outputs.sha8 }}.tar.gz
+      - if: needs.seed.outputs.whole == '' && contains(fromJSON(needs.seed.outputs.slices), 'cost-answers')
+        name: the landing's cost runs
+        run: |
+          if curl -fsSL --retry 3 -o cost-runs.tar.gz https://github.com/avra-lang/avra/releases/download/gate-builder/cost-runs.tar.gz \
+              && tar -tzf cost-runs.tar.gz | awk '$0 !~ /^cost-[a-z0-9-]+\.tar\.gz$/ { bad = 1 } END { exit bad }'; then
+            mkdir -p build/gate/cost-kept && tar -xzf cost-runs.tar.gz -C build/gate/cost-kept
+            echo "cost runs: the landing's $(ls build/gate/cost-kept | wc -l | tr -d ' '), laid at build/gate/cost-kept"
+          else
+            echo "cost runs: the release holds none this gate can read — every cost part measures"
+          fi
+          rm -f cost-runs.tar.gz
+      - name: keyed answers
+        id: answers
+        if: needs.seed.outputs.whole == '' && contains(fromJSON(needs.seed.outputs.slices), 'cost-answers')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          name="gate-cost-answers-$(sh tools/work built-from . | cut -d' ' -f1)-$(sha256sum tools/census_compiler.sh | cut -c1-16)"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          run=$(curl -fsS --retry 3 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts?name=$name&per_page=10" |
+            jq -r '[.artifacts[] | select(.expired == false)] | first | .workflow_run.id // empty') || run=
+          [ -n "$run" ] && echo "answers: run $run kept $name" || echo "answers: no run kept $name"
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+      - if: steps.answers.outputs.run != ''
+        uses: actions/download-artifact@v4
+        with: { name: "${{ steps.answers.outputs.name }}", path: keyed-answers, run-id: "${{ steps.answers.outputs.run }}", github-token: "${{ secrets.GITHUB_TOKEN }}" }
+      - if: steps.answers.outputs.run != ''
+        name: the keyed answers
+        run: |
+          for t in keyed-answers/*.tar.gz; do
+            tar -tzf "$t" | awk '$0 !~ /^cost-answers(\/|$)/ { bad = 1 } END { exit bad }' || { echo "answers: $t holds a path outside the answers — not laid"; continue; }
+            mkdir -p build && tar -xzf "$t" -C build && echo "answers: $t laid down; their own key judges them"
+          done
+      - name: cost answers
+        if: steps.answers.outputs.name != '' && steps.answers.outputs.run == ''
+        run: |
+          landed='${{ needs.seed.outputs.landed }}'
+          asset="cost-answers-$landed.tar.gz"
+          if [ -z "$landed" ] || ! curl -fsSL --retry 3 -o cost-answers.tar.gz "https://github.com/avra-lang/avra/releases/download/gate-builder/$asset"; then
+            echo "cost answers: program's key ${landed:-unread} has none of its own yet — the release's cost-answers.tar.gz, which a landing may be replacing"
+            asset=cost-answers.tar.gz
+            curl -fsSL --retry 3 -o cost-answers.tar.gz "https://github.com/avra-lang/avra/releases/download/gate-builder/$asset" || rm -f cost-answers.tar.gz
+          fi
+          if [ -f cost-answers.tar.gz ] \
+              && tar -tzf cost-answers.tar.gz | awk '$0 !~ /^cost-answers(\/|$)/ { bad = 1 } END { exit bad }'; then
+            mkdir -p build && tar -xzf cost-answers.tar.gz -C build && echo "cost answers: the release's $asset, laid down"
+          else
+            echo "cost answers: the release holds none this gate can read — the slice writes them"
+          fi
+          rm -f cost-answers.tar.gz
+      - if: steps.answers.outputs.name != ''
+        name: share-0
+        timeout-minutes: 30
+        run: sh tools/gate.sh share share-0 cost-answers
+      - name: made
+        id: made
+        if: always() && steps.answers.outputs.name != ''
+        run: |
+          grep -qs " PASS " gate-kept/verdict/cost-answers && echo "answers=1" >> "$GITHUB_OUTPUT" || :
+      - if: always() && steps.made.outputs.answers == '1'
+        run: tar -czf cost-answers.tar.gz -C build cost-answers
+      - if: always() && steps.made.outputs.answers == '1'
+        uses: actions/upload-artifact@v4
+        with: { name: gate-cost-answers-made, path: cost-answers.tar.gz, retention-days: 3, if-no-files-found: ignore }
+      - if: always() && steps.made.outputs.answers == '1'
+        uses: actions/upload-artifact@v4
+        with: { name: gate-cost-answers, path: cost-answers.tar.gz, retention-days: 7, if-no-files-found: ignore }
+      - if: always() && steps.made.outputs.answers == '1'
+        uses: actions/upload-artifact@v4
+        with: { name: "${{ steps.answers.outputs.name }}", path: cost-answers.tar.gz, retention-days: 7, if-no-files-found: ignore }
+      - if: always() && steps.answers.outputs.name != ''
+        uses: actions/upload-artifact@v4
+        with: { name: gate-costrun-share-0, path: gate-kept/costrun/, retention-days: 7, if-no-files-found: ignore }
+      - if: always() && steps.answers.outputs.name != ''
+        uses: actions/upload-artifact@v4
+        with: { name: gate-verdict-share-0, path: gate-kept/verdict/, retention-days: 7 }
+      - if: failure() && steps.answers.outputs.name != ''
+        uses: actions/upload-artifact@v4
+        with: { name: gate-share-0, path: gate-kept/failed/, retention-days: 7, if-no-files-found: ignore }
 
   # THE WARM STORE, MADE ONCE A GATE once the census is: the cli's cold check and its settle by the census
   # compiler, the census quiet, packed for every warm-edits part to lay (tools/gate.sh `cost-store`)
