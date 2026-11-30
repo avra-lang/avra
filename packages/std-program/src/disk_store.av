@@ -62,7 +62,7 @@ use frontier.{
 }
 use hash_keyed_table.{HashKeyedTable, hash_keyed_table}
 use vouch.{vouch_key}
-use input_stamps.{InputStamp, KeptStamps, kept_stamps_at, stamps_written}
+use input_stamps.{InputStamp, KeptStamps, kept_stamps_at, stamps_written_over}
 use package_sets.{KeptNameSet}
 use pack_collection.{
     Live,
@@ -1324,15 +1324,18 @@ impl AnswerStore for DiskStore {
         kept_stamps_at("${self.directory}/${STAMPS_FILE}", (path) -> named.path_of(path))
     }
 
-    /// Writes `stamps` at once, whole or not at all, each path named from this store, so the store
-    /// names no checkout: a stamp only ever spares a read whose answer the frontier still holds.
-    fn keep_input_stamps(stamps: List<InputStamp>) {
+    /// Writes `stamps` at once over `kept`, whole or not at all, each path named from this store, so
+    /// the store names no checkout: a stamp only ever spares a read whose answer the frontier still
+    /// holds.
+    fn keep_input_stamps(stamps: List<InputStamp>, kept: KeptStamps) {
         let _ = make_dirs(self.directory) catch ""
         // the directory every path is named from, normalized once: `StampPaths` reads from it so
         let directory = normalized(self.directory)
-        stamps_written(
+        stamps_written_over(
             "${self.directory}/${STAMPS_FILE}",
-            [s with { path: named_from(directory, door_normalized(s.path)) } for s in stamps],
+            kept,
+            stamps,
+            (s) -> s with { path: named_from(directory, door_normalized(s.path)) },
         )
     }
 }
@@ -1347,12 +1350,7 @@ impl StampPaths {
     /// The path `kept` names, read from the store's directory.
     fn path_of(kept: string) -> string {
         if is_absolute(kept) { return kept }
-        mut ups = 0
-        while kept.length >= 3 * ups + 2 &&
-            kept.substring(3 * ups, 3 * ups + 2) == ".." &&
-            (kept.length == 3 * ups + 2 || kept.substring(3 * ups + 2, 3 * ups + 3) == "/") {
-            ups = ups + 1
-        }
+        let ups = ups_leading(kept)
         // past the directory's root: as normalizing it names it, which a kept stamp rarely is
         if ups >= self.ancestors.length { return normalized(joined_path(self.ancestors[0], kept)) }
         let rest = if 3 * ups >= kept.length { "" } else { kept.substring(3 * ups, kept.length) }
@@ -1364,6 +1362,22 @@ impl StampPaths {
         }
     }
 }
+
+/// How many `..` steps `kept` starts with, each read a byte at a time.
+fn ups_leading(kept: string) -> int {
+    mut ups = 0
+    while kept.length >= 3 * ups + 2 &&
+        kept.char_code(3 * ups) == DOT &&
+        kept.char_code(3 * ups + 1) == DOT &&
+        (kept.length == 3 * ups + 2 || kept.char_code(3 * ups + 2) == SLASH) {
+        ups = ups + 1
+    }
+    ups
+}
+
+/// The octets of `.` and `/`.
+const DOT: int = 46
+const SLASH: int = 47
 
 /// The ancestors of `directory`, normalized, itself first: the base of each number of `..` steps.
 export fn stamp_paths_from(directory: string) -> StampPaths {
