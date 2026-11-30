@@ -153,6 +153,28 @@ measured_or_kept() {
     return $st
 }
 
+# generation 2 held where it differs from generation 1: its fixed point, its emit of the cli against generation
+# 1's, and its pack
+gen2_held() {
+    cp build/avra "$out/avra-gen2"
+    cap=$(awk '/^MemTotal:/ { print int($2 / 1024) - 1200 }' /proc/meminfo)
+    for g in gen2 gen1; do
+        cp "$out/avra-$g" build/avra
+        row "emit-$g" sh -c "AVRA_CAP_MB=$cap ./avra emit packages/cli > '$out/emit-$g.ll'"
+    done
+    cp "$out/avra-gen2" build/avra
+    cmp -s "$out/emit-gen1.ll" "$out/emit-gen2.ll"
+    judged gen2-emits-as-gen1 $?
+    find "$out/emit-gen1.ll" "$out/emit-gen2.ll" -delete
+    row compiler-gen3 env AVRA_PROGRAM_NET=0 AVRA_STD_ANSWERS=0 make avra
+    cmp -s build/avra "$out/avra-gen2" || echo "fact gen3-differs $(differs_at "$out/avra-gen2" build/avra)" >>"$out/rows"
+    cmp -s build/avra "$out/avra-gen2"
+    judged gen3-is-gen2 $?
+    cp "$out/avra-gen2" build/avra
+    row gen2-pack tar -czf "build/gate/compiler-gen2-$sha8.tar.gz" $(packed)
+    find "$out/avra-gen2" -delete
+}
+
 # THE SLICES THIS TREE'S GATE RUNS: every slice, the cost slices only where what they measure moved
 slices() {
     if cost_moved; then every_slice; else every_slice | grep -v '^cost-'; fi
@@ -1581,7 +1603,12 @@ if compiler; then
                 # WHERE THEY DIFFER: how many bytes, the first, and the ELF section it falls in — a stamp or one
                 # constant reads otherwise than a lowering that moved
                 [ "$same" = yes ] || echo "fact gen2-differs $(differs_at "$out/avra-gen1" build/avra)" >>"$out/rows"
-                judged gen2-is-gen1 "$([ "$same" = yes ] && echo 0 || echo 1)"
+                # WHERE THE CODEGEN MOVED, generation 1 is still this tree's source, so every program the slices
+                # compiled went through the new codegen; what generation 2 adds is the compiler's own code
+                # compiled by it. Two rows hold that: generation 3 is generation 2's bytes (the fixed point), and
+                # generation 2 emits the cli exactly as generation 1 does. Generation 2's pack is then the one
+                # the landing ships (compiler-gen2-<sha8>.tar.gz)
+                [ "$same" = yes ] || gen2_held
                 find "$out/avra-gen1" -delete
             fi
             ;;
