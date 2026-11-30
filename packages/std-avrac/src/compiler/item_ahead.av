@@ -110,7 +110,13 @@ export fn program_worked(
             items: (_engine: QueryEngine) -> parsed.program,
             is_known: (e, f) -> file_work_is_known(e, f, work, stands.contains(spelled_file(f))) &&
                 walk_known(e, walks),
-            ask: (e, f) -> file_work_done(e, f, work, stands.contains(spelled_file(f))),
+            ask: (e, f) -> file_work_done(
+                e,
+                f,
+                work,
+                stands.contains(spelled_file(f)),
+                walks?.package_name,
+            ),
             process_count: at.process_count,
             timed: at.timed,
             counted: at.counted,
@@ -364,9 +370,15 @@ fn file_work_is_known(engine: QueryEngine, file: SourceFileAddress, work: FileWo
 
 /// What `work` asks of `file`, its laws standing where `vouched`: how many bodies it lowered, or
 /// how many findings it holds.
-fn file_work_done(engine: QueryEngine, file: SourceFileAddress, work: FileWork, vouched: bool) -> int {
+fn file_work_done(
+    engine: QueryEngine,
+    file: SourceFileAddress,
+    work: FileWork,
+    vouched: bool,
+    program: string?,
+) -> int {
     match work {
-        .Built -> file_worked(engine, file, vouched),
+        .Built -> file_worked(engine, file, vouched, program),
         .Checked(package) -> file_checked(engine, file, package, vouched),
     }
 }
@@ -387,13 +399,14 @@ fn file_worked_is_known(engine: QueryEngine, file: SourceFileAddress, vouched: b
     (vouched || file_erring_is_known(engine, file)) && bodies_known(engine, file)
 }
 
-/// Every body `file` declares lowered, then, unless a verdict vouches for it, what every law finds in
+/// Every body `file` declares lowered, and each collect of it gathering over the closure of the
+/// walked package `program`, then, unless a verdict vouches for it, what every law finds in
 /// its written items, in one process so the laws read the typing the lowering held, then what a
 /// program's whole shape reads of the file alone: the host fns it declares, the fns its hosts are
 /// judged against, whether it runs a statement at its top, and whether a program gathers a const of
 /// it over its own closure, which every program's check asks of each file it reads. How many lowered.
-fn file_worked(engine: QueryEngine, file: SourceFileAddress, vouched: bool) -> int {
-    let lowered = bodies_lowered(engine, file)
+fn file_worked(engine: QueryEngine, file: SourceFileAddress, vouched: bool, program: string?) -> int {
+    let lowered = bodies_lowered(engine, file) + gathered_lowered(engine, file, program)
     if !vouched { let _ = file_erring(engine, file) }
     let _ = file_host_fns(engine, file)
     let _ = file_bound_fns(engine, file)
@@ -408,15 +421,16 @@ fn file_worked(engine: QueryEngine, file: SourceFileAddress, vouched: bool) -> i
 export fn dependent_worked(engine: QueryEngine, file: SourceFileAddress) -> int {
     let _ = file_declares(engine, file)
     let _ = file_reads(engine, file)
-    file_worked(engine, file, true)
+    file_worked(engine, file, true, null)
 }
 
 /// Every body `file` declares, written or generated, that the walk asks for with no layouts.
 fn declared_bodies(engine: QueryEngine, file: SourceFileAddress) -> List<DeclaredBody> { free_bodies(engine, file).concat(method_bodies(engine, file)) }
 
-/// The fns `file` declares, written then generated.
+/// The fns `file` declares, written then generated, and each top-level value a unit builds alike for
+/// every program (`built_alike`), which a walk asks for by its name as it asks for a fn.
 fn free_bodies(engine: QueryEngine, file: SourceFileAddress) -> List<DeclaredBody> {
-    [DeclaredBody.Free(file, d.name) for d in file_declares(engine, file).names.concat(generated_declares(engine, file).names) if d.kind == ItemKind.Fn]
+    [DeclaredBody.Free(file, d.name) for d in file_declares(engine, file).names.concat(generated_declares(engine, file).names) if d.kind == ItemKind.Fn || built_alike(engine, d)]
 }
 
 /// The methods and statics of every impl in `file` whose target takes no type parameters, written
@@ -469,6 +483,17 @@ fn body_lowered(engine: QueryEngine, b: DeclaredBody) -> bool {
             called_units_worked(engine, fn_facts_asked(engine, file, name)),
         .Method(at, name, statics) -> called_units_worked(engine, method_facts_asked(engine, at, name, statics)),
     }
+}
+
+/// Every collect `file` declares that gathers `in closure`, lowered as the program of the package
+/// `program` reads it, its facts asked as that program's walk asks them, and then those of each body
+/// only its calls name; none where no program is walked. How many lowered.
+fn gathered_lowered(engine: QueryEngine, file: SourceFileAddress, program: string?) -> int {
+    let p? = program else { return 0 }
+    [d for d in file_declares(engine, file).names.concat(generated_declares(engine, file).names) if d.kind == ItemKind.Collect &&
+        gathers_closure(engine, d) &&
+        called_units_worked(engine, body_facts(engine, BodyAsked.Gathered(file, d.name, p)))]
+        .length
 }
 
 /// Whether the fn `file` declares as `name` takes type parameters.
