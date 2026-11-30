@@ -1169,7 +1169,14 @@ row() {
         echo "row $name FAIL 0s (its tools/gate/rows.owed line names no owner or no reason)" >>"$out/rows"
         return 1
     fi
-    if sh tools/bounded.sh "$ROW_SECS" "$@" >"$out/$name.log" 2>&1; then
+    # an owed row never ends its slice: it is bounded by what the slice's budget has left, less a minute to say
+    # the verdict, so a hang it owes reads OWED and the slice's other rows keep theirs
+    bound=$ROW_SECS
+    if [ -n "$owed" ]; then
+        left=$((SLICE_SECS - ($(date +%s) - began) - 60))
+        [ "$left" -ge "$bound" ] || bound=$((left > 1 ? left : 1))
+    fi
+    if sh tools/bounded.sh "$bound" "$@" >"$out/$name.log" 2>&1; then
         if [ -n "$owed" ]; then
             echo "row $name pass $(( $(date +%s) - t0 ))s (owed by tools/gate/rows.owed: ${owed#* } — its owner strikes the line with the fix)" >>"$out/rows"
             return 0
