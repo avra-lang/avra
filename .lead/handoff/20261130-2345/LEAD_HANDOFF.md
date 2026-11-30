@@ -57,3 +57,9 @@ NEVER land: avra-lane-r3-warm-p0-laid (probe), lane/std-config/frozen-fork and p
 
 ## Owner decisions open
 CLAUDE.md subset lines (parity-types); five Python benchmark baselines; whether to hold 9e on the cost rows. Tickets: avra-8sb5.265-275 in .tasks/avra.db (local); t-* ids live in the lanes' tracker.
+
+## Corrections after the first push
+- 9e as pushed (`handoff/20261130-2345/batch-9e-partial`, 7371674a) is NOT a descendant of 9d2 (ae575609). Diff the two before building on it: `git cherry -v 7371674a ae575609`.
+- The watchdog flag is not the compile-slots red: it passes both with and without it (46537343404). Reported cause: a race in tools/compile_slots.sh `joined()`. ui-browser is still unexplained.
+- Since 053f05eb, on program, no slice measures ledger-edit-*; cost/ledger/edits.cost has stood unmeasured. Owner decision: restore it in the warm-edits parts, or strike the rows.
+- Runs in flight at handoff: 46538320435 (does the counting change explain releases +24-50%).
