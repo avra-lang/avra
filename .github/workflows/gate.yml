@@ -233,7 +233,6 @@ jobs:
           echo "costs=$(sh tools/gate.sh jobs | awk '$1 ~ /^cost-/ && $1 !~ /^cost-answers/ && $1 !~ /laid/ && $1 !~ /^cost-matrix-/ { print $1 }' | json)" >> "$GITHUB_OUTPUT"
           echo "lays=$(sh tools/gate.sh jobs | awk '$1 ~ /^cost-/ && $1 ~ /laid/ && $1 !~ /^cost-matrix-/ { print $1 }' | json)" >> "$GITHUB_OUTPUT"
           # THE MATRIX RUNS UNCOUNTED, by the seed's compiler of generation 2 (cost.sh --uncounted): it waits for no
-          # census, and its laid parts for generation 2's own answers (cost-answers-gen2)
           echo "frees=$(sh tools/gate.sh jobs | awk '$1 ~ /^cost-matrix-/ && $1 !~ /laid/ { print $1 }' | json)" >> "$GITHUB_OUTPUT"
           echo "frees_laid=$(sh tools/gate.sh jobs | awk '$1 ~ /^cost-matrix-/ && $1 ~ /laid/ { print $1 }' | json)" >> "$GITHUB_OUTPUT"
           # THE JOBS THAT CARRY THE BROWSER LEG (a keeper of KEEPERS_B, KEEPERS_WASM or the tool witnesses), which
@@ -444,21 +443,6 @@ jobs:
       - if: always() && steps.made.outputs.answers == '1'
         uses: actions/upload-artifact@v4
         with: { name: "${{ steps.answers.outputs.name }}", path: cost-answers.tar.gz, retention-days: 7, if-no-files-found: ignore }
-      # THE SNAPSHOT'S ANSWERS OF GENERATION 2, for the matrix parts that lay them, made here as the census's are
-      - if: steps.reuse.outputs.whole == '' && contains(fromJSON(steps.slices.outputs.list), 'cost-answers-gen2')
-        name: share-00
-        timeout-minutes: 30
-        run: sh tools/gate.sh share share-00 cost-answers-gen2
-      - if: always() && steps.reuse.outputs.whole == '' && contains(fromJSON(steps.slices.outputs.list), 'cost-answers-gen2')
-        name: made of generation 2
-        id: made2
-        run: |
-          grep -qs " PASS " gate-kept/verdict/cost-answers-gen2 && echo "gen2=1" >> "$GITHUB_OUTPUT" || :
-      - if: always() && steps.made2.outputs.gen2 == '1'
-        run: tar -czf cost-answers-gen2.tar.gz -C build cost-answers-gen2
-      - if: always() && steps.made2.outputs.gen2 == '1'
-        uses: actions/upload-artifact@v4
-        with: { name: gate-cost-answers-made-gen2, path: cost-answers-gen2.tar.gz, retention-days: 3, if-no-files-found: ignore }
       # THE WARM STORE, made once the census is, for every warm-edits part to lay
       - if: steps.reuse.outputs.whole == '' && steps.slices.outputs.measured == '1' && contains(fromJSON(steps.slices.outputs.list), 'cost-warm-edits-1')
         name: warm store
@@ -600,12 +584,11 @@ jobs:
           held=$(for s in "$@"; do printf '%s\n' "$s"; done)
           holds() { printf '%s\n' "$held" | grep -qE "$1"; }
           ! holds '^cost-' || echo "cost=1" >> "$GITHUB_OUTPUT"
-          [ -z "$(printf '%s\n' "$held" | grep -E '^cost-' | grep -vE '^cost-(matrix-.*|answers-gen2)$')" ] || echo "census=1" >> "$GITHUB_OUTPUT"
+          [ -z "$(printf '%s\n' "$held" | grep -E '^cost-' | grep -vE '^cost-matrix-.*$')" ] || echo "census=1" >> "$GITHUB_OUTPUT"
           ! holds '^keepers-(b|wasm|tw)(-|$)' || echo "browser=1" >> "$GITHUB_OUTPUT"
           ! holds '^(ui-board|ui-browser|storyboard|pkgs-dev-[0-9]+)$' || echo "dev=1" >> "$GITHUB_OUTPUT"
           ! holds '^cost-warm-edits-' || echo "store=1" >> "$GITHUB_OUTPUT"
           ! holds '^cost-answers$' || echo "answers=1" >> "$GITHUB_OUTPUT"
-          ! holds '^cost-answers-gen2$' || echo "gen2=1" >> "$GITHUB_OUTPUT"
           [ "$(sh tools/gate.sh tier "$@")" != answers ] || echo "lays=1" >> "$GITHUB_OUTPUT"
           echo "gate: ${{ matrix.share.name }} ${{ matrix.share.slices }}"
       - if: steps.holds.outputs.census == '1'
@@ -682,29 +665,6 @@ jobs:
       - if: steps.answers.outputs.run != ''
         uses: actions/download-artifact@v4
         with: { name: "${{ steps.answers.outputs.name }}", path: keyed-answers, run-id: "${{ steps.answers.outputs.run }}", github-token: "${{ secrets.GITHUB_TOKEN }}" }
-      - name: keyed answers of generation 2
-        id: answers2
-        if: steps.holds.outputs.gen2 == '1'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          name="gate-cost-answers-gen2-$(sh tools/work built-from . | cut -d' ' -f1)"
-          echo "name=$name" >> "$GITHUB_OUTPUT"
-          run=$(curl -fsS --retry 3 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
-            "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts?name=$name&per_page=10" |
-            jq -r '[.artifacts[] | select(.expired == false)] | first | .workflow_run.id // empty') || run=
-          [ -n "$run" ] && echo "answers: run $run kept $name" || echo "answers: no run kept $name"
-          echo "run=$run" >> "$GITHUB_OUTPUT"
-      - if: steps.answers2.outputs.run != ''
-        uses: actions/download-artifact@v4
-        with: { name: "${{ steps.answers2.outputs.name }}", path: keyed-answers, run-id: "${{ steps.answers2.outputs.run }}", github-token: "${{ secrets.GITHUB_TOKEN }}" }
-      - if: steps.answers.outputs.run != '' || steps.answers2.outputs.run != ''
-        name: the keyed answers
-        run: |
-          for t in keyed-answers/*.tar.gz; do
-            tar -tzf "$t" | awk '$0 !~ /^cost-answers(-gen2)?(\/|$)/ { bad = 1 } END { exit bad }' || { echo "answers: $t holds a path outside the answers — not laid"; continue; }
-            mkdir -p build && tar -xzf "$t" -C build && echo "answers: $t laid down; their own key judges them"
-          done
       - name: cost answers
         if: steps.holds.outputs.answers == '1' && steps.answers.outputs.run == ''
         run: |
@@ -735,7 +695,6 @@ jobs:
           made() { grep -qs " PASS " "gate-kept/verdict/$2" && echo "$1=1" >> "$GITHUB_OUTPUT" || :; }
           made build build
           made answers cost-answers
-          made gen2 cost-answers-gen2
       - if: always() && steps.made.outputs.build == '1' && hashFiles('gate-kept/builder-store.tar.gz') != ''
         uses: actions/upload-artifact@v4
         with:
@@ -766,22 +725,6 @@ jobs:
         with:
           name: ${{ steps.answers.outputs.name }}
           path: cost-answers.tar.gz
-          retention-days: 7
-          if-no-files-found: ignore
-      - if: always() && steps.made.outputs.gen2 == '1'
-        run: tar -czf cost-answers-gen2.tar.gz -C build cost-answers-gen2
-      - if: always() && steps.made.outputs.gen2 == '1'
-        uses: actions/upload-artifact@v4
-        with:
-          name: gate-cost-answers-made-gen2
-          path: cost-answers-gen2.tar.gz
-          retention-days: 3
-          if-no-files-found: ignore
-      - if: always() && steps.made.outputs.gen2 == '1' && steps.answers2.outputs.name != ''
-        uses: actions/upload-artifact@v4
-        with:
-          name: ${{ steps.answers2.outputs.name }}
-          path: cost-answers-gen2.tar.gz
           retention-days: 7
           if-no-files-found: ignore
       - if: always()

@@ -63,8 +63,7 @@ store-fuzz the store fuzzer's model self-test, then seeds 1-8 of 12 edits each o
 fmt        fmt --check on every .av the diff from <base> changes (`avra fmt --check --base`, the hook's own check); <base> is the program landed last, never a batch's own base
 sound      AVRA_SOUND_CHECK=1 check packages/cli, the memory pass's proof run over the program, 0 defects; AVRA_VERIFY_LLVM=1 build packages/cli, every emitted fn verified
 cost-proofs make cost, COST_PART=proofs: what one literal of the cli edited and built warm proves, as keyed rows (proofs)
-cost-answers the snapshot's std answers, made once by the census compiler (COST_PART=answers) for every slice that lays them
-cost-answers-gen2 the same, made once by this tree's compiler of generation 2 (cost.sh --uncounted) for the matrix parts that lay them
+cost-answers the snapshot's std answers, made once by this tree's compiler of generation 2 at plain speed (cost.sh --uncounted, COST_PART=answers) for every slice that lays them — the census compiler's print is generation 2's, so a census run lays them as they stand
 cost-rows-agree COST_PART=agree: the matrix's cold cell by the census compiler and by generation 2, every pass row alike — what lets the matrix run uncounted
 cost-cold-a make cost, COST_PART=cold-a: the census compiler (built here by this tree's of generation 2) over the record under cost/'s snapshot — build-cli; every count within 0.05% of its row
 cost-cold-b make cost, COST_PART=cold-b: check-program, and the cli's check over an empty store, the store's fill
@@ -199,7 +198,7 @@ idioms|4|check --baseline tools/idioms.baseline on every package root the manife
 pkgs|2|test every package's suite no slice above names, of the packages the diff from <base> reaches (tools/affected_packages.sh; every one where there is no <base>), dealt by their measured seconds; an owed one (tools/gate/suites.owed) judged by its line
 cost-warm-edits|2|make cost, COST_PART=warm-edits: the warm edits dealt in turn, each part over the warm store the gate made once (`cost-store`, COST_PART=warm-store), each edit meeting the store the one before it in its part left
 cost-matrix-build-bare|3|cost.sh --uncounted, COST_PART=matrix-build-bare: the warm-edit matrix met by a warm build — each part the cold build, then its edits dealt in turn, each over the store the one before it left
-cost-matrix-check-laid|1|cost.sh --uncounted, COST_PART=matrix-check-laid: the warm-edit matrix met by a warm check, generation 2's std answers (cost-answers-gen2) laid beside it — the cold check once, then every edit
+cost-matrix-check-laid|1|cost.sh --uncounted, COST_PART=matrix-check-laid: the warm-edit matrix met by a warm check, the snapshot's std answers (cost-answers) laid beside it — the cold check once, then every edit
 cost-matrix-build-laid|3|cost.sh --uncounted, COST_PART=matrix-build-laid: the same met by a warm build, generation 2's std answers laid — each part the cold build, then its edits dealt in turn
 keepers-b|5|every keeper of KEEPERS_B no other slice runs, a row each, a planted one first in each part and the rest dealt by their measured seconds (tools/gate/keeper.seconds), the browser's libraries beside it
 keepers-tw|4|tool-witnesses, its witnesses dealt by their measured seconds (tools/gate/path.seconds), every witness its seconds
@@ -306,16 +305,15 @@ jobs() {
 # THE SHARES: the slices dealt into `$1` runner jobs that each run their slices side by side (`share`). A
 # slice weighs its measured seconds (tools/gate/slice.seconds; 300 where unnamed) times its cores
 # (tools/gate/slice.demand; 1 where unnamed). What one slice makes, another lays once its share ended:
-# cost-answers with every slice that lays its answers, cost-answers-gen2 with the matrix's laid parts. A
-# slice of a LANE holds a measuring directory one run at a time (tools/cost.sh): `core0`, a counted part
-# or the answers it lays, at /tmp/avra-cost and on core 0 (`taskset -c 0`); `gen2`, generation 2's
-# answers and the matrix parts that lay them, at /tmp/avra-cost-gen2. A share's lane runs one slice
+# cost-answers with every slice that lays its answers, the matrix's laid parts among them. A slice of the
+# LANE holds the measuring directory one run at a time (tools/cost.sh): `core0`, a counted part or a
+# matrix part that lays the answers, at /tmp/avra-cost and on core 0 (`taskset -c 0`). A share's lane runs one slice
 # after another, dealt by its seconds; every other slice, a bare matrix part among them, by its cpu-s
 # across the share's cores. Each group goes, heaviest first, to the share it finishes soonest in. One a
 # line: `share-<k>`, then its slices.
 lane_of() {
     case $1 in
-        cost-answers-gen2 | cost-matrix-*laid*) echo gen2 ;;
+        cost-matrix-*laid*) echo core0 ;;
         cost-matrix-*) ;;
         cost-*) echo core0 ;;
     esac
@@ -327,7 +325,7 @@ waits() {
     case $1 in
         avrac-* | cli-*) return 0 ;;
         ui-board | ui-browser | storyboard | pkgs-*) return 0 ;;
-        cost-answers-gen2 | cost-matrix-*) return 1 ;;
+        cost-matrix-*) return 1 ;;
         cost-*) return 0 ;;
     esac
     return 1
@@ -338,8 +336,8 @@ stores() { case $1 in cost-warm-edits-*) return 0 ;; esac; return 1; }
 any_waits() { for s in "$@"; do ! waits "$s" || return 0; done; return 1; }
 # THE SLICES THAT MAKE THE SNAPSHOT'S STD ANSWERS, a share of their own once the census is made, and those
 # that lay what they made, which start once it is
-answers_maker() { case $1 in cost-answers | cost-answers-gen2) return 0 ;; esac; return 1; }
-lays_answers() { case $1 in cost-answers | cost-answers-gen2) return 1 ;; cost-matrix-*laid* | cost-*laid*) return 0 ;; esac; return 1; }
+answers_maker() { case $1 in cost-answers) return 0 ;; esac; return 1; }
+lays_answers() { case $1 in cost-answers) return 1 ;; cost-matrix-*laid* | cost-*laid*) return 0 ;; esac; return 1; }
 # WHAT A SHARE WAITS FOR, by the most any of its slices waits: `seed`, `made` (the census and the suites),
 # `stored` (the warm store), `answers` (the answers' share) or `answers-made` (it is the answers' share)
 tier() {
@@ -370,7 +368,7 @@ shares() {
             else if (index(storing, " " s " ")) stored[g] = 1
             else if (index(waiting, " " s " ")) late[g] = 1
             members[g] = members[g] " " s
-            lane = (s == "cost-answers-gen2" || s ~ /^cost-matrix-.*laid/) ? "gen2" : (s ~ /^cost-matrix-/) ? "" : (s ~ /^cost-/) ? "core0" : ""
+            lane = (s ~ /^cost-matrix-.*laid/) ? "core0" : (s ~ /^cost-matrix-/) ? "" : (s ~ /^cost-/) ? "core0" : ""
             # a slice over half the cores of a runner has nothing beside it (`share` admits by cores), so its
             # seconds add whole to the share holding it
             if (lane == "core0") gzero[g] += w; else if (lane == "gen2") ggen[g] += w; else if (c * 2 > 4) galone[g] += w; else gcpu[g] += w * c
@@ -428,7 +426,7 @@ shares() {
 # tree as it stands — the pack unpacked and every artifact laid — so each still runs alone in a tree of its
 # own. A slice starts once its cores and its anonymous peak (tools/gate/slice.demand) fit beside the running
 # ones in the runner's (4 cores, 14000 MB — the kernel's own count of a runner's 16 GB, less a margin),
-# once what it lays is made (cost-answers' answers, cost-answers-gen2's), and alone in its lane where it has one
+# once what it lays is made (cost-answers' answers), and alone in its lane where it has one
 # (`lane_of`: a measuring directory one run holds at a time); a slice that must stand alone (keepers-alone, -clock, -heavy) starts with nothing
 # beside it and has nothing started beside it. Each slice's words are said when it ends, whole, and what it
 # keeps is kept into gate-kept/ as a job of one slice keeps it (`kept_slice`). Exit 0 where every slice
@@ -457,7 +455,7 @@ share() {
     cores_max=4 mb_max=14000
     demand() { awk -v s="${1%@cold}" -v f="$2" '$1 == s { print (f == 1 ? $2 : $3); found = 1 } END { if (!found) print (f == 1 ? 1 : 4000) }' "$work/tools/gate/slice.demand"; }
     alone_slice() { case $1 in keepers-alone* | keepers-clock* | keepers-heavy*) return 0 ;; esac; return 1; }
-    lays() { case $1 in cost-matrix-*laid*) echo cost-answers-gen2 ;; cost-answers | cost-answers-gen2) ;; *laid*) echo cost-answers ;; esac; }
+    lays() { case $1 in cost-answers) ;; *laid*) echo cost-answers ;; esac; }
     echo "gate: $name —$members"
     pending=$members running= failed_any=0
     while [ -n "$pending$running" ]; do
@@ -482,7 +480,7 @@ share() {
             esac
             [ "$(cat "$sd/$s.status")" = 0 ] || failed_any=1
             # what it made, laid where every slice after it and the job's uploads read it
-            for made in cost-answers cost-answers-gen2; do
+            for made in cost-answers; do
                 [ "$s" = "$made" ] && [ -d "$sd/$s/build/$made" ] || continue
                 rm -rf "$sd/pristine/build/$made" "$work/build/$made"
                 cp -a "$sd/$s/build/$made" "$sd/pristine/build/$made"
@@ -1823,13 +1821,9 @@ if compiler; then
         cost-proofs) slice_cost proofs ;;
         cost-cold-b) slice_cost cold-b ;;
         cost-answers)
-            census_stands || census_made || { judged census 1; return; }
-            row cost-answers env COST_PART=answers COST_COMPILER=build/avra.census sh tools/cost.sh
-            grep -E '^cost: the snapshot.s std answers [0-9]+ s$' "$out/cost-answers.log" | sed 's/^cost: /fact cost /' >>"$out/rows"
-            ;;
-        cost-answers-gen2)
             gen2_made
-            row cost-answers-gen2 env COST_PART=answers sh tools/cost.sh --uncounted
+            row cost-answers env COST_PART=answers sh tools/cost.sh --uncounted
+            grep -E '^cost: the snapshot.s std answers [0-9]+ s$' "$out/cost-answers.log" | sed 's/^cost: /fact cost /' >>"$out/rows"
             ;;
         cost-rows-agree)
             # both compilers check the cli over one setup: the ledger's and the matrix's cold checks lay

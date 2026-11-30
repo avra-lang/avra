@@ -162,22 +162,23 @@ fi
 # THE SNAPSHOT IS MEASURED WHERE NO CHECKOUT DECIDES: its sources, its stores and its HOME stand
 # under one absolute directory, whatever path this tree was cloned to. Paths are text the compiler
 # keeps and splits, so a checkout at another depth (a runner's /__w/avra/avra beside a sandbox's
-# /work/x) moves the counts. One run holds a directory at a time; a second refuses while the first
-# lives. A counted run, and the answers it lays, measure at /tmp/avra-cost; generation 2's answers and
-# the matrix parts that lay them at /tmp/avra-cost-gen2, since what they lay is keyed by where it was
-# made; and a bare matrix part, which counts pass rows alone and lays nothing, in its own tree's
-# build/, so any number of them measure side by side.
+# /work/x) moves the counts. One run holds a directory at a time; a second WAITS while the first
+# lives, so laid runs side by side on one runner take their turn. Every run that lays the snapshot's
+# answers, and the run that makes them, measures at /tmp/avra-cost, since what they lay is keyed by
+# where it was made; a bare matrix part, which counts pass rows alone and lays nothing, measures in its
+# own tree's build/, so any number of them measure side by side.
 place=/tmp/avra-cost
 if [ -n "$uncounted" ]; then
     case " ${COST_PART:-all} " in
-        *laid* | *" answers "*) place=/tmp/avra-cost-gen2 ;;
+        *laid* | *" answers "*) ;;
         *) place="$root/build/cost-place" ;;
     esac
 fi
-if ! mkdir "$place.held" 2> /dev/null; then
+while ! mkdir "$place.held" 2> /dev/null; do
     holder=$(cat "$place.held/pid" 2> /dev/null || :)
-    if [ -n "$holder" ] && kill -0 "$holder" 2> /dev/null; then echo "cost: run $holder measures in $place"; exit 1; fi
-fi
+    [ -n "$holder" ] && kill -0 "$holder" 2> /dev/null || break
+    sleep 2
+done
 echo $$ > "$place.held/pid"
 scratch_also 'find "$place.held" -delete 2> /dev/null || :'
 [ ! -e "$place" ] || find "$place" -delete
@@ -420,7 +421,7 @@ bare() {
 # `<kept>.fresh` beside them saying so.
 laid() {
     [ ! -f "$src/build/answers/inputs" ] || return 0
-    kept=${COST_ANSWERS_KEPT:-$root/build/cost-answers${uncounted:+-gen2}}
+    kept=${COST_ANSWERS_KEPT:-$root/build/cost-answers}
     if [ -f "$kept/inputs" ]; then mkdir -p "$src/build/answers" && cp -R "$kept/." "$src/build/answers/"; fi
     started=$(date +%s)
     # shellcheck disable=SC2046
