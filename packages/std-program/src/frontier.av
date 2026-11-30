@@ -278,11 +278,18 @@ impl LaidColumns {
     }
 
     /// The places that read the place at `index`, as the base turned its reads round.
-    fn readers_at(index: int) -> List<int> {
-        let from = self.reader_starts.number_at(self.source, index)
-        let to = if index + 1 < self.length() { self.reader_starts.number_at(self.source, index + 1) } else { self.readers.length }
-        [self.readers.number_at(self.source, at) for at in from..to]
+    fn readers_at(index: int) -> List<int> { [self.reader_number(k) for k in self.readers_from(index)..self.readers_to(index)] }
+
+    /// Where the readers of the place at `index` start in the readers column.
+    fn readers_from(index: int) -> int { self.reader_starts.number_at(self.source, index) }
+
+    /// Where the readers of the place at `index` end in the readers column.
+    fn readers_to(index: int) -> int {
+        if index + 1 < self.length() { self.reader_starts.number_at(self.source, index + 1) } else { self.readers.length }
     }
+
+    /// The `k`th place of the readers column.
+    fn reader_number(k: int) -> int { self.readers.number_at(self.source, k) }
 
     /// Whether it holds each place's rank.
     fn ranked() -> bool { self.ranks.length == self.length() }
@@ -459,29 +466,16 @@ impl EntryAt {
     fn parts_reading(place: int) -> List<int> { self.columns.parts_reading(self.index, place) }
 }
 
-/// How a walk of what a change reaches decides a place: a cutting answer that stands, which the walk
-/// stops at; one that moved, whose readers are decided in turn; any other.
 /// Each place's readers a delta wrote: `readers` from `starts[at]` up to `starts[at + 1]`.
 type WrittenReaders = { starts: List<int>, readers: List<int> }
 
-/// What a change can reach in a frontier: the places that changed, each place it found, then by each
-/// one's index among them: the indexes of the changed, the indexes of the places that read each (once
-/// each), and how many of those each waits on.
-export type FrontierReach = {
-    changed: List<int>,
-    found: List<int>,
-    changed_at: List<int>,
-    readers: List<List<int>>,
-    waiting: List<int>,
-}
+/// What a change may reach in a frontier: each place reached, how many of its reads were, and its
+/// readers as the walk read them — `readers` from `starts[at]` up to `ends[at]`.
+export type ReachedGraph = { reached: List<bool>, pending: List<int>, starts: List<int>, ends: List<int>, readers: List<int> }
 
 /// The readers a chain's deltas wrote, turned round over the chain of `links` deltas and `extent`
 /// places they were turned round for.
 type HeldReaders = { links: int, extent: int, readers: WrittenReaders }
-
-export const CUT_STANDS: int = 1
-export const CUT_MOVED: int = 2
-export const NOT_CUT: int = 3
 
 /// What one binary last knew to hold, read where it lies: its newest base, the chain of deltas over
 /// it, and where the chain moved each place it wrote or found stale.
@@ -596,166 +590,53 @@ impl Frontier {
         self.stands(at) && self.answer_at(at).same_as(answer)
     }
 
-    /// EVERY PLACE REACHED FROM `changed` BY READING: each answer that read one, and each that read
-    /// one of those, each once — walked forward along the base's readers and the reads of each place
-    /// a delta wrote, so only what a change reaches is read. A base reader a delta since rewrote is
-    /// reached as well, which only checks it. Absent when a delta's entry's reads, or a reader the walk
-    /// meets, don't lie within the frontier, or the readers met go round.
-    ///
-    /// THE PLACES ARE SETTLED IN READING ORDER, never in the order of their questions' hashes: every
-    /// place the change can reach is found first, then each is settled only once every place it reads
-    /// among them is, so what it meets is final. Each place that read a place reached is decided, the
-    /// change reaching it through a place that moved or one merely reached alike: a cut that stands
-    /// (`CUT_STANDS`) was just worked out equal, so it is neither reached nor walked past; any other is
-    /// reached. So the places reached, and the places decided, are the same whatever order the
-    /// frontier keeps its places in: a hash that moves with unrelated code moves no warm work.
-    fn readers_of(changed: List<int>, decide: fn(int) -> int) -> List<bool>? {
-        let reach? = self.reach_of(changed) else { return null }
-        self.settled(reach, decide, (_reader, _by) -> true, (_at) -> 0)
-    }
-
-    /// EVERY PLACE THE CHANGE CAN REACH, walked once: each with the places that read it, read once
-    /// here and held, and how many of those it waits on. Absent when a reader the walk meets doesn't
-    /// lie within the frontier, or a delta's entry's reads don't.
-    fn reach_of(changed: List<int>) -> FrontierReach? {
+    /// EVERY PLACE A CHANGE AT `changed` MAY REACH, BY READING: each answer that read one, and each
+    /// that read one of those — walked forward along the base's readers and the reads of each place a
+    /// delta wrote, asking nothing, so it costs what the change can reach. Each place reached keeps its
+    /// readers as they were walked, and how many of its reads were reached, which an answer settled as
+    /// it stood clears one at a time. Absent when a delta's entry's reads, or a reader the walk meets,
+    /// don't lie within the frontier.
+    fn reached_from(changed: List<int>) -> ReachedGraph? {
         let written? = self.written_readers() else { return null }
-        mut index = [-1 for _i in 0..self.extent]
-        mut named_by = [-1 for _i in 0..self.extent]
-        mut found: List<int> = []
-        mut readers: List<List<int>> = []
-        mut pending = changed
-        while !pending.is_empty() {
-            let at = pending.pop()
-            if index[at] >= 0 { continue }
-            index.set(at, found.length)
-            found.push(at)
-            let now = self.readers_now(at, written)
-            if !now.all((r) -> place_below(r, self.extent)) { return null }
-            mut distinct: List<int> = []
-            for r in now {
-                if named_by[r] == at { continue }
-                named_by.set(r, at)
-                distinct.push(r)
-                if index[r] < 0 { pending.push(r) }
-            }
-            readers.push(distinct)
-        }
-        let readers_at = [[index[r] for r in each] for each in readers]
-        mut waiting = [0 for _i in 0..found.length]
-        for each in readers_at {
-            for k in each { waiting.set(k, waiting[k] + 1) }
-        }
-        FrontierReach {
-            changed: changed,
-            found: found,
-            changed_at: [index[c] for c in changed],
-            readers: readers_at,
-            waiting: waiting,
-        }
-    }
-
-    /// The places `reach` reaches, each settled once all it reads among them are: reached, or cut
-    /// off where `decide` says a cutting answer stands. A place reached meets each of its readers
-    /// that `meets` says it does — one whose read of it no longer sees what it saw — and a reader met
-    /// by none stands, and each place decided not reached is handed to `stood` as it is decided. The
-    /// first ready are taken in place order. Absent when the places reached go round.
-    fn settled(
-        reach: FrontierReach,
-        decide: fn(int) -> int,
-        meets: fn(int, int) -> bool,
-        stood: fn(int) -> int,
-    ) -> List<bool>? {
-        let count = reach.found.length
-        mut waiting = [w for w in reach.waiting]
-        mut reached_here = [false for _i in 0..count]
-        mut met = [false for _i in 0..count]
-        mut changed_here = [false for _i in 0..count]
-        for k in reach.changed_at { changed_here.set(k, true) }
-        mut ready = sorted_by(
-            [i for i in 0..count if waiting[i] == 0],
-            (a, b) -> reach.found[a] < reach.found[b],
-        )
-        mut at_ready = 0
-        while at_ready < ready.length {
-            let i = ready[at_ready]
-            at_ready = at_ready + 1
-            let reaches = changed_here[i] || met[i] && decide(reach.found[i]) != CUT_STANDS
-            if reaches { reached_here.set(i, true) } else { let _ = stood(reach.found[i]) }
-            for k in reach.readers[i] {
-                if reaches && !met[k] && meets(reach.found[k], reach.found[i]) { met.set(k, true) }
-                waiting.set(k, waiting[k] - 1)
-                if waiting[k] == 0 { ready.push(k) }
-            }
-        }
-        if ready.length != count { return null }
+        let base = self.base.columns
+        let in_base = base.length()
         mut reached = [false for _i in 0..self.extent]
-        for i in 0..count { if reached_here[i] { reached.set(reach.found[i], true) } }
-        reached
-    }
-
-    /// THE PLACES A CHANGE REACHES, WALKED IN RANK ORDER FROM WHAT MOVED: the changed inputs first,
-    /// then each reader of a place reached that `meets` says its read meets, least rank first, so a
-    /// place is decided only once every place it reads that the change could reach is — as `settled`
-    /// decides it, at the cost of what moved and the readers it meets, never of every place the
-    /// change could reach. Each place is handed to `decided_as` as it is decided, with whether it is
-    /// reached, and `walking` is told the rank it is decided at. Absent where it isn't `ranked`; a
-    /// reader ranked no higher than a place it read is a defect, as `ranked` says every read rises,
-    /// and so is a place it starts from that holds no input.
-    fn walked(
-        changed: List<int>,
-        decide: fn(int) -> int,
-        meets: fn(int, int) -> bool,
-        decided_as: fn(int, bool) -> int,
-        walking: fn(int) -> int,
-    ) -> List<bool>? {
-        if !self.ranked() { return null }
-        let written? = self.written_readers() else { return null }
-        let extent = self.extent
-        mut reached = [false for _i in 0..extent]
-        mut decided = [false for _i in 0..extent]
-        mut pushed = [false for _i in 0..extent]
-        mut met = [false for _i in 0..extent]
-        mut origin = [false for _i in 0..extent]
-        mut heap: List<int> = []
+        mut pending = [0 for _i in 0..self.extent]
+        mut starts = [0 for _i in 0..self.extent]
+        mut ends = [0 for _i in 0..self.extent]
+        mut readers: List<int> = []
+        mut todo: List<int> = []
         for c in changed {
-            if !self.input_at(c) { defect(walk_from_no_input(c)) }
-            origin.set(c, true)
-            if !pushed[c] {
-                pushed.set(c, true)
-                heap_pushed(heap, self.rank_at(c) * extent + c)
+            if !reached[c] {
+                reached.set(c, true)
+                todo.push(c)
             }
         }
-        while !heap.is_empty() {
-            let at = heap_popped(heap) % extent
-            if decided[at] { continue }
-            decided.set(at, true)
-            let rank = self.rank_at(at)
-            let _ = walking(rank)
-            if !(origin[at] || met[at] && decide(at) != CUT_STANDS) {
-                let _ = decided_as(at, false)
-                continue
+        while !todo.is_empty() {
+            let at = todo.pop()
+            starts.set(at, readers.length)
+            if at < in_base {
+                for k in base.readers_from(at)..base.readers_to(at) { readers.push(base.reader_number(k)) }
             }
-            reached.set(at, true)
-            let _ = decided_as(at, true)
-            for r in self.readers_now(at, written) {
-                if decided[r] || met[r] || !self.reader_now(r, at, rank) || !meets(r, at) { continue }
-                met.set(r, true)
-                if !pushed[r] {
-                    pushed.set(r, true)
-                    heap_pushed(heap, self.rank_at(r) * extent + r)
+            for i in written.starts[at]..written.starts[at + 1] { readers.push(written.readers[i]) }
+            ends.set(at, readers.length)
+            for k in starts[at]..ends[at] {
+                let r = readers[k]
+                if !place_below(r, self.extent) { return null }
+                pending.set(r, pending[r] + 1)
+                if !reached[r] {
+                    reached.set(r, true)
+                    todo.push(r)
                 }
             }
         }
-        reached
-    }
-
-    /// Whether `r`, listed among the readers of `at` of rank `rank`, reads it now: a place a delta
-    /// wrote is listed under every place it once read, and one that no longer reads `at` may rank
-    /// under it. One that still reads it ranks past it.
-    fn reader_now(r: int, at: int, rank: int) -> bool {
-        if self.rank_at(r) > rank { return true }
-        if (self.reads_at(r) ?? []).contains(at) { defect(rank_not_rising(at, r)) }
-        false
+        ReachedGraph {
+            reached: reached,
+            pending: pending,
+            starts: starts,
+            ends: ends,
+            readers: readers,
+        }
     }
 
     /// The readers of `at` now: the base's, and each place a delta wrote whose reads name it.
@@ -1962,45 +1843,6 @@ export fn frontier_folded(f: Frontier) -> Frontier? {
         ],
     )
 }
-
-/// `key` laid into the least-first heap `heap`.
-fn heap_pushed(mut heap: List<int>, key: int) {
-    heap.push(key)
-    mut at = heap.length - 1
-    while at > 0 {
-        let up = (at - 1) / 2
-        if heap[up] <= heap[at] { return }
-        let held = heap[up]
-        heap.set(up, heap[at])
-        heap.set(at, held)
-        at = up
-    }
-}
-
-/// The least key of the heap `heap`, taken out of it.
-fn heap_popped(mut heap: List<int>) -> int {
-    let least = heap[0]
-    let last = heap.pop()
-    if heap.is_empty() { return least }
-    heap.set(0, last)
-    mut at = 0
-    while true {
-        let left = at * 2 + 1
-        if left >= heap.length { return least }
-        let right = left + 1
-        let child = if right < heap.length && heap[right] < heap[left] { right } else { left }
-        if heap[at] <= heap[child] { return least }
-        let held = heap[child]
-        heap.set(child, heap[at])
-        heap.set(at, held)
-        at = child
-    }
-    least
-}
-
-fn walk_from_no_input(at: int) -> string { "a walk of what moved starts at the place ${at}, which holds no input" }
-
-fn rank_not_rising(at: int, reader: int) -> string { "the place ${reader} reads the place ${at} and ranks no higher, in a frontier said to be ranked" }
 
 /// The `count` words `packed` holds (`parts_packed`), where it holds them; else every read whole.
 fn parts_unpacked(packed: List<int>, count: int) -> List<int> {
