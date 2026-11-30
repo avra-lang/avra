@@ -6,11 +6,18 @@
 //! behaviour the waiting rows already state — no row and no
 //! instruction is added.
 use @std.errors.{Traced}
-use @std.meta.{owns}
+use @std.meta.{owns, resource}
 
 extern fn avra_wait_park() -> int
 extern fn avra_wait_gate(gate: ptr, arm: int, member: int)
 extern fn avra_wait_sig(sig: int, arm: int, member: int)
+extern fn avra_sig_hold(kind: int) -> Handle<SigHold>?
+extern fn avra_sig_let_go(held: ptr)
+
+/// A signal held for the program while its handle stands: the runtime keeps it the program's between
+/// waits, and gives it back when the handle dies.
+@resource(avra_sig_let_go)
+type SigHold = {}
 extern fn avra_gate_new() -> ptr
 extern fn avra_gate_claim(gate: ptr) -> int
 
@@ -272,17 +279,32 @@ export fn any<T>(sources: List<Source<T>>) -> AnyOf<T> {
 /// signal is spent on the wait — never the process's default action —
 /// and one the runtime cannot watch wakes the waiter at once.
 ///
-/// A signal is delivered by the PARK and never held, so there is no
-/// non-parking question that can say one arrived: `Signals` is not a
-/// `@std/task.Source`, and a `select` arm refuses it by name rather
-/// than waiting forever. `next` is how a signal is waited on.
-export type Signals = {
-    next: fn() -> Sig?,
-    ended: fn() -> bool,
-}
+/// A SOURCE HOLDS ITS SIGNALS FOR ITS WHOLE LIFE: each is the program's
+/// from `signals` until the source is gone, waited on or not, so a second
+/// one arriving while the first is handled is the next item, never the
+/// process's default action — a service stopped as a group, its relaying
+/// parent sending the same signal again, leaves cleanly. One that arrives
+/// with nobody waiting is the next wait's at once.
+///
+/// A signal is delivered by the PARK, so there is no non-parking question
+/// that can say one arrived: `Signals` is not a `@std/task.Source`, and a
+/// `select` arm refuses it by name rather than waiting forever. `next` is
+/// how a signal is waited on.
+///
+/// The source is DATA — its signals and their holds, no fn — so nothing it
+/// holds can reach back to it, and the holds close the moment it is gone.
+export type Signals = { sigs: List<Sig>, holds: List<Handle<SigHold>?> }
 
 export fn signals(sigs: List<Sig>) -> Signals {
-    Signals { next: () -> awaited(sigs), ended: () -> false }
+    Signals { sigs: sigs, holds: [avra_sig_hold(sig_kind(s)) for s in sigs] }
+}
+
+impl Signals {
+    /// The next signal to arrive, parked on until it does; null where the wait was cut.
+    fn next() -> Sig? { awaited(self.sigs) }
+
+    /// A source of signals never ends: the process is always one to send them.
+    fn ended() -> bool { false }
 }
 
 /// Every signal filed as its own member of arm `a`: the row call that
