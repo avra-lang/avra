@@ -53,7 +53,7 @@ use @std.assets.{Picture, Blob, picture_of, blob_of}
 use @std.ui.realize.html.writer.{fetched_tags}
 use @std.http.sse.{Event, Next, Source, Resume, event_stream, quiet_default}
 use @std.net.{Bell, Listener}
-use @std.io.{IoError, read_text, stamp}
+use @std.io.{IoError, read_bytes, read_text, remove, stamp}
 use @std.io.watch.{Watch, watch}
 use @std.task.{signals, Signals as Supply}
 use @std.path.{dir_of, joined_path, file_name}
@@ -394,6 +394,17 @@ export fn page_of(root: string, tools: Toolchain, compiler: Tool, glue: string) 
 }
 
 impl Page {
+    /// Where the build saves what it read (`build --reads_saved`).
+    fn reads_at() -> string { joined_path(self.root, ".avra-cache/dev-reads") }
+
+    /// What the build just made read, as it saved it; the package read here where it saved nothing.
+    fn build_read() -> Reads {
+        match read_bytes(self.reads_at()) {
+            .Ok(saved) -> Reads.from_saved_bytes(saved),
+            .Err(_) -> self.reads(),
+        }
+    }
+
     /// What a build of the package reads now, by what each file is to it; nothing, its refusal said,
     /// where the package could not be read.
     fn reads() -> Reads {
@@ -421,8 +432,8 @@ impl Page {
     /// ONE TURN OF THE LOOP: the files the last build read looked at, and the page built again when
     /// one moved; answers whether it built. What is remembered is what the build STARTED from, so a
     /// save made while it ran is seen by the next turn; a file the build newly reached is marked as
-    /// it stands after. The package is read once a build, after it: a file reaches the build only
-    /// through a file it already read, and that file moved.
+    /// it stands after. What the build read is its own word, saved as it ran: a file reaches the
+    /// build only through a file it already read, and that file moved.
     export fn turn() -> bool {
         let served = self.backend?.turn() ?? false
         let now = self.looked()
@@ -430,7 +441,7 @@ impl Page {
         // LICENSED input.clock: this turn's build duration is timing, never an input of what is built
         let began = now_ms()
         let module = self.built()
-        let read = self.reads()
+        let read = self.build_read()
         self.stood(module, read.data, began)
         mut at: Map<string, Mark> = {}
         for w in now { at.set(w.path, w.mark) }
@@ -510,11 +521,20 @@ impl Page {
     }
 
     /// `avra build` of the package, as a child: the module it wrote, or
-    /// everything the build said.
+    /// everything the build said; what it read is saved at `reads_at`.
     fn built() -> Result<Bytes, string> {
+        let _ = remove(self.reads_at())
         let asked = cmd(
             self.compiler,
-            ["build", "--target", self.tools.target, "--wasm_reactor", self.root],
+            [
+                "build",
+                "--target",
+                self.tools.target,
+                "--wasm_reactor",
+                "--reads_saved",
+                self.reads_at(),
+                self.root,
+            ],
         ) with { env: inherited() }
         let o = match asked.outcome() {
             .Ok(o) -> o,
