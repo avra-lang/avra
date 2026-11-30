@@ -371,7 +371,9 @@ shares() {
             else if (index(waiting, " " s " ")) late[g] = 1
             members[g] = members[g] " " s
             lane = (s == "cost-answers-gen2" || s ~ /^cost-matrix-.*laid/) ? "gen2" : (s ~ /^cost-matrix-/) ? "" : (s ~ /^cost-/) ? "core0" : ""
-            if (lane == "core0") gzero[g] += w; else if (lane == "gen2") ggen[g] += w; else gcpu[g] += w * c
+            # a slice over half the cores of a runner has nothing beside it (`share` admits by cores), so its
+            # seconds add whole to the share holding it
+            if (lane == "core0") gzero[g] += w; else if (lane == "gen2") ggen[g] += w; else if (c * 2 > 4) galone[g] += w; else gcpu[g] += w * c
             if (!(g in gcpu)) gcpu[g] += 0
         }
         END {
@@ -379,7 +381,7 @@ shares() {
             # census or the suites and what waits for nothing, each its part of the shares left by its part of
             # the work, at least one
             for (i = 1; i <= ng; i++) {
-                g = gname[i]; weight[i] = gzero[g] + ggen[g] + gcpu[g] / 4
+                g = gname[i]; weight[i] = gzero[g] + ggen[g] + galone[g] + gcpu[g] / 4
                 pool[g] = (g in last) ? 3 : (g in stored) ? 4 : (g in late) ? 2 : 1; pw[pool[g]] += weight[i]; groups[pool[g]]++
             }
             # THE TARGET LENGTH (`$2`, seconds; 0 for none) is the dial: each pool takes the shares its work
@@ -412,10 +414,10 @@ shares() {
                 lo = first[pool[g]]; hi = first[pool[g]] + k[pool[g]] - 1
                 for (b = lo; b <= hi; b++) {
                     z = zero[b] + gzero[g]; y = gen[b] + ggen[g]; u = (cpu[b] + gcpu[g]) / 4
-                    t = (z > u) ? z : u; if (y > t) t = y
+                    t = (z > u) ? z : u; if (y > t) t = y; t += alone[b] + galone[g]
                     if (best == 0 || t < bt) { best = b; bt = t }
                 }
-                zero[best] += gzero[g]; gen[best] += ggen[g]; cpu[best] += gcpu[g]; held[best] = held[best] members[g]
+                zero[best] += gzero[g]; gen[best] += ggen[g]; alone[best] += galone[g]; cpu[best] += gcpu[g]; held[best] = held[best] members[g]
             }
             for (b = 1; b <= n; b++) print "share-" b held[b]
         }' "$root/tools/gate/slice.seconds" "$root/tools/gate/slice.demand" -
@@ -608,12 +610,13 @@ pkgs_suites() {
 [ $# -ge 1 ] || { echo "gate: name a slice, or \`list\`" >&2; exit 2; }
 slice=$1
 shift
-# THE STD ANSWERS' KEY: what they are a function of — the pack compiler's bytes, their writer, and every std
+# THE STD ANSWERS' KEY: what they are a function of — the pack compiler's queries (`avra cache print`, so a
+# gate whose compiler moved by bytes alone reuses them), their writer, and every std
 # package's sources (tests aside). An earlier run's answers of the same key are these answers, and gate.yml's
 # seed lays those in place of making them again
 if [ "$slice" = std-answers-key ]; then
     [ -x build/avra ] || { echo "gate: std-answers-key wants build/avra" >&2; exit 1; }
-    { sha256sum build/avra | cut -d' ' -f1; git ls-files -s -- tools/std_answers.sh 'packages/std-*' ':(exclude,glob)packages/**/tests/**'; } | sha256sum | cut -c1-16
+    { build/avra cache print 2> /dev/null || sha256sum build/avra | cut -d' ' -f1; git ls-files -s -- tools/std_answers.sh 'packages/std-*' ':(exclude,glob)packages/**/tests/**'; } | sha256sum | cut -c1-16
     exit 0
 fi
 # THE STD ANSWERS, made once a gate (gate.yml's std-answers job) by the pack's own compiler: every std package
