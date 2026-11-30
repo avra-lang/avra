@@ -883,6 +883,12 @@ int64_t avra_pool_admitted(const char* where) {
     return 0;
 }
 
+void avra_pool_rested(void) {
+#if AVRA_MEASURES_MEMORY
+    if (g_pool) g_pool->rested();
+#endif
+}
+
 void avra_pool_cores(int64_t n) {
 #if AVRA_MEASURES_MEMORY
     if (g_pool) g_pool->cores(n);
