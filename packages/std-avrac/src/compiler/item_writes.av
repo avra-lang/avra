@@ -7,7 +7,9 @@
 use core.{
     FieldSeat,
     ExprId,
+    BindSite,
     NAMED_FIELD,
+    NamesRead,
     Param,
     SignedSeat,
     SignedType,
@@ -225,7 +227,7 @@ fn impl_evidence(engine: QueryEngine, at: ImplAt, file: SourceFileAddress, owner
         item.store,
         methods,
         ty,
-        (name) -> method_body_typed(engine, at, name, false).types,
+        (name) -> method_body_typed(engine, at, name, false),
         (name) -> method_signature(engine, at, name),
     )]
 }
@@ -239,8 +241,8 @@ fn method_body_typed(engine: QueryEngine, at: ImplAt, name: string, statics: boo
     typed_under(engine, at.file, method.signed)
 }
 
-/// No node's type, for a body nothing types here.
-fn untyped_nodes() -> List<SignedType?> { [] }
+/// No typing, for a body nothing types here.
+fn untyped_body() -> TypedBody { TypedBody { types: [] } }
 
 /// The evidence of the method `m` of a `collect enum` a trait it implements over its members
 /// declares: written where the trait marks it `mut`, the signature each member's impl answers to.
@@ -319,7 +321,7 @@ fn defaulted(engine: QueryEngine, m: MethodAt) -> Evidence {
         item.store,
         [s],
         receiver,
-        (_name) -> untyped_nodes(),
+        (_name) -> untyped_body(),
         (name) -> trait_method_signature(engine, giving[0], name, receiver),
     )[0]
 }
@@ -337,7 +339,7 @@ fn gives(engine: QueryEngine, t: TraitAt, name: string) -> bool {
 fn trait_fns(item: ReadItem) -> List<StmtId> { [p!.fns for s in item.stmts for p in [item.store.trait_parts(s)] if p != null].first() ?? [] }
 
 /// The evidence of each of the methods `fns` of one read-back item, written in `file` with its
-/// receiver of type `owner`, a method's nodes typed by `typed` and its signature `signed` under its
+/// receiver of type `owner`, a method's body typed by `typed` and its signature `signed` under its
 /// name: what their bodies share read once.
 fn fns_evidence(
     engine: QueryEngine,
@@ -345,7 +347,7 @@ fn fns_evidence(
     store: SyntaxArena,
     fns: List<StmtId>,
     owner: SignedType,
-    typed: fn(string) -> List<SignedType?>,
+    typed: fn(string) -> TypedBody,
     signed: fn(string) -> FnSignature?,
 ) -> List<Evidence> {
     let kept = [outside_lambdas(store, store.fn_parts(s)!.body) for s in fns]
@@ -354,7 +356,6 @@ fn fns_evidence(
     let bodies = ItemBodies {
         holder: holder,
         targets: [x! for s in store.stmt_ids() for x in [store.assign_target(s)] if x != null],
-        lets: [n! for s in store.stmt_ids() for n in [store.let_name(s)] if n != null],
     }
     [body_evidence(
         engine,
@@ -371,11 +372,11 @@ fn fns_evidence(
 }
 
 /// What the bodies of one read-back item share: which of its surveyed methods holds each expression
-/// outside a lambda, by index, -1 for none; every assignment's target; and the names its `let`s bind.
-type ItemBodies = { holder: List<int>, targets: List<ExprId>, lets: List<string> }
+/// outside a lambda, by index, -1 for none; and every assignment's target.
+type ItemBodies = { holder: List<int>, targets: List<ExprId> }
 
 /// The evidence of the method `s`, the item's `at`th surveyed one, its expressions outside lambdas
-/// `kept`, written in `file` with its receiver of type `owner`, its nodes typed by `types` and its
+/// `kept`, written in `file` with its receiver of type `owner`, its body typed by `typed` and its
 /// signature `signed` when asked.
 fn body_evidence(
     engine: QueryEngine,
@@ -386,10 +387,9 @@ fn body_evidence(
     s: StmtId,
     kept: List<ExprId>,
     owner: SignedType,
-    types: fn() -> List<SignedType?>,
+    typed: fn() -> TypedBody,
     signed: fn() -> FnSignature?,
 ) -> Evidence {
-    let parts = store.fn_parts(s)!
     mut cx = Survey {
         engine: engine,
         file: file,
@@ -397,9 +397,8 @@ fn body_evidence(
         owner: owner,
         bodies: bodies,
         at: at,
-        types: types,
+        typed: typed,
         signed: signed,
-        locals: [p.name.text() for p in parts.params].concat(bodies.lets),
         written: false,
         unproved: null,
         reached: [],
@@ -427,10 +426,9 @@ fn outside_lambdas(store: SyntaxArena, root: ExprId) -> List<ExprId> {
     )
 }
 
-/// One method's survey: where its body is read, the receiver's type, its nodes' types when asked,
-/// what its item's bodies share and which of them it is, the names its seats and `let`s bind, and the
-/// evidence as it accrues.
-type Survey = { engine: QueryEngine, file: SourceFileAddress, store: SyntaxArena, owner: SignedType, types: fn() -> List<SignedType?>, signed: fn() -> FnSignature?, bodies: ItemBodies, at: int, locals: List<string>, written: bool, unproved: string?, reached: List<MethodAt> }
+/// One method's survey: where its body is read, the receiver's type, its body's typing when asked,
+/// what its item's bodies share and which of them it is, and the evidence as it accrues.
+type Survey = { engine: QueryEngine, file: SourceFileAddress, store: SyntaxArena, owner: SignedType, typed: fn() -> TypedBody, signed: fn() -> FnSignature?, bodies: ItemBodies, at: int, written: bool, unproved: string?, reached: List<MethodAt> }
 
 impl Survey {
     /// Every assignment outside a lambda through a place rooted in the receiver writes it, unless the
@@ -457,7 +455,7 @@ impl Survey {
     /// type marks.
     mut fn called_evidence(e: ExprId) {
         let call = self.store.call_parts(e)
-        if call != null { return self.named_evidence(call!.callee.text(), call!.args) }
+        if call != null { return self.named_evidence(e, call!.callee.text(), call!.args) }
         let applied? = self.store.applied_parts(e) else { return }
         if !self.hands_write(applied.args) { return }
         let f? = self.typed_at(applied.subject) else { return self.unread(handed_to_value()) }
@@ -566,13 +564,14 @@ impl Survey {
         self.fed([s.mutable for s in f.seats], args, name)
     }
 
-    /// A call by name handing a place rooted in the receiver to a seat: a declared fn's seats read
-    /// from what it writes; a name the body binds is a fn value; any other name writes nothing, a
-    /// construction.
-    mut fn named_evidence(callee: string, args: List<ExprId>) {
+    /// The call `e` by name handing a place rooted in the receiver to a seat: a declared fn's seats
+    /// read from what it writes; a binding of the body's is a fn value; any other name writes
+    /// nothing, a construction.
+    mut fn named_evidence(e: ExprId, callee: string, args: List<ExprId>) {
         if !self.hands_receiver(args) { return }
-        if self.locals.contains(callee) {
-            let marks? = self.bound_marks(callee) else {
+        let sites = self.callee_sites(e, callee)
+        if !sites.is_empty() {
+            let marks? = self.bound_marks(sites) else {
                 if self.hands_write(args) { self.unread(handed_unread(callee)) }
                 return
             }
@@ -603,28 +602,45 @@ impl Survey {
         for j, at in plan { if at >= 0 && marks[j] && self.rooted(self.store.unnamed(args[at])) { self.written = true } }
     }
 
-    /// Which seats of the fn value `name` binds are `mut`: a seat's, read off its signed type; the one
-    /// `let` binding it's, off the type its value has, a `let ..? =` binding what's there when the
-    /// value isn't null; absent where the body binds it otherwise, or its type isn't a fn's.
-    fn bound_marks(name: string) -> List<bool>? {
-        let lets = [s for s in self.store.stmt_ids() if self.store.let_name(s) == name]
-        if lets.is_empty() { return self.seat_marks_of(name) }
-        if lets.length != 1 { return null }
-        let value? = self.store.stmt_value(lets[0]) else { return null }
-        let ty? = self.typed_at(value) else { return null }
-        seat_marks(if self.store.stmt(lets[0]) is .LetElse { ty.unwrapped() } else { ty })
+    /// The bindings of the body's own the call `e` may read its callee `callee` from, none for a name
+    /// the program declares: the one typing resolved it to; in a body nothing types, each seat and
+    /// `let` of that name.
+    fn callee_sites(e: ExprId, callee: string) -> List<BindSite> {
+        let typed = (self.typed)()
+        if !typed.types.is_empty() {
+            let site? = NamesRead { reads: typed.reads }.at(e)?.binder else { return [] }
+            return [site]
+        }
+        let params = (self.signed)()?.params ?? []
+        [BindSite.Seat(j) for j, p in params if p.name == callee]
+            .concat(
+                [BindSite.Stmt(s.index) for s in self.store.stmt_ids() if self.store.let_name(s) == callee],
+            )
     }
 
-    /// Which seats of the fn type the seat `name` holds are `mut`; absent for a seat that holds none.
-    fn seat_marks_of(name: string) -> List<bool>? {
-        let signature? = (self.signed)() else { return null }
-        let seat? = signature.params.find(it.name == name) else { return null }
-        seat_marks(seat.ty)
+    /// Which seats of the fn value bound at `sites` are `mut`: a seat's, read off its signed type; a
+    /// `let`'s, off the type its value has, a `let ..? =` binding what's there when the value isn't
+    /// null; absent where the sites aren't one seat or `let`, or its type isn't a fn's.
+    fn bound_marks(sites: List<BindSite>) -> List<bool>? {
+        if sites.length != 1 { return null }
+        match sites[0] {
+            .Seat(j) -> {
+                let signature? = (self.signed)() else { return null }
+                if j >= signature.params.length { null } else { seat_marks(signature.params[j].ty) }
+            },
+            .Stmt(i) -> {
+                let s = StmtId { index: i }
+                let value? = self.store.stmt_value(s) else { return null }
+                let ty? = self.typed_at(value) else { return null }
+                seat_marks(if self.store.stmt(s) is .LetElse { ty.unwrapped() } else { ty })
+            },
+            .Expr(_) or .Pat(_) or .Receiver -> null,
+        }
     }
 
     /// The type the body has `e` at, absent where it isn't typed.
     fn typed_at(e: ExprId) -> SignedType? {
-        let types = (self.types)()
+        let types = (self.typed)().types
         if e.index >= types.length { null } else { types[e.index] }
     }
 
