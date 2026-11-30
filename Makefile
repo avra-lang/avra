@@ -850,12 +850,12 @@ cache-attacks-b2: $(COMPILER_OBJS) $(PACKAGE_OBJS)
 determinism: $(COMPILER_OBJS) $(PACKAGE_OBJS)
 	@./wisp determinism --plant reverse-deal,hash-seed
 
-# A WARM CHECK WORKS OUT WHAT ITS EDIT REACHED (docs/2026_11_28_WARM_COLD.md): the cli checked cold,
-# then warm after each edit and cold again — what the warm check worked out is, as a set, what the
-# edit reached, and its findings and frontier are the cold check's. The edits are the cost harness's
-# that reach least (noop) and most (signature, added).
+# A WARM CHECK ANSWERS WHAT A COLD ONE DOES (docs/2026_11_28_WARM_COLD.md): the cli checked cold, then
+# warm after each of the cost harness's warm edits — the noop, an unchanged tree, first — and cold again.
+# The warm check's words, exit and frontier of answers are the cold check's byte for byte, and what it
+# worked out is, as a set, what the edit reached.
 warm-cold: $(COMPILER_OBJS) $(PACKAGE_OBJS)
-	@./wisp warm_cold --edits noop,signature,added
+	@./wisp warm_cold
 
 # AN OWED KEEPER'S RED IS ITS DEBT ONLY FOR ITS REASON (tools/gate/owed.sh): each verdict witnessed.
 owed-judge:
