@@ -54,6 +54,7 @@ jobs:
       tree: ${{ steps.reuse.outputs.tree }}
       measured: ${{ steps.slices.outputs.measured }}
       shares: ${{ steps.slices.outputs.shares }}
+      late_shares: ${{ steps.slices.outputs.late_shares }}
       browser_shares: ${{ steps.slices.outputs.browser_shares }}
       pack_key: ${{ steps.keyed.outputs.key }}
     steps:
@@ -224,7 +225,12 @@ jobs:
           if [ -n '${{ steps.reuse.outputs.whole }}' ]; then dealt=
           elif [ -n '${{ steps.reuse.outputs.run }}' ]; then dealt=$(sh tools/gate.sh shares "$GATE_SHARES" | awk '{ l = $1; for (i = 2; i <= NF; i++) if ($i ~ /^cost-/) l = l " " $i; if (l != $1) print l }')
           else dealt=$(sh tools/gate.sh shares "$GATE_SHARES"); fi
-          echo "shares=$(printf '%s\n' "$dealt" | lines)" >> "$GITHUB_OUTPUT"
+          # A SHARE WAITS for the census and the suites only where a slice of it does (tools/gate.sh `waits`): the
+          # rest start once the seed is packed
+          early=$(printf '%s\n' "$dealt" | while read -r l; do [ -n "$l" ] || continue; set -- $l; shift; sh tools/gate.sh waits "$@" || echo "$l"; done)
+          late=$(printf '%s\n' "$dealt" | while read -r l; do [ -n "$l" ] || continue; set -- $l; shift; ! sh tools/gate.sh waits "$@" || echo "$l"; done)
+          echo "shares=$(printf '%s\n' "$early" | lines)" >> "$GITHUB_OUTPUT"
+          echo "late_shares=$(printf '%s\n' "$late" | lines)" >> "$GITHUB_OUTPUT"
           echo "browser_shares=$(printf '%s\n' "$dealt" | { grep -E ' keepers-(b|wasm|tw)( |-|$)' || :; } | lines | jq -c 'map(.name)')" >> "$GITHUB_OUTPUT"
           printf '%s\n' "$dealt" | sed 's/^/gate: share /'
           echo "sha8=$(git rev-parse --short=8 HEAD)" >> "$GITHUB_OUTPUT"
@@ -364,6 +370,11 @@ jobs:
     runs-on: ubuntu-latest
     container: *gate-image
     timeout-minutes: 25
+    # a package's suite a job, each made beside the other
+    strategy:
+      fail-fast: true
+      matrix:
+        package: [std-avrac, cli]
     outputs:
       made: ${{ steps.suites.outputs.made }}
     steps:
@@ -391,13 +402,13 @@ jobs:
             echo "suites: the release holds no costs or peaks by file — the shards admit by what they hold"
           fi
           rm -f by-file.tar.gz
-          sh tools/gate.sh suites && echo "made=1" >> "$GITHUB_OUTPUT" && exit 0
+          sh tools/gate.sh suites ${{ matrix.package }} && echo "made=1" >> "$GITHUB_OUTPUT" && exit 0
           find build/gate/suites -type f -exec sh -c 'echo "== $1"; tail -60 "$1"' _ {} \;
           exit 1
       - if: steps.suites.outputs.made == '1'
         uses: actions/upload-artifact@v4
         with:
-          name: gate-suites
+          name: gate-suites-${{ matrix.package }}
           path: build/gate/suites-*.tar.gz
           retention-days: 3
           if-no-files-found: error
@@ -409,21 +420,21 @@ jobs:
   # the tool witnesses runs on avra-ci:llvm22-browser.
   share:
     name: ${{ matrix.share.name }}
-    needs: [seed, census, suites]
-    if: ${{ !cancelled() && needs.seed.result == 'success' && needs.seed.outputs.shares != '[]' && (needs.census.result == 'success' || needs.census.result == 'skipped') && (needs.suites.result == 'success' || needs.suites.result == 'skipped') }}
+    needs: [seed]
+    if: needs.seed.outputs.shares != '[]'
     runs-on: ubuntu-latest
     container:
       image: ${{ contains(fromJSON(needs.seed.outputs.browser_shares), matrix.share.name) && 'ghcr.io/avra-lang/avra-ci:llvm22-browser' || 'ghcr.io/avra-lang/avra-ci:llvm22' }}
       credentials: { username: "${{ github.actor }}", password: "${{ secrets.GITHUB_TOKEN }}" }
       options: --cap-add=SYS_PTRACE
-    # every slice's wall budget is tools/gate.sh's own (900 s, keepers-heavy-1 1500 s), and a share runs a
-    # fifth of the gate's slices side by side
+    # every slice's wall budget is tools/gate.sh's own (900 s, keepers-heavy-1 1500 s), and a share runs its
+    # slices side by side
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
         share: ${{ fromJSON(needs.seed.outputs.shares) }}
-    steps:
+    steps: &share-steps
       - uses: actions/checkout@v4
         with: { fetch-depth: 2 }
       - name: safe directory
@@ -436,7 +447,7 @@ jobs:
       # its share of each package's whole suite and makes none
       - if: needs.suites.outputs.made == '1'
         uses: actions/download-artifact@v4
-        with: { name: gate-suites, path: build/gate }
+        with: { pattern: gate-suites-*, path: build/gate, merge-multiple: true }
       # WHAT THE SHARE HOLDS decides what it lays before its slices run: the census compiler for a counted
       # cost part or the answers, the landing's cost runs for any cost slice, the browser's machine for a
       # browser keeper, and each set of std answers a slice of it makes
@@ -617,8 +628,25 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
+  # THE SHARES THAT WAIT: the same steps over the shares a slice of which lays the suites or counts with the census
+  share-late:
+    name: ${{ matrix.share.name }}
+    needs: [seed, census, suites]
+    if: ${{ !cancelled() && needs.seed.result == 'success' && needs.seed.outputs.late_shares != '[]' && (needs.census.result == 'success' || needs.census.result == 'skipped') && (needs.suites.result == 'success' || needs.suites.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    container:
+      image: ${{ contains(fromJSON(needs.seed.outputs.browser_shares), matrix.share.name) && 'ghcr.io/avra-lang/avra-ci:llvm22-browser' || 'ghcr.io/avra-lang/avra-ci:llvm22' }}
+      credentials: { username: "${{ github.actor }}", password: "${{ secrets.GITHUB_TOKEN }}" }
+      options: --cap-add=SYS_PTRACE
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        share: ${{ fromJSON(needs.seed.outputs.late_shares) }}
+    steps: *share-steps
+
   verdict:
-    needs: [seed, gen2, census, suites, share]
+    needs: [seed, gen2, census, suites, share, share-late]
     if: always()
     runs-on: ubuntu-latest
     # an accept is a commit the verdict pushes, so this job alone writes
@@ -653,6 +681,7 @@ jobs:
             echo "gate: nothing the cost record measures moved — no cost slice runs"
           else
             [ "${{ needs.share.result }}" = success ] || echo "gate: a share did not pass whole — ${{ needs.share.result }}; its slices' verdicts say which"
+            [ "${{ needs['share-late'].result }}" = success ] || echo "gate: a share that waits did not pass whole — ${{ needs['share-late'].result }}; its slices' verdicts say which"
           fi
           printf '%-14s %-5s %s\n' slice verdict seconds
           failed=0
