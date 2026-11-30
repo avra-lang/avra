@@ -112,12 +112,13 @@ wave() {
         [ "$ready" = 0 ] || printf '%s ' "$p"
     done
 }
-# every file of the store `$1` not yet in the store `$2`, linked there: a pack, a kept file and a
-# frontier are each named by what they hold and never written again, so a link is a copy
+# every file of the store `$1` not yet in the store `$2`, linked there, or copied where the two stand on
+# different filesystems: a pack, a kept file and a frontier are each named by what they hold and never
+# written again, so a link is a copy
 linked() {
     for f in "$1"/*; do
         [ -f "$f" ] || continue
-        [ -e "$2/${f##*/}" ] || ln "$f" "$2/${f##*/}" || return 1
+        [ -e "$2/${f##*/}" ] || ln "$f" "$2/${f##*/}" 2>/dev/null || cp "$f" "$2/${f##*/}" || return 1
     done
 }
 # what a wave's jobs made, folded into `out` and compacted
