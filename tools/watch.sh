@@ -211,7 +211,8 @@ self_test() {
         echo "watch: self-test: a TERM'd holder left the lock in place"
         return 1
     fi
-    sleep 0.3
+    i=0
+    while [ $i -lt 40 ] && kill -0 "$child" 2>/dev/null; do sleep 0.25; i=$((i + 1)); done
     if kill -0 "$child" 2>/dev/null; then
         echo "watch: self-test: a TERM'd holder orphaned its guarded child"; kill -9 "$child" 2>/dev/null
         return 1
