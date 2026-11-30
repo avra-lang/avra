@@ -982,7 +982,7 @@ rule-examples:
 # THE LAYERING IS ONE-WAY: no `use` names a layer above its own, and
 # `@std/relation` — the engine below them all — never names the compiler.
 layers:
-	@python3 tools/layers.py
+	@./wisp layers
 
 # THE LLVM LINK'S TWIN (tools/llvm_link.py); the library roster's own cases are wisp's suite.
 libs-self-test:
