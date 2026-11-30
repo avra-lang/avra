@@ -276,6 +276,56 @@ answers_parts() {
         END { for (i = 1; i <= (n < 2 ? 1 : n); i++) { sub(/^ /, "", part[i]); print part[i] } }'
 }
 
+# WHAT A GATE BUILDS BEFORE ANY SHARE RUNS, one unit a line, `<weight> <package> suite|programs <path>`: every
+# package's suite binary, and its program tests' objects — std-avrac's by its units (avrac_units, each heavy
+# program a unit of its own), so no part holds them all. A unit weighs its test files, a suite its spec files
+built_units() {
+    for d in "$root"/packages/*; do
+        p=$(basename "$d")
+        [ -f "$d/avra.toml" ] && [ -d "$d/src" ] || continue
+        case " std-http-fuzz std-http-soak " in *" $p "*) continue ;; esac
+        specs=$(find "$d/src" -path '*/tests/*' -name '*.av' | wc -l | tr -d ' ')
+        [ "$specs" -gt 0 ] || continue
+        echo "$((specs + 40)) $p suite packages/$p"
+        [ "$p" != std-avrac ] || continue
+        progs=$(find "$d/src" -name '*.expected' | wc -l | tr -d ' ')
+        [ "$progs" -eq 0 ] || echo "$((progs * 3)) $p programs packages/$p"
+    done
+    { (cd "$root" && avrac_units); (cd "$root" && heavy_programs); } | while read -r u; do
+        progs=$(find "$root/$u" -name '*.expected' 2> /dev/null | wc -l | tr -d ' ')
+        [ "$progs" -eq 0 ] || echo "$((progs * 3)) std-avrac programs $u"
+    done
+}
+# THE BUILD'S PARTS: built_units dealt into $BUILT_PARTS, heaviest first to the lightest part, said
+# `<part> <package> suite|programs <path>` a line
+BUILT_PARTS=10
+built_parts() {
+    built_units | LC_ALL=C sort -k1,1rn -k4,4 | awk -v n="$BUILT_PARTS" '
+        { b = 1; for (i = 2; i <= n; i++) if (load[i] < load[b]) b = i; load[b] += $1; print b, $2, $3, $4 }'
+}
+# A PART OF THE BUILD (`build-<k>of<n>`): its units, each package checked cold once; a suite packed as the
+# suites makers pack one (`suite_packed`), and the program tests' objects this machine store took, one pack.
+# A unit that does not build is said and never fails the part: its slice builds it again and fails there
+built_part() {
+    k=$1
+    built_parts | awk -v k="$k" '$1 == k { print $2, $3, $4 }' > "$out/units"
+    seen=" "
+    while read -r p mode path; do
+        case "$seen" in *" $p "*) ;; *) cold "$p"; seen="$seen$p " ;; esac
+        t0=$(date +%s)
+        case $mode in
+            suite) build/avra test --suite-only "packages/$p" > "$out/suite-$p.log" 2>&1 && suite_packed "$p" built-suites ;;
+            programs) build/avra test --programs-only "$path" > "$out/programs-$(echo "$path" | tr '/' '+').log" 2>&1 ;;
+        esac
+        echo "fact built $mode $path $? $(( $(date +%s) - t0 ))s" >> "$out/rows"
+    done < "$out/units"
+    if [ -d "$AVRA_CACHE_DIR/objects" ]; then
+        row built-objects tar -czf "build/gate/built-objects-$k-$sha8.tar.gz" -C "$AVRA_CACHE_DIR" objects
+    else
+        row built-objects true
+    fi
+}
+
 # THE STD ANSWERS' PARTS AS ONE, at `$1`: every part's packs and kept files, the verdicts each made of its own
 # packages joined, and the vouch written again over them all by the compiler that made them
 answers_merged() {
@@ -299,6 +349,7 @@ answers_merged() {
 made_by() {
     case $1 in
         std-answers-*of*) echo answers ;;
+        build-[0-9]*of[0-9]*) echo built ;;
         make-suites-*) echo "${1#make-}" ;;
         make-dev) echo dev ;;
     esac
@@ -309,12 +360,13 @@ made_by() {
 # maker waits for nothing — the snapshot answers' among them, made by the pack's compiler on the build runner —
 # and a slice starts the moment what it names stands
 needs_of() {
-    case $1 in std-answers-*of* | make-* | cost-answers) return 0 ;; esac
+    case $1 in std-answers-*of* | build-[0-9]*of[0-9]* | make-* | cost-answers) return 0 ;; esac
     stands_cold "$1" || echo answers
     s=${1%@cold}
     case $s in
-        avrac-*) echo suites-std-avrac ;;
-        cli-*) echo suites-cli ;;
+        avrac-* | cli-* | pkgs-[0-9]* | pkgs-dev-* | doors-* | program-*) echo built ;;
+    esac
+    case $s in
         ui-board | ui-browser | storyboard | pkgs-dev-*) echo dev ;;
         cost-matrix-*laid*) echo cost-answers ;;
         cost-matrix-*) ;;
@@ -337,14 +389,17 @@ with_makers() {
     wants() { for s in $slices_of; do needs_of "$s"; done | grep -qx "$1"; }
     parts=0
     [ -n "$kept" ] || ! wants answers || parts=$((n < 5 ? n : 5))
+    builds=0
+    ! wants built || builds=$BUILT_PARTS
     i=0
     printf '%s\n' "$lines" | while read -r name rest; do
         i=$((i + 1))
         lead=
         [ "$i" -gt "$parts" ] || lead="std-answers-${i}of$parts"
-        [ "$i" != "$n" ] || ! wants suites-std-avrac || lead="$lead make-suites-std-avrac"
-        [ "$i" != $((n > 1 ? n - 1 : 1)) ] || ! wants suites-cli || lead="$lead make-suites-cli"
-        [ "$i" != $((n > 2 ? n - 2 : 1)) ] || ! wants dev || lead="$lead make-dev"
+        # the build's parts lead the last shares, one a share, from the last back
+        b=$((n - i + 1))
+        [ "$b" -gt "$builds" ] || [ "$b" -lt 1 ] || lead="$lead build-${b}of$builds"
+        [ "$i" != $((n > builds ? n - builds : 1)) ] || ! wants dev || lead="$lead make-dev"
         echo "$name $lead $rest" | tr -s ' ' | sed 's/ $//'
     done
 }
@@ -399,17 +454,20 @@ holds_said() {
     [ "$parts" -eq 0 ] || echo "parts=$parts"
     needs=$(for s in "$@"; do needs_of "$s"; done | LC_ALL=C sort -u)
     makes=$(for s in "$@"; do made_by "$s"; done | LC_ALL=C sort -u)
-    for x in answers suites-std-avrac suites-cli dev census store cost-answers; do
+    ! printf '%s\n%s\n' "$needs" "$makes" | grep -qx built || echo "built_parts=$BUILT_PARTS"
+    for x in answers built dev census store cost-answers; do
         k=$(echo "$x" | tr '-' '_')
         ! printf '%s\n' "$makes" | grep -qx "$x" || echo "make_$k=1"
         printf '%s\n' "$needs" | grep -qx "$x" || continue
         case $x in
             answers) [ "$parts" -gt 0 ] || continue ;;
+            built) ;;
             *) ! printf '%s\n' "$makes" | grep -qx "$x" || continue ;;
         esac
         echo "need_$k=1"
     done
     for s in "$@"; do case $s in std-answers-*of*) echo "part=${s#std-answers-}" | sed 's/of[0-9]*$//' ;; esac; done
+    for s in "$@"; do case $s in build-[0-9]*of[0-9]*) echo "built_part=${s#build-}" | sed 's/of[0-9]*$//' ;; esac; done
 }
 # AN ARTIFACT OF THIS RUN, waited for by the API: `$1` its name, or with a trailing `*` the names it begins, `$2`
 # of them. 0 once they stand; 1 once the maker of the input `$3` said it never will (an artifact
@@ -435,9 +493,10 @@ awaited() {
         esac
         [ "$have" -lt "$2" ] || { echo "wait: $1 made, after $(( $(date +%s) - from )) s"; return 0; }
         ! printf '%s\n' "$all" | grep -q "^gate-never-$3-" || { echo "wait: $3 was never made — its maker said so"; return 1; }
-        if [ "${4:-}" = build ]; then
-            state=$(asked "$api/jobs?per_page=100" | jq -r '[.jobs[] | select(.name == "build")][0].status // "none"') || state=
-            [ "$state" != completed ] || { echo "wait: the build runner ended without making $1"; return 1; }
+        # `$4` names the job that makes it: once that job ends without it, it is never made
+        if [ -n "${4:-}" ]; then
+            state=$(asked "$api/jobs?per_page=100" | jq -r --arg j "$4" '[.jobs[] | select(.name == $j)][0].status // "none"') || state=
+            [ "$state" != completed ] || { all=$(named) || all=; printf '%s\n' "$all" | grep -qx "${1%\*}" || { echo "wait: the $4 job ended without making $1"; return 1; }; }
         fi
         [ $(( $(date +%s) - from )) -lt 9000 ] || { echo "wait: $1 not made in 150 min"; return 1; }
         sleep 10
@@ -634,8 +693,19 @@ share() {
     lay() {
         from="$in/$1"; [ -e "$from.done" ] || from="$made_dir/$1"
         case $1 in
+            # the joined answers packed for the next run of their key, beside the slices, never before them
             answers) answers_merged "$sd/pristine/build/answers" "$from"/*.tar.gz &&
-                tar -czf "$work/build/gate/std-answers-$(git rev-parse --short=8 HEAD).tar.gz" -C "$sd/pristine/build" answers ;;
+                { tar -czf "$work/build/gate/std-answers-$(git rev-parse --short=8 HEAD).tar.gz" -C "$sd/pristine/build" answers & } ;;
+            # every part's suites where a slice's suites_laid reads them, and its objects where each slice's
+            # machine store takes them (`built-machine`)
+            built)
+                mkdir -p "$sd/pristine/build/gate/built-machine" || return 1
+                for f in "$from"/*.tar.gz; do
+                    case ${f##*/} in
+                        built-suites-*) cp "$f" "$sd/pristine/build/gate/${f##*/built-}" || return 1 ;;
+                        built-objects-*) tar -xzf "$f" -C "$sd/pristine/build/gate/built-machine" || return 1 ;;
+                    esac
+                done ;;
             suites-* | dev) mkdir -p "$sd/pristine/build/gate" && cp "$from"/*.tar.gz "$sd/pristine/build/gate/" ;;
             census) tar -xzf "$from"/census-*.tar.gz -C "$sd/pristine" ;;
             store) cp "$from"/cost-store.tar.gz "$sd/pristine/build/" ;;
@@ -644,10 +714,11 @@ share() {
         esac
     }
     arrive() {
-        for x in answers suites-std-avrac suites-cli dev census store cost-answers; do
+        for x in answers built dev census store cost-answers; do
             case "$laid$never" in *" $x "*) continue ;; esac
-            # the std answers stand once every part does, which the job's steps fetch whole, this share's own among them
-            if [ -e "$in/$x.done" ] || { [ "$x" != answers ] && [ -e "$made_dir/$x.done" ]; }; then
+            # the std answers and the build stand once every part does, which the job's steps fetch whole, this
+            # share's own among them
+            if [ -e "$in/$x.done" ] || { [ "$x" != answers ] && [ "$x" != built ] && [ -e "$made_dir/$x.done" ]; }; then
                 if lay "$x"; then laid="$laid$x "; echo "gate: $name — $x laid, $(( $(date +%s) - t0 ))s in"; continue; fi
                 echo "gate: $name — $x stands and could not be laid"
             elif [ ! -e "$in/$x.never" ] && [ ! -e "$made_dir/$x.failed" ] && [ ! -e "$in/.all" ]; then
@@ -658,7 +729,7 @@ share() {
         done
     }
     cores_max=4 mb_max=14000
-    demand() { awk -v s="$(echo "${1%@cold}" | sed 's/^std-answers-[0-9]*of[0-9]*$/std-answers-part/')" -v f="$2" '$1 == s { print (f == 1 ? $2 : $3); found = 1 } END { if (!found) print (f == 1 ? 1 : 4000) }' "$work/tools/gate/slice.demand"; }
+    demand() { awk -v s="$(echo "${1%@cold}" | sed 's/^std-answers-[0-9]*of[0-9]*$/std-answers-part/; s/^build-[0-9]*of[0-9]*$/build-part/')" -v f="$2" '$1 == s { print (f == 1 ? $2 : $3); found = 1 } END { if (!found) print (f == 1 ? 1 : 4000) }' "$work/tools/gate/slice.demand"; }
     alone_slice() { case $1 in keepers-alone* | keepers-clock* | keepers-heavy*) return 0 ;; esac; return 1; }
     echo "gate: $name —$members"
     pending=$members running= failed_any=0
@@ -855,6 +926,7 @@ if [ "$slice" = list ]; then slices; exit 0; fi
 if [ "$slice" = cost-slices ]; then every_slice | awk '$1 ~ /^cost-/ && $1 != "cost-answers" { print $1 }'; exit 0; fi
 if [ "$slice" = jobs ]; then jobs; exit 0; fi
 if [ "$slice" = shares ]; then shares "$@"; exit 0; fi
+if [ "$slice" = built-parts ]; then built_parts; exit 0; fi
 if [ "$slice" = with-makers ]; then with_makers "${1:-}"; exit 0; fi
 if [ "$slice" = holds ]; then holds_said "$@"; exit 0; fi
 if [ "$slice" = awaited ]; then awaited "$@"; exit $?; fi
@@ -945,6 +1017,8 @@ export AVRA_CACHE_DIR="$out/machine"
 # answers; the build slice's timing rows alone leave the save to an heir, as a user's build does
 export AVRA_STORE_KEPT_HERE=1
 mkdir -p "$AVRA_CACHE_DIR"
+# THE BUILD'S OBJECTS, laid by `share` beside the tree: every program test's, into this slice's machine store
+[ ! -d build/gate/built-machine ] || cp -Rl build/gate/built-machine/. "$AVRA_CACHE_DIR/" 2> /dev/null || cp -R build/gate/built-machine/. "$AVRA_CACHE_DIR/"
 # A SLICE'S SCRATCH STANDS BESIDE ITS TREE: on its volume, so a store a row makes there takes the std
 # answers' packs by a second name where across volumes it copies them, and outside it, so nothing a
 # fixture copies there is judged by what the tree holds above it (a manifest, a baseline, a git checkout)
@@ -1195,14 +1269,19 @@ slice_suites() {
     for p in ${1:-std-avrac cli}; do
         cold "$p"
         row "suite-$p" build/avra test --suite-only "packages/$p" || return 1
-        for kind in $BY_FILE; do
-            [ ! -f "build/gate/by-file/$p.path-$kind" ] ||
-                { mkdir -p "packages/$p/$BY_FILE_DIR" && cp "build/gate/by-file/$p.path-$kind" "packages/$p/$BY_FILE_DIR/path-$kind"; }
-        done
-        row "suites-pack-$p" tar -czf "build/gate/suites-$p-$sha8.tar.gz" "packages/$p/$SUITES_KEPT" \
-            $(for kind in $BY_FILE; do [ ! -f "packages/$p/$BY_FILE_DIR/path-$kind" ] || echo "packages/$p/$BY_FILE_DIR/path-$kind"; done) &&
-            echo "fact suites-pack $p $(du -k "build/gate/suites-$p-$sha8.tar.gz" | cut -f1) KB" >>"$out/rows"
+        suite_packed "$p" suites
     done
+}
+# a package's suite as it stands after `test --suite-only`, with the costs and peaks the landing kept by spec
+# file, packed at build/gate/<$2>-<package>-<sha8>.tar.gz
+suite_packed() {
+    for kind in $BY_FILE; do
+        [ ! -f "build/gate/by-file/$1.path-$kind" ] ||
+            { mkdir -p "packages/$1/$BY_FILE_DIR" && cp "build/gate/by-file/$1.path-$kind" "packages/$1/$BY_FILE_DIR/path-$kind"; }
+    done
+    row "suites-pack-$1" tar -czf "build/gate/$2-$1-$sha8.tar.gz" "packages/$1/$SUITES_KEPT" \
+        $(for kind in $BY_FILE; do [ ! -f "packages/$1/$BY_FILE_DIR/path-$kind" ] || echo "packages/$1/$BY_FILE_DIR/path-$kind"; done) &&
+        echo "fact suites-pack $1 $(du -k "build/gate/$2-$1-$sha8.tar.gz" | cut -f1) KB" >>"$out/rows"
 }
 
 # the std-avrac suite over `$@`, its paths under the package: one row for every path of std-avrac's
@@ -1327,8 +1406,15 @@ tested() {
     pkg=$(echo "$1" | cut -d/ -f2)
     t0=$(date +%s)
     echo "$name" >"$out/.running"
+    # a whole package whose suite the build made runs that suite
+    shape=$suite_share
+    if [ -z "$shape" ] && [ $# = 1 ] && [ "$1" = "packages/$pkg" ] && [ -f "build/gate/suites-$pkg-$sha8.tar.gz" ] &&
+        tar -xzf "build/gate/suites-$pkg-$sha8.tar.gz" "packages/$pkg/$SUITES_KEPT" 2> /dev/null; then
+        shape=--whole-suite
+        echo "fact suites-laid $pkg" >>"$out/rows"
+    fi
     # every suite of the scope runs on past a red one, so each pin is judged by a run of its file
-    sh tools/bounded.sh "$ROW_SECS" env AVRA_SUITE_ALL=1 build/avra test $suite_share "$@" >"$out/$name.log" 2>&1
+    sh tools/bounded.sh "$ROW_SECS" env AVRA_SUITE_ALL=1 build/avra test $shape "$@" >"$out/$name.log" 2>&1
     ran=$?
     took="$(( $(date +%s) - t0 ))s"
     # THE ROW'S JUDGEMENT IS `wisp test`'s, the one reader of the pin files: it writes the row's files here
@@ -2045,11 +2131,6 @@ if compiler; then
                 row compiler-gen2 env AVRA_PROGRAM_NET=0 AVRA_STD_ANSWERS=0 make avra
                 # THE STORES THAT BUILD FILLED, the cli's and the machine's, for the next builder to lay
                 builder_stores
-                # THE CENSUS IS GENERATION 1'S SECOND CODEGEN of the lowering that build just made: the same
-                # compiler over the same store, so only its census objects are emitted and linked
-                # (a compiler resolves @std from its own directory, so its copy stands beside build/avra)
-                row census-compiler env CENSUS_BUILDER=build/avra-census-builder sh tools/census_compiler.sh build/avra.census &&
-                    row census-pack tar -czf "build/gate/census-$sha8.tar.gz" build/avra.census build/.avra.census-built-from
                 if cmp -s build/avra "$out/avra-gen1"; then same=yes; else same=no; fi
                 echo "fact gen2-is-gen1 $same $(wc -c < "$out/avra-gen1" | tr -d ' ') $(wc -c < build/avra | tr -d ' ')" >>"$out/rows"
                 # WHERE THEY DIFFER: how many bytes, the first, and the ELF section it falls in — a stamp or one
@@ -2061,8 +2142,20 @@ if compiler; then
                 # generation 2 emits the cli exactly as generation 1 does. Generation 2's pack is then the one
                 # the landing ships (compiler-gen2-<sha8>.tar.gz)
                 [ "$same" = yes ] || gen2_held
-                find "$out/avra-gen1" build/avra-census-builder build/.avra-census-builder-built-from -delete
+                # generation 1 stays beside build/avra for the census twin (`census-twin`), which the gen2 job runs
+                # once this row's verdict is said
+                find "$out/avra-gen1" -delete
             fi
+            ;;
+        census-twin)
+            # THE CENSUS IS GENERATION 1'S SECOND CODEGEN of the lowering the gen2 row made: the same compiler
+            # over the same machine store, so only its census objects are emitted and linked (a compiler
+            # resolves @std from its own directory, so its copy stands beside build/avra)
+            [ -x build/avra-census-builder ] || { echo "GATE $slice $sha8 FAIL rows=0 failed=1 0s (the gen2 row kept no generation 1)"; exit 1; }
+            AVRA_CACHE_DIR="$root/build/gate/gen2/machine"
+            row census-compiler env CENSUS_BUILDER=build/avra-census-builder sh tools/census_compiler.sh build/avra.census &&
+                row census-pack tar -czf "build/gate/census-$sha8.tar.gz" build/avra.census build/.avra.census-built-from
+            find build/avra-census-builder build/.avra-census-builder-built-from -delete
             ;;
         census)
             # THE CENSUS COMPILER IS ONE BUILD A GATE: every cost slice counts with the same binary, so
@@ -2078,6 +2171,7 @@ if compiler; then
             row dev-pack tar -czf "build/gate/dev-$sha8.tar.gz" build/avra-dev $(find build -maxdepth 1 -name avra-dev.source) $(find packages/dev -maxdepth 1 -name .avra-cache)
             ;;
         build) slice_build ;;
+        build-[0-9]*of[0-9]*) n=${slice#build-}; built_part "${n%of*}" ;;
         build-cli) cli_built ;;
         idioms-avrac) idioms_on std-avrac ;;
         idioms-cli) idioms_on cli ;;

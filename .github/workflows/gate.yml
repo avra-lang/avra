@@ -275,7 +275,7 @@ jobs:
           # THE MAKERS lead the shares: a part of the std answers each, where no run kept them, and the suites and
           # the dev server where a slice wants them (tools/gate.sh `with_makers`)
           dealt=$(printf '%s\n' "$dealt" | sh tools/gate.sh with-makers '${{ steps.answers_keyed.outputs.run }}')
-          echo "makers=$(printf '%s\n' "$dealt" | tr ' ' '\n' | grep -E '^(std-answers-[0-9]+of[0-9]+|make-[a-z-]+)$' | json)" >> "$GITHUB_OUTPUT"
+          echo "makers=$(printf '%s\n' "$dealt" | tr ' ' '\n' | grep -E '^(std-answers-[0-9]+of[0-9]+|build-[0-9]+of[0-9]+|make-[a-z-]+)$' | json)" >> "$GITHUB_OUTPUT"
           echo "parts=$(printf '%s\n' "$dealt" | grep -oE 'std-answers-[0-9]+of[0-9]+' | head -1 | sed 's/.*of//')" >> "$GITHUB_OUTPUT"
           echo "shares=$(printf '%s\n' "$dealt" | lines)" >> "$GITHUB_OUTPUT"
           ! printf '%s\n' "$dealt" | grep -qE ' (ui-board|ui-browser|storyboard|pkgs-dev-[0-9]+)( |$)' || echo "dev=1" >> "$GITHUB_OUTPUT"
@@ -295,8 +295,8 @@ jobs:
   # generation 1 for the cost shares, which wait for each by name. Told, never waited for. The std answers,
   # the suites and the dev server are the shares' own makers, and a slice waits for what it lays alone.
   cost:
-    needs: [seed]
-    if: needs.seed.result == 'success' && needs.seed.outputs.whole == '' && needs.seed.outputs.measured == '1'
+    needs: [seed, gen2]
+    if: ${{ !cancelled() && needs.seed.result == 'success' && needs.seed.outputs.whole == '' && needs.seed.outputs.measured == '1' }}
     # THE COST IS TOLD, NEVER WAITED FOR: its slices run every gate and report red, and the verdict does not need them
     continue-on-error: true
     runs-on: ubuntu-latest
@@ -316,6 +316,10 @@ jobs:
       - if: needs.seed.outputs.whole == '' && needs.seed.outputs.measured == '1' && needs.seed.outputs.reuse != ''
         uses: actions/download-artifact@v4
         with: { name: gate-census, path: reused-census, run-id: "${{ needs.seed.outputs.reuse }}", github-token: "${{ secrets.GITHUB_TOKEN }}" }
+      - if: needs.seed.outputs.whole == '' && needs.seed.outputs.measured == '1' && needs.gen2.result == 'success'
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with: { name: gate-census-gen2, path: gen2-census }
       # A CENSUS COMPILER OF THIS KEY, WHOEVER MADE IT: the compiler source's hash and census_compiler.sh's,
       # what `census_stands` holds a census to. One any run kept is taken, its own stamp read against the tree
       # first; a census of another key is refused, and this job builds it as before
@@ -344,6 +348,10 @@ jobs:
           if [ -n '${{ needs.seed.outputs.reuse }}' ]; then
             mv reused-census/census-*.tar.gz "build/gate/census-${{ needs.seed.outputs.sha8 }}.tar.gz" && echo "census: run ${{ needs.seed.outputs.reuse }}'s, this tree's compiler" && exit 0
           fi
+          for t in gen2-census/census-*.tar.gz; do
+            [ -f "$t" ] || continue
+            mv "$t" "build/gate/census-${{ needs.seed.outputs.sha8 }}.tar.gz" && echo "census: the gen2 job's, generation 1's second codegen" && exit 0
+          done
           # a kept census stands only where its stamp names this tree's key: the source's hash, generation 2
           # or later, this census script
           for t in keyed-census/census-*.tar.gz; do
@@ -546,6 +554,16 @@ jobs:
       - if: failure()
         uses: actions/upload-artifact@v4
         with: { name: gate-gen2, path: build/gate/gen2/, retention-days: 7, if-no-files-found: ignore }
+      # THE CENSUS COMPILER, generation 1's second codegen of the lowering generation 2 was just built from,
+      # made once gen2's verdict is said (the verdict waits for that artifact, never for this job): the cost
+      # runner lays it instead of building one cold. Told, as the cost is
+      - if: steps.gen2.outcome == 'success' && needs.seed.outputs.measured == '1' && hashFiles('build/avra-census-builder') != ''
+        name: census twin
+        continue-on-error: true
+        run: sh tools/gate.sh census-twin
+      - if: steps.gen2.outcome == 'success' && needs.seed.outputs.measured == '1'
+        uses: actions/upload-artifact@v4
+        with: { name: gate-census-gen2, path: build/gate/census-*.tar.gz, retention-days: 3, if-no-files-found: ignore }
 
   macos-link:
     runs-on: macos-latest
@@ -660,7 +678,7 @@ jobs:
       # to it, in an order no wait of one share can close on another's: the std answers' parts first, then the
       # makers' suites and dev server, then what the build runner makes
       # THE SUITES' MAKERS carry the costs and peaks the last landing kept by spec file
-      - if: steps.holds.outputs.make_suites_std_avrac == '1' || steps.holds.outputs.make_suites_cli == '1'
+      - if: steps.holds.outputs.make_built == '1'
         name: the landing's suite costs
         run: |
           if curl -fsSL --retry 3 -o by-file.tar.gz https://github.com/avra-lang/avra/releases/download/gate-builder/by-file.tar.gz \
@@ -710,6 +728,33 @@ jobs:
         with: { pattern: gate-std-answers-part-*, path: build/gate/in/answers, merge-multiple: true }
       - if: ${{ !cancelled() && steps.holds.outputs.need_answers == '1' }}
         run: mkdir -p build/gate/in && if [ '${{ steps.get_answers.outcome }}' = success ]; then touch build/gate/in/answers.done; else touch build/gate/in/answers.never; fi
+      # THE BUILD, in parts: every package's suite and its program tests' objects, made before any slice runs
+      # (tools/gate.sh `built_part`), each share laying every part
+      - if: ${{ !cancelled() && steps.holds.outputs.make_built == '1' }}
+        id: made_built
+        continue-on-error: true
+        run: sh tools/gate.sh made-waited built
+      - if: ${{ !cancelled() && steps.made_built.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with: { name: "gate-built-part-${{ steps.holds.outputs.built_part }}", path: "gate-kept/made/built/*.tar.gz", retention-days: 3, if-no-files-found: error }
+      - if: ${{ !cancelled() && steps.made_built.outcome == 'failure' }}
+        run: mkdir -p never && echo built > never/built
+      - if: ${{ !cancelled() && steps.made_built.outcome == 'failure' }}
+        uses: actions/upload-artifact@v4
+        with: { name: "gate-never-built-${{ matrix.share.name }}", path: never/, retention-days: 3 }
+      - if: ${{ !cancelled() && steps.holds.outputs.need_built == '1' }}
+        id: wait_built
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: sh tools/gate.sh awaited 'gate-built-part-*' ${{ steps.holds.outputs.built_parts }} built
+      - if: ${{ !cancelled() && steps.wait_built.outcome == 'success' }}
+        id: get_built
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with: { pattern: gate-built-part-*, path: build/gate/in/built, merge-multiple: true }
+      - if: ${{ !cancelled() && steps.holds.outputs.need_built == '1' }}
+        run: mkdir -p build/gate/in && if [ '${{ steps.get_built.outcome }}' = success ]; then touch build/gate/in/built.done; else touch build/gate/in/built.never; fi
       - if: ${{ !cancelled() && steps.holds.outputs.make_dev == '1' }}
         id: made_dev
         continue-on-error: true
@@ -722,30 +767,6 @@ jobs:
       - if: ${{ !cancelled() && steps.made_dev.outcome == 'failure' }}
         uses: actions/upload-artifact@v4
         with: { name: "gate-never-dev-${{ matrix.share.name }}", path: never/, retention-days: 3 }
-      - if: ${{ !cancelled() && steps.holds.outputs.make_suites_cli == '1' }}
-        id: made_suites_cli
-        continue-on-error: true
-        run: sh tools/gate.sh made-waited suites-cli
-      - if: ${{ !cancelled() && steps.made_suites_cli.outcome == 'success' }}
-        uses: actions/upload-artifact@v4
-        with: { name: "gate-suites-cli", path: "gate-kept/made/suites-cli/*.tar.gz", retention-days: 3, if-no-files-found: error }
-      - if: ${{ !cancelled() && steps.made_suites_cli.outcome == 'failure' }}
-        run: mkdir -p never && echo suites-cli > never/suites-cli
-      - if: ${{ !cancelled() && steps.made_suites_cli.outcome == 'failure' }}
-        uses: actions/upload-artifact@v4
-        with: { name: "gate-never-suites-cli-${{ matrix.share.name }}", path: never/, retention-days: 3 }
-      - if: ${{ !cancelled() && steps.holds.outputs.make_suites_std_avrac == '1' }}
-        id: made_suites_std_avrac
-        continue-on-error: true
-        run: sh tools/gate.sh made-waited suites-std-avrac
-      - if: ${{ !cancelled() && steps.made_suites_std_avrac.outcome == 'success' }}
-        uses: actions/upload-artifact@v4
-        with: { name: "gate-suites-std-avrac", path: "gate-kept/made/suites-std-avrac/*.tar.gz", retention-days: 3, if-no-files-found: error }
-      - if: ${{ !cancelled() && steps.made_suites_std_avrac.outcome == 'failure' }}
-        run: mkdir -p never && echo suites-std-avrac > never/suites-std-avrac
-      - if: ${{ !cancelled() && steps.made_suites_std_avrac.outcome == 'failure' }}
-        uses: actions/upload-artifact@v4
-        with: { name: "gate-never-suites-std-avrac-${{ matrix.share.name }}", path: never/, retention-days: 3 }
       - if: ${{ !cancelled() && steps.holds.outputs.need_dev == '1' }}
         id: wait_dev
         continue-on-error: true
@@ -759,32 +780,6 @@ jobs:
         with: { name: gate-dev, path: build/gate/in/dev }
       - if: ${{ !cancelled() && steps.holds.outputs.need_dev == '1' }}
         run: mkdir -p build/gate/in && if [ '${{ steps.get_dev.outcome }}' = success ]; then touch build/gate/in/dev.done; else touch build/gate/in/dev.never; fi
-      - if: ${{ !cancelled() && steps.holds.outputs.need_suites_cli == '1' }}
-        id: wait_suites_cli
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: sh tools/gate.sh awaited 'gate-suites-cli' 1 suites-cli
-      - if: ${{ !cancelled() && steps.wait_suites_cli.outcome == 'success' }}
-        id: get_suites_cli
-        continue-on-error: true
-        uses: actions/download-artifact@v4
-        with: { name: gate-suites-cli, path: build/gate/in/suites-cli }
-      - if: ${{ !cancelled() && steps.holds.outputs.need_suites_cli == '1' }}
-        run: mkdir -p build/gate/in && if [ '${{ steps.get_suites_cli.outcome }}' = success ]; then touch build/gate/in/suites-cli.done; else touch build/gate/in/suites-cli.never; fi
-      - if: ${{ !cancelled() && steps.holds.outputs.need_suites_std_avrac == '1' }}
-        id: wait_suites_std_avrac
-        continue-on-error: true
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: sh tools/gate.sh awaited 'gate-suites-std-avrac' 1 suites-std-avrac
-      - if: ${{ !cancelled() && steps.wait_suites_std_avrac.outcome == 'success' }}
-        id: get_suites_std_avrac
-        continue-on-error: true
-        uses: actions/download-artifact@v4
-        with: { name: gate-suites-std-avrac, path: build/gate/in/suites-std-avrac }
-      - if: ${{ !cancelled() && steps.holds.outputs.need_suites_std_avrac == '1' }}
-        run: mkdir -p build/gate/in && if [ '${{ steps.get_suites_std_avrac.outcome }}' = success ]; then touch build/gate/in/suites-std-avrac.done; else touch build/gate/in/suites-std-avrac.never; fi
       - if: ${{ !cancelled() && steps.holds.outputs.need_census == '1' }}
         id: wait_census
         continue-on-error: true
@@ -907,7 +902,8 @@ jobs:
     steps: *share-steps
 
   verdict:
-    needs: [seed, gen2, macos-link, share]
+    # gen2 is waited for by its verdict, never by its job: the job goes on to make the census twin
+    needs: [seed, macos-link, share]
     if: always()
     runs-on: ubuntu-latest
     # an accept is a commit the verdict pushes, so this job alone writes
@@ -915,6 +911,14 @@ jobs:
     container: *gate-image
     timeout-minutes: 10
     steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 1 }
+      - if: needs.seed.result == 'success' && needs.seed.outputs.whole == '' && needs.seed.outputs.reuse == ''
+        name: gen2's verdict
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          sh tools/gate.sh awaited gate-verdict-gen2 1 gen2 gen2 || echo "gate: gen2 said no verdict — the table reads it as none"
       - uses: actions/download-artifact@v4
         with: { pattern: gate-verdict-*, path: verdicts, merge-multiple: true }
       # A REUSED RUN'S SLICES, read where they were judged: every verdict that run kept, and the build slice's
