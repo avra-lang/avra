@@ -60,6 +60,8 @@ static char g_dir[PATH_BYTES];
 // THE FLOOR: what this process holds the pool for whatever its allocator counts — the peak its
 // compile was measured at, LLVM's memory and its forks' among it. 0 for a process never admitted.
 static int64_t g_floor = 0;
+// The floor this process was admitted at, kept while it rests between compiles; 0 for none.
+static int64_t g_admitted_floor = 0;
 // The compile this process was admitted as, its peak recorded under it at exit; empty for none.
 static char g_key[PATH_BYTES];
 // Whether this process is a fork of an admitted one, its peak recorded as that compile's child's.
@@ -423,6 +425,11 @@ const char* avra_selfhost_get_arg_cstr(int64_t i);
 static int64_t pool_admitted(const char* where) {
     pool_settled();
     if (g_inside || g_slot_count <= 0 || !where || !*where) return 0;
+    if (g_key[0] && g_floor == 0 && g_admitted_floor > 0) {
+        g_floor = g_admitted_floor;
+        int64_t again = avra_pool_allowed(0);
+        return again < 0 ? 0 : again;
+    }
     if (g_key[0]) return FREE_BYTES + (int64_t)g_held_count * SLOT_BYTES;
     const char* word = avra_selfhost_argc() > 1 ? avra_selfhost_get_arg_cstr(1) : "";
     char exe[PATH_BYTES] = "/proc/self/exe";
@@ -448,10 +455,22 @@ static int64_t pool_admitted(const char* where) {
     int64_t peak = peak_read(path);
     if (peak <= 0) peak = pool_bytes / 2;
     g_floor = peak < pool_bytes ? peak : pool_bytes - SLOT_BYTES;
+    g_admitted_floor = g_floor;
     int64_t held = avra_pool_allowed(0);
     const char* slot = getenv(AVRA_SET_COMPILE_SLOT);
     if (!slot || !*slot) setenv(AVRA_SET_COMPILE_SLOT, "admitted", 1);
     return held < 0 ? 0 : held;
+}
+
+// AN ADMITTED PROCESS AT REST, between compiles — a warm compiler waiting for its next build: the
+// floor it was admitted at set aside and every slot its own memory no longer fills given back, so
+// a process that waits holds nothing it isn't using. The next admission takes the floor again, in
+// turn. Its key and the peak it records at exit stand.
+static void pool_rested(void) {
+    pool_settled();
+    if (!g_key[0] || g_inside || g_slot_count <= 0 || g_floor == 0) return;
+    g_floor = 0;
+    (void)avra_pool_let_go(owned_sampled());
 }
 
 // A group of `n` cores about to be forked. In the compile itself the group before it is folded
@@ -478,6 +497,7 @@ static const AvraPool pool = {
     .free_bytes = avra_pool_free_bytes,
     .forked = pool_forked,
     .admitted = pool_admitted,
+    .rested = pool_rested,
     .cores = pool_cores,
     .refused = pool_refused,
 };
