@@ -157,6 +157,13 @@ int64_t avra_pool_admitted(const char* where);
 void avra_pool_released(void);
 // A group of `n` cores about to be forked, counted toward this process's peak.
 void avra_pool_cores(int64_t n);
+// The child `pid` and every process under it, sampled while this process waits for it: what they
+// own together counts toward this process's peak. Answers whether the pool measures it — 0 where no
+// compile is admitted, and the wait need sample nothing.
+int64_t avra_pool_child_sampled(int64_t pid);
+// The child `pid` waited for as `waitpid` waits, its tree sampled while it runs where the pool
+// measures it: the pid reaped, or -1.
+int64_t avra_child_waited(int64_t pid, int* status);
 // THE MACHINE'S MEMORY POOL as the runtime asks it: the pool's member installs its table when a
 // build links it (`avra_pool_linked` names it), and a process with none answers to its own
 // ceiling alone.
@@ -170,6 +177,7 @@ typedef struct {
     int64_t (*admitted)(const char* where);
     void (*released)(void);
     void (*cores)(int64_t n);
+    int64_t (*child_sampled)(int64_t pid);
     // The words of a refusal `allowed` answered (a negative code), one format over the MB in use.
     const char* (*refused)(int64_t code);
 } AvraPool;

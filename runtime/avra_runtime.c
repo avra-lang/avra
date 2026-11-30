@@ -899,6 +899,15 @@ void avra_pool_cores(int64_t n) {
     (void)n;
 }
 
+int64_t avra_pool_child_sampled(int64_t pid) {
+#if AVRA_MEASURES_MEMORY
+    if (g_pool) return g_pool->child_sampled(pid);
+#endif
+    (void)pid;
+    return 0;
+}
+
+
 // Settled at load, for the reason `rc_guard_init` gives: a lazy
 // getenv inside this carries into every allocation's fast path.
 __attribute__((constructor))
@@ -7743,6 +7752,24 @@ int64_t avra_exec_self(void* args) { return 127; }
 
 #else
 
+int64_t avra_child_waited(int64_t pid, int* status) {
+    // the clock: a turn's sleep bounds how stale a sample is, and decides nothing the child does
+    long turn_us = 1000;
+    while (avra_pool_child_sampled(pid)) {
+        pid_t r = waitpid((pid_t)pid, status, WNOHANG);
+        if (r != 0) {
+            if (r < 0 && errno == EINTR) continue;
+            return (int64_t)r;
+        }
+        struct timespec ts = { 0, turn_us * 1000L };
+        nanosleep(&ts, NULL);
+        if (turn_us < 20000) turn_us *= 2;
+    }
+    pid_t r;
+    while ((r = waitpid((pid_t)pid, status, 0)) < 0 && errno == EINTR) {}
+    return (int64_t)r;
+}
+
 // THE SEED'S SHIM: the seed that predates @std/process links this;
 // nothing in Avra declares it. Deleted once a refreshed seed has
 // landed (ROADMAP, lane B slice C).
@@ -7768,7 +7795,7 @@ int64_t avra_spawn_status(const char* prog, void* args) {
     if (started != 0) return 127;
     int status;
     avra_clock_hold(1);
-    pid_t waited = waitpid(pid, &status, 0);
+    pid_t waited = (pid_t)avra_child_waited(pid, &status);
     avra_clock_hold(-1);
     if (waited < 0) return 127;
     if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
@@ -7800,7 +7827,7 @@ int64_t avra_spawn_in(const char* dir, const char* prog, void* args) {
     if (started != 0) return 127;
     int status;
     avra_clock_hold(1);
-    pid_t waited = waitpid(pid, &status, 0);
+    pid_t waited = (pid_t)avra_child_waited(pid, &status);
     avra_clock_hold(-1);
     if (waited < 0) return 127;
     if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);

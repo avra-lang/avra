@@ -2,7 +2,8 @@
 # THE MEMORY POOL, held to what it promises, with real processes: a run needing more than the whole
 # pool refuses in its own words; a run inside it finishes; a run that finds the pool held waits for
 # it and then finishes; a run past its peak holds only what it still uses, for the child it waits on
-# and for any other run; a run whose compile ended holds none of it. Each case gets a pool of its
+# and for any other run; a run whose compile ended holds none of it; a compile's peak holds the
+# tools it waited for, sampled as they ran. Each case gets a pool of its
 # own, so no real run's slots are touched.
 . "$(dirname "$0")/lib/scratch.sh"
 set -u
@@ -67,5 +68,12 @@ wait "$scoped"
 case "$alive:$other" in 1:*"done 700 MiB"*) said "a run whose compile ended lets another run take its slots";; *) said "FAIL: a run whose compile ended kept its slots (alive: $alive): $other"; failed=1;; esac
 grep -q "admitted" "$pools/scoped.out" || { said "FAIL: the scoped run: $(cat "$pools/scoped.out")"; failed=1; }
 
-[ "$failed" = 0 ] && said "6 cases held" && exit 0
+# A compile's peak counts the tools it waits for in the pool's unit: a child writing 200 MiB, run
+# inside the compile's scope, is sampled while it runs, and the peak kept for the compile holds it.
+mkdir "$pools/tools"
+out=$(AVRA_MEM_POOL_DIR="$pools/tools" AVRA_MEM_POOL_MB=4096 ADMITTED=probe CHILD_MB=200 FILLED=1 HOLD_MS=300 POOL_MB=1 POOL_SELF="$PWD/$probe" "$probe" 2>&1)
+kept=$(cat "$pools/tools/peaks/"* 2>/dev/null | head -1)
+case "$out" in *"child 0:"*) if [ "${kept:-0}" -ge 209715200 ]; then said "a compile's peak holds the tool tree it waited for: $((kept / 1048576)) MiB"; else said "FAIL: a compile's peak missed the tool it waited for: ${kept:-none} bytes"; failed=1; fi;; *) said "FAIL: the tool run: $out"; failed=1;; esac
+
+[ "$failed" = 0 ] && said "7 cases held" && exit 0
 exit 1
