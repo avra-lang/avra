@@ -33,6 +33,11 @@ use @std.meta.{
     Diagnostic,
     Directive,
     Fn,
+    Kind,
+    Type as MetaType,
+    marks,
+    type_declared,
+    type_named,
     Named,
     Param,
     Stmts,
@@ -84,6 +89,7 @@ use saved_derive.{
     saved_record_statements,
     source_code,
     saved_shape,
+    every_field,
     slot_number,
     slot_read,
     slot_written,
@@ -102,6 +108,44 @@ use saved_layout.{
 
 /// Marks a generated fn answering a query's definition, for a `collect` to list.
 export fn query_definition(_f: Named) {}
+
+/// Marks an id an answer mints, as an item's place in its file is: once what minted it moves, it
+/// may name nothing, so a query asked about one is `minted` and no query sets that by hand.
+export fn minted(_t: MetaType) {}
+
+/// Whether a query is asked about an id an answer mints: a seat's type is one, or holds one.
+fn asks_minted(f: Fn) -> bool { argument_seats(f).any((p) -> holds_minted(p.kind, "", [])) }
+
+/// Whether a value of `kind`, its names read where `module` stands (the query's own file for ""),
+/// is or holds an id an answer mints; `seen` the declarations already walked.
+fn holds_minted(kind: Kind, module: string, seen: List<string>) -> bool {
+    match kind {
+        .Opt(inner) -> holds_minted(inner, module, seen),
+        .List(inner) -> holds_minted(inner, module, seen),
+        .Cell(inner) -> holds_minted(inner, module, seen),
+        .Map(key, value) -> holds_minted(key, module, seen) || holds_minted(value, module, seen),
+        .Result(ok, err) -> holds_minted(ok, module, seen) || holds_minted(err, module, seen),
+        .Named(type_name, _) -> named_minted(type_name, module, seen),
+        .Int or .Float or .Bool or .Str or .Bytes or .Ptr or .Void or .Fn(_, _) or .Dyn(_) or .Var(_) or .Unspelled(_) -> false,
+    }
+}
+
+/// Whether the type `type_name` names where `module` stands is marked `@minted`, or holds one that is.
+fn named_minted(type_name: string, module: string, seen: List<string>) -> bool {
+    let t? = declaration_from(type_name, module) else { return false }
+    let path = "${t.module}.${t.name}"
+    if seen.contains(path) { return false }
+    if t.annotations.any(marks(it, minted)) { return true }
+    let walked = seen.concat([path])
+    let over? = t.shape_over() else { return every_field(t).any(holds_minted(it.kind, t.module, walked)) }
+    holds_minted(over, t.module, walked)
+}
+
+/// The declaration `type_name` names where `module` stands: its own module's, else the query's file's.
+fn declaration_from(type_name: string, module: string) -> MetaType? {
+    if module.is_empty() { return type_named(type_name) }
+    type_declared(module, type_name) ?? type_named(type_name)
+}
 
 /// A generated definition, as a `collect` lists it. `collect queries: List<ListedQuery> =
 /// @query_definition in self as ListedQuery { definition: it } by it.name` lists a module's queries.
@@ -556,6 +600,7 @@ fn definition_of(f: Fn, is_input: bool, folds: bool, cuts: bool, pass: Pass) -> 
                 compute: ${name(compute_door(f))},
                 folding: ${folding},
                 cuts: ${as_code(bool_node(cuts))},
+                minted: ${as_code(bool_node(asks_minted(f)))},
                 pass: ${passed},
             }
         }

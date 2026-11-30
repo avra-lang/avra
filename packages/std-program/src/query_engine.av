@@ -70,6 +70,9 @@ export type QueryDefinition = {
     /// it reads moved. Where a change reaches it, it is worked out as the frontier opens, and where
     /// it comes out the same, the change reaches nothing past it.
     cuts: bool = false,
+    /// Whether it is asked about an id an answer mints (`@minted`): where a change reaches it, the id
+    /// may name nothing now, so the frontier leaves it pending and never asks it as it opens.
+    minted: bool = false,
     /// The pass its work belongs to: every query an annotation declares names one, since the
     /// annotation's seat is required; absent only for a definition written by hand, as an engine's
     /// own tests write them.
@@ -582,12 +585,22 @@ impl QueryEngine {
     /// Whether every read of a record still sees what it saw.
     fn stands_now(record: KeptRecord) -> bool {
         self.records_checked.set(self.records_checked.get() + 1)
+        // what is settled first: a read known to have moved fails the record before any other is
+        // worked out
+        if !record
+            .every_read((question, seen) -> !self.moved_here(question, seen), (_q, _s, _n, _h) -> true) { return false }
         record
             .every_read(
                 (question, seen) -> self.whole_read_holds(question, seen),
                 (question, seen, part_name, part_hash) -> self
                     .part_read_holds(question, seen, part_name, part_hash),
             )
+    }
+
+    /// Whether this process already answers `question` other than `seen`, nothing asked.
+    fn moved_here(question: ContentHash, seen: ContentHash) -> bool {
+        let settled? = self.settled_held(question) else { return false }
+        !settled.answer().same_as(seen)
     }
 
     /// Whether a whole read of `question` still sees the answer `seen`.
@@ -716,7 +729,20 @@ impl QueryEngine {
         let reads? = entry.reads() else { return false }
         self.proved.set(self.proved.get() + 1)
         self.reads_checked.set(self.reads_checked.get() + reads.length)
-        reads.all((r) -> self.read_holds(open, r))
+        // what is settled first, then the rest lowest rank first: a read known to have moved fails the
+        // proof before any read above it is worked out
+        if reads.any((r) -> self.read_moved_here(open, r)) { return false }
+        sorted_by(reads, (a, b) -> open.frontier.rank_at(a) < open.frontier.rank_at(b))
+            .all((r) -> self.read_holds(open, r))
+    }
+
+    /// Whether the frontier's answer at `r` is known moved from what this process settled, nothing
+    /// asked.
+    fn read_moved_here(open: OpenFrontier, r: int) -> bool {
+        if !suspect(open, r) && !open.stale[r] { return false }
+        let entry = open.frontier.entry_at(r)
+        let settled? = self.settled_held(entry.question()) else { return false }
+        !settled.answer().same_as(entry.answer())
     }
 
     /// Whether the frontier's answer at `r` is still its answer.
@@ -851,14 +877,30 @@ impl QueryEngine {
     >? {
         let decided: HashKeyedTable<int> = hash_keyed_table()
         let moves: HashKeyedTable<bool> = hash_keyed_table()
+        let minted: HashKeyedTable<bool> = hash_keyed_table()
         f
             .walked(
                 changed,
-                (at) -> self.cut_at(f, at, decided),
-                (reader, by) -> self.met_in_columns(f, reader, by, moves),
+                (at) -> if self.minted_at(f, at, minted) { NOT_CUT } else { self.cut_at(f, at, decided) },
+                (reader, by) -> self.minted_at(f, by, minted) ||
+                    self.met_in_columns(f, reader, by, moves),
                 (at, reached) -> walk_decided(cleared, walk, at, reached),
                 (rank) -> walk_at(walk, rank),
             )
+    }
+
+    /// Whether the answer at `at` is a `minted` query's: an id it was asked about may name nothing
+    /// now, so it is never asked as the frontier opens, and a change reaching it meets its readers
+    /// pending. Each place is decided once.
+    fn minted_at(f: Frontier, at: int, minted: HashKeyedTable<bool>) -> bool {
+        let known? = minted.get(place_key(at)) else {
+            let asked = self.store.question_known_as(f.question_at(at))
+            let found = asked != null &&
+                self.definitions.get().get(asked!.query_name)?.minted ?? false
+            minted.put(place_key(at), found)
+            return found
+        }
+        known
     }
 
     /// WHETHER A CHANGE AT `by` MEETS ITS READER AT `reader`, read off the frontier's own columns:
