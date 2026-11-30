@@ -17,8 +17,8 @@
 #   sh tools/witness_program_doors.sh --cases               its cases, one a line, for the gate to deal
 . "$(dirname "$0")/lib/scratch.sh"
 set -u
-# each build is one case and its words are compared, so it takes no compile slot: a slot's queue notice is no word of the case's
-export AVRA_MAX_COMPILES=0
+# each build is one case and its words are compared, so it takes no compile slot and no share of the memory pool: a queue notice is no word of the case's
+export AVRA_MAX_COMPILES=0 AVRA_MEM_POOL_MB=0
 # a store is copied, counted or emptied here between builds, so each build saves its own before it answers
 export AVRA_STORE_KEPT_HERE=1
 # a test's words depend on whether every suite runs on past a failure: every one does, as the gate runs
