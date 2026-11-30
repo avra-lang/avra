@@ -55,6 +55,8 @@ jobs:
       measured: ${{ steps.slices.outputs.measured }}
       shares: ${{ steps.slices.outputs.shares }}
       late_shares: ${{ steps.slices.outputs.late_shares }}
+      answers_shares: ${{ steps.slices.outputs.answers_shares }}
+      last_shares: ${{ steps.slices.outputs.last_shares }}
       browser_shares: ${{ steps.slices.outputs.browser_shares }}
       pack_key: ${{ steps.keyed.outputs.key }}
     steps:
@@ -225,12 +227,13 @@ jobs:
           if [ -n '${{ steps.reuse.outputs.whole }}' ]; then dealt=
           elif [ -n '${{ steps.reuse.outputs.run }}' ]; then dealt=$(sh tools/gate.sh shares "$GATE_SHARES" | awk '{ l = $1; for (i = 2; i <= NF; i++) if ($i ~ /^cost-/) l = l " " $i; if (l != $1) print l }')
           else dealt=$(sh tools/gate.sh shares "$GATE_SHARES"); fi
-          # A SHARE WAITS for the census and the suites only where a slice of it does (tools/gate.sh `waits`): the
-          # rest start once the seed is packed
-          early=$(printf '%s\n' "$dealt" | while read -r l; do [ -n "$l" ] || continue; set -- $l; shift; sh tools/gate.sh waits "$@" || echo "$l"; done)
-          late=$(printf '%s\n' "$dealt" | while read -r l; do [ -n "$l" ] || continue; set -- $l; shift; ! sh tools/gate.sh waits "$@" || echo "$l"; done)
-          echo "shares=$(printf '%s\n' "$early" | lines)" >> "$GITHUB_OUTPUT"
-          echo "late_shares=$(printf '%s\n' "$late" | lines)" >> "$GITHUB_OUTPUT"
+          # WHAT A SHARE WAITS FOR (tools/gate.sh `tier`): nothing past the seed, the census and the suites, or the
+          # answers' share, which itself waits for the census alone
+          pooled() { want=$1; printf '%s\n' "$dealt" | while read -r l; do [ -n "$l" ] || continue; set -- $l; shift; [ "$(sh tools/gate.sh tier "$@")" != "$want" ] || echo "$l"; done; }
+          echo "shares=$(pooled seed | lines)" >> "$GITHUB_OUTPUT"
+          echo "late_shares=$(pooled made | lines)" >> "$GITHUB_OUTPUT"
+          echo "answers_shares=$(pooled answers-made | lines)" >> "$GITHUB_OUTPUT"
+          echo "last_shares=$(pooled answers | lines)" >> "$GITHUB_OUTPUT"
           echo "browser_shares=$(printf '%s\n' "$dealt" | { grep -E ' keepers-(b|wasm|tw)( |-|$)' || :; } | lines | jq -c 'map(.name)')" >> "$GITHUB_OUTPUT"
           printf '%s\n' "$dealt" | sed 's/^/gate: share /'
           echo "sha8=$(git rev-parse --short=8 HEAD)" >> "$GITHUB_OUTPUT"
@@ -464,6 +467,7 @@ jobs:
           ! holds '^keepers-(b|wasm|tw)(-|$)' || echo "browser=1" >> "$GITHUB_OUTPUT"
           ! holds '^cost-answers$' || echo "answers=1" >> "$GITHUB_OUTPUT"
           ! holds '^cost-answers-gen2$' || echo "gen2=1" >> "$GITHUB_OUTPUT"
+          [ "$(sh tools/gate.sh tier "$@")" != answers ] || echo "lays=1" >> "$GITHUB_OUTPUT"
           echo "gate: ${{ matrix.share.name }} ${{ matrix.share.slices }}"
       - if: steps.holds.outputs.census == '1'
         uses: actions/download-artifact@v4
@@ -502,6 +506,19 @@ jobs:
         with:
           path: build/playwright
           key: playwright-${{ steps.browser.outputs.playwright }}-webkit-browsers
+      # THE ANSWERS THE ANSWERS' SHARE MADE, laid where the slices that lay them read them
+      - if: steps.holds.outputs.lays == '1'
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with: { pattern: "gate-cost-answers-made*", path: made-answers, merge-multiple: true }
+      - if: steps.holds.outputs.lays == '1'
+        name: the answers made
+        run: |
+          for t in made-answers/*.tar.gz; do
+            [ -f "$t" ] || { echo "answers: the answers' share made none — each slice that lays them makes its own"; continue; }
+            tar -tzf "$t" | awk '$0 !~ /^cost-answers(-gen2)?(\/|$)/ { bad = 1 } END { exit bad }' || { echo "answers: $t holds a path outside the answers — not laid"; continue; }
+            mkdir -p build && tar -xzf "$t" -C build && echo "answers: $t laid down"
+          done
       # THE SNAPSHOT'S STD ANSWERS, for the share that makes them: first any run's of this key, else the
       # landed run's beside the builder; laid down, `std_answers.sh` judges them by their own content key
       - name: keyed answers
@@ -580,6 +597,13 @@ jobs:
       - if: always() && steps.made.outputs.answers == '1'
         uses: actions/upload-artifact@v4
         with:
+          name: gate-cost-answers-made
+          path: cost-answers.tar.gz
+          retention-days: 3
+          if-no-files-found: ignore
+      - if: always() && steps.made.outputs.answers == '1'
+        uses: actions/upload-artifact@v4
+        with:
           name: gate-cost-answers
           path: cost-answers.tar.gz
           retention-days: 7
@@ -593,6 +617,13 @@ jobs:
           if-no-files-found: ignore
       - if: always() && steps.made.outputs.gen2 == '1'
         run: tar -czf cost-answers-gen2.tar.gz -C build cost-answers-gen2
+      - if: always() && steps.made.outputs.gen2 == '1'
+        uses: actions/upload-artifact@v4
+        with:
+          name: gate-cost-answers-made-gen2
+          path: cost-answers-gen2.tar.gz
+          retention-days: 3
+          if-no-files-found: ignore
       - if: always() && steps.made.outputs.gen2 == '1' && steps.answers2.outputs.name != ''
         uses: actions/upload-artifact@v4
         with:
@@ -645,8 +676,36 @@ jobs:
         share: ${{ fromJSON(needs.seed.outputs.late_shares) }}
     steps: *share-steps
 
+  # THE ANSWERS' SHARE: the slices that make the snapshot's std answers, once the census is made
+  share-answers:
+    name: ${{ matrix.share.name }}
+    needs: [seed, census]
+    if: ${{ !cancelled() && needs.seed.result == 'success' && needs.seed.outputs.answers_shares != '[]' && (needs.census.result == 'success' || needs.census.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    container: *gate-image
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        share: ${{ fromJSON(needs.seed.outputs.answers_shares) }}
+    steps: *share-steps
+
+  # THE SHARES THAT LAY THE ANSWERS, each slice on a share of its own, once the answers' share ended
+  share-last:
+    name: ${{ matrix.share.name }}
+    needs: [seed, census, suites, share-answers]
+    if: ${{ !cancelled() && needs.seed.result == 'success' && needs.seed.outputs.last_shares != '[]' && needs['share-answers'].result != 'cancelled' }}
+    runs-on: ubuntu-latest
+    container: *gate-image
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        share: ${{ fromJSON(needs.seed.outputs.last_shares) }}
+    steps: *share-steps
+
   verdict:
-    needs: [seed, gen2, census, suites, share, share-late]
+    needs: [seed, gen2, census, suites, share, share-late, share-answers, share-last]
     if: always()
     runs-on: ubuntu-latest
     # an accept is a commit the verdict pushes, so this job alone writes
