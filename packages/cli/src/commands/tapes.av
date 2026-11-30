@@ -109,7 +109,7 @@ use @std.avrac.core.{
     sorted_texts,
 }
 use @std.avrac.compiler.lower.{Body, LinkedPackage, Lowered, Unit}
-use @std.avrac.compiler.memory.{rc_reasons_said}
+use @std.avrac.compiler.memory.{memory, rc_reasons_said}
 use @std.avrac.features.{DeclSig, Namespace, Wanted, budgets_of}
 use @std.avrac.compiler.backend.{
     wasm_missing,
@@ -300,7 +300,7 @@ use @std.program.saved_query.{ListedQuery, definitions_of, query, query_definiti
 use @std.program.answer_record.{Question}
 use @std.program.saved_derive.{Saved}
 use @std.program.worked_ahead.{Apart, answered_apart, cores_online, each_apart, saved_by_heir}
-use @std.meta.{derive, guarded}
+use @std.meta.{code_hash, derive, guarded}
 use @std.program.sorted.{sorted_by}
 use @std.program.held_values.{held_spoken}
 use @std.program.census.{quiet_closed, quiet_opened}
@@ -1052,11 +1052,13 @@ export fn build_mode(spelled: string, target: string, release: bool) -> Result<B
 
 /// The digest of each file a link reads besides the program's own objects: the runtime archive
 /// `runtime`, then each object and archive `words` name, so a file rebuilt in place is another build.
-fn linked_digests(words: List<string>, runtime: string) -> List<string> {
-    [runtime]
-        .concat([w for w in words if w.ends_with(".o") || w.ends_with(".a")])
-        .map((path) -> "${path} ${digest_of_binary(path) ?? "-"}")
-}
+fn linked_digests(words: List<string>, runtime: string) -> List<string> { file_digests([runtime]).concat(package_digests(words)) }
+
+/// The objects and archives among a link's `words`, each with its digest.
+fn package_digests(words: List<string>) -> List<string> { file_digests([w for w in words if w.ends_with(".o") || w.ends_with(".a")]) }
+
+/// Each of `paths` with its file's digest, or `-` where it reads none.
+fn file_digests(paths: List<string>) -> List<string> { paths.map((path) -> "${path} ${digest_of_binary(path) ?? "-"}") }
 
 /// A program's build: the binary it links, kept (as `program_binary` answers it, its file in the
 /// build's directory), and each body a trap stood in for; or why the program isn't made, or isn't
@@ -2331,7 +2333,10 @@ enum TestRan {
     Trapped(said: string)
     Unmade(why: string, at: string)
     Refused
-    Made(owed: bool, owed_ns: int, agreed: bool, legs: List<Ran>)
+    /// Made and run: `kept` names the leg whose verdict was kept rather than run, where one was.
+    Made(owed: bool, owed_ns: int, agreed: bool, legs: List<Ran>, kept: string?)
+    /// A verdict kept for each leg the test owes: nothing made, linked or run.
+    Kept(legs: List<Ran>)
 }
 
 /// The program test `p` made through `engine` and run in each leg it owes.
@@ -2347,12 +2352,16 @@ fn ran_test(
     let path = p.path.substring(disk.root.length + 1, p.path.length)
     let case = ProgramCase { label: spell(p.path), expected: p.expected ?? "" }
     let kept = joined_path(disk.root, ".avra-cache/tapes-ran/${path.replace("/", "_")}")
+    let keys = test_verdict_keys(engine, disk.file_at(path), p, case, packaged)
+    let eval_held = if p.evaluated { test_verdict_held(disk, keys?.evaluated) } else { [] }
+    let native_held = test_verdict_held(disk, keys?.native)
+    if eval_held != null && native_held != null { return TestRan.Kept(eval_held!.concat(native_held!)) }
     let proof = "${kept}.proof"
     let reads = agreement(engine, disk, p, agreeing)
     let agreed = p.evaluated && reads != null && text_at(proof) == reads && !trap_named(path)
     // the whole program is made only where a leg reads it — the eval leg, or the making itself where
     // no agreement vouches for the program — and let go before the native leg builds
-    let evaluated = if agreed {
+    let evaluated = if agreed || eval_held != null {
         UNHEARD
     } else {
         match evaluated_leg(engine, disk, path, p.evaluated, case, libraries, kept) {
@@ -2360,14 +2369,23 @@ fn ran_test(
             .Err(ended) -> { return ended },
         }
     }
-    let heard = evaluated.heard
-    let owed_ns = evaluated.owed_ns
-    agreement_kept(proof, reads, heard)
-    let native = Ran {
-        engine: "native",
-        differs: native_case_differs(engine, disk, path, case, kept, packaged),
-    }
-    TestRan.Made(p.evaluated && !agreed, owed_ns, agreed, heard.concat([native]))
+    agreement_kept(proof, reads, evaluated.heard)
+    if eval_held == null { test_verdict_kept(disk, keys?.evaluated, evaluated.heard) }
+    let native = native_held ?? [
+        Ran {
+            engine: "native",
+            differs: native_case_differs(engine, disk, path, case, kept, packaged),
+        },
+    ]
+    if native_held == null { test_verdict_kept(disk, keys?.native, native) }
+    TestRan
+        .Made(
+            p.evaluated && !agreed && eval_held == null,
+            evaluated.owed_ns,
+            agreed,
+            (eval_held ?? evaluated.heard).concat(native),
+            leg_kept(p.evaluated && eval_held != null, native_held != null),
+        )
 }
 
 /// What a program test's eval leg heard, and the nanoseconds it took.
@@ -2428,6 +2446,112 @@ fn made_whole(engine: QueryEngine, disk: Disk, path: string) -> Result<Lowered, 
     }
 }
 
+/// Which leg's verdict was kept rather than run: the evaluator's where `eval` says, the native one's
+/// where `native` does.
+fn leg_kept(eval: bool, native: bool) -> string? {
+    when {
+        eval -> "eval"
+        native -> "native"
+        _ -> null
+    }
+}
+
+/// What each leg of a program test's verdict is kept by.
+type VerdictKeys = { native: string, evaluated: string }
+
+/// WHAT EACH LEG OF A PROGRAM TEST'S VERDICT IS KEPT BY, read before anything is lowered: WHAT THE
+/// LEG RUNS. Both read the objects its program `entry` is built from as the build keys them
+/// (`keyed_objects` over the shape `program_reached` answers and the code hashes it calls), each
+/// bucket by the answers its bodies are made of, the case it runs as, what the test expects and every
+/// file beside it. The native leg's objects are salted by its build from kept objects and its run
+/// (`native_case_differs`), and it reads the files its link reads (the runtime archive, the pool and
+/// each package's C). The evaluator's are salted by the memory
+/// pass and the evaluator, so its program is the lowered program after the memory pass, and it reads
+/// each package's C its libraries are built from. A runtime row the evaluator calls is NAMED, never
+/// hashed, as every code hash reads one. Each code hash is the language's (`code_hash`), and the
+/// compiler's own bytes are no part of either key, so a compiler that runs the same program with the
+/// same code keeps the leg. Absent where the program isn't reached, a code hash it calls is
+/// unanswered, or a leg's code has no hash.
+fn test_verdict_keys(
+    engine: QueryEngine,
+    entry: SourceFileAddress,
+    p: ProgramTest,
+    case: ProgramCase,
+    packaged: Linking,
+) -> VerdictKeys? {
+    // LICENSED input.test_setting: a verdict run on the wall's clock is the wall's, never kept
+    if avra_case_clock_virtual() == 0 { return null }
+    let native? = code_hash(native_case_differs) else { return null }
+    let evaluated? = code_hash(evaluated_apart) else { return null }
+    let laid? = code_hash(memory) else { return null }
+    let shape? = match shape_reached(engine, entry) { .At(s) -> s, .Unmade(_why, _at) -> null } else { return null }
+    let hashes = program_code_hashes(engine, entry).hashes
+    if hashes.any(it.hash == null) { return null }
+    let expected = p.expected ?? ""
+    let fixtures = file_digests(files_beside(dir_of(p.path)))
+    let keyed = (salt: List<string>, reads: List<string>) -> digest_of(
+        [o.key for o in keyed_objects(engine, entry, shape, hashes, salt, "", case)]
+            .concat([expected])
+            .concat(fixtures)
+            .concat(reads)
+            .join("\n"),
+    )
+    VerdictKeys {
+        native: keyed(
+            [native],
+            linked_digests(packaged.words.concat(pool_words(true)), native_runtime(true)),
+        ),
+        evaluated: keyed([laid, evaluated], package_digests(packaged.words)),
+    }
+}
+
+/// Every file under `dir`, the store and build directories left out: what a test may read beside its
+/// source.
+fn files_beside(dir: string) -> List<string> {
+    flatten(
+        [if is_a_dir(joined_path(dir, n)) { files_beside(joined_path(dir, n)) } else { [joined_path(dir, n)] } for n in sorted_texts(names_at(dir) ?? []) if !BESIDE_KEPT.contains(n)],
+    )
+}
+
+/// The directories a package keeps its own store and builds in.
+const BESIDE_KEPT: List<string> = [".avra-cache", "build"]
+
+/// Whether a suite's runs stand on the virtual clock: nonzero where they do.
+extern fn avra_case_clock_virtual() -> int
+
+/// A verdict kept: the legs that ran and agreed.
+@codec
+type KeptVerdict = { legs: List<Ran> }
+
+/// Where the verdict kept under `key` stands in the package on `disk`.
+fn test_verdict_at(disk: Disk, key: string) -> string { joined_path(disk.root, "${TEST_VERDICTS_DIR}/${key}") }
+
+/// The directory a package's verdicts are kept in.
+const TEST_VERDICTS_DIR: string = ".avra-cache/verdicts"
+
+/// The legs of the verdict kept under `key`; absent where none is, or no key was made.
+fn test_verdict_held(disk: Disk, key: string?) -> List<Ran>? {
+    let k? = key else { return null }
+    // LICENSED input.work_ahead: a verdict kept under the very program and judges it names, never an input of what is built
+    let octets = match read_bytes(test_verdict_at(disk, k)) {
+        .Ok(b) -> b,
+        .Err(_) -> { return null },
+    }
+    match KeptVerdict.decoded_in(indexed_scope(), octets) { .Ok(v) -> v.legs, .Err(_) -> null }
+}
+
+/// The verdict `legs` kept under `key` where a leg ran and every one agreed with what the test
+/// expects; a leg that differs is run again by the next test run, whatever made it differ.
+fn test_verdict_kept(disk: Disk, key: string?, legs: List<Ran>) {
+    let k? = key else { return }
+    if legs.is_empty() || legs.any(it.differs != null) { return }
+    let at = test_verdict_at(disk, k)
+    let _ = make_dirs(dir_of(at))
+    let staged = staged_beside(at)
+    if write_bytes(staged, KeptVerdict { legs: legs }.encoded_in(indexed_scope())) is .Err { return }
+    let _ = published(staged, at)
+}
+
 /// `tally` with the program test `label`'s outcome `r` added, each line said as the suite says it.
 fn ran_folded(tally: RanTally, label: string, r: TestRan, shown: bool) -> RanTally {
     match r {
@@ -2451,7 +2575,15 @@ fn ran_folded(tally: RanTally, label: string, r: TestRan, shown: bool) -> RanTal
                 "${label}: ${refused_why()}",
             )
         },
-        .Made(owed, owed_ns, agreed, legs) -> made_folded(tally, label, owed, owed_ns, agreed, legs),
+        .Made(owed, owed_ns, agreed, legs, kept) -> made_folded(
+            tally,
+            if kept == null { label } else { "${label} (${kept!} kept)" },
+            owed,
+            owed_ns,
+            agreed,
+            legs,
+        ),
+        .Kept(legs) -> made_folded(tally, "${label} (kept)", false, 0, false, legs),
     }
 }
 
@@ -2481,7 +2613,7 @@ fn made_folded(
         .concat(
             if differing.is_empty() {
                 [
-                    "${label}: ${if owed || agreed { "eval == native" } else { "native" }} == expected",
+                    "${label}: ${if agreed || legs.any(it.engine == "eval") { "eval == native" } else { "native" }} == expected",
                 ]
             } else {
                 []
