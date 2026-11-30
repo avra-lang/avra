@@ -829,22 +829,13 @@ dealt_by_seconds() {
 # A CASE THAT ENDS THE SUITE'S PROCESS (`avra: while running <case>`) fails no case by name and leaves
 # every case after it unrun, so it is never passed over: each must be one tools/gate/<package>.traps
 # lists, by the first line the runner says it under.
-# what a package's suite runs under beside the gate's own words. CONCURRENT CASES MUST NOT SHARE CHILD
-# OUTCOMES: a case must read only its own child's words and end, and dev's suite runs as shards across
-# processes whose `avra dev` children cross (a help case answered with a served case's server, ended by
-# that case's stop), so it runs whole, in one process, until its cases are kept apart
-suite_env() {
-    case $1 in
-        dev) echo AVRA_WORK_AHEAD_CORES=1 ;;
-    esac
-}
 tested() {
     name=$1; shift
     pkg=$(echo "$1" | cut -d/ -f2)
     t0=$(date +%s)
     echo "$name" >"$out/.running"
     # every suite of the scope runs on past a red one, so each pin is judged by a run of its file
-    sh tools/bounded.sh "$ROW_SECS" env AVRA_SUITE_ALL=1 $(suite_env "$pkg") build/avra test $suite_share "$@" >"$out/$name.log" 2>&1
+    sh tools/bounded.sh "$ROW_SECS" env AVRA_SUITE_ALL=1 build/avra test $suite_share "$@" >"$out/$name.log" 2>&1
     ran=$?
     took="$(( $(date +%s) - t0 ))s"
     # THE ROW'S JUDGEMENT IS `wisp test`'s, the one reader of the pin files: it writes the row's files here
