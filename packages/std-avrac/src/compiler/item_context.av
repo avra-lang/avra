@@ -1030,11 +1030,7 @@ fn imported_module(engine: QueryEngine, file: SourceFileAddress, u: UseLine) -> 
     let provider = m.package() ?? file.package_name
     if provider == file.package_name && m.local().join(".") == module_segments(file).join(".") { return null }
     if !reaches(engine, file.package_name, provider) || two_modules(engine, provider, m.local()) { return null }
-    ModuleAt {
-        package: provider,
-        local: m.local(),
-        with_program: provider == file.package_name && sees_its_program(engine, file),
-    }
+    module_read(engine, file, provider, m.local())
 }
 
 /// Whether a module's name is both a directory and a file: a `use` of it names neither.
@@ -1226,7 +1222,30 @@ fn listed_in(manifest: PackageFacts, with_program: bool, path: string) -> bool {
 /// A DEPENDENCY IS ITS LIBRARY: `file` reads its package's `[bin]` among its module's files only where
 /// it is that program, so the library sees none of the program's names, as a root or a dependency.
 fn sees_its_program(engine: QueryEngine, file: SourceFileAddress) -> bool {
-    package_facts(engine, file.package_name).bin == file.path_in_package
+    reads_program(engine, file, file.package_name, module_segments(file))
+}
+
+/// The module `local` of `package` as `file` reads it. ONE KEY PER LISTING: it is read with the
+/// package's program only where that changes what it lists, so every reader that lists the same
+/// files asks the same question.
+fn module_read(engine: QueryEngine, file: SourceFileAddress, package: string, local: List<string>) -> ModuleAt {
+    ModuleAt {
+        package: package,
+        local: local,
+        with_program: reads_program(engine, file, package, local),
+    }
+}
+
+/// Whether `file` reads the module `local` of `package` with the package's program among its files:
+/// only the program itself does, and only of the module the program stands in, beside a library it
+/// is not.
+fn reads_program(engine: QueryEngine, file: SourceFileAddress, package: string, local: List<string>) -> bool {
+    let facts = package_facts(engine, package)
+    let bin? = facts.bin else { return false }
+    package == file.package_name &&
+        bin == file.path_in_package &&
+        facts.lib != bin &&
+        dir_of(bin) == module_dir(local)
 }
 
 /// The source a package's program is, its manifest's `bin` or the one a package names by default.
