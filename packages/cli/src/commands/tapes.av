@@ -239,7 +239,9 @@ use @std.avrac.compiler.{
 }
 use @std.relation.{codec, indexed_scope}
 use @std.io.{
+    Admitted,
     IoError,
+    admitted_while,
     env,
     list_dir,
     make_dirs,
@@ -291,7 +293,14 @@ use @std.program.query_engine.{QueryDefinition, QueryEngine, decodes_said, key_r
 use @std.program.saved_query.{ListedQuery, definitions_of, query, query_definition}
 use @std.program.answer_record.{Question}
 use @std.program.saved_derive.{Saved}
-use @std.program.worked_ahead.{Apart, answered_apart, cores_online, each_apart, saved_by_heir}
+use @std.program.worked_ahead.{
+    Apart,
+    Worked,
+    answered_apart,
+    cores_online,
+    each_apart,
+    saved_by_heir,
+}
 use @std.meta.{derive, guarded}
 use @std.program.sorted.{sorted_by}
 use @std.program.held_values.{held_spoken}
@@ -309,24 +318,25 @@ impl Runnable for TapesCmd {
         let root = if args.has_flag("program_runs") { package_holding(argued) ?? argued } else { argued }
         let disk? = disk_at(root, args.option("only") ?? "") else { return std_unfound() }
         if args.has_flag("program_only") { return program_timed(joined_path(root, ".avra-cache/tapes"), disk) }
-        let store = program_store_at(joined_path(root, ".avra-cache/tapes"))
-        let engine = query_engine(store, avra_fact_definitions(), disk.name)
-        let ledger = if args.has_flag("passes_shown") { if args.has_flag("passes_rows") { LedgerSaid.Rows } else { LedgerSaid.Table } } else { LedgerSaid.Unsaid }
-        if avrac_settings().debug.query_times || !(ledger is .Unsaid) { engine.time_queries() }
-        if args.option("share") != "" { return share_said(store, engine, disk, args.option("share")) }
-        let code = held(engine, store, disk, args, argued)
-        ledger_said(
-            engine,
-            ledger,
-            () -> program_units(engine, program_files(engine, disk.name), 0, 0),
-        )
-        engine.frontier_kept()
-        let _ = store.saved()
-        eprintln("worked: ${engine.worked_count()} answers here; ${worked_by_query(engine)}")
-        eprintln(decodes_said())
-        times_said(engine)
-        code
+        tapes_within(root, disk.name, (w) -> tapes_held(w, disk, args, argued))
     }
+}
+
+/// `avra tapes` of the package on `disk` over `engine`, whose store is `store`.
+fn tapes_held(w: Worked, disk: Disk, args: CliResult, argued: string) -> int {
+    let engine = w.engine
+    let store = w.store
+    let ledger = if args.has_flag("passes_shown") { if args.has_flag("passes_rows") { LedgerSaid.Rows } else { LedgerSaid.Table } } else { LedgerSaid.Unsaid }
+    if avrac_settings().debug.query_times || !(ledger is .Unsaid) { engine.time_queries() }
+    if args.option("share") != "" { return share_said(store, engine, disk, args.option("share")) }
+    let code = held(w, disk, args, argued)
+    ledger_said(engine, ledger, () -> program_units(engine, program_files(engine, disk.name), 0, 0))
+    engine.frontier_kept()
+    let _ = store.saved()
+    eprintln("worked: ${engine.worked_count()} answers here; ${worked_by_query(engine)}")
+    eprintln(decodes_said())
+    times_said(engine)
+    code
 }
 
 /// The package at `root` as the program layer reads it, reading only `only` where it names a file,
@@ -481,6 +491,20 @@ fn disk_built(
     tools: Toolchain?,
     release: bool,
 ) -> Result<string, int> {
+    let tapes = joined_path(disk.root, ".avra-cache/tapes")
+    admitted_while(tapes, (a) -> built_within(a, disk, bin, native_stem, timed, tools, release))
+}
+
+/// `disk_built`, inside the compile's scope `a`.
+fn built_within(
+    a: Admitted,
+    disk: Disk,
+    bin: string,
+    native_stem: string,
+    timed: bool,
+    tools: Toolchain?,
+    release: bool,
+) -> Result<string, int> {
     use_build_target(tools?.target ?? "")
     let stem = native_stem + binary_suffix(platform_of(tools?.target ?? ""))
     let mode = match build_mode(cli_settings().user.program_mode, tools?.target ?? "", release) {
@@ -494,6 +518,7 @@ fn disk_built(
     let asks_timed = avrac_settings().debug.query_times
     let worked = program_worked(
         joined_path(root, ".avra-cache/tapes"),
+        a,
         disk.name,
         build_definitions(),
         ahead_count(),
@@ -876,6 +901,25 @@ fn kept_and_said(engine: QueryEngine, store: LayeredStore) -> string? {
     let saved = phased(engine, "the store saved", Pass.StoreSave, () -> store.saved())
     if avrac_settings().debug.query_times { eprintln("kept by an heir: ${engine.kept_times()?.phases_spoken() ?? ""}") }
     unsaved_cause(store, saved)
+}
+
+/// `act` RUN AS ONE COMPILE over the package store under `root` and an engine over it reading
+/// `program`'s frontier: the machine's memory pool held while it runs (`admitted_while`), and let go
+/// when it ends.
+fn tapes_within<T>(root: string, program: string, act: fn(Worked) -> T) -> T {
+    let tapes = joined_path(root, ".avra-cache/tapes")
+    admitted_while(tapes, (a) -> act(worked_at(tapes, program, a)))
+}
+
+/// The store at `tapes`, opened inside the compile's scope `a`, and an engine over it reading
+/// `program`'s frontier.
+fn worked_at(tapes: string, program: string, a: Admitted) -> Worked {
+    let store = program_store_at(tapes, a)
+    Worked {
+        store: store,
+        engine: query_engine(store, avra_fact_definitions(), program),
+        admitted: a,
+    }
 }
 
 /// The engine's frontier and its store, kept for the next build to read.
@@ -1359,18 +1403,12 @@ fn worked_by_query(engine: QueryEngine) -> string {
 }
 
 /// The receipt `args` names, held over the package on `disk`: its exit code.
-fn held(engine: QueryEngine, store: LayeredStore, disk: Disk, args: CliResult, argued: string) -> int {
+fn held(w: Worked, disk: Disk, args: CliResult, argued: string) -> int {
+    let engine = w.engine
     if args.option("first") != "" { return first_asked(engine, disk, args.option("first")) }
     if args.has_flag("core") { return core_held(engine, disk, args.has_flag("left")) }
     if args.has_flag("program_runs") {
-        return ran_held(
-            engine,
-            store,
-            disk,
-            argued,
-            args.has_flag("left"),
-            args.has_flag("all_made"),
-        )
+        return ran_held(w, disk, argued, args.has_flag("left"), args.has_flag("all_made"))
     }
     if args.has_flag("entry_run") { return entry_ran(engine, disk, args.option("args") ?? "") }
     if args.has_flag("link_words") { return link_words_held(engine, disk) }
@@ -1398,16 +1436,24 @@ fn held(engine: QueryEngine, store: LayeredStore, disk: Disk, args: CliResult, a
 fn program_timed(directory: string, disk: Disk) -> int {
     // LICENSED input.clock: a receipt's duration is timing, never an input of what is built
     let t0 = now_ns()
-    let worked = package_worked(directory, disk.name)
+    println(
+        admitted_while(
+            directory,
+            (a) -> package_timed(package_worked(directory, disk.name, a), disk, t0),
+        ),
+    )
+    0
+}
+
+/// What reading the package on `disk` whole over `worked` came to, begun at `t0`, its frontier and
+/// store kept.
+fn package_timed(worked: Worked, disk: Disk, t0: int) -> string {
     let read = package_read(worked.engine, disk.name)
     worked.engine.frontier_kept()
     let _ = worked.store.saved()
     // LICENSED input.clock: a receipt's duration is timing, never an input of what is built
     let ms = (now_ns() - t0) / 1000000
-    println(
-        "program: ${read.files.length} files, ${read.items} items, ${read.clashes} clashes in ${ms} ms, ${worked.engine.computed_count()} answers made here, ${worked.engine.records_checked_count()} records checked",
-    )
-    0
+    "program: ${read.files.length} files, ${read.items} items, ${read.clashes} clashes in ${ms} ms, ${worked.engine.computed_count()} answers made here, ${worked.engine.records_checked_count()} records checked"
 }
 
 /// The packages being read on disk: the one named (`root`, addressed by its manifest's `name`), and
@@ -2074,12 +2120,8 @@ fn nested_under(dir: string) -> List<string> { if exists_at(joined_path(dir, "av
 /// `.verdict`, a failed verdict), its voice the marker's text.
 fn programs_in(root: string) -> List<ProgramTest> {
     let disk? = disk_at(root, "") else { return [] }
-    let engine = query_engine(
-        program_store_at(joined_path(root, ".avra-cache/tapes")),
-        avra_fact_definitions(),
-        disk.name,
-    )
-    let files = sorted_texts([joined_path(root, f) for f in root_sources(engine, disk.name)])
+    let sources = tapes_within(root, disk.name, (w) -> root_sources(w.engine, disk.name))
+    let files = sorted_texts([joined_path(root, f) for f in sources])
     let printing = [ProgramTest {
         root: root,
         path: p,
@@ -2137,40 +2179,40 @@ type RanTally = {
 /// clock, each schedule's output held to the test's `.expected`; one not made yet counted by why;
 /// each run as a child counted, not run here. Answers 1 when a made test fails, or when `all_made`
 /// asks and one that prints is not made yet.
-fn ran_held(
-    engine: QueryEngine,
-    store: LayeredStore,
-    disk: Disk,
-    dir: string,
-    shown: bool,
-    all_made: bool,
-) -> int {
+fn ran_held(w: Worked, disk: Disk, dir: string, shown: bool, all_made: bool) -> int {
     let tests = program_tests(disk.root, dir, disk.only)
     let printing = tests.filter(it.expected != null)
     let roots = distinct([t.root for t in printing])
     let home = printing.filter(it.root == disk.root)
     disk.entered()
     let rooted = ran_in(
-        engine,
+        w.engine,
+        w.admitted,
         disk,
         (path: string) -> disk.spelled(path),
         home,
         shown,
         RanTally {},
         null,
-        apart: store,
+        apart: w.store,
     )
     let nested = [r for r in roots if r != disk.root]
     let disks = [disk_at(r, "") for r in nested]
     if disks.any(it == null) { return std_unfound() }
-    let worked = (i: int) -> root_ran(disk, disks[i]!, printing.filter(it.root == nested[i]), shown)
+    let worked = (i: int) -> root_ran(
+        w.admitted,
+        disk,
+        disks[i]!,
+        printing.filter(it.root == nested[i]),
+        shown,
+    )
     let kept = (i: int) -> joined_path(
         disk.root,
         ".avra-cache/tapes-ran/root-${i}.${run_key()}.tally",
     )
     for i in 0..nested.length { let _ = remove(kept(i)) }
     let ran_apart = each_apart(
-        store,
+        w.store,
         nested.length,
         ahead_count(),
         (i: int) -> worked(i).encoded_in(indexed_scope()),
@@ -2200,6 +2242,7 @@ fn ran_held(
 /// in order; a test whose outcome no process kept is worked here.
 fn ran_in(
     engine: QueryEngine,
+    admitted: Admitted,
     disk: Disk,
     spell: fn(string) -> string,
     tests: List<ProgramTest>,
@@ -2220,7 +2263,13 @@ fn ran_in(
             packaged,
             agreeing,
         )
-        if r is .Trapped { asking.set(engine_afresh(disk)) }
+        if r is .Trapped {
+            asking
+                .set(
+                    worked_at(joined_path(disk.root, ".avra-cache/tapes"), disk.name, admitted)
+                        .engine,
+                )
+        }
         r
     }
     for p in tests { let _ = remove(outcome_at(disk, p)) }
@@ -2243,12 +2292,14 @@ fn ran_in(
 
 /// The program tests `tests` of the package `nested` holds under `disk`, made through an engine over
 /// its own store with its own places entered, and run, each named as `disk` names its path.
-fn root_ran(disk: Disk, nested: Disk, tests: List<ProgramTest>, shown: bool) -> RanTally {
+fn root_ran(admitted: Admitted, disk: Disk, nested: Disk, tests: List<ProgramTest>, shown: bool) -> RanTally {
     nested.entered()
-    let own = program_store_at(joined_path(nested.root, ".avra-cache/tapes"))
-    let inner = query_engine(own, avra_fact_definitions(), nested.name)
+    let worked = worked_at(joined_path(nested.root, ".avra-cache/tapes"), nested.name, admitted)
+    let own = worked.store
+    let inner = worked.engine
     let tally = ran_in(
         inner,
+        admitted,
         nested,
         (path: string) -> disk.spelled(path),
         tests,
@@ -2444,15 +2495,6 @@ fn outcome_kept(path: string) -> TestRan? {
     match TestRan.decoded_in(indexed_scope(), octets) { .Ok(r) -> r, .Err(_) -> null }
 }
 
-/// A fresh engine over the package's store, after a making that trapped.
-fn engine_afresh(disk: Disk) -> QueryEngine {
-    query_engine(
-        program_store_at(joined_path(disk.root, ".avra-cache/tapes")),
-        avra_fact_definitions(),
-        disk.name,
-    )
-}
-
 /// THE AGREEMENT A PROGRAM TEST'S EVALUATOR LEG IS KEPT BY, as the old runner keeps it: what the
 /// leg read — the program, the text it must print and every file its entry reaches — each by its
 /// text, under the compiler `agreeing` names, which agreed. It stands while every read does, and
@@ -2508,8 +2550,21 @@ export fn program_tested(
     timed: bool = false,
     shape: SuiteShape = SuiteShape.Scoped,
 ) -> int {
+    admitted_while(
+        joined_path(tested_root(paths), ".avra-cache/tapes"),
+        (a) -> tested_within(a, paths, timed, shape),
+    )
+}
+
+/// The package root a test run of `paths` stands in: the first path's package.
+fn tested_root(paths: List<string>) -> string {
     let first = rooted(paths[0])
-    let root = if is_a_dir(first) { package_root(first) ?? first } else { file_home(first) ?? dir_of(first) }
+    if is_a_dir(first) { package_root(first) ?? first } else { file_home(first) ?? dir_of(first) }
+}
+
+/// `program_tested`, inside the compile's scope `a`.
+fn tested_within(a: Admitted, paths: List<string>, timed: bool, shape: SuiteShape) -> int {
+    let root = tested_root(paths)
     let scope = if paths.length == 1 && rooted(paths[0]) == root { [] } else { [p for p in paths] }
     let tests = if shape.runs() { [t for t in program_tests(root, root, "") if in_scope(scope, t.path)] } else { [] }
     let roots = [r for r in suite_roots(root) if r == root || in_scope(scope, r) || scope.any(under_dir(it, r))]
@@ -2520,6 +2575,7 @@ export fn program_tested(
         // build works ahead across
         let worked = program_worked(
             joined_path(r, ".avra-cache/tapes"),
+            a,
             disk.name,
             avra_fact_definitions(),
             ahead_count(),
@@ -2597,6 +2653,7 @@ export fn program_tested(
         let stands = suite_stands(s, printing)
         let tally = ran_in(
             s.engine,
+            a,
             s.disk,
             spell,
             printing,
@@ -2650,12 +2707,7 @@ fn suite_stands(s: SuiteRead, printing: List<ProgramTest>) -> bool {
 /// kept beside the compiler (`avra dev`'s server, handoff.av). Absent where `root` holds no package.
 export fn program_source_print(root: string) -> string? {
     let disk? = disk_at(root, "") else { return null }
-    let engine = query_engine(
-        program_store_at(joined_path(root, ".avra-cache/tapes")),
-        avra_fact_definitions(),
-        disk.name,
-    )
-    let files = program_files(engine, disk.name)
+    let files = tapes_within(root, disk.name, (w) -> program_files(w.engine, disk.name))
     let homes = distinct([disk.package_root(f.package_name) for f in files])
     let reads = sorted_texts(
         distinct(
@@ -2751,9 +2803,31 @@ export fn lone_refuse_evaluated(path: string, live: bool = false) -> int {
 /// on the store a build and a check keep: its frontier read and kept, the store saved before the
 /// program runs.
 fn disk_evaluated(disk: Disk, entry: SourceFileAddress, path: string, live: bool) -> int {
+    let tapes = joined_path(disk.root, ".avra-cache/tapes")
+    let lowered = match admitted_while(tapes, (a) -> evaluated_made(a, disk, entry, path, live)) {
+        .Ok(l) -> l,
+        .Err(code) -> { return code },
+    }
+    match program_ended(lowered, ENTRY_SYMBOL, live) {
+        .Ok(end) -> ended_as(end),
+        .Err(words) -> {
+            eprintln("avra: ${words}")
+            3
+        },
+    }
+}
+
+/// The program `entry` of `disk` runs, made inside the compile's scope `a` and its libraries linked:
+/// its frontier read and kept, the store saved; the exit 3 where its laws refuse it or it is not made
+/// yet, said as `disk_evaluated` says it.
+fn evaluated_made(a: Admitted, disk: Disk, entry: SourceFileAddress, path: string, live: bool) -> Result<
+    Lowered,
+    int,
+> {
     let timed = avrac_settings().debug.query_times
     let worked = program_worked(
         joined_path(disk.root, ".avra-cache/tapes"),
+        a,
         disk.name,
         build_definitions(),
         ahead_count(),
@@ -2768,31 +2842,20 @@ fn disk_evaluated(disk: Disk, entry: SourceFileAddress, path: string, live: bool
         let _ = refusals_said(engine, disk, refusing, entry, leg: !live)
         store_left_kept(engine, store)
         times_said(engine)
-        return 3
+        return .Err(3)
     }
     let made = made_program(engine, entry)
     store_left_kept(engine, store)
     times_said(engine)
-    let lowered = match made {
-        .Made(l) -> l,
+    match made {
+        .Made(l) -> .Ok(l with { libraries: linked_libraries(engine, disk, entry) }),
         .Unmade(why, at) -> {
             eprintln(not_made_yet(why, at, path))
-            return 3
+            .Err(3)
         },
         .Refused(files) -> {
             let _ = refusals_said(engine, disk, files, entry, leg: !live)
-            return 3
-        },
-    }
-    match program_ended(
-        lowered with { libraries: linked_libraries(engine, disk, entry) },
-        ENTRY_SYMBOL,
-        live,
-    ) {
-        .Ok(end) -> ended_as(end),
-        .Err(words) -> {
-            eprintln("avra: ${words}")
-            3
+            .Err(3)
         },
     }
 }

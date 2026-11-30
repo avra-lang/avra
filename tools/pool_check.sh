@@ -2,7 +2,8 @@
 # THE MEMORY POOL, held to what it promises, with real processes: a run needing more than the whole
 # pool refuses in its own words; a run inside it finishes; a run that finds the pool held waits for
 # it and then finishes; a run past its peak holds only what it still uses, for the child it waits on
-# and for any other run. Each case gets a pool of its own, so no real run's slots are touched.
+# and for any other run; a run whose compile ended holds none of it. Each case gets a pool of its
+# own, so no real run's slots are touched.
 . "$(dirname "$0")/lib/scratch.sh"
 set -u
 cd "$(dirname "$0")/.."
@@ -53,5 +54,18 @@ wait "$idle"
 case "$alive:$other" in 1:*"done 700 MiB"*) said "an idle run past its peak lets another run take its slots";; *) said "FAIL: an idle run past its peak kept its slots (idle alive: $alive): $other"; failed=1;; esac
 grep -q "done 1 MiB" "$pools/idle.out" || { said "FAIL: the idle run: $(cat "$pools/idle.out")"; failed=1; }
 
-[ "$failed" = 0 ] && said "5 cases held" && exit 0
+# A compile's scope ended, then idle: admitted at half the pool for its compile, the run holds none
+# of it once the compile ends, so another run needing three slots finishes while it still lives.
+mkdir "$pools/scoped"
+AVRA_MEM_POOL_DIR="$pools/scoped" AVRA_MEM_POOL_MB=1024 ADMITTED=probe POOL_MB=1 HOLD_MS=6000 "$probe" >"$pools/scoped.out" 2>&1 &
+scoped=$!
+n=0
+until grep -q "allocated" "$pools/scoped.out" || [ "$n" -ge 50 ]; do sleep 0.1; n=$((n + 1)); done
+other=$(AVRA_MEM_POOL_DIR="$pools/scoped" AVRA_MEM_POOL_MB=1024 AVRA_MEM_POOL_WAIT_MS=2000 POOL_MB=700 "$probe" 2>&1)
+alive=0; kill -0 "$scoped" 2>/dev/null && alive=1
+wait "$scoped"
+case "$alive:$other" in 1:*"done 700 MiB"*) said "a run whose compile ended lets another run take its slots";; *) said "FAIL: a run whose compile ended kept its slots (alive: $alive): $other"; failed=1;; esac
+grep -q "admitted" "$pools/scoped.out" || { said "FAIL: the scoped run: $(cat "$pools/scoped.out")"; failed=1; }
+
+[ "$failed" = 0 ] && said "6 cases held" && exit 0
 exit 1

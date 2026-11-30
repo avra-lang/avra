@@ -620,11 +620,12 @@ static void slot_waiting(long n) {
 }
 #endif
 
-void avra_pool_rested(void);
+void avra_pool_released(void);
 
-int64_t avra_io_compile_rested(void) {
+/* One admission let go, the last resting the process between compiles. */
+int64_t avra_io_compile_released(void) {
 #if !defined(__wasm32__)
-    avra_pool_rested();
+    avra_pool_released();
 #endif
     return 0;
 }

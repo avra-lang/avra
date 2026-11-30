@@ -6,10 +6,11 @@
 //! edited program is refused nothing. Under `--repair`, each error's certain suggestion is tried
 //! instead, accepted where it leaves fewer errors and none new.
 use @std.cli.{CliResult}
-use @std.avrac.compiler.{avra_fact_definitions, fixing, program_erring}
+use @std.avrac.compiler.{fixing, program_erring}
 use @std.path.{joined_path}
-use @std.program.layered_store.{program_store_at}
-use @std.program.query_engine.{QueryEngine, query_engine}
+use @std.io.{Admitted}
+use @std.program.query_engine.{QueryEngine}
+use @std.program.worked_ahead.{Worked}
 
 /// `avra fix` of the file, or a package's entry, the arguments name, on the program layer: a program
 /// its laws refuse is said and left as it stands, exit 1, unless `--repair` asks for its errors'
@@ -19,12 +20,13 @@ fn program_fixed(args: CliResult) -> int {
     let aimed = match program_aimed(path) { .Ok(a) -> a, .Err(code) -> { return code } }
     let disk = aimed.disk
     disk.entered()
-    let engine = query_engine(
-        program_store_at(joined_path(disk.root, ".avra-cache/tapes")),
-        avra_fact_definitions(),
-        disk.name,
-    )
-    let h = program_file(disk, disk.file_at(aimed.bin))
+    tapes_within(disk.root, disk.name, (w) -> fixed_within(w, disk, aimed.bin, args))
+}
+
+/// `program_fixed` of the entry `bin` of `disk`, over `w`.
+fn fixed_within(w: Worked, disk: Disk, bin: string, args: CliResult) -> int {
+    let engine = w.engine
+    let h = program_file(disk, disk.file_at(bin))
     let repair = args.has_flag("repair")
     let erring = program_erring(engine, disk.name)
     if !erring.is_empty() && !repair {
@@ -39,7 +41,7 @@ fn program_fixed(args: CliResult) -> int {
         h,
         disk.name,
         text,
-        (edited) -> disk.laid_over(h.full, edited),
+        (edited) -> disk.laid_over(h.full, edited, w.admitted),
         () -> disk.entered(),
     )
     let diags = [d for d in at.diags() if only == null || d.kind == only!]
@@ -55,17 +57,13 @@ fn program_fixed(args: CliResult) -> int {
 }
 
 impl Disk {
-    /// An engine over the program with `text` laid over the file at `full`, its world entered. It
-    /// keeps nothing: the store is read, never saved.
-    fn laid_over(full: string, text: string) -> QueryEngine {
+    /// An engine over the program with `text` laid over the file at `full`, its world entered,
+    /// inside the compile's scope `a`. It keeps nothing: the store is read, never saved.
+    fn laid_over(full: string, text: string, a: Admitted) -> QueryEngine {
         mut over: Map<string, string> = {}
         over.set(full, text)
         let disk = self with { over: over }
         disk.entered()
-        query_engine(
-            program_store_at(joined_path(disk.root, ".avra-cache/tapes")),
-            avra_fact_definitions(),
-            disk.name,
-        )
+        worked_at(joined_path(disk.root, ".avra-cache/tapes"), disk.name, a).engine
     }
 }

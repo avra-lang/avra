@@ -62,6 +62,9 @@ static char g_dir[PATH_BYTES];
 static int64_t g_floor = 0;
 // The floor this process was admitted at, kept while it rests between compiles; 0 for none.
 static int64_t g_admitted_floor = 0;
+// How many holders this process's admission has now: each admission that holds the pool counts one,
+// each release one less, and the last release rests the process.
+static int64_t g_holders = 0;
 // The compile this process was admitted as, its peak recorded under it at exit; empty for none.
 static char g_key[PATH_BYTES];
 // Whether this process is a fork of an admitted one, its peak recorded as that compile's child's.
@@ -422,7 +425,7 @@ const char* avra_selfhost_get_arg_cstr(int64_t i);
 // measured tree peak — or, never measured, at half the pool — never past the pool, and the slots
 // that cover it taken, waiting in turn while the pool cannot give them. What it holds. A compiler is
 // named by its own binary's size and time, so a new one measures afresh.
-static int64_t pool_admitted(const char* where) {
+static int64_t pool_admit(const char* where) {
     pool_settled();
     if (g_inside || g_slot_count <= 0 || !where || !*where) return 0;
     if (g_key[0] && g_floor == 0 && g_admitted_floor > 0) {
@@ -462,6 +465,14 @@ static int64_t pool_admitted(const char* where) {
     return held < 0 ? 0 : held;
 }
 
+// The pool admitted, as `pool_admit` admits it, the admission counted as one more holder of it where
+// it holds anything: the bytes held, 0 where nothing is.
+static int64_t pool_admitted(const char* where) {
+    int64_t held = pool_admit(where);
+    if (held > 0) g_holders++;
+    return held;
+}
+
 // AN ADMITTED PROCESS AT REST, between compiles — a warm compiler waiting for its next build: the
 // floor it was admitted at set aside and every slot its own memory no longer fills given back, so
 // a process that waits holds nothing it isn't using. The next admission takes the floor again, in
@@ -471,6 +482,13 @@ static void pool_rested(void) {
     if (!g_key[0] || g_inside || g_slot_count <= 0 || g_floor == 0) return;
     g_floor = 0;
     (void)avra_pool_let_go(owned_sampled());
+}
+
+// One holder of the admission gone; the last one gone rests the process, so a process holding no
+// admission — no store open, nothing compiling — holds none of the pool.
+static void pool_released(void) {
+    if (g_holders <= 0) return;
+    if (--g_holders == 0) pool_rested();
 }
 
 // A group of `n` cores about to be forked. In the compile itself the group before it is folded
@@ -497,7 +515,7 @@ static const AvraPool pool = {
     .free_bytes = avra_pool_free_bytes,
     .forked = pool_forked,
     .admitted = pool_admitted,
-    .rested = pool_rested,
+    .released = pool_released,
     .cores = pool_cores,
     .refused = pool_refused,
 };
