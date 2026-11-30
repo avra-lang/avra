@@ -92,8 +92,6 @@ static int64_t g_groups_peak = 0;
 // Whether this process is inside an admitted compile — forked from it, or started by a compile
 // holding its slot: its memory is among that compile's, held by it, so it asks the pool nothing.
 static int g_inside = 0;
-// The cores a held grant gives every compile under it (`AVRA_COMPILE_SLOT=held:<n>`); 0 outside one.
-static int64_t g_held_cores = 0;
 
 #if !defined(__APPLE__)
 // The bytes the process whose `/proc` entry is `dir` owns now, read off its `statm`: resident pages
@@ -468,9 +466,19 @@ static void peak_recorded(void) {
 int64_t avra_selfhost_argc(void);
 const char* avra_selfhost_get_arg_cstr(int64_t i);
 
-// This process keyed as the compile its command word and `where` name, by this compiler, its peak
-// recorded under that key as it exits. Whether it was.
-static int pool_keyed(const char* where) {
+// Admitted as the compile its command word and `where` name, by this compiler: the floor set at its
+// measured tree peak — or, never measured, at half the pool — never past the pool, and the slots
+// that cover it taken, waiting in turn while the pool cannot give them. What it holds. A compiler is
+// named by its own binary's size and time, so a new one measures afresh.
+static int64_t pool_admit(const char* where) {
+    pool_settled();
+    if (g_inside || g_slot_count <= 0 || !where || !*where) return 0;
+    if (g_key[0] && g_floor == 0 && g_admitted_floor > 0) {
+        g_floor = g_admitted_floor;
+        int64_t again = avra_pool_allowed(0);
+        return again < 0 ? 0 : again;
+    }
+    if (g_key[0]) return FREE_BYTES + (int64_t)g_held_count * SLOT_BYTES;
     const char* word = avra_selfhost_argc() > 1 ? avra_selfhost_get_arg_cstr(1) : "";
     char exe[PATH_BYTES] = "/proc/self/exe";
 #if defined(__APPLE__)
@@ -489,29 +497,8 @@ static int pool_keyed(const char* where) {
     atexit(peak_recorded);
     void* tree = mmap(NULL, sizeof(Tree), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
     if (tree != MAP_FAILED) g_tree = (Tree*)tree;
-    return 1;
-}
-
-// Admitted as the compile its command word and `where` name, by this compiler: the floor set at its
-// measured tree peak — or, never measured, at half the pool — never past the pool, and the slots
-// that cover it taken, waiting in turn while the pool cannot give them. What it holds. A compiler is
-// named by its own binary's size and time, so a new one measures afresh.
-static int64_t pool_admit(const char* where) {
-    pool_settled();
-    if (g_slot_count <= 0 || !where || !*where) return 0;
-    if (g_inside) {
-        if (g_held_cores > 0 && !g_key[0]) (void)pool_keyed(where);
-        return 0;
-    }
-    if (g_key[0] && g_floor == 0 && g_admitted_floor > 0) {
-        g_floor = g_admitted_floor;
-        int64_t again = avra_pool_allowed(0);
-        return again < 0 ? 0 : again;
-    }
-    if (g_key[0]) return FREE_BYTES + (int64_t)g_held_count * SLOT_BYTES;
-    if (!pool_keyed(where)) return 0;
     char path[PATH_BYTES + 64];
-    peak_name(path, sizeof path, g_key, "");
+    peak_name(path, sizeof path, key, "");
     int64_t pool_bytes = (int64_t)g_slot_count * SLOT_BYTES;
     int64_t peak = peak_read(path);
     if (peak <= 0) peak = pool_bytes / 2;
@@ -552,19 +539,6 @@ static int64_t pool_child_sampled(int64_t pid) {
     return 1;
 }
 
-// THE POOL HELD FOR A RUN: `bytes` of it taken for every compile under this process, waiting in turn,
-// as an admission takes its floor; the compiles under it take none themselves (`held:<cores>`).
-// What it holds, or `avra_pool_allowed`'s refusal; 0 with no pool, or inside a grant already.
-static int64_t pool_hold(int64_t bytes) {
-    pool_settled();
-    if (g_slot_count <= 0 || g_inside) return 0;
-    g_floor = bytes;
-    return avra_pool_allowed(0);
-}
-
-// The cores the grant this process runs under gives it; 0 outside one.
-static int64_t pool_held_cores(void) { return g_held_cores; }
-
 // One holder of the admission gone; the last one gone rests the process, so a process holding no
 // admission — no store open, nothing compiling — holds none of the pool.
 static void pool_released(void) {
@@ -599,8 +573,6 @@ static const AvraPool pool = {
     .released = pool_released,
     .cores = pool_cores,
     .child_sampled = pool_child_sampled,
-    .hold = pool_hold,
-    .held_cores = pool_held_cores,
     .refused = pool_refused,
 };
 
@@ -608,7 +580,6 @@ __attribute__((constructor))
 static void pool_installed(void) {
     const char* slot = getenv(AVRA_SET_COMPILE_SLOT);
     g_inside = slot && *slot;
-    if (g_inside && strncmp(slot, "held:", 5) == 0) g_held_cores = atoll(slot + 5) > 0 ? atoll(slot + 5) : 1;
     avra_pool_install(&pool);
 }
 
