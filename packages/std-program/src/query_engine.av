@@ -847,8 +847,11 @@ impl QueryEngine {
     fn learned_kept(open: OpenFrontier?) {
         self.vouched_reads_settled()
         self.lent_settled()
-        let entries = [h! for s in self.settled_answers.values() for h in [self.learned_entry(s)] if h != null]
-        let stale = self.unsettled_suspects(open)
+        let unread = self.inputs_unread(open)
+        let probed: HashKeyedTable<bool> = hash_keyed_table()
+        for at in unread { probed.put(open!.frontier.question_at(at), true) }
+        let entries = [h! for s in self.settled_answers.values() for h in [self.learned_entry(s)] if h != null && probed.get(h!.question) == null]
+        let stale = self.unsettled_suspects(open).concat(unread)
         if entries.is_empty() && stale.is_empty() { return }
         self
             .store
@@ -861,6 +864,30 @@ impl QueryEngine {
                     sets: if self.sharing { self.sets.kept_sets() } else { [] },
                 },
             )
+    }
+
+    /// THE CHANGED INPUTS NOTHING THIS PROCESS ASKED STILL READS: the opening read each standing input
+    /// to see what moved, and one that no answer this process settled reads as it settled it, and that
+    /// the program didn't ask alone, is no input of this program's now — a path an edit moved away, say.
+    /// It goes stale rather than standing at what the opening read.
+    fn inputs_unread(open: OpenFrontier?) -> List<int> {
+        let o? = open else { return [] }
+        let f = o.frontier
+        let g = o.graph
+        [c for c in o.changed if self.asked_alone.get(f.question_at(c)) == null &&
+            !(g.starts[c]..g.ends[c])
+                .any((k) -> self.reads_now(f.question_at(g.readers[k]), f.question_at(c)))]
+    }
+
+    /// Whether `reader`, as this process settled it, reads `question`: one that stood reads what the
+    /// frontier says it read, and one worked out again what it read this time. One not settled reads
+    /// nothing here.
+    fn reads_now(reader: ContentHash, question: ContentHash) -> bool {
+        let settled? = self.settled_held(reader) else { return false }
+        match settled {
+            .Learned(entry) -> entry.read_questions().any(it.same_as(question)),
+            .Standing(_, _, _, _) or .Spilled(_, _, _, _) -> true,
+        }
     }
 
     /// The places of `open`'s suspects that stand and this process never settled: no longer known to
