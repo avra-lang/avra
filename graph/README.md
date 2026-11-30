@@ -240,7 +240,8 @@ sh tools/watch.sh 3500 ./build/avra test graph/src/tests/partial_test.av
 sh tools/watch.sh 3500 ./build/avra test graph/src/tests/storage_test.av
 sh tools/watch.sh 3500 ./build/avra test graph/src/tests/tombstone_test.av
 sh tools/watch.sh 3500 ./build/avra build graph
-python3 graph/tests/smoke.py
+sh tools/watch.sh 3500 ./build/avra build graph/tests/smoke
+graph/tests/smoke/src/main graph/src/main
 sh tools/watch.sh 3500 ./build/avra build graph/tests/unrelated/src/main.av
 graph/tests/unrelated/src/main
 ```
@@ -250,7 +251,8 @@ need is a model plus its accessors, never hand SQL. User ontology types are
 declared in a models module and never become tables — their claims are
 rows in `ClaimRow`.
 
-The smoke test uses private temporary files and stops its local server.
+The smoke (graph/tests/smoke, an Avra program) drives the built binary: it
+uses private temporary files and stops its local server.
 The unrelated library consumer has only shelf/specimen models, a cycle,
 and an eight-field record. Expected output: `2 true 2 2 true`.
 Interpreter execution of SQLite programs additionally needs the package's

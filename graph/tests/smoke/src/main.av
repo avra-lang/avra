@@ -1,0 +1,613 @@
+//! THE NATIVE SMOKE: the built `graph` binary driven as a user drives it — one `request` per process
+//! over a database in a private temporary directory, then `serve` on a loopback port behind a bearer
+//! token — through persistence, partial assertions, evidence locators, external identities,
+//! merge/split, tombstones, the std-first store, replay, validation, rollback, traversal, HTTP auth
+//! and stale-input invalidation. The binary is the first argument (`graph/src/main` by default).
+//! Exit 0 with its one line when every check holds; exit 1 naming the first that does not.
+use @std.cli.{argv}
+use @std.io.{env, make_dirs, removed_tree, this_process, write_text}
+use @std.json.{Json, Field, parse, to_text}
+use @std.net.{listen}
+use @std.process.{Child, Command, Exit, Ready, cmd, exit, tool}
+use @std.http.fetch.{Payload, fetch, options}
+use @std.http_message.message.{Header, Method}
+use @std.sqlite.{Db, sql}
+use @std.time.{secs}
+use @std.text.{text_before}
+
+/// The run's files: the binary, its database, and the request file each `request` reads.
+type Run = { binary: string, db: string, request_file: string, dir: string }
+
+/// The token the server is started with; it guards a loopback port for the run's life alone.
+const TOKEN: string = "test-only-token-for-local-graph-smoke"
+
+let binary = argv().first() ?? "graph/src/main"
+let dir = "${env("TMPDIR") ?? "/tmp"}/avra-graph-smoke-${this_process()}"
+let made = make_dirs(dir)
+let run = Run {
+    binary: binary,
+    db: "${dir}/graph.db",
+    request_file: "${dir}/request.json",
+    dir: dir,
+}
+let verdict = if made is .Err { fail_text("no temporary directory at ${dir}") } else { smoke(run) }
+let _ = removed_tree(dir)
+match verdict {
+    .Ok(_) -> {
+        println(
+            "native smoke: persistence, partial assertions, evidence locators, external identities, merge/split, tombstones, std-first store, replay, validation, rollback, traversal, HTTP auth, and stale-input invalidation passed",
+        )
+        exit(Exit.Code(0))
+    },
+    .Err(why) -> {
+        eprintln("native smoke: FAILED — ${why}")
+        exit(Exit.Code(1))
+    },
+}
+
+fn fail_text(why: string) -> Result<int, string> { fail why }
+
+// ── the checks ──
+
+fn smoke(r: Run) -> Result<int, string> {
+    let schema = r.cli("{\"op\": \"schema\"}", true)?
+    holds(
+        sorted(schema.member("models").items().map(it.member("name").text() ?? "")) == ["Message", "Person", "WorkItem"],
+        "the schema names its three models",
+    )?
+    let fingerprint = schema.member("fingerprint").text() ?? ""
+    let observed = r
+        .cli(
+            "{\"op\": \"observe\", \"id\": \"mail:1\", \"payload\": \"Ada: review the design.\"}",
+            true,
+        )?
+    let publication = publication_of(
+        "run:1",
+        "classifier-v1",
+        "mail:1",
+        observed.member("input_revision").int() ?? 0,
+        fingerprint,
+        observed.member("revision").int() ?? 0,
+        first_records("title"),
+    )
+    let published = r.cli(publication, true)?
+    holds(same(r.cli(publication, true)?, published), "a publication replays to the same answer")?
+    holds(
+        (r.cli(value_of("w1"), true)?).member("status").text() == "open",
+        "a default fills a value",
+    )?
+    holds(
+        (r.cli(get_of("w1"), true)?).member("fields").get("status") == null,
+        "a default is no claim",
+    )?
+    holds(
+        sorted(texts(r.cli("{\"op\": \"traverse\", \"id\": \"w1\"}", true)?)) == ["m1", "p1", "w1"],
+        "traversal reaches every edge",
+    )?
+    holds(
+        (r.cli("{\"op\": \"edges\", \"id\": \"p1\", \"incoming\": true}", true)?).items().length == 2,
+        "incoming edges",
+    )?
+    holds(
+        (r.cli(explain_of("p1", "name"), true)?).item(0).member("active").truth() == true,
+        "an explanation's support is active",
+    )?
+    holds(
+        present_null((r.cli(explain_of("p1", "name"), true)?).item(0), "locator"),
+        "an unlocated claim says so",
+    )?
+    holds(
+        (r.cli(resolve_of("ada@example.com"), true)?).member("entity").text() == "p1",
+        "an identity resolves",
+    )?
+    holds(
+        same(
+            r.cli(aliases_of("p1"), true)?,
+            json("[{\"namespace\": \"mail\", \"key\": \"ada@example.com\"}]"),
+        ),
+        "an entity's aliases",
+    )?
+    holds((r.cli(aliases_of("w1"), true)?).items().is_empty(), "no aliases")?
+    holds(errs(r.cli(resolve_of("nobody@example.com"), false)?), "an unknown identity is refused")?
+    let rebind = publication_of(
+        "rebind",
+        "other-agent",
+        "other:1",
+        1,
+        fingerprint,
+        revision_of(published),
+        "[{\"id\": \"p2\", \"model\": \"Person\", \"identities\": [{\"namespace\": \"mail\", \"key\": \"ada@example.com\"}], \"value\": {\"name\": \"Grace\"}}]",
+    )
+    holds(errs(r.cli(rebind, false)?), "an identity is never rebound")?
+    holds(
+        same(
+            (r.cli(explain_of("w1", "assignee"), true)?).item(0).member("locator"),
+            json("{\"section\": \"title\"}"),
+        ),
+        "a claim keeps its locator",
+    )?
+    let moved = publication_of(
+        "run:1",
+        "classifier-v1",
+        "mail:1",
+        observed.member("input_revision").int() ?? 0,
+        fingerprint,
+        observed.member("revision").int() ?? 0,
+        first_records("metadata"),
+    )
+    holds(errs(r.cli(moved, false)?), "a replay that moves a locator is refused")?
+    holds(
+        revision_of(r.cli(schema_ask(), true)?) == revision_of(published),
+        "a refusal writes nothing",
+    )?
+
+    let second = "[{\"id\": \"p2\", \"model\": \"Person\", \"mode\": \"partial\", \"value\": {\"email\": \"grace@example.com\"}, \"identities\": [{\"namespace\": \"mail\", \"key\": \"grace@example.com\"}]}]"
+    let _ = r
+        .cli(
+            publication_of(
+                "run:2",
+                "directory-agent",
+                "directory:1",
+                1,
+                fingerprint,
+                revision_of(published),
+                second,
+            ),
+            true,
+        )?
+    let merged = r.cli(merge_of("merge:1", "p2"), true)?
+    holds(
+        (r.cli(merges_of("p1"), true)?).item(0).member("active").truth() == true,
+        "a merge is active",
+    )?
+    holds(
+        sorted((r.cli(get_of("p2"), true)?).member("fields").keys()) == ["email", "name"],
+        "a merged entity reads both",
+    )?
+    holds(same(r.cli(find_of("Person"), true)?, json("[\"p1\"]")), "a merged entity is found once")?
+    holds(
+        revision_of(r.cli(merge_of("merge:1", "p2"), true)?) == revision_of(merged),
+        "a merge replays",
+    )?
+    holds(errs(r.cli(merge_of("merge:bad", "w1"), false)?), "a merge across models is refused")?
+    let split = r.cli("{\"op\": \"split\", \"id\": \"merge:1\"}", true)?
+    holds(
+        sorted((r.cli(get_of("p2"), true)?).member("fields").keys()) == ["email"],
+        "a split entity reads its own",
+    )?
+    holds(
+        (r.cli(merges_of("p1"), true)?).item(0).member("active").truth() == false,
+        "a split merge is inactive",
+    )?
+    holds(
+        revision_of(r.cli("{\"op\": \"split\", \"id\": \"merge:1\"}", true)?) == revision_of(split),
+        "a split replays",
+    )?
+
+    let _ = r
+        .cli(
+            "{\"op\": \"tombstone\", \"id\": \"gone:1\", \"entity\": \"p2\", \"decider\": \"smoke\"}",
+            true,
+        )?
+    holds(errs(r.cli(get_of("p2"), false)?), "a tombstoned entity is gone")?
+    holds(errs(r.cli(value_of("p2"), false)?), "a tombstoned entity has no value")?
+    holds(
+        same(r.cli(find_of("Person"), true)?, json("[\"p1\"]")),
+        "a tombstoned entity is not found",
+    )?
+    holds(
+        errs(r.cli(resolve_of("grace@example.com"), false)?),
+        "a tombstoned identity does not resolve",
+    )?
+    holds(
+        (r.cli("{\"op\": \"tombstones\", \"id\": \"p2\"}", true)?).item(0).member("active").truth() == true,
+        "a tombstone is active",
+    )?
+    let onto_gone = publication_of(
+        "onto-gone",
+        "other-agent",
+        "other:2",
+        1,
+        fingerprint,
+        revision_of(r.cli(schema_ask(), true)?),
+        "[{\"id\": \"p2\", \"model\": \"Person\", \"mode\": \"partial\", \"value\": {\"email\": \"grace@example.com\"}}]",
+    )
+    holds(errs(r.cli(onto_gone, false)?), "a claim onto a tombstone is refused")?
+    let revived = r.cli("{\"op\": \"revive\", \"id\": \"gone:1\"}", true)?
+    holds(
+        same(r.cli(find_of("Person"), true)?, json("[\"p1\", \"p2\"]")),
+        "a revived entity is found",
+    )?
+    holds(
+        (r.cli("{\"op\": \"tombstones\", \"id\": \"p2\"}", true)?).item(0).member("active").truth() == false,
+        "a revived tombstone is inactive",
+    )?
+    holds(
+        revision_of(r.cli("{\"op\": \"revive\", \"id\": \"gone:1\"}", true)?) == revision_of(revived),
+        "a revival replays",
+    )?
+    let settled = revision_of(r.cli(schema_ask(), true)?)
+
+    let invalid = publication_of(
+        "bad",
+        "classifier-v1",
+        "mail:1",
+        observed.member("input_revision").int() ?? 0,
+        fingerprint,
+        settled,
+        "[{\"id\": \"bad-person\", \"model\": \"Person\", \"value\": {\"name\": \"\"}}]",
+    )
+    holds(errs(r.cli(invalid, false)?), "an invalid value is refused")?
+    holds(revision_of(r.cli(schema_ask(), true)?) == settled, "a refused publication rolls back")?
+    holds(errs(r.cli(get_of("bad-person"), false)?), "a refused record is not kept")?
+
+    let input_revision = observed.member("input_revision").int() ?? 0
+    let partial = partial_of(
+        "partial:status",
+        "status-agent",
+        input_revision,
+        fingerprint,
+        settled,
+        "partial",
+        "{\"status\": \"done\"}",
+    )
+    let partial_revision = r.cli(partial, true)?
+    holds(same(r.cli(partial, true)?, partial_revision), "a partial publication replays")?
+    holds(
+        sorted((r.cli(get_of("w2"), true)?).member("fields").keys()) == ["status"],
+        "a partial claim is read alone",
+    )?
+    holds(errs(r.cli(value_of("w2"), false)?), "a partial entity has no whole value")?
+    let title_revision = r
+        .cli(
+            partial_of(
+                "partial:title",
+                "title-agent",
+                input_revision,
+                fingerprint,
+                revision_of(partial_revision),
+                "partial",
+                "{\"title\": \"Review\"}",
+            ),
+            true,
+        )?
+    holds(
+        (r.cli(value_of("w2"), true)?).member("status").text() == "done",
+        "partial claims compose a value",
+    )?
+    holds(
+        errs(
+            r
+                .cli(
+                    partial_of(
+                        "bad:mode",
+                        "title-agent",
+                        input_revision,
+                        fingerprint,
+                        revision_of(title_revision),
+                        "patch",
+                        "{\"title\": \"Review\"}",
+                    ),
+                    false,
+                )?,
+        ),
+        "an unknown mode is refused",
+    )?
+
+    r
+        .served(
+            schema,
+            partial_of(
+                "partial:http",
+                "http-agent",
+                input_revision,
+                fingerprint,
+                revision_of(title_revision),
+                "partial",
+                "{\"assignee\": null}",
+            ),
+        )?
+
+    let changed = r
+        .cli(
+            "{\"op\": \"observe\", \"id\": \"mail:1\", \"payload\": \"The message was edited.\"}",
+            true,
+        )?
+    holds(changed.member("input_revision").int() == 2, "an edited input is a new revision")?
+    holds(
+        (r.cli(find_of("WorkItem"), true)?).items().is_empty(),
+        "claims over a stale input stand down",
+    )?
+    holds(
+        (r.cli("{\"op\": \"dirty\"}", true)?).items().length == 5,
+        "every claim over the stale input is dirty",
+    )?
+    holds(
+        (r.cli(explain_of("p1", "name"), true)?).item(0).member("active").truth() == false,
+        "a stale support is inactive",
+    )?
+    let stale = publication_of(
+        "stale",
+        "classifier-v1",
+        "mail:1",
+        input_revision,
+        fingerprint,
+        revision_of(changed),
+        first_records("title"),
+    )
+    holds(errs(r.cli(stale, false)?), "a publication over a stale input is refused")?
+
+    r.stored()?
+    holds(
+        present_null((r.cli(explain_of("p1", "name"), true)?).item(0), "locator"),
+        "a stale claim keeps no locator",
+    )?
+    holds((r.cli(aliases_of("p1"), true)?).items().is_empty(), "a stale identity is no alias")?
+    let decisions = (r.cli("{\"op\": \"merges\"}", true)?).items()
+    holds(
+        decisions.length == 1 && decisions[0].member("active").truth() == false,
+        "every merge decision is kept",
+    )?
+    let graves = (r.cli("{\"op\": \"tombstones\"}", true)?).items()
+    holds(
+        graves.length == 1 && graves[0].member("active").truth() == false,
+        "every tombstone is kept",
+    )
+}
+
+impl Run {
+    /// One `request` process over `request`: its JSON answer, when it exited as `success` says.
+    fn cli(request: string, success: bool) -> Result<Json, string> {
+        if write_text(self.request_file, request) is .Err { fail "the request file could not be written" }
+        let t = match tool(self.binary) {
+            .Ok(t) -> t,
+            .Err(_) -> { fail "no binary at ${self.binary}" },
+        }
+        let said = match (cmd(t, ["request", "--db", self.db, self.request_file]) with { timeout: secs(15) })
+            .run() {
+            .Ok(o) -> if success { o.stdout } else { fail "${request} succeeded" },
+            .Err(.Failed(_, out)) -> if success { fail "${request} failed: ${out.stdout}${out.stderr}" } else { out.stdout },
+            .Err(e) -> { fail "${request}: ${e.describe().message}" },
+        }
+        match parse(said) {
+            .Ok(j) -> j,
+            .Err(_) -> { fail "${request} answered no JSON: ${said}" },
+        }
+    }
+
+    /// `serve` behind the token on a free loopback port: the server answers and refuses as it
+    /// must, and is stopped whatever happened.
+    fn served(schema: Json, partial: string) -> Result<int, string> {
+        let token_file = "${self.dir}/token"
+        if write_text(token_file, TOKEN) is .Err { fail "the token file could not be written" }
+        let port = free_port()?
+        let t = match tool(self.binary) {
+            .Ok(t) -> t,
+            .Err(_) -> { fail "no binary at ${self.binary}" },
+        }
+        let asked = cmd(
+            t,
+            ["serve", "--db", self.db, "--port", "${port}", "--token-file", token_file],
+        ) with { timeout: secs(120) }
+        mut server = up(asked)?
+        let checked = served_checks("http://127.0.0.1:${port}/graph", schema, partial)
+        let _ = server.stop()
+        checked
+    }
+}
+
+/// The server started, up once it says it listens.
+fn up(asked: Command) -> Result<Child, string> {
+    match asked.start(Ready.Line("graph listening on"), secs(10)) {
+        .Ok(child) -> child,
+        .Err(_) -> { fail "server did not start" },
+    }
+}
+
+/// What the server answers, asked as a client asks it.
+fn served_checks(url: string, schema: Json, partial: string) -> Result<int, string> {
+    let first = posted(url, schema_ask(), true, "application/json")?
+    holds(first.status == 200, "the server answers")?
+    holds(
+        json(first.body).member("fingerprint").text() == schema.member("fingerprint").text(),
+        "the server reads the same schema",
+    )?
+    holds(
+        (posted(url, schema_ask(), false, "application/json")?).status == 401,
+        "no token is refused",
+    )?
+    holds(
+        (posted(url, schema_ask(), true, "text/plain")?).status == 415,
+        "a non-JSON body is refused",
+    )?
+    holds(
+        (posted(url, "{\"op\": \"unknown\"}", true, "application/json")?).status == 400,
+        "an unknown op is refused",
+    )?
+    let value = posted(url, value_of("w1"), true, "application/json")?
+    holds(
+        value.status == 200 && json(value.body).member("assignee").text() == "p1",
+        "a value is served",
+    )?
+    let published = posted(url, partial, true, "application/json")?
+    holds(published.status == 200, "a publication is served: ${published.body}")?
+    let got = posted(url, get_of("w2"), true, "application/json")?
+    holds(
+        got.status == 200 &&
+            present_null(json(got.body).member("fields").member("assignee").item(0), "value"),
+        "a null claim is served",
+    )?
+    let resolved = posted(url, resolve_of("ada@example.com"), true, "application/json")?
+    holds(
+        resolved.status == 200 && json(resolved.body).member("entity").text() == "p1",
+        "an identity resolves over HTTP",
+    )
+}
+
+impl Run {
+    /// The store on disk: its format, and every engine table.
+    fn stored() -> Result<int, string> {
+        let db = match Db.open(self.db) {
+            .Ok(d) -> d,
+            .Err(_) -> { fail "the database does not open" },
+        }
+        defer { let _ = db.close() }
+        let format = match db.scalar(sql("SELECT value FROM Meta WHERE key='format'")) {
+            .Ok(v) -> v.text() catch "",
+            .Err(_) -> "",
+        }
+        holds(format == "6", "the store's format is 6")?
+        let tables = [
+            "Meta",
+            "EntityRow",
+            "RunRow",
+            "ClaimRow",
+            "SupportRow",
+            "AliasRow",
+            "MergeRow",
+            "TombstoneRow",
+        ]
+        let missing = [t for t in tables if !has_table(db, t)]
+        holds(
+            missing.is_empty(),
+            "the store holds every engine table: ${missing.join(", ")} missing",
+        )
+    }
+}
+
+fn has_table(db: Db, name: string) -> bool {
+    match db
+        .first(sql("SELECT name FROM sqlite_master WHERE type='table' AND name=?", [.Text(name)])) {
+        .Ok(row) -> row != null,
+        .Err(_) -> false,
+    }
+}
+
+/// A port the kernel handed out and took back.
+fn free_port() -> Result<int, string> {
+    let l = match listen("127.0.0.1", 0) { .Ok(l) -> l, .Err(_) -> { fail "no loopback port" } }
+    match l.close() { .Ok(port) -> port, .Err(_) -> { fail "no loopback port" } }
+}
+
+/// A POST's status and body.
+type Posted = { status: int, body: string }
+
+fn posted(url: string, body: string, authenticated: bool, media: string) -> Result<Posted, string> {
+    let headers = if authenticated { [Header { name: "Authorization", value: "Bearer ${TOKEN}" }] } else { [] }
+    match fetch(
+        Method.Post,
+        url,
+        Payload.Octets(body.bytes(), media),
+        options() with { headers: headers },
+    ) {
+        .Ok(a) -> Posted { status: a.status, body: a.body.text() ?? "" },
+        .Err(_) -> { fail "${url} did not answer" },
+    }
+}
+
+// ── the requests ──
+
+fn schema_ask() -> string { "{\"op\": \"schema\"}" }
+
+fn value_of(id: string) -> string { "{\"op\": \"value\", \"id\": \"${id}\"}" }
+
+fn get_of(id: string) -> string { "{\"op\": \"get\", \"id\": \"${id}\"}" }
+
+fn explain_of(id: string, property: string) -> string { "{\"op\": \"explain\", \"id\": \"${id}\", \"property\": \"${property}\"}" }
+
+fn resolve_of(key: string) -> string { "{\"op\": \"resolve\", \"namespace\": \"mail\", \"key\": \"${key}\"}" }
+
+fn aliases_of(id: string) -> string { "{\"op\": \"aliases\", \"id\": \"${id}\"}" }
+
+fn find_of(model: string) -> string { "{\"op\": \"find\", \"model\": \"${model}\"}" }
+
+fn merges_of(id: string) -> string { "{\"op\": \"merges\", \"id\": \"${id}\"}" }
+
+fn merge_of(id: string, right: string) -> string {
+    "{\"op\": \"merge\", \"id\": \"${id}\", \"left\": \"p1\", \"right\": \"${right}\", \"decider\": \"smoke\"}"
+}
+
+fn publication_of(
+    id: string,
+    producer: string,
+    scope: string,
+    input_revision: int,
+    schema: string,
+    expected: int,
+    records: string,
+) -> string {
+    "{\"op\": \"publish\", \"id\": \"${id}\", \"producer\": \"${producer}\", \"scope\": \"${scope}\", \"input\": \"mail:1\", \"input_revision\": ${input_revision}, \"schema\": \"${schema}\", \"expected_revision\": ${expected}, \"records\": ${records}}"
+}
+
+/// The first publication's three records, the work item's locator in the section named.
+fn first_records(section: string) -> string {
+    "[{\"id\": \"p1\", \"model\": \"Person\", \"identities\": [{\"namespace\": \"mail\", \"key\": \"ada@example.com\"}], \"value\": {\"name\": \"Ada\"}}, {\"id\": \"m1\", \"model\": \"Message\", \"value\": {\"author\": \"p1\", \"recipients\": [], \"body\": \"review the design\"}}, {\"id\": \"w1\", \"model\": \"WorkItem\", \"locator\": {\"section\": \"${section}\"}, \"value\": {\"title\": \"Review the design\", \"assignee\": \"p1\", \"messages\": [\"m1\"]}}]"
+}
+
+/// A partial publication of the work item w2 in `mode`.
+fn partial_of(
+    id: string,
+    producer: string,
+    input_revision: int,
+    schema: string,
+    expected: int,
+    mode: string,
+    value: string,
+) -> string {
+    publication_of(
+        id,
+        producer,
+        "partial:w2",
+        input_revision,
+        schema,
+        expected,
+        "[{\"id\": \"w2\", \"model\": \"WorkItem\", \"mode\": \"${mode}\", \"value\": ${value}}]",
+    )
+}
+
+// ── reading the answers ──
+
+fn holds(truth: bool, what: string) -> Result<int, string> {
+    if !truth { fail what }
+    0
+}
+
+fn json(text: string) -> Json { parse(text) catch Json.Null }
+
+fn revision_of(j: Json) -> int { j.member("revision").int() ?? -1 }
+
+/// Whether an answer is a refusal: an object carrying `error`.
+fn errs(j: Json) -> bool { j.get("error") != null }
+
+/// Whether `key` is present on `j` and null.
+fn present_null(j: Json, key: string) -> bool { j.get(key)?.is_null() ?? false }
+
+fn texts(j: Json) -> List<string> { j.items().map(it.text() ?? "") }
+
+fn sorted(xs: List<string>) -> List<string> {
+    let pivot? = xs.first() else { return [] }
+    let rest = xs.drop(1)
+    sorted(rest.filter(text_before(it, pivot)))
+        .concat([pivot])
+        .concat(sorted(rest.filter(!text_before(it, pivot))))
+}
+
+/// Whether two answers are one value, an object's keys in any order.
+// LICENSED compiler.trait_family: an object's keys in any order, and a float a part `==` refuses
+fn same(a: Json, b: Json) -> bool { to_text(canonical(a)) == to_text(canonical(b)) }
+
+fn canonical(j: Json) -> Json {
+    match j {
+        .Obj(fields) -> Json.Obj(sorted_fields(fields.map(Field { key: it.key, value: canonical(it.value) }))),
+        .Arr(items) -> Json.Arr(items.map(canonical(it))),
+        .Null or .Bool(_) or .Int(_) or .Float(_) or .Str(_) -> j,
+    }
+}
+
+fn sorted_fields(fs: List<Field>) -> List<Field> {
+    let pivot? = fs.first() else { return [] }
+    let rest = fs.drop(1)
+    sorted_fields(rest.filter(text_before(it.key, pivot.key)))
+        .concat([pivot])
+        .concat(sorted_fields(rest.filter(!text_before(it.key, pivot.key))))
+}
