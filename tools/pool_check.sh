@@ -3,8 +3,7 @@
 # pool refuses in its own words; a run inside it finishes; a run that finds the pool held waits for
 # it and then finishes; a run past its peak holds only what it still uses, for the child it waits on
 # and for any other run; a run whose compile ended holds none of it; a compile's peak holds the
-# tools it waited for, sampled as they ran; a hold keeps its megabytes for the command it runs; a
-# compile's peak is said as a demand row, and a demand row is the floor it is admitted at. Each case gets a pool of its
+# tools it waited for, sampled as they ran; a hold keeps its megabytes for the command it runs. Each case gets a pool of its
 # own, so no real run's slots are touched.
 . "$(dirname "$0")/lib/scratch.sh"
 set -u
@@ -73,7 +72,7 @@ grep -q "admitted" "$pools/scoped.out" || { said "FAIL: the scoped run: $(cat "$
 # inside the compile's scope, is sampled while it runs, and the peak kept for the compile holds it.
 mkdir "$pools/tools"
 out=$(AVRA_MEM_POOL_DIR="$pools/tools" AVRA_MEM_POOL_MB=4096 ADMITTED=probe CHILD_MB=200 FILLED=1 HOLD_MS=300 POOL_MB=1 POOL_SELF="$PWD/$probe" "$probe" 2>&1)
-kept=$(cut -d" " -f1 "$pools/tools/peaks/"* 2>/dev/null | head -1)
+kept=$(cat "$pools/tools/peaks/"* 2>/dev/null | head -1)
 case "$out" in *"child 0:"*) if [ "${kept:-0}" -ge 209715200 ]; then said "a compile's peak holds the tool tree it waited for: $((kept / 1048576)) MiB"; else said "FAIL: a compile's peak missed the tool it waited for: ${kept:-none} bytes"; failed=1; fi;; *) said "FAIL: the tool run: $out"; failed=1;; esac
 
 # A hold takes its megabytes for the command it runs: in a pool of four slots a hold of 700 MiB takes
@@ -90,32 +89,5 @@ wait "$holder"
 case "$alive:$other" in 0:*"done 700 MiB"*) said "a run finding the pool held by a hold waits for it to end";; *) said "FAIL: a run finished beside a hold of its slots (hold alive: $alive): $other"; failed=1;; esac
 grep -q "slot held:2" "$pools/hold.out" && grep -q "done 1 MiB" "$pools/hold.out" || { said "FAIL: the command under the hold: $(cat "$pools/hold.out")"; failed=1; }
 
-# A compile keyed in a package leaves its peak as a demand row: `avra pool --peaks` says
-# `run <word> <package> <cores> <MB>` for the check that ran.
-mkdir "$pools/peaks"
-AVRA_MEM_POOL_DIR="$pools/peaks" AVRA_MEM_POOL_MB=4096 ./avra check "$PWD/$probe_dir" >/dev/null 2>&1
-rows=$(AVRA_MEM_POOL_DIR="$pools/peaks" AVRA_MEM_POOL_MB=4096 ./avra pool --peaks 2>&1)
-case "$rows" in "run check pool-probe "[0-9]*" "[0-9]*) said "a compile's peak is said as its demand row: $rows";; *) said "FAIL: the peaks said: $rows"; failed=1;; esac
-
-# A DEMAND ROW IS THE FLOOR a compile is admitted at, ahead of what this machine measured: a
-# compiler standing beside `tools/gate/demand` runs a check beside a run holding three of four
-# slots when its row says 100 MB, and waits for that run to end when its row says 600.
-mkdir -p "$pools/tree/build" "$pools/tree/tools/gate"
-cp build/avra "$pools/tree/build/avra"
-ln -s "$PWD/packages" "$pools/tree/packages"
-for demand in 100 600; do
-    mkdir "$pools/demand-$demand"
-    echo "run check pool-probe 1 $demand" > "$pools/tree/tools/gate/demand"
-    AVRA_MEM_POOL_DIR="$pools/demand-$demand" AVRA_MEM_POOL_MB=1024 POOL_MB=700 HOLD_MS=5000 "$probe" >"$pools/demand-$demand.out" 2>&1 &
-    holder=$!
-    n=0
-    until grep -q "allocated" "$pools/demand-$demand.out" || [ "$n" -ge 50 ]; do sleep 0.1; n=$((n + 1)); done
-    AVRA_MEM_POOL_DIR="$pools/demand-$demand" AVRA_MEM_POOL_MB=1024 "$pools/tree/build/avra" check "$PWD/$probe_dir" >/dev/null 2>&1
-    alive=0; kill -0 "$holder" 2>/dev/null && alive=1
-    wait "$holder"
-    eval "beside_$demand=$alive"
-done
-case "$beside_100:$beside_600" in 1:0) said "a demand row is the floor a compile is admitted at";; *) said "FAIL: a demand row did not set the floor (beside the holder at 100 MB: $beside_100, at 600 MB: $beside_600)"; failed=1;; esac
-
-[ "$failed" = 0 ] && said "10 cases held" && exit 0
+[ "$failed" = 0 ] && said "8 cases held" && exit 0
 exit 1

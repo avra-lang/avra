@@ -907,13 +907,6 @@ int64_t avra_pool_hold(int64_t bytes) {
     return 0;
 }
 
-int64_t avra_pool_peaks_said(void) {
-#if AVRA_MEASURES_MEMORY
-    if (g_pool) return g_pool->peaks_said();
-#endif
-    return -1;
-}
-
 int64_t avra_pool_held_cores(void) {
 #if AVRA_MEASURES_MEMORY
     if (g_pool) return g_pool->held_cores();
