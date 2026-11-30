@@ -5763,7 +5763,7 @@ __attribute__((noinline, cold, noreturn))
 static void handle_cloned(AvraHandle* hd) {
     static char words[256];
     snprintf(words, sizeof words, "a `%s` is one resource and is never copied", hd->resource);
-    avra_trap(words);
+    avra_trap(words); // LICENSED traps.defect: a handle has no place a write opens, so no path clones one
 }
 
 // What the handle's resource answered, for the C that reads it; a handle
