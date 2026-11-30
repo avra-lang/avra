@@ -19,16 +19,7 @@ use pass.{Pass, every_pass, pass_index}
 use sorted.{sorted_by}
 use @std.text.{from_codepoints, parse_int, text_before}
 use address.{SourceFileAddress, source_file}
-use frontier.{
-    CUT_MOVED,
-    CUT_STANDS,
-    EntryAt,
-    Frontier,
-    FrontierLearned,
-    HeldEntry,
-    NOT_CUT,
-    place_key,
-}
+use frontier.{EntryAt, Frontier, FrontierLearned, HeldEntry, ReachedGraph, place_key}
 use package_sets.{KeptNameSet, NO_NAMES, NameSets, SET_UNWORKED, name_sets}
 use input_stamps.{InputStamp, KeptStamps, places_held, worn}
 use defect.{defect}
@@ -69,10 +60,6 @@ export type QueryDefinition = {
     compute: fn(QueryEngine, Bytes) -> Bytes,
     /// How its answer is worked out again where it was known before.
     folding: Folding = Folding.Full,
-    /// Whether it CUTS a change off: a projection near the inputs whose answer often stands when what
-    /// it reads moved. Where a change reaches it, it is worked out as the frontier opens, and where
-    /// it comes out the same, the change reaches nothing past it.
-    cuts: bool = false,
     /// The pass its work belongs to: every query an annotation declares names one, since the
     /// annotation's seat is required; absent only for a definition written by hand, as an engine's
     /// own tests write them.
@@ -313,21 +300,21 @@ enum FrontierState {
 type OpenFrontier = {
     frontier: Frontier,
     changed: List<int>,
+    /// By place, whether a change may reach it: every place that reads a changed input, or reads one
+    /// that does.
     suspects: List<bool>,
-    /// By place, whether the walk that decides the suspects has decided it unreached: while the
-    /// frontier opens, `suspects` is every place the change can reach past no cut, and a place stands
-    /// once the walk clears it.
+    /// What the change may reach, and each place's readers as the walk read them.
+    graph: ReachedGraph,
+    /// By place, how many of its reads the change may reach and no settled answer has yet shown to
+    /// stand: a suspect at none stands as it is, proved by what it read.
+    pending: Cell<List<int>>,
+    /// By place, whether a suspect was shown to stand without being asked.
     cleared: Cell<List<bool>>,
     /// By place, whether it is stale.
     stale: List<bool>,
-    /// Where a walk in rank order stands while the frontier opens: absent for any other walk, and
-    /// once the suspects are known.
-    walk: WalkMarks? = null,
+    /// Whether each part of a reached answer moved, by its place and the part's word, asked once.
+    moves: HashKeyedTable<bool>,
 }
-
-/// A walk in rank order, as it stands: the rank it decides places at now, and by place whether it
-/// decided the place reached. A place it hasn't decided below that rank is one it never will.
-type WalkMarks = { floor: Cell<int>, reached: Cell<List<bool>> }
 
 /// A query and the reads one of its computed questions made.
 export type QueryReads = { query_name: string, reads: int }
@@ -389,6 +376,9 @@ export type QueryEngine = {
     /// the question it started from. One asked and answered is held from then on, and never asked
     /// again here.
     verifying: HashKeyedTable<bool>,
+    /// The questions whose frontier answers a proof has begun on: a reading that comes round to one
+    /// can't vouch for it.
+    proving: HashKeyedTable<bool> = hash_keyed_table(),
     /// How many of the settled answers, in the order they settled, a spill has looked at.
     spilled_upto: Cell<int>,
     /// Whether a spill was asked while a question was open or reads were gathered, owed until none is.
@@ -410,13 +400,6 @@ export type QueryEngine = {
     held: Cell<int>,
     proved: Cell<int>,
     reads_checked: Cell<int>,
-    /// How many times a change asked whether it meets a reader, and how many readers' records those
-    /// asks read.
-    /// How many times opening the frontier walked every place a change could reach, where a walk in
-    /// rank order from what moved couldn't be taken: no ranks, or a chain that lost them.
-    walks_settled: Cell<int>,
-    meets_asked: Cell<int>,
-    reader_records_read: Cell<int>,
     sets: NameSets,
     /// Whether each set's every package is one the store shares, by the set's id: made the first time
     /// a store that shares a package is asked.
@@ -501,9 +484,6 @@ export fn query_engine(
         held: held,
         proved: proved,
         reads_checked: reads_checked,
-        walks_settled: Cell.new(0),
-        meets_asked: Cell.new(0),
-        reader_records_read: Cell.new(0),
         sets: name_sets(),
         sets_shared: Cell.new(null),
         serial: next_serial(),
@@ -634,70 +614,6 @@ impl QueryEngine {
         self.answer_holds(question, seen) || self.part_holds(question, part_name, part_hash)
     }
 
-    /// WHETHER A CHANGE THAT REACHED THE PLACE `by` MEETS ITS READER AT `reader`: unless the one
-    /// record the frontier's answer at `reader` stands on reads `by`'s question, and every read it
-    /// made of it still sees what it saw — the rule `stands_now` holds every read to — so a reader of
-    /// one part of an answer is met only where that part moved, or appeared. Met wherever that can't
-    /// be told: no record, or several standing on that answer. A READER THAT NO LONGER STANDS IS MET
-    /// WITHOUT ASKING: what it read is asked by nothing standing, and asking it would write an answer
-    /// back no root reaches. A reader's record is read once (`readers`), so a change asks only the
-    /// reads of its own question.
-    fn meets(f: Frontier, reader: int, by: int, readers: HashKeyedTable<ReaderRecord>) -> bool {
-        self.meets_asked.set(self.meets_asked.get() + 1)
-        if !f.stands(reader) { return true }
-        let reads? = self.reader_reads(f, reader, readers) else { return true }
-        let of = f.question_at(by)
-        let wholes = reads.wholes.get(of) ?? []
-        let parts = reads.parts.get(of) ?? []
-        if wholes.is_empty() && parts.is_empty() { return true }
-        let record = reads.record
-        !(wholes
-                .all(
-                    (i) -> record
-                        .whole_read_holds(i, (question, seen) -> self.whole_read_holds(question, seen)),
-                ) &&
-            parts
-                .all(
-                    (i) -> record
-                        .part_read_holds(
-                            i,
-                            (question, seen, part_name, part_hash) -> self
-                                .part_read_holds(question, seen, part_name, part_hash),
-                        ),
-                ))
-    }
-
-    /// The reads of the one record the frontier's answer at `reader` stands on, by question; absent
-    /// where no one record does. Each reader is read once into `readers`.
-    fn reader_reads(f: Frontier, reader: int, readers: HashKeyedTable<ReaderRecord>) -> ReaderReads? {
-        let known? = readers.get(place_key(reader)) else {
-            let read = self.reader_record(f, reader)
-            readers.put(place_key(reader), read)
-            return read.reads()
-        }
-        known.reads()
-    }
-
-    /// The one record the frontier's answer at `reader` stands on, its reads by question.
-    fn reader_record(f: Frontier, reader: int) -> ReaderRecord {
-        self.reader_records_read.set(self.reader_records_read.get() + 1)
-        let answer = f.answer_at(reader)
-        let held = self.store.records_of(f.question_at(reader)).filter(it.answer.same_as(answer))
-        if held.length != 1 { return ReaderRecord.Untold }
-        let record = held[0]
-        ReaderRecord
-            .Held(
-                ReaderReads {
-                    record: record,
-                    wholes: reads_by_question(
-                        record.whole_read_count(),
-                        (i) -> record.whole_read_question(i),
-                    ),
-                    parts: reads_by_question(record.part_read_count(), (i) -> record.part_read_question(i)),
-                },
-            )
-    }
-
     /// Whether a question's whole answer is still the one seen. A question nobody can ask now never
     /// holds.
     fn answer_holds(question: ContentHash, seen: ContentHash) -> bool {
@@ -730,7 +646,8 @@ impl QueryEngine {
         if open.stale[at] { return null }
         let entry = f.entry_at(at)
         if entry.input() { return null }
-        if suspect(open, at) && !self.reads_hold(open, entry) { return null }
+        if suspect(open, at) &&
+            !(self.proving.first_put(question, true) && self.reads_hold(open, entry)) { return null }
         self.stood_entry(f, at, entry)
     }
 
@@ -742,19 +659,39 @@ impl QueryEngine {
 
     /// Whether every answer the frontier's `at` read is still the one it read there: a read no
     /// change reaches holds where it stands, and one a change reaches is settled and compared.
+    ///
+    /// THE READS ARE ASKED IN THE ORDER THEY WERE READ, so a proof asks only what the answer, worked
+    /// out again, would read first: a read known to have moved fails it before any is asked, and each
+    /// read after the first that moved is never asked.
     fn reads_hold(open: OpenFrontier, entry: EntryAt) -> bool {
         let reads? = entry.reads() else { return false }
         self.proved.set(self.proved.get() + 1)
         self.reads_checked.set(self.reads_checked.get() + reads.length)
-        reads.all((r) -> self.read_holds(open, r))
+        let parts = entry.read_parts()
+        if (0..reads.length).any((i) -> self.read_moved_here(open, reads[i], parts[i])) { return false }
+        (0..reads.length).all((i) -> self.read_holds(open, reads[i], parts[i]))
     }
 
-    /// Whether the frontier's answer at `r` is still its answer.
-    fn read_holds(open: OpenFrontier, r: int) -> bool {
+    /// Whether the frontier's answer at `r`, read as part `word` (0 for whole), is known moved from
+    /// what this process settled, nothing asked.
+    fn read_moved_here(open: OpenFrontier, r: int, word: int) -> bool {
+        if !suspect(open, r) && !open.stale[r] { return false }
+        let settled? = self.settled_held(open.frontier.question_at(r)) else { return false }
+        self.read_moved(open, r, word, settled)
+    }
+
+    /// Whether what was read of the frontier's answer at `r`, as part `word`, is still what it read.
+    fn read_holds(open: OpenFrontier, r: int, word: int) -> bool {
         if !suspect(open, r) && !open.stale[r] { return true }
-        let entry = open.frontier.entry_at(r)
-        let settled? = self.settled_now(entry.question()) else { return false }
-        settled.answer().same_as(entry.answer())
+        let settled? = self.settled_now(open.frontier.question_at(r)) else { return false }
+        !self.read_moved(open, r, word, settled)
+    }
+
+    /// Whether a read of the answer at `r` as part `word`, now `settled`, moved: the whole answer for
+    /// a whole read, else that part's hashes.
+    fn read_moved(open: OpenFrontier, r: int, word: int, settled: SettledAnswer) -> bool {
+        if settled.answer().same_as(open.frontier.answer_at(r)) { return false }
+        word == 0 || self.moved_in(open, r, word)
     }
 
     /// The answer at `at` in `f`, settled as it stands there.
@@ -765,6 +702,7 @@ impl QueryEngine {
         let question = entry.question()
         let settled = SettledAnswer.Standing(question, entry.answer(), f, at)
         self.settled_answers.put(question, settled)
+        self.backdated_from(at)
         settled
     }
 
@@ -786,12 +724,11 @@ impl QueryEngine {
         }
     }
 
-    /// Reads this binary's frontier and asks its standing inputs first, so every answer a changed
-    /// input reaches is a suspect and each input that held stands — before any cut is decided, since
-    /// an input reads nothing and so is a suspect only where it changed. Opened with every answer a
-    /// change reaches a suspect, it decides the cutting answers the change meets, each worked out
-    /// through it, and opens again with only what a change reaches past the cuts that stand. A
-    /// frontier whose reads don't lie within it is none.
+    /// Reads this binary's frontier and asks its standing inputs first: every answer a changed input
+    /// may reach is a suspect, found by reading and nothing asked, and each input that held stands. A
+    /// suspect is proved only when the program asks it, and one whose every reached read is settled
+    /// as it stood stands with nothing asked (`backdated`). A frontier whose reads don't lie within it
+    /// is none.
     fn frontier_opened() {
         self.frontier.set(FrontierState.Opening)
         if self.unhashed() { return self.frontier.set(FrontierState.Missing) }
@@ -800,63 +737,8 @@ impl QueryEngine {
         let holds = [self.input_holds(f, at) for at in inputs]
         let changed = [at for i, at in inputs if !holds[i]]
         let stale = f.stale_places()
-        if !changed.is_empty() && f.ranked() {
-            let cleared: Cell<List<bool>> = Cell.new([false for _i in 0..f.length()])
-            let walk = WalkMarks {
-                floor: Cell.new(0),
-                reached: Cell.new([false for _i in 0..f.length()]),
-            }
-            self
-                .frontier
-                .set(
-                    FrontierState
-                        .Open(
-                            OpenFrontier {
-                                frontier: f,
-                                changed: changed,
-                                suspects: [],
-                                cleared: cleared,
-                                stale: stale,
-                                walk: walk,
-                            },
-                        ),
-                )
-            for i, at in inputs { if holds[i] { let _ = self.stood(f, at) } }
-            let walked? = self.walked_suspects(f, changed, cleared, walk) else { return self.frontier.set(FrontierState.Unusable) }
-            return self.opened_with(f, changed, walked, cleared, stale)
-        }
-        if !changed.is_empty() { self.walks_settled.set(self.walks_settled.get() + 1) }
-        let reach? = f.reach_of(changed) else { return self.frontier.set(FrontierState.Unusable) }
-        let all? = f.settled(reach, (_at) -> NOT_CUT, (_reader, _by) -> true, (_at) -> 0) else { return self.frontier.set(FrontierState.Unusable) }
-        let cleared: Cell<List<bool>> = Cell.new([false for _i in 0..all.length])
-        self
-            .frontier
-            .set(
-                FrontierState
-                    .Open(
-                        OpenFrontier {
-                            frontier: f,
-                            changed: changed,
-                            suspects: all,
-                            cleared: cleared,
-                            stale: stale,
-                        },
-                    ),
-            )
-        for i, at in inputs { if holds[i] { let _ = self.stood(f, at) } }
-        let suspects? = self.suspects_of(f, reach, cleared) else { return self.frontier.set(FrontierState.Unusable) }
-        self.opened_with(f, changed, suspects, cleared, stale)
-    }
-
-    /// The frontier `f` open over what `changed` reaches, its suspects known.
-    fn opened_with(
-        f: Frontier,
-        changed: List<int>,
-        suspects: List<bool>,
-        cleared: Cell<List<bool>>,
-        stale: List<bool>,
-    ) {
-        self.reached.set(suspects.filter(it).length)
+        let graph? = f.reached_from(changed) else { return self.frontier.set(FrontierState.Unusable) }
+        self.reached.set(graph.reached.filter(it).length)
         self.held.set(f.length())
         self
             .frontier
@@ -866,62 +748,38 @@ impl QueryEngine {
                         OpenFrontier {
                             frontier: f,
                             changed: changed,
-                            suspects: suspects,
-                            cleared: cleared,
+                            suspects: graph.reached,
+                            graph: graph,
+                            pending: Cell.new(graph.pending),
+                            cleared: Cell.new([false for _i in 0..f.length()]),
                             stale: stale,
+                            moves: hash_keyed_table(),
                         },
                     ),
             )
+        for i, at in inputs { if holds[i] { let _ = self.stood(f, at) } }
     }
 
-    /// The places `changed` reaches in `f`, walked in rank order from what moved, each decided place
-    /// marked in `cleared` or `walk` as it is decided; absent where `f` can't be walked so.
-    fn walked_suspects(f: Frontier, changed: List<int>, cleared: Cell<List<bool>>, walk: WalkMarks) -> List<
-        bool,
-    >? {
-        let decided: HashKeyedTable<int> = hash_keyed_table()
-        let moves: HashKeyedTable<bool> = hash_keyed_table()
-        f
-            .walked(
-                changed,
-                (at) -> self.cut_at(f, at, decided),
-                (reader, by) -> self.met_in_columns(f, reader, by, moves),
-                (at, reached) -> walk_decided(cleared, walk, at, reached),
-                (rank) -> walk_at(walk, rank),
-            )
-    }
-
-    /// WHETHER A CHANGE AT `by` MEETS ITS READER AT `reader`, read off the frontier's own columns:
-    /// met where `by`'s answer moved and `reader` read it whole, or read a part of it whose hashes
-    /// moved — every part, where the bytes it was read from are kept no more. Whether `by` moved, and
-    /// whether each part of it did, is asked once a walk (`moves`). A reader that stands no more is
-    /// met without asking, and so is one whose reads don't name `by`.
-    fn met_in_columns(f: Frontier, reader: int, by: int, moves: HashKeyedTable<bool>) -> bool {
-        self.meets_asked.set(self.meets_asked.get() + 1)
-        if !f.stands(reader) { return true }
-        if !self.moved_in(f, by, 0, moves) { return false }
-        let words = f.entry_at(reader).parts_reading(by)
-        words.is_empty() || words.any((w) -> w == 0 || self.moved_in(f, by, w, moves))
-    }
-
-    /// Whether the answer at `at` of `f` moved, read whole for `word` 0, else in the parts its names
-    /// fold to `word`: asked once a walk, kept in `moves`.
-    fn moved_in(f: Frontier, at: int, word: int, moves: HashKeyedTable<bool>) -> bool {
-        let known = moves.get_at(at, word)
+    /// Whether the answer at `at` moved, read whole for `word` 0, else in the parts its names fold to
+    /// `word`: asked once, kept in `open.moves`.
+    fn moved_in(open: OpenFrontier, at: int, word: int) -> bool {
+        let known = open.moves.get_at(at, word)
         if known != null { return known! }
-        let moved = self.moved_now(f, at, word, moves)
-        moves.put_at(at, word, moved)
+        let moved = self.moved_now(open, at, word)
+        open.moves.put_at(at, word, moved)
         moved
     }
 
-    /// Whether the answer at `at` of `f` moved now, whole for `word` 0, else in the parts `word`
-    /// names; every part moved where the bytes the frontier's answer was read from are kept no more.
-    fn moved_now(f: Frontier, at: int, word: int, moves: HashKeyedTable<bool>) -> bool {
+    /// Whether the answer at `at` moved, whole for `word` 0, else in the parts `word` names, read off
+    /// what this process holds and nothing asked: one it holds none of moved. Every part moved where
+    /// the bytes the frontier's answer was read from are kept no more.
+    fn moved_now(open: OpenFrontier, at: int, word: int) -> bool {
+        let f = open.frontier
         let question = f.question_at(at)
         let was = f.answer_at(at)
-        let now? = self.settled_now(question) else { return true }
+        let now? = self.settled_held(question) else { return true }
         if word == 0 { return !now.answer().same_as(was) }
-        if !self.moved_in(f, at, 0, moves) { return false }
+        if !self.moved_in(open, at, 0) { return false }
         let old? = self.store.answer_bytes(was) else { return true }
         let new? = self.settled_bytes(question, now.answer()) else { return true }
         !same_hashes(part_hashes_worded(old, word), part_hashes_worded(new, word))
@@ -952,41 +810,6 @@ impl QueryEngine {
     /// how many were proved to stand read by read, and how many reads that read.
     fn cutoff_said() -> string {
         "${self.held.get()} answers held, ${self.reached.get()} reached, ${self.proved.get()} proved, ${self.reads_checked.get()} reads checked"
-    }
-
-    /// Whether a change in `changed` reaches each answer of `f`; absent when its reads don't lie
-    /// within it.
-    fn suspects_of(f: Frontier, reach: FrontierReach, cleared: Cell<List<bool>>) -> List<bool>? {
-        if reach.changed.is_empty() { return [false for _i in 0..f.length()] }
-        let decided: HashKeyedTable<int> = hash_keyed_table()
-        let readers: HashKeyedTable<ReaderRecord> = hash_keyed_table()
-        f
-            .settled(
-                reach,
-                (at) -> self.cut_at(f, at, decided),
-                (reader, by) -> self.meets(f, reader, by, readers),
-                (at) -> cleared_at(cleared, at),
-            )
-    }
-
-    /// How the answer at `at` meets a change: a cutting query's that comes out the same now, which
-    /// cuts the change off; one that moved; or one whose query doesn't cut. Each place is decided once.
-    fn cut_at(f: Frontier, at: int, decided: HashKeyedTable<int>) -> int {
-        let known? = decided.get(place_key(at)) else {
-            let found = self.cut_found(f, at)
-            decided.put(place_key(at), found)
-            return found
-        }
-        known
-    }
-
-    fn cut_found(f: Frontier, at: int) -> int {
-        let asked? = self.store.question_known_as(f.question_at(at)) else { return NOT_CUT }
-        let definition? = self.definitions.get().get(asked.query_name) else { return NOT_CUT }
-        if !definition.cuts ||
-            definition.code_hash.is_empty() ||
-            definition.code_hash != asked.code_hash { return NOT_CUT }
-        if self.settled_answer(asked).same_as(f.answer_at(at)) { CUT_STANDS } else { CUT_MOVED }
     }
 
     /// Whether the input at `at` answers now what it answered when the frontier was written.
@@ -1044,7 +867,11 @@ impl QueryEngine {
     /// hold.
     fn unsettled_suspects(open: OpenFrontier?) -> List<int> {
         let o? = open else { return [] }
-        [at for at, suspect in o.suspects if suspect && o.frontier.stands(at) && self.settled_held(o.frontier.question_at(at)) == null]
+        let cleared = o.cleared.get()
+        [at for at, suspect in o.suspects if suspect &&
+            !cleared[at] &&
+            o.frontier.stands(at) &&
+            self.settled_held(o.frontier.question_at(at)) == null]
     }
 
     /// WHETHER A QUERY OF THIS BINARY HAS NO CODE HASH: then nothing it answers can be told from an
@@ -1234,15 +1061,6 @@ impl QueryEngine {
 
     /// How many answers' read sets this process walked the frontier for.
     fn read_sets_walked_count() -> int { self.sets.walks() }
-
-    /// How many times opening the frontier asked whether a change meets a reader.
-    fn meets_asked_count() -> int { self.meets_asked.get() }
-
-    /// How many times opening the frontier couldn't walk in rank order from what moved.
-    fn walks_settled_count() -> int { self.walks_settled.get() }
-
-    /// How many readers' records opening the frontier read to answer those asks.
-    fn reader_records_read_count() -> int { self.reader_records_read.get() }
 
     /// How many answers of the pass `p`'s families this engine checked against a kept record and kept.
     fn rechecked_in(p: Pass) -> int { self.rechecked.get()[pass_index(p)] }
@@ -1776,7 +1594,54 @@ impl QueryEngine {
         }
         self.settled_answers.put(asked.known_as, SettledAnswer.Learned(entry))
         self.store.entry_shared(entry)
+        self.backdated(asked.known_as, answer)
         answer
+    }
+
+    /// BACKDATING: a reached place settled with the answer the frontier holds for it stands, and so
+    /// does each reader whose every reached read now has, cleared with nothing asked; a reached place
+    /// whose answer moved still leaves each reader that read only parts of it that stand.
+    fn backdated(question: ContentHash, answer: ContentHash) {
+        let open? = self.frontier_open() else { return }
+        let f = open.frontier
+        let at? = f.place_of(question) else { return }
+        if f.answer_at(at).same_as(answer) { return self.backdated_from(at) }
+        if !open.suspects[at] { return }
+        let g = open.graph
+        // each read of it once: a reader that read it twice is counted twice
+        for k in g.starts[at]..g.ends[at] {
+            let r = g.readers[k]
+            if !suspect(open, r) || open.stale[r] || !self.parts_stand(open, r, at) { continue }
+            let left = open.pending.get()[r] - 1
+            open.pending.set_at(r, left)
+            if left == 0 { self.backdated_from(r) }
+        }
+    }
+
+    /// Whether every read `reader` made of the moved answer at `at` was of a part that stands.
+    fn parts_stand(open: OpenFrontier, reader: int, at: int) -> bool {
+        let words = open.frontier.entry_at(reader).parts_reading(at)
+        !words.is_empty() && !words.any((w) -> w == 0 || self.moved_in(open, at, w))
+    }
+
+    /// The suspect `at`, settled with the answer the frontier holds there, cleared, and each reader it
+    /// leaves with no reached read still unsettled after it.
+    fn backdated_from(at: int) {
+        let open? = self.frontier_open() else { return }
+        if !suspect(open, at) { return }
+        let g = open.graph
+        mut todo = [at]
+        while !todo.is_empty() {
+            let p = todo.pop()
+            if !suspect(open, p) || open.stale[p] { continue }
+            open.cleared.set_at(p, true)
+            for k in g.starts[p]..g.ends[p] {
+                let r = g.readers[k]
+                let left = open.pending.get()[r] - 1
+                open.pending.set_at(r, left)
+                if left == 0 { todo.push(r) }
+            }
+        }
     }
 
     /// What this process holds settled of `question`, an answer lent to it settled now where it
@@ -2178,35 +2043,6 @@ impl KeyReader {
     }
 }
 
-/// What a frontier reader's record says of the changes that reach it: `Untold` where no one record
-/// stands on its answer, so every change meets it.
-enum ReaderRecord { Untold, Held(ReaderReads) }
-
-impl ReaderRecord {
-    /// The reads by question, absent where they can't be told.
-    fn reads() -> ReaderReads? {
-        match self { .Held(reads) -> reads, .Untold -> null }
-    }
-}
-
-/// A reader's one record, and where in it each question it read lies: its whole reads and its part
-/// reads, by position.
-type ReaderReads = {
-    record: KeptRecord,
-    wholes: HashKeyedTable<List<int>>,
-    parts: HashKeyedTable<List<int>>,
-}
-
-/// The positions of `count` reads by the question `question_at` says each asked, in the order kept.
-fn reads_by_question(count: int, question_at: fn(int) -> ContentHash) -> HashKeyedTable<List<int>> {
-    let by: HashKeyedTable<List<int>> = hash_keyed_table()
-    for i in 0..count {
-        let question = question_at(i)
-        by.put(question, (by.get(question) ?? []).concat([i]))
-    }
-    by
-}
-
 /// A question's key: its arguments' spellings, in order.
 export fn held_key_of(keys: List<string>) -> string { if keys.length == 1 { keys[0] } else { keys.join("") } }
 
@@ -2249,32 +2085,9 @@ fn spilled_record_gone(question: ContentHash) -> string {
     "a spilled answer is read back from its kept record, and the store no longer holds the record of ${word_name(question.high_word)}_${word_name(question.low_word)}"
 }
 
-/// Whether the answer at `at` of `open` may no longer stand: a place the change can reach that the
-/// walk deciding the suspects has not cleared; while a walk in rank order stands, one it decided
-/// reached, or one at or past the rank it decides at now that it hasn't cleared.
-fn suspect(open: OpenFrontier, at: int) -> bool {
-    let walk? = open.walk else { return open.suspects[at] && !open.cleared.get()[at] }
-    if walk.reached.get()[at] { return true }
-    !open.cleared.get()[at] && open.frontier.rank_at(at) >= walk.floor.get()
-}
-
-/// The place `at` decided by a walk in rank order: marked reached in `walk`, else cleared.
-fn walk_decided(cleared: Cell<List<bool>>, walk: WalkMarks, at: int, reached: bool) -> int {
-    if reached { walk.reached.set_at(at, true) } else { cleared.set_at(at, true) }
-    0
-}
-
-/// A walk in rank order deciding places at `rank` now.
-fn walk_at(walk: WalkMarks, rank: int) -> int {
-    walk.floor.set(rank)
-    0
-}
-
-/// `at` cleared in `cleared`: the walk decided the change doesn't reach it.
-fn cleared_at(cleared: Cell<List<bool>>, at: int) -> int {
-    cleared.set_at(at, true)
-    0
-}
+/// Whether the answer at `at` of `open` may no longer stand: a place the change can reach, not yet
+/// shown to stand.
+fn suspect(open: OpenFrontier, at: int) -> bool { open.suspects[at] && !open.cleared.get()[at] }
 
 /// Whether two runs of part hashes are one, hash for hash.
 // LICENSED compiler.trait_family: a part's hashes agree as content keys, which `same_as` compares
