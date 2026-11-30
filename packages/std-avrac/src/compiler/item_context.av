@@ -227,6 +227,10 @@ fn item_parts(engine: QueryEngine, file: SourceFileAddress) -> AnswerParts {
                         name: PRESENT_PART,
                         value: FilePresent { present: source_text(engine, file) != null }.saved_bytes(),
                     },
+                    NamedValue {
+                        name: APART_PART,
+                        value: FileApart { apart: !items.any(it.whole) }.saved_bytes(),
+                    },
                 ],
             ),
     )
@@ -243,6 +247,20 @@ type FilePresent = { present: bool }
 export fn file_present(engine: QueryEngine, file: SourceFileAddress) -> bool {
     let part? = item_parts_part_kept(engine, file, PRESENT_PART) else { return false }
     FilePresent.from_saved_held(part.value, part.hash).present
+}
+
+/// The part of `item_parts` saying whether its file's items stand apart.
+const APART_PART: string = "apart"
+
+/// Whether a file's items stand apart.
+@derive(Saved)
+type FileApart = { apart: bool }
+
+/// Whether `file`'s items stand apart: false where its brackets don't balance, so it is one item, its
+/// whole text, which nothing reads a declaration out of.
+export fn items_apart(engine: QueryEngine, file: SourceFileAddress) -> bool {
+    let part? = item_parts_part_kept(engine, file, APART_PART) else { return true }
+    FileApart.from_saved_held(part.value, part.hash).apart
 }
 
 /// The part of `item_parts` holding its written items' ids, in order: what an edit inside an item
@@ -441,9 +459,10 @@ export fn item_about(store: SyntaxArena, stmts: List<StmtId>) -> Bytes {
 
 fn every_expr(store: SyntaxArena) -> List<ExprId> { [ExprId { index: at } for at in 0..store.exprs.count()] }
 
-/// One item of a file: where its text starts, the text, the text's print, and the item's id.
+/// One item of a file: where its text starts, the text, the text's print, the item's id, and whether
+/// it is the whole of a file whose brackets don't balance, which no item boundary splits.
 @derive(Saved)
-export type ItemText = { start: int, text: string, print: int, id: ItemId = ItemId(0) }
+export type ItemText = { start: int, text: string, print: int, id: ItemId = ItemId(0), whole: bool = false }
 
 /// Where the item `at` of `file` starts in the file's text; past the file's items, at its start. Read
 /// off its part where it is asked: what asks it is a file's placing, worked out again when any start
@@ -514,7 +533,8 @@ export fn span_in_file(engine: QueryEngine, file: SourceFileAddress, item: ReadI
 @cut_query("tape")
 export fn file_items(engine: QueryEngine, file: SourceFileAddress) -> List<ItemText> {
     let text? = source_text(engine, file) else { return [] }
-    let texts = [ItemText { start: span.start, text: t, print: fp_str(t) } for span in item_spans(avra_columns(text), text.length) for t in [text.substring(span.start, span.end)]]
+    let columns = avra_columns(text)
+    let texts = [ItemText { start: span.start, text: t, print: fp_str(t), whole: !columns.balanced } for span in item_spans(columns, text.length) for t in [text.substring(span.start, span.end)]]
     let keys = [item_key(i.text) for i in texts]
     let ids = item_ids_of(keys)
     [i with { id: ItemId(ids[k]) } for k, i in texts]
