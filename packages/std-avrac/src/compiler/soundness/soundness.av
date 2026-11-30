@@ -44,6 +44,7 @@ use core.{
     rt_owns,
     rt_lends,
     rt_writes,
+    rt_aliased_seats,
     flatten,
 }
 use compiler.lower.{Body, Lowered}
@@ -347,7 +348,11 @@ fn dispatch(
         },
         .CallRtVoid(callee, args) -> {
             let unopened = unopened_writes(facts, i, callee, args)
-            if is_moving_twin(callee) && !args.is_empty() { sim.refs.set(args.last()!.index, 0) }
+            if is_moving_twin(callee) && !args.is_empty() {
+                sim.refs.set(args.last()!.index, 0)
+                let root = aliased_root(facts.ins, args.last()!)
+                if root != null { sim.refs.set(root!.index, sim.refs[root!.index] - 1) }
+            }
             if callee != cell_forget_row || args.is_empty() { return spoken(sim, born, i + 1, unopened) }
             // A FORGET MOVES THE CELL'S REFERENCE to the load that takes it:
             // that load owns from here, and the cell reads empty until a store.
@@ -999,6 +1004,22 @@ fn counted(facts: WalkFacts, r: Reg) -> bool { facts.layouts[r.index].counted() 
 
 fn is_reusing_twin(callee: string) -> bool {
     callee.ends_with("_reusing")
+}
+
+/// The box `v` is where a row that lends answers its first seat's own box (`!` on a counted box):
+/// a moving twin handed `v` takes that box's reference. Absent for any other register.
+fn aliased_root(ins: List<Ins>, v: Reg) -> Reg? {
+    let d? = ins.find((s) -> defines(s, v)) else { return null }
+    match d {
+        .CallRt(_, callee, args) -> if !rt_owns(callee) && rt_aliased_seats(callee).contains(0) { args.first() } else { null },
+        rest -> null,
+    }
+}
+
+/// Whether `i` defines `r`.
+fn defines(i: Ins, r: Reg) -> bool {
+    let d? = dst_of(i) else { return false }
+    same_reg(d, r)
 }
 
 fn is_moving_twin(callee: string) -> bool {

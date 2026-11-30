@@ -80,6 +80,24 @@ fn leak_ins() -> List<Ins> {
     [Ins.ScopeEnter(Level.Application), new_list(reg(0)), Ins.ScopeExit(null), Ins.Ret(0)]
 }
 
+/// A fresh box handed to a moving push through `r1`, a lending row's answer: `!` answers its seat's
+/// own box (`avra_unwrap`), so the push spends `r0`; `avra_array_get` answers a box inside it, so `r0`
+/// stays alive.
+fn moved_view_ins(lending: string) -> List<Ins> {
+    [
+        Ins.ScopeEnter(Level.Application),
+        new_list(reg(0)),
+        Ins.ConstInt(reg(3), 0),
+        Ins
+            .CallRt(reg(1), lending, if lending == "avra_unwrap" { [reg(0)] } else { [reg(0), reg(3)] }),
+        new_list(reg(2)),
+        Ins.CallRtVoid("avra_array_push_moved", [reg(2), reg(1)]),
+        Ins.Release([reg(2)]),
+        Ins.ScopeExit(null),
+        Ins.Ret(0),
+    ]
+}
+
 /// The same box released twice — the second `Release` reads a
 /// register this walk already brought to zero.
 fn double_release_ins() -> List<Ins> {
@@ -245,6 +263,13 @@ spec "compiler/soundness" {
         }
     }
     given "the callee marks map reaches the checker — a consuming seat spends, a borrowed one still leaks" {
+        then "a box handed to a moving push as its `!` view is spent, never leaked" {
+            witness("moved_view", moved_view_ins("avra_unwrap"), 4).is_empty()
+        }
+        then "a box a moving push takes a view INSIDE of is still a leak" {
+            let ds = witness("moved_child", moved_view_ins("avra_array_get"), 4)
+            ds.length == 1 && words(ds).contains("r0 is a fresh box still alive")
+        }
         then "a box moved into a callee's CONSUMING seat is spent, never leaked" {
             let ds = witness_with(
                 "consumed",
