@@ -397,7 +397,7 @@ static int64_t g_empty_grown_slots = 0;
 // Unwraps that retain, by the Avra fn that unwrapped.
 static Site g_insist_sites[SITES];
 static int64_t g_insist_slots = 0;
-static int g_sites_census = 0;
+int g_sites_census = 0;
 
 // Elements copied by concat, slice and extend, charged to the Avra fn that asked: a copy is
 // one call in `copy`, and its length is what a quadratic accumulation spends.
@@ -411,7 +411,7 @@ static void note_appended(int64_t n) {
     if (s) s->made += n;
 }
 
-__attribute__((noinline)) void note_push(void* site) {
+__attribute__((noinline)) void note_push_at(void* site) {
     if (!g_sites_census) return;
     if (site == NULL) site = AVRA_CALLER();
     Site* s = site_in(g_push_sites, &g_push_slots, site);
@@ -530,7 +530,7 @@ static Site g_retain_sites[SITES];
 static int64_t g_retain_slots = 0;
 
 
-__attribute__((noinline)) void note_retain(void* box, void* site) {
+__attribute__((noinline)) void note_retain_at(void* box, void* site) {
     if (!g_sites_census) return;
     if (site == NULL) site = AVRA_CALLER();
     g_retained_box = box;
@@ -539,7 +539,7 @@ __attribute__((noinline)) void note_retain(void* box, void* site) {
     if (s) s->made++;
 }
 
-__attribute__((noinline)) void note_release(void* box, void* site) {
+__attribute__((noinline)) void note_release_at(void* box, void* site) {
     if (!g_sites_census) return;
     if (site == NULL) site = AVRA_CALLER();
     if (box == g_retained_box) pair_in(g_move_pairs, SITE_PAIRS, &g_move_slots, g_retained_at, site, 0);
@@ -1283,16 +1283,7 @@ static uint64_t quiet_far_slot(const Header* h) { return avra_quiet_far_slot(h);
 
 static int64_t quiet_far_find(const Header* h) { return avra_quiet_far_find(h); }
 
-static int quiet_of(const Header* h) {
-#if AVRA_SLABS
-    if (is_slab(h)) {
-        if (g_quiet_bits == NULL) return 0;
-        uint64_t at = (uint64_t)((const char*)h - g_slab_base) >> 4;
-        return (int)((g_quiet_bits[at >> 6] >> (at & 63)) & 1);
-    }
-#endif
-    return quiet_far_find(h) >= 0;
-}
+static int quiet_of(const Header* h) { return avra_quiet_header(h); }
 
 int avra_census_quiet_box(const void* payload) {
     const Header* h = avra_hdr((void*)payload);
@@ -1376,8 +1367,8 @@ static int quiet_inherited(const void* from) {
 static void quiet_restored(int held) { g_census_quiet_depth -= held; }
 
 // Whether bytes moved for `box` reach the report: never a quiet box's, never under the mark.
-static int quiet_bytes(const void* box) {
-    return g_census_quiet_depth > 0 || (box != NULL && g_census_quiet_boxes > 0 && quiet_of((const Header*)box - 1));
+static inline int quiet_bytes(const void* box) {
+    return g_census_quiet_depth > 0 || (box != NULL && g_census_quiet_boxes > 0 && avra_quiet_header((const Header*)box - 1));
 }
 #endif
 
@@ -1671,7 +1662,10 @@ static void* box_alloc(size_t size, int32_t kind) {
         g_boxes_made++;
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wframe-address"
-        note_made(__builtin_return_address(1), __builtin_return_address(2), (int64_t)(sizeof(Header) + bytes));
+        // the frames are walked only for a census that names sites: its site tables, or its deaths
+        int named = g_sites_census || g_deaths_on;
+        note_made(named ? __builtin_return_address(1) : NULL, named ? __builtin_return_address(2) : NULL,
+                  (int64_t)(sizeof(Header) + bytes));
 #pragma clang diagnostic pop
         g_made_by_kind[acc_kind_of(kind)]++;
     }
@@ -1883,7 +1877,8 @@ __attribute__((noinline))
 void avra_release_dead(void* p, int32_t kind) {
     // a reclaim is counted where it happens, whoever released the box
     COUNTED(p, g_rc_frees++);
-    CENSUS(int loud = !avra_census_quieted(p));
+    // a cascade is the death census's alone, so only that census asks whether this one is quiet
+    CENSUS(int loud = g_deaths_on && !avra_census_quieted(p));
     CENSUS(if (loud) cascade_opened(__builtin_return_address(0)));
     if (kind == KIND_ARRAY) {
         array_reclaim(p);
