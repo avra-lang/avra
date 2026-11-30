@@ -1521,6 +1521,125 @@ error[annotation.unread_mark]: every mark is read by something that claims it
 help: the marks read here are `@default`
 ```
 
+## annotation.mark_twice
+
+a member's mark binds one marker among those its declaration's traits read
+
+```
+// /w/avra.toml
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+"@std/meta" = { path = "vendor/meta" }
+
+// /w/src/main.av
+use kit.{A}
+use other.{B}
+
+@A
+@B
+type R = { @flag n: int }
+0
+
+// /w/src/kit/kit.av
+use @std.meta.{Named, Marker, Type, Directive, reads}
+
+export fn flag(_d: Named) -> Marker { Marker {} }
+
+@reads(flag)
+export trait A {
+    static fn derive(t: Type) -> List<Directive> { [] }
+}
+
+// /w/src/other/other.av
+use @std.meta.{Named, Marker, Type, Directive, reads}
+
+export fn flag(_d: Named) -> Marker { Marker {} }
+
+@reads(flag)
+export trait B {
+    static fn derive(t: Type) -> List<Directive> { [] }
+}
+
+```
+
+```
+error[annotation.mark_twice]: a member's mark binds one marker among those its declaration's traits read
+  ╭─[/w/src/main.av:6:12]
+6 │ type R = { @flag n: int }
+  ·            ┬
+  ·            ╰── `@flag` binds `app.kit.flag` and `app.other.flag`
+──╯
+help: derive or implement only one of the traits that read `flag`, or have one of them read another marker
+```
+
+## annotation.reads_marker
+
+a trait reads fns a member may wear
+
+```
+// /w/avra.toml
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+"@std/meta" = { path = "vendor/meta" }
+
+// /w/src/main.av
+use @std.meta.{Type, Directive, reads}
+fn plain() -> int { 1 }
+@reads(plain)
+trait T {
+    static fn derive(t: Type) -> List<Directive> { [] }
+}
+0
+```
+
+```
+error[annotation.reads_marker]: a trait reads fns a member may wear
+  ╭─[/w/src/main.av:3:8]
+3 │ @reads(plain)
+  ·        ┬
+  ·        ╰── no member wears `plain`
+──╯
+help: name a fn answering `Marker`, or say where `plain` may be worn — `@worn_on([.Field])`
+```
+
+## annotation.worn_on
+
+an annotation is worn where its fn says it may be
+
+```
+// /w/avra.toml
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+"@std/meta" = { path = "vendor/meta" }
+
+// /w/src/main.av
+use @std.meta.{Type, Diagnostic, worn_on}
+@worn_on([.Type])
+fn checked(_t: Type) -> List<Diagnostic> { [] }
+@checked
+fn f() -> int { 1 }
+0
+```
+
+```
+error[annotation.worn_on]: an annotation is worn where its fn says it may be
+  ╭─[/w/src/main.av:4:1]
+4 │ @checked
+  · ┬
+  · ╰── `checked` is worn on `.Type` alone
+──╯
+help: wear it where its `@worn_on` says, or have its fn say this place too
+```
+
 ## annotation.wrap_missing
 
 a WRAP directive's `source` names no matching fn

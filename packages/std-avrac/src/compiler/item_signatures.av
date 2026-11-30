@@ -35,6 +35,7 @@ use core.{
     seat_spelled,
     width_named,
     widthless,
+    Known,
 }
 use @std.meta.{derive}
 use @std.program.address.{SourceFileAddress}
@@ -467,10 +468,10 @@ fn named_files(engine: QueryEngine, g: SourceFileAddress) -> List<SourceFileAddr
 fn composes_mark(engine: QueryEngine, t: TraitAt) -> Annotation? {
     let item? = read_trait(engine, t) else { return null }
     let s? = item.stmts.find((s) -> item.store.declared_name(s) == t.name) else { return null }
-    let scope? = file_scope(engine, t.file) else { return null }
-    let meta = resolved_in(engine, scope, t.file, Space.Value, COMPOSES).named()?.file?.package_name == META
-    if !meta { return null }
-    item.store.annotations_of(s).find(it.name == COMPOSES && it.args.length == 1)
+    item
+        .store
+        .annotations_of(s)
+        .find((a) -> a.args.length == 1 && binds_fn(engine, t.file, a.name, META_COMPOSES))
 }
 
 /// Whether the component `s` of `item` in `file` is `@std/meta`'s `@seeded_at_need`: it wears the
@@ -504,13 +505,13 @@ fn derived_traits(engine: QueryEngine, file: SourceFileAddress, item: ReadItem, 
 const SEEDED_AT_NEED: string = "seeded_at_need"
 
 /// The item declaring the trait `t`.
-fn read_trait(engine: QueryEngine, t: TraitAt) -> ReadItem? { declaring_item(engine, t.file, t.name, ItemKind.Trait) }
+export fn read_trait(engine: QueryEngine, t: TraitAt) -> ReadItem? { declaring_item(engine, t.file, t.name, ItemKind.Trait) }
 
 /// A file as one key.
 fn file_key(f: SourceFileAddress) -> string { "${f.package_name}/${f.path_in_package}" }
 
 /// The annotation a trait wears to name what every component it composes carries.
-const COMPOSES: string = "composes"
+const META_COMPOSES: Known = Known { package: "@std/meta", name: "composes" }
 
 /// Whether the expression `e` reads the instance it stands in (`self`).
 export fn reads_self(store: SyntaxArena, e: ExprId?) -> bool {
@@ -740,11 +741,17 @@ fn gathering_shape(store: SyntaxArena, s: StmtId) -> GatheringShape? {
 fn gathered_signature(engine: QueryEngine, file: SourceFileAddress, name: string) -> EnumSignature? {
     if declaring_item(engine, file, name, ItemKind.CollectEnum) == null { return null }
     let members? = members_of(engine, file, name, false, "") else { return null }
+    let derived = gathered_traits(engine, file, name)
+        .concat(
+            some_list(file_declares_named(engine, file, name).names.first())
+                .map((e) -> enum_readers(engine, e))
+                .flatten(),
+        )
     EnumSignature {
         type_params: [],
         variants: [VariantSeat {
             name: m.name,
-            payloads: member_payloads(engine, m),
+            payloads: member_payloads(engine, m, derived),
             member: headed_type(TypeHead.Declared(m.file, m.name)),
         } for m in members],
     }
