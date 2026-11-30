@@ -76,7 +76,8 @@ cost-ledger-warm make cost, COST_PART=ledger-warm: the pass ledger of the cli's 
 cost-matrix-check-bare cost.sh --uncounted, COST_PART=matrix-check-bare: the warm-edit matrix — every kind of edit and its taking back, met by a warm check of the cli, no std answers laid; each pass's asks per cell a row, each wall said; run by generation 2, which prints them as the census does (cost-rows-agree)
 doors-a    test std-json std-task std-validate std-text std-sql std-queue std-time
 doors-b    test std-ui std-http; make ui-host-test and ui-host, std-ui's program tests built and run
-ui-browser the UI board: its wasm claims over the page glue (tools/ui_board.sh), its native binary's symbols and bytes (tools/ui_board_native.sh), then its claims in headless Firefox (tools/ui_board_browser.sh)
+ui-board   the UI board: its wasm claims over the page glue (tools/ui_board.sh), its native binary's symbols and bytes (tools/ui_board_native.sh), and `avra dev` serving it (witness_board_dev.sh)
+ui-browser the UI board's pages in headless Firefox (tools/ui_board_browser.sh), over the dev server the gate built once
 storyboard test std-ui_gallery: every view std-ui declares told by a story, every case's semantic snapshot on each target held to its golden; then every case under every dial judged in headless Firefox (tools/storyboard_browser.sh)
 findings-a tapes --findings on std-avrac and cli, 0 refusals
 findings-b the same on a third of every other package, dealt in turn
@@ -274,11 +275,13 @@ lane_of() {
         cost-*) echo core0 ;;
     esac
 }
-# WHETHER A SLICE WAITS for what the gate makes beside the slices: the suites a std-avrac or cli part lays, and
-# the census compiler a counted cost part counts with. Every other slice starts once the seed is packed.
+# WHETHER A SLICE WAITS for what the gate makes beside the slices: the suites a std-avrac or cli part lays, the
+# dev server a page is served by, and the census compiler a counted cost part counts with. Every other slice
+# starts once the seed is packed.
 waits() {
     case $1 in
         avrac-* | cli-*) return 0 ;;
+        ui-board | ui-browser | storyboard) return 0 ;;
         cost-answers-gen2 | cost-matrix-*) return 1 ;;
         cost-*) return 0 ;;
     esac
@@ -1223,14 +1226,17 @@ slice_doors_b() {
 # headless Firefox, which no machine but a runner holds for every lane. First, what the run stood on,
 # in its own row's log: node, the browser, the wasm linker and the libc it links (a libc without
 # setjmp cannot link the board). A board that SKIPPED ran no claim, and is no pass.
-slice_ui_browser() {
+slice_ui_board() {
     row ui-machine sh -c 'node --version && firefox --version && wasm-ld-22 --version 2>/dev/null | head -1; for d in /usr/lib/wasm32-wasi /usr/lib/wasm32-wasip1 "${WASI_SYSROOT:-/nonexistent}/lib/wasm32-wasip1"; do [ ! -d "$d" ] || echo "libc $d: setjmp $(ls "$d"/libsetjmp.a 2>/dev/null || echo absent)"; done'
     row ui-board sh tools/ui_board.sh
     row ui-board-native sh tools/ui_board_native.sh
     judged ui-board-ran "$(grep -c 'SKIPPED' "$out/ui-board.log")"
     dev_built
-    row ui-browser env CI=true sh tools/ui_board_browser.sh
     row board-dev env CI=true sh tools/witness_board_dev.sh build/avra
+}
+slice_ui_pages() {
+    dev_built
+    row ui-browser env CI=true sh tools/ui_board_browser.sh
 }
 
 # THE STORYBOARD (docs/2026_11_24_STORYBOARD.md): every view the View derive made, each told by a
@@ -1331,9 +1337,9 @@ keeper_wants() {
     esac
 }
 # the dev server beside the compiler, its own row: what drives `avra dev` then waits on serving, never
-# on the first use's build
+# on the first use's build — the one the gate's dev job built for this tree where it is laid
 dev_built() {
-    row dev-built make -s -o avra dev
+    if [ -f "build/gate/dev-$sha8.tar.gz" ]; then row dev-built tar -xzf "build/gate/dev-$sha8.tar.gz"; else row dev-built make -s -o avra dev; fi
 }
 # what a package's suite wants built before it: the dev server's tests run `avra dev`, which is the
 # dev server's own binary beside the compiler
@@ -1566,6 +1572,11 @@ if compiler; then
             census_made || { echo "GATE $slice $sha8 FAIL rows=$rows failed=$failed $(( $(date +%s) - began ))s"; exit 1; }
             row census-pack tar -czf "build/gate/census-$sha8.tar.gz" build/avra.census build/.avra.census-built-from
             ;;
+        dev)
+            # THE DEV SERVER IS ONE BUILD A GATE: every slice that serves a page lays the one this job made
+            row dev-build make -s -o avra dev || { echo "GATE $slice $sha8 FAIL rows=$rows failed=$failed $(( $(date +%s) - began ))s"; exit 1; }
+            row dev-pack tar -czf "build/gate/dev-$sha8.tar.gz" build/avra-dev
+            ;;
         build) slice_build ;;
         build-cli) cli_built ;;
         idioms-avrac) idioms_on std-avrac ;;
@@ -1575,7 +1586,8 @@ if compiler; then
         sound) slice_sound ;;
         doors-a) slice_doors_a ;;
         doors-b) slice_doors_b ;;
-        ui-browser) slice_ui_browser ;;
+        ui-board) slice_ui_board ;;
+        ui-browser) slice_ui_pages ;;
         storyboard) slice_storyboard ;;
         findings-a) slice_findings_a ;;
         findings-b) findings_third 0 ;;
