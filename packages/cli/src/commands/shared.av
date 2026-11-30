@@ -16,7 +16,7 @@ use @std.path.{dir_of, under_dir, joined_path, is_absolute, normalized}
 use @std.process.{Tool, tool_at, cmd, Command, Exit, Streams, inherited, ProcessError, exit}
 use @std.time.{now_ns}
 use @std.program.worked_ahead.{Apart, answered_apart}
-use @std.io.{env, exists, make_dirs, compile_slot, Entry, append_bytes}
+use @std.io.{env, exists, make_dirs, compile_slot, Entry, append_bytes, stdin_line}
 use @std.avrac.compiler.backend.{links_with_ld64}
 use @std.avrac.compiler.host.{Stamp, Host}
 use @std.avrac.diagnostics.{Diag, error_at, render, new_source_file}
@@ -508,20 +508,26 @@ export fn unequipped(why: string) -> int {
 
 /// The binary an argued build writes — or the exit code its refusal spoke.
 /// The cache is the library's; the link and the print are the caller's.
-export fn built_binary(args: CliResult) -> Result<string, int> {
-    let path? = slotted_path(args) else { return .Err(2) }
+export fn built_binary(args: CliResult) -> Result<string, int> { built_with(args, asked_tools(args)?) }
+
+/// The toolchain `args` asks a build for: none for the host's, else the target's as this machine
+/// answers it; or the exit its refusal spoke.
+fn asked_tools(args: CliResult) -> Result<Toolchain?, int> {
     let target = args.option("target")
-    let tools = if target == "" {
-        null
-    } else {
-        match toolchain_with(
-            host_lookup(),
-            target,
-            args.has_flag("wasm_reactor"),
-            args.has_flag("wasm_debug"),
-            !args.has_flag("no_wasm_fallback"),
-        ) { .Ok(t) -> t, .Err(code) -> { return .Err(code) } }
-    }
+    if target == "" { return null }
+    let tools = toolchain_with(
+        host_lookup(),
+        target,
+        args.has_flag("wasm_reactor"),
+        args.has_flag("wasm_debug"),
+        !args.has_flag("no_wasm_fallback"),
+    )?
+    tools
+}
+
+/// The program `args` names built with `tools`: its binary's path, or the exit its refusal spoke.
+fn built_with(args: CliResult, tools: Toolchain?) -> Result<string, int> {
+    let path? = slotted_path(args) else { return .Err(2) }
     let built = if is_a_dir(path) { program_built(path, timed(args), tools, args.has_flag("release")) } else { program_file_built(path, timed(args), tools, args.has_flag("release")) }
     let binary = match built { .Ok(b) -> b, .Err(code) -> { return .Err(code) } }
     if !exists_at(binary) {
@@ -530,6 +536,36 @@ export fn built_binary(args: CliResult) -> Result<string, int> {
     }
     .Ok(binary)
 }
+
+/// `avra build --kept_warm`: the program built, then built again for each line standard input gives,
+/// until it ends. The toolchain is asked once; each build opens its own store and engine, as a
+/// build of its own process does. Each build says what one says, then `WARM_END` and its exit code
+/// on a line of their own.
+fn warm_builds(args: CliResult) -> int {
+    let tools = match asked_tools(args) {
+        .Ok(t) -> t,
+        .Err(code) -> {
+            println("${WARM_END}${code}")
+            return code
+        },
+    }
+    mut asked = true
+    while asked {
+        let code = match built_with(args, tools) {
+            .Ok(binary) -> {
+                println(binary)
+                0
+            },
+            .Err(c) -> c,
+        }
+        println("${WARM_END}${code}")
+        asked = stdin_line() != null
+    }
+    0
+}
+
+/// The words that end each build a warm `avra build` makes, before its exit code.
+export const WARM_END: string = "avra: warm build ended "
 
 /// `avra build`: the binary's path on stdout, or the refusal.
 fn cached_build(args: CliResult) -> int {
