@@ -8,8 +8,6 @@
 #   sh tools/witness_two_suites.sh [compiler]   (default build/avra-try)
 . "$(dirname "$0")/lib/scratch.sh"
 set -eu
-# each build is one case and its words are compared, so it takes no compile slot and no share of the memory pool: a queue notice is no word of the case's
-export AVRA_MAX_COMPILES=0 AVRA_MEM_POOL_MB=0
 root=$(cd "$(dirname "$0")/.." && pwd)
 avra=${1:-build/avra-try}
 case $avra in /*) ;; *) avra="$root/$avra" ;; esac

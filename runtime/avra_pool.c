@@ -305,13 +305,14 @@ int64_t avra_pool_allowed(int64_t in_use) {
             deadlocked = deadlock_ends_here() ? deadlocked + 1 : 0;
             if (deadlocked == 2) return -3;
         }
-        if (!said) {
+        // a wait is the compiler's own chatter, never a build's words: said only to a terminal
+        if (!said && isatty(STDERR_FILENO)) {
             char who[512];
             holders_said(who, sizeof who);
             fprintf(stderr, "avra: waiting for memory: this run holds %d slot(s) and needs %d more of the pool's %d; held: %s\n",
                     g_held_count, need, g_slot_count, who);
-            said = 1;
         }
+        said = 1;
         // a nap that grows, and differs by process, so two waiters do not retry in step
         napped(nap + (int64_t)(getpid() % 97));
         waited += nap;

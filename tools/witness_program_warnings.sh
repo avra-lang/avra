@@ -10,8 +10,6 @@
 #   (tools/program-warnings/).
 . "$(dirname "$0")/lib/scratch.sh"
 set -eu
-# each build is one case and its words are compared, so it takes no compile slot and no share of the memory pool: a queue notice is no word of the case's
-export AVRA_MAX_COMPILES=0 AVRA_MEM_POOL_MB=0
 # a store is copied, counted or emptied here between builds, so each build saves its own before it answers
 export AVRA_STORE_KEPT_HERE=1
 root=$(cd "$(dirname "$0")/.." && pwd)
