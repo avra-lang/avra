@@ -542,6 +542,11 @@ LLVMValueRef avra_llvm_get_named_function(LLVMModuleRef m, const char* name) {
     return fn;
 }
 
+// Whether `m` already holds a function named `name`, declared or defined.
+int64_t avra_llvm_has_named_function(LLVMModuleRef m, const char* name) {
+    return avra_llvm_get_named_function(m, name) != NULL;
+}
+
 LLVMValueRef avra_llvm_get_param(LLVMValueRef f, int index) {
     return LLVMGetParam(f, (unsigned)index);
 }
