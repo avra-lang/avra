@@ -18,12 +18,15 @@
 #   host ci-wall
 #   wall prepare <ms>
 #   wall gate <ms>
+#   wall shares <ms>
+#   wall share_longest <ms>
 #   wall total <ms>
 #   wall makespan <ms>
 #   wall critical <ms>
 #   wall queued <ms>
 #
-# `total` is the SUM of the jobs' own clocks — the run's work, which no queue between jobs can
+# A job is its own row where its name is a counter's spelling (lowercase letters and `_`); the
+# `share-<n>` jobs are their sum and their longest. `total` is the SUM of the jobs' own clocks — the run's work, which no queue between jobs can
 # inflate; `makespan` is the first start to the last end, the wall a run is waited for, and carries
 # the runner's queue too. A job the event skipped has no clock and is left out; the ledger judges
 # what was measured. `critical` is the run's longest chain of jobs with no runner's queue in it: a job
@@ -52,7 +55,9 @@ lines() {
           | { name, made: (.made // .start), start, end: (.end // $now) } ] as $runs
         | [ $runs[] | { name, ms: ((.end - .start) * 1000) } ] as $rows
         | "host \($host)",
-          ($rows[] | "wall \(.name) \(.ms)"),
+          ($rows[] | select(.name | test("^[a-z_]+$")) | "wall \(.name) \(.ms)"),
+          ([ $rows[] | select(.name | test("^share-[0-9]+$")) | .ms ] as $shares
+           | if ($shares | length) > 0 then "wall shares \($shares | add)", "wall share_longest \($shares | max)" else empty end),
           (if ($rows | length) > 0 then "wall total \($rows | map(.ms) | add)" else empty end),
           (if ($runs | length) > 0 then
             (($runs | map(.end) | max) - ($runs | map(.start) | min)) as $span
