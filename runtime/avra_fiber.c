@@ -3932,12 +3932,24 @@ void avra_case_shard_verdict(char kind, int64_t passed);
 void avra_case_shard_cases_run(int64_t (*run)(int64_t code, const char* label));
 FILE* avra_case_shard_note(const char* kind);
 
-// A case's body run under its schedules: whether it passed, a failure said under its own line.
+int avra_handles_marked(int64_t* open, int cap);
+int avra_handles_left_open(const int64_t* before, int kinds, FILE* to, const char* lead);
+
+// How many resources a test run marks its handles of, the runtime's own tally's width.
+#define HANDLES_MARKED 64
+
+// A case's body run under its schedules: whether it passed, a failure said under its own line. A
+// CASE ENDS HOLDING NO MORE HANDLES THAN IT BEGAN WITH: one that grew fails, naming each resource
+// left open.
 static int64_t case_worked(int64_t code, const char* label) {
     g_case_body = (uint8_t (*)(void))(uintptr_t)code;
+    int64_t before[HANDLES_MARKED];
+    int kinds = avra_handles_marked(before, HANDLES_MARKED);
     int64_t passed = over_schedules("", label, case_under);
-    if (!passed) printf("    ✗ %s\n", label);
-    return passed;
+    int left = avra_handles_left_open(before, kinds, NULL, "");
+    if (!passed || left) printf("    ✗ %s\n", label);
+    if (left) avra_handles_left_open(before, kinds, stdout, "        ");
+    return passed && !left;
 }
 
 int64_t avra_case_verdict(int64_t code, const char* label) {
@@ -4027,7 +4039,12 @@ static int64_t program_under(int64_t schedule, int64_t* choices) {
         avra_pool_forked();
         close(told[0]);
         int64_t made = 0;
+        // A PROGRAM ENDS HOLDING NO MORE HANDLES THAN IT BEGAN WITH: what it left open is said
+        // where it printed, so the run prints otherwise than it must
+        int64_t before[HANDLES_MARKED];
+        int kinds = avra_handles_marked(before, HANDLES_MARKED);
         scheduled(schedule, &made, program_body_called);
+        avra_handles_left_open(before, kinds, stdout, "");
         PathWire w;
         memset(&w, 0, sizeof w);
         w.made = made;

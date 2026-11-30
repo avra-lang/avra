@@ -5843,6 +5843,35 @@ int64_t avra_handles_open(const char* resource) {
     return open;
 }
 
+
+// THE HANDLES A TEST RUN BEGINS WITH: each resource's open count, by its place in the tally,
+// written into `open` (at most `cap` of them); answers how many places it wrote.
+int avra_handles_marked(int64_t* open, int cap) {
+    int kinds = HANDLE_RESOURCES < cap ? HANDLE_RESOURCES : cap;
+    for (int i = 0; i < kinds; i++) open[i] = g_handle_tally[i].opened - g_handle_tally[i].closed;
+    return kinds;
+}
+
+// Each resource whose open count stands past where `before` left it (its first `kinds` places; a
+// resource met since began at none), said to `to` after `lead` as `handles left open: Mapping 1
+// (avra_mmap_close), …` — said to nothing where `to` is null; answers whether any was.
+int avra_handles_left_open(const int64_t* before, int kinds, FILE* to, const char* lead) {
+    int said = 0;
+    for (int i = 0; i < HANDLE_RESOURCES; i++) {
+        HandleTally* t = &g_handle_tally[i];
+        if (t->resource == NULL) continue;
+        int64_t grown = t->opened - t->closed - (i < kinds ? before[i] : 0);
+        if (grown <= 0) continue;
+        if (to != NULL) {
+            if (said) fputs(", ", to); else fprintf(to, "%shandles left open: ", lead);
+            fprintf(to, "%s %lld (%s)", t->resource, (long long)grown, t->closer);
+        }
+        said = 1;
+    }
+    if (said && to != NULL) fputc('\n', to);
+    return said;
+}
+
 // The handles open at exit, by resource, beside the memory report.
 static void handles_reported(void) {
     int64_t opened = 0, closed = 0;

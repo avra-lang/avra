@@ -1,0 +1,90 @@
+//! `avra test` holds each case to the handles it began with: a case that ends holding more fails,
+//! naming each resource left open and its closer, and a twin that drops what it opens passes.
+use @std.io.{make_dirs, write_text}
+use @std.process.{Exit}
+use @std.time.{stamp}
+
+/// A package whose one spec file opens mappings as `cases` say; its root.
+fn handled_suite(cases: string) -> string {
+    let root = "${scratch_dir()}/handle_delta_${stamp()}"
+    let _ = make_dirs("${root}/src/tests")
+    let _ = write_text(
+        "${root}/avra.toml",
+        "[package]\nname = \"handle_delta\"\nversion = \"0.1.0\"\n",
+    )
+    let _ = write_text("${root}/src/lib.av", "export fn one() -> int { 1 }\n")
+    let _ = write_text(
+        "${root}/src/tests/held_test.av",
+        "use @std.meta.{resource}\n\nextern fn avra_mmap_close(mapping: ptr)\nextern fn avra_mmap_open(path: string) -> Handle<Mapping>?\n\n@resource(avra_mmap_close)\ntype Mapping = { }\n\nonce fn kept() -> Handle<Mapping>? { avra_mmap_open(\"/bin/sh\") }\n\nspec \"held\" {\n    given \"a mapping\" {\n${cases}    }\n}\n",
+    )
+    root
+}
+
+/// `root` with a program test whose run keeps a mapping for the process and prints `kept`.
+fn with_keeping_program(root: string) -> string {
+    let _ = make_dirs("${root}/src/tests/keeps")
+    let _ = write_text(
+        "${root}/src/tests/keeps/keeps.av",
+        "use @std.meta.{resource}\n\nextern fn avra_mmap_close(mapping: ptr)\nextern fn avra_mmap_open(path: string) -> Handle<Mapping>?\n\n@resource(avra_mmap_close)\ntype Mapping = { }\n\nonce fn kept() -> Handle<Mapping>? { avra_mmap_open(\"/bin/sh\") }\n\nif kept() != null { \"kept\" } else { \"none\" }\n",
+    )
+    let _ = write_text("${root}/src/tests/keeps/keeps.expected", "kept\n")
+    root
+}
+
+fn exits_one(e: Exit) -> bool { match e { .Code(1) -> true, .Clean or .Code(_) or .Signal(_, _) -> false } }
+
+fn exits_clean(e: Exit) -> bool { match e { .Clean -> true, .Code(_) or .Signal(_, _) -> false } }
+
+spec "avra test — a case ends holding no more handles than it began with" {
+    given "a case that keeps a mapping for the process, and one that drops its own" {
+        then "the keeper fails, naming the resource and its closer, and the twin passes" {
+            match avra_ran(
+                [
+                    "test",
+                    handled_suite(
+                        "        then \"keeps one\" { kept() != null }\n        then \"drops one\" { avra_mmap_open(\"/bin/sh\") != null }\n",
+                    ),
+                ],
+            ) {
+                .Ok(o) -> exits_one(o.exit) &&
+                    o.out.stdout.contains("handles left open: Mapping 1 (avra_mmap_close)") &&
+                    o.out.stdout.contains("1/2 tests passed"),
+                .Err(_) -> false,
+            }
+        }
+    }
+    given "a program test that keeps a mapping for the process" {
+        then "its native run prints what it left open, so it prints otherwise than it must" {
+            match avra_ran(
+                [
+                    "test",
+                    with_keeping_program(
+                        handled_suite(
+                            "        then \"drops one\" { avra_mmap_open(\"/bin/sh\") != null }\n",
+                        ),
+                    ),
+                ],
+            ) {
+                .Ok(o) -> exits_one(o.exit) &&
+                    o.out.stdout.contains("native != expected") &&
+                    o.out.stdout.contains("handles left open: Mapping 1 (avra_mmap_close)"),
+                .Err(_) -> false,
+            }
+        }
+    }
+    given "cases that each drop what they open" {
+        then "the suite passes" {
+            match avra_ran(
+                [
+                    "test",
+                    handled_suite(
+                        "        then \"drops one\" { avra_mmap_open(\"/bin/sh\") != null }\n",
+                    ),
+                ],
+            ) {
+                .Ok(o) -> exits_clean(o.exit) && o.out.stdout.contains("1/1 tests passed"),
+                .Err(_) -> false,
+            }
+        }
+    }
+}
