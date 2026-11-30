@@ -267,10 +267,19 @@ build/avra_hot.bc: runtime/avra_hot.c runtime/avra_hot.h runtime/avra_box.h
 
 # THE BITCODE AS A C ARRAY the wrapper includes, every byte in decimal ({0} for an empty file, whose
 # length says 0). Plain POSIX `od` and `awk`: this runs while the compiler is being built, before it exists.
-build/avra_hot.inc: build/avra_hot.bc
-	@od -An -v -tu1 $< | awk 'BEGIN { printf "static const unsigned char avra_hot_bc[] = {" } { for (i = 1; i <= NF; i++) printf "%s%s", (n++ ? "," : ""), $$i } END { if (!n) printf "0"; print "};"; printf "static const unsigned long avra_hot_bc_len = %d;\n", n }' > $@
+#
+# THE CENSUS'S LEAVES, INLINABLE TOO: the same file built counting (-DAVRA_CENSUS), each count's site
+# left for the runtime to read where the inlined leaf calls it (AVRA_CENSUS_INLINED, runtime/avra_hot.h).
+# A build that counts boxes by type (AVRA_CENSUS_TYPES) inlines these instead, so the census compiler
+# runs its leaves inline and still counts every one.
+build/avra_hot_census.bc: runtime/avra_hot.c runtime/avra_hot.h runtime/avra_box.h
+	@mkdir -p build
+	@if [ -x $(LLVM_PREFIX)/bin/clang ]; then $(LLVM_PREFIX)/bin/clang -c -emit-llvm -O2 -fPIC -fexceptions -DAVRA_CENSUS -DAVRA_CENSUS_INLINED -Iruntime -o $@ runtime/avra_hot.c; else rm -f $@; touch $@; fi
 
-build/llvm_wrapper.o: build/avra_hot.inc
+build/avra_hot.inc build/avra_hot_census.inc: build/%.inc: build/%.bc
+	@od -An -v -tu1 $< | awk -v name=$* 'BEGIN { printf "static const unsigned char %s_bc[] = {", name } { for (i = 1; i <= NF; i++) printf "%s%s", (n++ ? "," : ""), $$i } END { if (!n) printf "0"; print "};"; printf "static const unsigned long %s_bc_len = %d;\n", name, n }' > $@
+
+build/llvm_wrapper.o: build/avra_hot.inc build/avra_hot_census.inc
 
 # The library is REBUILT WHOLE from its objects, never updated in
 # place: a member dropped from runtime/ must not linger in it.
@@ -620,7 +629,7 @@ avra: $(COMPILER_OBJS)
 # and every object it links with each object's stamp and dependency list.
 # A cache of built compilers (tools/sprite-remote.sh) keeps exactly these.
 compiler-files:
-	@printf '%s\n' build/avra build/avra_hot.bc build/avra_hot.inc $(sort $(COMPILER_OBJS) \
+	@printf '%s\n' build/avra build/avra_hot.bc build/avra_hot.inc build/avra_hot_census.bc build/avra_hot_census.inc $(sort $(COMPILER_OBJS) \
 	  $(patsubst %.o,%.sha,$(filter %.o,$(COMPILER_OBJS))) $(patsubst %.o,%.d,$(filter %.o,$(COMPILER_OBJS))))
 
 # THE COMPILER FROM WHATEVER STANDS: the standing binary builds this tree

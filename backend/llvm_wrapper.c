@@ -32,6 +32,7 @@ void avra_trap(const char* msg);
 #include <sys/statvfs.h>
 #include "../runtime/avra_box.h"
 #include "../build/avra_hot.inc"
+#include "../build/avra_hot_census.inc"
 
 // ── Context / Module / Builder ──
 
@@ -1536,10 +1537,14 @@ static void hot_settled(void) {
     hot_off = v != NULL && strcmp(v, "0") == 0;
 }
 
+static const unsigned char* hot_leaves(size_t* n);
+
 // Whether this process's objects carry the hot leaves inlined — a mode of
 // the codegen, so a key over what the compiler emits folds it in.
 int64_t avra_llvm_inlines_runtime(void) {
-    return !hot_off && avra_hot_bc_len != 0;
+    size_t n = 0;
+    (void)hot_leaves(&n);
+    return !hot_off && n != 0;
 }
 
 // NOT EVERY HOT LEAF PAYS FOR ITS OWN INLINING: `hot_linked` runs once
@@ -1565,10 +1570,20 @@ static int hot_keep(const char* name) {
         || strcmp(name, "avra_slot_get_owned") == 0;
 }
 
+// The leaves a module inlines: the counting ones where boxes are counted by type (the census's
+// build, which links the census runtime they count into), the shipping ones everywhere else.
+static const unsigned char* hot_leaves(size_t* n) {
+    if (avra_llvm_census_types()) { *n = (size_t)avra_hot_census_bc_len; return avra_hot_census_bc; }
+    *n = (size_t)avra_hot_bc_len;
+    return avra_hot_bc;
+}
+
 static void hot_linked(LLVMModuleRef m) {
-    if (hot_off || avra_hot_bc_len == 0) return;
+    size_t n = 0;
+    const unsigned char* leaves = hot_leaves(&n);
+    if (hot_off || n == 0) return;
     LLVMContextRef ctx = LLVMGetModuleContext(m);
-    LLVMMemoryBufferRef buf = LLVMCreateMemoryBufferWithMemoryRange((const char*)avra_hot_bc, (size_t)avra_hot_bc_len, "avra_hot", 0);
+    LLVMMemoryBufferRef buf = LLVMCreateMemoryBufferWithMemoryRange((const char*)leaves, n, "avra_hot", 0);
     LLVMModuleRef hot;
     int bad = LLVMParseBitcodeInContext2(ctx, buf, &hot);
     LLVMDisposeMemoryBuffer(buf);
@@ -1577,13 +1592,19 @@ static void hot_linked(LLVMModuleRef m) {
     while (f) {
         LLVMValueRef next = LLVMGetNextFunction(f);
         if (LLVMIsDeclaration(f)) { f = next; continue; }
+        // A leaf's own helper stays: it is local, so no other module sees it and the optimizer drops it
+        // where nothing kept still calls it. Erasing it would leave a kept leaf calling nothing.
+        int local = LLVMGetLinkage(f) == LLVMInternalLinkage || LLVMGetLinkage(f) == LLVMPrivateLinkage;
         // A dropped leaf is ERASED, not left at its own linkage: linking
         // it in as a second External definition of a symbol the caller
         // module already declares would give every module its own copy
         // of the body — worse than before this file existed.
-        if (!hot_keep(LLVMGetValueName(f))) { LLVMDeleteFunction(f); f = next; continue; }
+        if (!local && !hot_keep(LLVMGetValueName(f))) { LLVMDeleteFunction(f); f = next; continue; }
         LLVMRemoveStringAttributeAtIndex(f, LLVMAttributeFunctionIndex, "target-cpu", 10);
         LLVMRemoveStringAttributeAtIndex(f, LLVMAttributeFunctionIndex, "target-features", 15);
+        // A counting leaf is bigger than the one it counts for, and the census times the work it counts:
+        // every kept leaf is inlined there, where the inliner's budget would leave some a call.
+        if (!local && avra_llvm_census_types()) LLVMAddAttributeAtIndex(f, LLVMAttributeFunctionIndex, enum_attr(ctx, "alwaysinline"));
         if (LLVMGetLinkage(f) == LLVMExternalLinkage) LLVMSetLinkage(f, LLVMAvailableExternallyLinkage);
         f = next;
     }
