@@ -452,16 +452,11 @@ export enum AnnotationMeant {
     Nothing
 }
 
-/// What the word `name`, read where `file` writes it in `scope`, means as an annotation.
-export fn annotation_meant(
-    engine: QueryEngine,
-    scope: FileScope,
-    file: SourceFileAddress,
-    name: string,
-) -> AnnotationMeant {
-    let f = stratum_resolved(engine, scope, file, Space.Value, name).named()
+/// What the word `name`, read where `file` writes it among its written names, means as an annotation.
+export fn annotation_meant(engine: QueryEngine, file: SourceFileAddress, name: string) -> AnnotationMeant {
+    let f = written_resolution(engine, file, Space.Value, name).named()
     if f != null { return AnnotationMeant.Fn(f!) }
-    let t? = stratum_resolved(engine, scope, file, Space.Type, name).named() else { return AnnotationMeant.Nothing }
+    let t? = written_resolution(engine, file, Space.Type, name).named() else { return AnnotationMeant.Nothing }
     if t.kind == ItemKind.Trait { AnnotationMeant.Derive(t) } else { AnnotationMeant.Nothing }
 }
 
@@ -472,17 +467,16 @@ fn derives_refused(view: ItemView) -> List<Found> {
     let item = view.item
     if !item.store.refusals().is_empty() ||
         item.stmts.all((s) -> item.store.annotations_of(s).is_empty()) { return [] }
-    let scope? = written_file_scope(view.engine, view.file) else { return [] }
     flatten(
-        [derives_worn(view, scope, a, kind) for s in item.stmts if source_wrote_stmt(item.store, s) for a in item.store.annotations_of(s) if source_wrote_annotation(item.store, a) for kind in some_list(stmt_kind(view.engine, view.file, view.at, item.store, s))],
+        [derives_worn(view, a, kind) for s in item.stmts if source_wrote_stmt(item.store, s) for a in item.store.annotations_of(s) if source_wrote_annotation(item.store, a) for kind in some_list(stmt_kind(view.engine, view.file, view.at, item.store, s))],
     )
 }
 
 /// What one annotation `a` on a declaration of `kind` refuses of the traits it derives: each argument
 /// of a `@derive`, or the trait its own word names.
-fn derives_worn(view: ItemView, scope: FileScope, a: Annotation, kind: ItemKind) -> List<Found> {
+fn derives_worn(view: ItemView, a: Annotation, kind: ItemKind) -> List<Found> {
     let store = view.item.store
-    match annotation_meant(view.engine, scope, view.file, a.name) {
+    match annotation_meant(view.engine, view.file, a.name) {
         .Fn(d) -> if derive_fn(d) { [f! for e in a.args for f in [derive_arg(view.engine, view.file, store, a, kind, e)] if f != null] } else { [] },
         .Derive(t) -> some_list(derive_trait_refused(view.engine, t, a.name, a.span, kind)),
         .Nothing -> [],
@@ -508,18 +502,17 @@ export law derive_spelled_by_trait {
 fn derives_spelled(view: ItemView) -> List<Found> {
     let item = view.item
     if !item.store.refusals().is_empty() { return [] }
-    let scope? = written_file_scope(view.engine, view.file) else { return [] }
     let worn = [a for s in item.stmts if source_wrote_stmt(item.store, s) for a in item.store.annotations_of(s) if source_wrote_annotation(item.store, a) &&
         !a.args.is_empty() &&
-        derives_by_meta(view.engine, view.file, a.name) for kind in some_list(stmt_kind(view.engine, view.file, view.at, item.store, s)) if derives_soundly(view, scope, a, kind)]
+        derives_by_meta(view.engine, view.file, a.name) for kind in some_list(stmt_kind(view.engine, view.file, view.at, item.store, s)) if derives_soundly(view, a, kind)]
     [derive_spelled_found(item.store, a) for a in worn]
 }
 
 /// Whether every argument of the `@derive` `a` on a declaration of `kind` names a trait whose derive
 /// takes it.
-fn derives_soundly(view: ItemView, scope: FileScope, a: Annotation, kind: ItemKind) -> bool {
-    traits_derived(view.engine, scope, view.file, view.item.store, a).length == a.args.length &&
-        derives_worn(view, scope, a, kind).is_empty()
+fn derives_soundly(view: ItemView, a: Annotation, kind: ItemKind) -> bool {
+    traits_derived(view.engine, view.file, view.item.store, a).length == a.args.length &&
+        derives_worn(view, a, kind).is_empty()
 }
 
 /// One `@derive` `a`, said as the words it derives, with the fix that writes each as its own
@@ -558,16 +551,15 @@ fn annotations_ambiguous(view: ItemView) -> List<Found> {
     if !item.store.refusals().is_empty() { return [] }
     let worn = [a for s in item.stmts if source_wrote_stmt(item.store, s) for a in item.store.annotations_of(s) if source_wrote_annotation(item.store, a)]
     if worn.is_empty() { return [] }
-    let scope? = written_file_scope(view.engine, view.file) else { return [] }
-    [Found { at: a.span, args: [a.name] } for a in worn if names_both(view.engine, scope, view.file, a.name)]
+    [Found { at: a.span, args: [a.name] } for a in worn if names_both(view.engine, view.file, a.name)]
 }
 
-/// Whether `name`, read in `file` through its scope `scope` as an annotation's word is read, names
+/// Whether `name`, read in `file` among its written names as an annotation's word is read, names
 /// both a fn and a trait.
-fn names_both(engine: QueryEngine, scope: FileScope, file: SourceFileAddress, name: string) -> bool {
-    let f? = stratum_resolved(engine, scope, file, Space.Value, name).named() else { return false }
+fn names_both(engine: QueryEngine, file: SourceFileAddress, name: string) -> bool {
+    let f? = written_resolution(engine, file, Space.Value, name).named() else { return false }
     if f.kind != ItemKind.Fn { return false }
-    stratum_resolved(engine, scope, file, Space.Type, name).named()?.kind == ItemKind.Trait
+    written_resolution(engine, file, Space.Type, name).named()?.kind == ItemKind.Trait
 }
 
 fn ambiguous_words(a: List<string>) -> Voice { names_fn_and_trait(a[0]) }
@@ -609,13 +601,12 @@ export fn derive_fn(d: DeclaredName) -> bool { d.kind == ItemKind.Fn && Known { 
 /// trait a `@derive(…)` names; none for any other annotation.
 export fn traits_derived(
     engine: QueryEngine,
-    scope: FileScope,
     file: SourceFileAddress,
     store: SyntaxArena,
     a: Annotation,
 ) -> List<DeclaredName> {
-    match annotation_meant(engine, scope, file, a.name) {
-        .Fn(d) -> if derive_fn(d) { [t! for e in a.args for n in [store.ident_name(e)] if n != null for t in [stratum_resolved(engine, scope, file, Space.Type, n!).named()] if t != null && t!.kind == ItemKind.Trait] } else { [] },
+    match annotation_meant(engine, file, a.name) {
+        .Fn(d) -> if derive_fn(d) { [t! for e in a.args for n in [store.ident_name(e)] if n != null for t in [written_resolution(engine, file, Space.Type, n!).named()] if t != null && t!.kind == ItemKind.Trait] } else { [] },
         .Derive(t) -> [t],
         .Nothing -> [],
     }
@@ -845,8 +836,7 @@ fn computed_arguments(view: ItemView) -> List<Found> {
 fn consts_unspelled(view: ItemView) -> List<Found> {
     let engine = view.engine
     let file = view.file
-    let scope? = file_scope(engine, file) else { return [] }
-    [Found { at: w.store.expr_span(e), args: [w.a.name, w.store.ident_name(e) ?? ""] } for w in declaring_worn_viewed(view) if !w.a.args.any((x) -> computed(engine, file, w, x)) for e in w.a.args if spelled_arg(engine, scope, file, w.read, w.store.unnamed(e), 0) is .Settled]
+    [Found { at: w.store.expr_span(e), args: [w.a.name, w.store.ident_name(e) ?? ""] } for w in declaring_worn_viewed(view) if !w.a.args.any((x) -> computed(engine, file, w, x)) for e in w.a.args if spelled_arg(engine, file, w.read, w.store.unnamed(e), 0) is .Settled]
 }
 
 /// The annotations of the item `at` of `file` whose fn makes declarations.
