@@ -386,7 +386,8 @@ share() {
                     base=$(git merge-base origin/program HEAD) ;;
                 esac
                 st=0
-                sh tools/gate.sh "$s" $base > gate.out 2>&1 || st=$?
+                # the share admits its slices by their demand, so the machine pool admits nothing twice
+                AVRA_MEM_POOL_MB=0 sh tools/gate.sh "$s" $base > gate.out 2>&1 || st=$?
                 echo "$st" > "$sd/$s.status"
             ) &
             echo "gate: $s started ($c core(s), $m MB; beside it:$(echo " $running " | sed "s/ $s / /" | sed "s/^ *\$/ nothing/"))"
