@@ -123,7 +123,7 @@ fn body_ins(
             [i for i in memory_ins(
                 layouts,
                 ins,
-                standing_regs(immortal, ins, seats, marks),
+                held_regs(immortal, ins, seats, marks),
                 consuming_seats(seats, marks),
                 by_name,
                 still,
@@ -144,7 +144,7 @@ export fn memory_declines(layouts: List<Layout>, ins: List<Ins>, seats: int, mar
     let _ = memory_ins(
         layouts,
         ins,
-        standing_regs(immortal, ins, seats, marks),
+        held_regs(immortal, ins, seats, marks),
         consuming_seats(seats, marks),
         {},
         still_names([]),
@@ -159,15 +159,92 @@ export fn memory_declines(layouts: List<Layout>, ins: List<Ins>, seats: int, mar
 /// it. What is left is a VIEW into a box, which a callee may empty. A CONSUMING
 /// param (R3) stands for nothing: the caller already handed this body its own
 /// reference, seeded owned instead (`consuming_seats`) — never both.
-fn standing_regs(immortal: List<bool>, ins: List<Ins>, seats: int, marks: List<SeatMark>) -> List<
-    bool,
-> {
-    mut out = [immortal[j] || j < seats && !consumed_mark(marks, j) for j in 0..immortal.length]
+fn standing_regs(held: List<bool>, ins: List<Ins>) -> List<bool> {
+    mut out = held
     for i in ins {
         let d: Reg? = loaded_dst(i)
         if d != null { out.set(d!.index, true) }
     }
     out
+}
+
+/// THE REGISTERS HELD FOR THE WHOLE BODY, whoever reads them: a param the caller keeps standing,
+/// the binary's own data, and a region's merge whose every arm that reaches it yields one of these
+/// — the merge is that same box, borrowed, so no arm takes a reference and no release is owed.
+fn held_regs(immortal: List<bool>, ins: List<Ins>, seats: int, marks: List<SeatMark>) -> List<bool> {
+    mut out = [immortal[j] || j < seats && !consumed_mark(marks, j) for j in 0..immortal.length]
+    mut open: List<RegionReach> = []
+    for i in ins {
+        let merged = held_merge(open, i, out)
+        if merged != null { out.set(merged!.index, true) }
+        open = reached(open, i)
+    }
+    out
+}
+
+/// The merge `i` defines where it closes a region whose arms that reach it all yield what `held`
+/// marks; absent for any other instruction.
+fn held_merge(open: List<RegionReach>, i: Ins, held: List<bool>) -> Reg? {
+    match i {
+        .RegionEnd(dst, gives) -> if reaches_held(arm_closed_in(open, gives).last(), held) { dst } else { null },
+        rest -> null,
+    }
+}
+
+/// The open regions' walk past `i`.
+fn reached(open: List<RegionReach>, i: Ins) -> List<RegionReach> {
+    match i {
+        .IfStart(_) or .SwitchStart(_, _) -> nested_in(open).concat([RegionReach { yields: [], depth: 0, dead: false }]),
+        .LoopStart or .ScopeEnter(_) or .Cleanup(_) -> nested_in(open),
+        .LoopEnd or .ScopeExit(_) -> unnested_in(open),
+        .FnExit(_) or .LoopJump(_, _) -> killed_in(open),
+        .ArmEnd(gives) -> arm_closed_in(open, gives),
+        .RegionEnd(_, gives) -> {
+            let closed = arm_closed_in(open, gives)
+            unnested_in(closed.take(closed.length - 1))
+        },
+        rest -> open,
+    }
+}
+
+/// One open region's walk: the yields of the arms that reach its merge, how deep the walk stands in
+/// a region, loop, scope or cleanup nested in the current arm — where an exit may not run on the
+/// arm's own path — and whether the current arm has left the body.
+type RegionReach = { yields: List<Reg>, depth: int, dead: bool }
+
+/// Whether some arm of `region` reaches its merge and every one that does yields a register `held`
+/// marks.
+fn reaches_held(region: RegionReach?, held: List<bool>) -> bool {
+    let r? = region else { return false }
+    !r.yields.is_empty() && r.yields.all(held[it.index])
+}
+
+/// The open regions, the innermost one a level deeper.
+fn nested_in(open: List<RegionReach>) -> List<RegionReach> {
+    let top? = open.last() else { return open }
+    open.take(open.length - 1).concat([top with { depth: top.depth + 1 }])
+}
+
+/// The open regions, the innermost one a level shallower.
+fn unnested_in(open: List<RegionReach>) -> List<RegionReach> {
+    let top? = open.last() else { return open }
+    if top.depth == 0 { return open }
+    open.take(open.length - 1).concat([top with { depth: top.depth - 1 }])
+}
+
+/// The open regions, the innermost one's current arm left behind where the exit stands at its level.
+fn killed_in(open: List<RegionReach>) -> List<RegionReach> {
+    let top? = open.last() else { return open }
+    if top.depth != 0 { return open }
+    open.take(open.length - 1).concat([top with { dead: true }])
+}
+
+/// The open regions, the innermost one's current arm closed yielding `gives`, kept where it reaches
+/// the merge.
+fn arm_closed_in(open: List<RegionReach>, gives: Reg) -> List<RegionReach> {
+    let top? = open.last() else { return open }
+    let yields = if top.dead { top.yields } else { top.yields.concat([gives]) }
+    open.take(open.length - 1).concat([top with { yields: yields, dead: false }])
 }
 
 /// The param registers a consuming seat mark names — what the entry
@@ -233,7 +310,7 @@ fn immortal_rc_op(i: Ins, immortal: List<bool>) -> bool {
 fn memory_ins(
     layouts: List<Layout>,
     ins: List<Ins>,
-    standing: List<bool>,
+    held: List<bool>,
     consuming: List<Reg>,
     by_name: Map<string, List<SeatMark>>,
     still: StillNames,
@@ -253,6 +330,7 @@ fn memory_ins(
     let next_barrier = Barriers { next: barrier_positions(ins), still: still, layouts: layouts }
     let twins = twin_table(last, defs, next_barrier, layouts, ins, declines)
     let immortal = immortal_regs(layouts.length, ins)
+    let standing = standing_regs(held, ins)
     let life = Lives {
         layouts: layouts,
         ins: ins,
@@ -315,8 +393,15 @@ fn memory_ins(
                 let scope = open_scopes.pop() ?? empty_scope()
                 // LICENSED loops.push_loop: the pass's OUTPUT is written by one verb, `push`, at every site
                 for s in noted_all("a region's close", scope.settled(gives)) { out.push(s) }
+                let merged = region_dst(ins[region_exit(ins, at)])
                 // LICENSED loops.push_loop: the pass's OUTPUT accumulates
-                for s in arm_handed(layouts, scope, gives, handing.last() ?? []) { out.push(s) }
+                for s in arm_closed(
+                    layouts,
+                    scope,
+                    gives,
+                    handing.last() ?? [],
+                    merged != null && held[merged!.index],
+                ) { out.push(s) }
                 // LICENSED compiler.bracket_ritual: a scope STACK walked by the pass, not a bracket body
                 open_scopes
                     .push(nested_scope(open_scopes) with { managed: life.taking.get().last() ?? [] })
@@ -328,10 +413,11 @@ fn memory_ins(
                 life.taking.set(life.taking.get().take(life.taking.get().length - 1))
                 // LICENSED loops.push_loop: the pass's OUTPUT is written by one verb, `push`, at every site
                 for s in noted_all("a region's close", scope.settled(gives)) { out.push(s) }
+                let borrowed = region_dst(i) != null && held[region_dst(i)!.index]
                 // LICENSED loops.push_loop: the pass's OUTPUT accumulates
-                for s in arm_handed(layouts, scope, gives, handed) { out.push(s) }
+                for s in arm_closed(layouts, scope, gives, handed, borrowed) { out.push(s) }
                 for r in handed { disowns(open_scopes, r) }
-                manages(layouts, open_scopes, i)
+                if !borrowed { manages(layouts, open_scopes, i) }
                 out.push(i)
             },
             // THE CALLER KEEPS ITS ARGUMENTS STANDING, and most stand already.
@@ -1173,6 +1259,17 @@ fn arm_handed(layouts: List<Layout>, scope: Scope, gives: Reg, handed: List<Reg>
     let kept = noted_all(YIELD_NOT_OWNED, moved_out(layouts, scope, gives))
     noted("release: a value another arm hands to the merge", handed.length)
     kept.concat([Ins.Release([r]) for r in handed])
+}
+
+/// AN ARM'S CLOSE into a merge held for the whole body takes no reference for its yield, which is
+/// the held box itself; the values the region handed it still die on the way out. Any other merge
+/// owns what reaches it (`arm_handed`).
+fn arm_closed(layouts: List<Layout>, scope: Scope, gives: Reg, handed: List<Reg>, borrowed: bool) -> List<
+    Ins,
+> {
+    if !borrowed { return arm_handed(layouts, scope, gives, handed) }
+    noted("release: a value another arm hands to the merge", handed.length)
+    [Ins.Release([r]) for r in handed]
 }
 
 impl Scope {
