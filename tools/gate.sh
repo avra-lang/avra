@@ -275,6 +275,24 @@ answers_parts() {
         END { for (i = 1; i <= (n < 2 ? 1 : n); i++) { sub(/^ /, "", part[i]); print part[i] } }'
 }
 
+# THE STD ANSWERS' PARTS AS ONE, at `$1`: every part's packs and kept files, the verdicts each made of its own
+# packages joined, and the vouch written again over them all by the compiler that made them
+answers_merged() {
+    dest=$1; shift
+    rm -rf "$dest"; mkdir -p "$dest"
+    scratch_dir am
+    for t in "$@"; do
+        find "$am" -mindepth 1 -delete
+        tar -xzf "$t" -C "$am" || return 1
+        for f in "$am"/answers/*; do
+            [ -f "$f" ] || continue
+            b=${f##*/}
+            case $b in verdict-*) cat "$f" >>"$dest/$b" ;; vouch-* | inputs) ;; *) [ -e "$dest/$b" ] || cp "$f" "$dest/$b" ;; esac
+        done
+    done
+    "$root/build/avra" cache vouch "$dest" >/dev/null
+}
+
 # WHAT A SLICE MAKES FOR OTHER SLICES, by the input's name: a part of the std answers, a package's suites,
 # the dev server
 made_by() {
@@ -1164,23 +1182,6 @@ answers_part() {
     row std-answers-part env STD_ANSWERS_COMPILER=1 STD_ANSWERS_JOBS=3 sh tools/std_answers.sh "$root/build/avra" "$root/packages" "$root/build/answers" $named || return 1
     grep '^std_answers: [^ ]* took [0-9]*s$' "$out/std-answers-part.log" | sed 's/^std_answers: /fact std-answers-took /' >>"$out/rows"
     row std-answers-pack tar -czf "build/gate/std-answers-part-$k-$sha8.tar.gz" -C build answers
-}
-# THE STD ANSWERS' PARTS AS ONE, at `$1`: every part's packs and kept files, the verdicts each made of its own
-# packages joined, and the vouch written again over them all by the compiler that made them
-answers_merged() {
-    dest=$1; shift
-    rm -rf "$dest"; mkdir -p "$dest"
-    scratch_dir am
-    for t in "$@"; do
-        find "$am" -mindepth 1 -delete
-        tar -xzf "$t" -C "$am" || return 1
-        for f in "$am"/answers/*; do
-            [ -f "$f" ] || continue
-            b=${f##*/}
-            case $b in verdict-*) cat "$f" >>"$dest/$b" ;; vouch-* | inputs) ;; *) [ -e "$dest/$b" ] || cp "$f" "$dest/$b" ;; esac
-        done
-    done
-    "$root/build/avra" cache vouch "$dest" >/dev/null
 }
 
 # THE SUITES SLICE: std-avrac's and the cli's whole suites, or the one package named, made once from cold and
