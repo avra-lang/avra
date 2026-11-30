@@ -26,6 +26,7 @@ use @std.program.hash_keyed_table.{HashKeyedTable, hash_keyed_table}
 use @std.program.interned.{HIGH_LANE, LOW_LANE, KeyLane, key_of_lanes}
 use @std.program.query_engine.{QueryEngine}
 use @std.program.saved_derive.{Saved}
+use @std.program.saved_layout.{SavedRecord, SavedSource}
 
 /// A body a call runs: the fn, method, static, trait's body or field default `CalledFn` names, and
 /// for a generic one's unit, the type filling each type parameter.
@@ -99,6 +100,26 @@ impl BodyAt {
 }
 
 /// The body a call of `c` runs.
+/// The body a call saved at `call` runs, read field by field where it lies, as `body_at` reads the
+/// call.
+fn body_lying(source: SavedSource, call: SavedRecord) -> BodyAt {
+    BodyAt {
+        file: CalledFn.file_in(source, call),
+        name: CalledFn.name_in(source, call),
+        external: CalledFn.external_in(source, call),
+        owner: CalledFn.owner_in(source, call),
+        of: CalledFn.of_in(source, call),
+        statics: CalledFn.statics_in(source, call),
+        defaulted: CalledFn.defaulted_in(source, call),
+        seat_of: CalledFn.seat_of_in(source, call),
+        given_by: CalledFn.given_by_in(source, call),
+        fills: CalledFn.fills_in(source, call),
+        bounded: CalledFn.bounded_in(source, call),
+        case_item: CalledFn.case_item_in(source, call),
+        case_index: CalledFn.case_index_in(source, call),
+    }
+}
+
 export fn body_at(c: CalledFn) -> BodyAt {
     BodyAt {
         file: c.file,
@@ -177,6 +198,19 @@ impl TaskSurvey {
         TestsKept { checks: checks, reaching: prints_of(called) }
     }
 
+    /// `kept_at` over the sites whose calls lie at `calls`: each call's body read where it lies.
+    fn kept_lying(source: SavedSource, calls: List<SavedRecord>, checks: TaskChecks) -> TestsKept {
+        if !checks.tests() { return kept_bare(checks) }
+        let bodies = [body_lying(source, c) for c in calls]
+        let keys = [b.print() for b in bodies]
+        TestsKept {
+            checks: checks,
+            reaching: sorted_prints(
+                [k for j, k in keys if self.finds_keyed(bodies[j], k, self.reaching, (f: CancelFact) -> f.may())],
+            ),
+        }
+    }
+
     /// Whether `checks` places a test at `site`, a fn's call tested where the fn may reach a cancel
     /// point.
     fn keeps(site: TestSite, checks: TaskChecks) -> bool { checks.keeps(site, (c: CalledFn) -> self.reaches(c)) }
@@ -198,8 +232,15 @@ impl TaskSurvey {
 
     /// Whether `at`, or a body it reaches, holds evidence `found` answers for, kept in `known`: each
     /// surveyed once, in one walk that stops at the first.
-    fn finds(at: BodyAt, known: HashKeyedTable<bool>, found: fn(CancelFact) -> bool) -> bool {
-        let key = at.print()
+    fn finds(at: BodyAt, known: HashKeyedTable<bool>, found: fn(CancelFact) -> bool) -> bool { self.finds_keyed(at, at.print(), known, found) }
+
+    /// `finds`, `at`'s key `key`.
+    fn finds_keyed(
+        at: BodyAt,
+        key: ContentHash,
+        known: HashKeyedTable<bool>,
+        found: fn(CancelFact) -> bool,
+    ) -> bool {
         let asked = known.get(key)
         if asked != null { return asked! }
         let answer = self.walk_finds(at, key, known, found)
@@ -217,11 +258,12 @@ impl TaskSurvey {
         found: fn(CancelFact) -> bool,
     ) -> bool {
         mut reached = [at]
+        mut keys = [key]
         let seen: HashKeyedTable<bool> = hash_keyed_table()
         seen.put(key, true)
         mut i = 0
         while i < reached.length {
-            let own = self.cancels(reached[i])
+            let own = self.cancels_keyed(reached[i], keys[i])
             if found(own.own) { return true }
             for c in own.callees {
                 let met = c.print()
@@ -232,16 +274,19 @@ impl TaskSurvey {
                     continue
                 }
                 reached.push(c)
+                keys.push(met)
             }
             i = i + 1
         }
-        for r in reached { known.put(r.print(), false) }
+        for k in keys { known.put(k, false) }
         false
     }
 
     /// The body `at`'s evidence, read once for the walk.
-    fn cancels(at: BodyAt) -> BodyCancels {
-        let key = at.print()
+    fn cancels(at: BodyAt) -> BodyCancels { self.cancels_keyed(at, at.print()) }
+
+    /// The body `at`'s evidence, its key `key`, read once for the walk.
+    fn cancels_keyed(at: BodyAt, key: ContentHash) -> BodyCancels {
         let met = self.met.get(key)
         if met != null { return met! }
         let cancels = self.evidence(at)
@@ -251,6 +296,7 @@ impl TaskSurvey {
 
     /// The layout of each type filling `at`'s type parameters, absent where one isn't laid out.
     fn laid(at: BodyAt) -> List<ParameterLayout>? {
+        if at.fills.is_empty() { return [] }
         let program = program_of(
             self.engine,
             at.file,
@@ -303,10 +349,13 @@ fn row_fact(name: string) -> CancelFact { CancelFact { parks: rt_waits(name), sp
 fn unseen() -> BodyCancels { BodyCancels { own: CancelFact { parks: true, spins: true, links: false }, callees: [] } }
 
 /// The prints of `bodies`, each once, in their order: what `TestsKept` names the reaching bodies by.
-fn prints_of(bodies: List<BodyAt>) -> List<ContentHash> {
+fn prints_of(bodies: List<BodyAt>) -> List<ContentHash> { sorted_prints([b.print() for b in bodies]) }
+
+/// `prints`, each once, in order.
+fn sorted_prints(prints: List<ContentHash>) -> List<ContentHash> {
     let seen: HashKeyedTable<bool> = hash_keyed_table()
     sorted_by(
-        [p for b in bodies for p in [b.print()] if seen.first_put(p, true)],
+        [p for p in prints if seen.first_put(p, true)],
         (a: ContentHash, b: ContentHash) -> a.comes_before(b),
     )
 }
