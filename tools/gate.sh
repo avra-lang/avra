@@ -442,15 +442,17 @@ made_waited() {
 # slice weighs its measured seconds (tools/gate/slice.seconds; 300 where unnamed) times its cores
 # (tools/gate/slice.demand; 1 where unnamed). What one slice makes, another lays once its share ended:
 # cost-answers with every slice that lays its answers, the matrix's laid parts among them. A slice of the
-# LANE holds the measuring directory one run at a time (tools/cost.sh): `core0`, a counted part or a
-# matrix part that lays the answers, at /tmp/avra-cost and on core 0 (`taskset -c 0`). A share's lane runs one slice
-# after another, dealt by its seconds; every other slice, a bare matrix part among them, by its cpu-s
+# LANE holds the measuring directory one run at a time (tools/cost.sh): `core0`, a counted part that lays
+# or makes what another lays, or a matrix part that lays the answers, at /tmp/avra-cost and on core 0. A
+# share's lane runs one slice after another, dealt by its seconds; every other slice — a cold counted part,
+# which takes any free place of cost.sh's four on that place's core, and a bare matrix part among them — by its cpu-s
 # across the share's cores. Each group goes, heaviest first, to the share it finishes soonest in. One a
 # line: `share-<k>`, then its slices.
 lane_of() {
     case $1 in
         cost-matrix-*laid*) echo core0 ;;
         cost-matrix-*) ;;
+        cost-cold-a | cost-cold-b | cost-warm | cost-proofs | cost-rows-agree) ;;
         cost-*) echo core0 ;;
     esac
 }
@@ -504,7 +506,7 @@ shares() {
             else if (index(storing, " " s " ")) stored[g] = 1
             else if (index(waiting, " " s " ")) late[g] = 1
             members[g] = members[g] " " s
-            lane = (s ~ /^cost-matrix-.*laid/) ? "core0" : (s ~ /^cost-matrix-/) ? "" : (s ~ /^cost-/) ? "core0" : ""
+            lane = (s ~ /^cost-matrix-.*laid/) ? "core0" : (s ~ /^cost-matrix-/) ? "" : (s ~ /^cost-(cold-a|cold-b|warm|proofs|rows-agree)$/) ? "" : (s ~ /^cost-/) ? "core0" : ""
             # a slice over half the cores of a runner has nothing beside it (`share` admits by cores), so its
             # seconds add whole to the share holding it
             if (lane == "core0") gzero[g] += w; else if (lane == "gen2") ggen[g] += w; else if (c * 2 > 4) galone[g] += w; else gcpu[g] += w * c
