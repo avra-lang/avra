@@ -875,7 +875,7 @@ static inline int accounting(void) { return g_acc_on; }
 // the backend built with AVRA_CENSUS_TYPES set.
 void avra_census_row(const char* label) {
 #ifdef AVRA_CENSUS
-    if (!g_sites_census) return;
+    if (!g_sites_census || g_census_quiet_depth > 0) return;
     Site* at = site_in(g_row_sites, &g_row_slots, __builtin_return_address(0));
     if (at) { at->made++; at->sample = (void*)(uintptr_t)label; }
 #else
@@ -885,6 +885,7 @@ void avra_census_row(const char* label) {
 
 void avra_census_box(const char* label) {
 #ifdef AVRA_CENSUS
+    if (g_census_quiet_depth > 0) return;
     Site* s = site_in(g_type_sites, &g_type_slots, (void*)(uintptr_t)label);
     if (s) { s->made++; s->count += g_last_box_bytes; }
     if (g_sites_census) {
