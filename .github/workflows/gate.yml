@@ -63,6 +63,8 @@ jobs:
       pack_key: ${{ steps.keyed.outputs.key }}
       answers_key: ${{ steps.answers_keyed.outputs.key }}
       answers_run: ${{ steps.answers_keyed.outputs.run }}
+      answers_prior_run: ${{ steps.answers_keyed.outputs.prior_run }}
+      answers_prior_name: ${{ steps.answers_keyed.outputs.prior_name }}
       makers: ${{ steps.slices.outputs.makers }}
       cost_slices: ${{ steps.slices.outputs.cost_slices }}
       cost_shares: ${{ steps.slices.outputs.cost_shares }}
@@ -235,6 +237,14 @@ jobs:
             jq -r '[.artifacts[] | select(.expired == false)] | first | .workflow_run.id // empty') || run=
           [ -n "$run" ] && echo "std answers: run $run kept answers of key $key — every share lays those" || echo "std answers: no run kept answers of key $key — the shares make them in parts"
           echo "run=$run" >> "$GITHUB_OUTPUT"
+          # where none did, the newest answers any gate joined: each part lays them, and takes every package whose key stands
+          [ -z "$run" ] || exit 0
+          prior=$(for pg in 1 2 3 4 5; do curl -fsS --retry 3 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts?per_page=100&page=$pg" |
+            jq -r '.artifacts[] | select(.expired == false and (.name | test("^gate-std-answers-[0-9a-f]{16}$"))) | "\(.workflow_run.id) \(.name)"'; done | head -1) || prior=
+          echo "prior_run=${prior%% *}" >> "$GITHUB_OUTPUT"
+          echo "prior_name=${prior#* }" >> "$GITHUB_OUTPUT"
+          [ -z "$prior" ] || echo "std answers: the parts lay $prior's answers and take every package whose key stands"
       - name: slices
         id: slices
         run: |
@@ -697,6 +707,11 @@ jobs:
             echo "verdicts: the release holds none this gate can read — every test runs"
           fi
           rm -f verdicts.tar.gz
+      # THE ANSWERS AN EARLIER GATE JOINED, for this share's part of the std answers to take from
+      - if: steps.holds.outputs.part != '' && needs.seed.outputs.answers_run == '' && needs.seed.outputs.answers_prior_name != ''
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with: { name: "${{ needs.seed.outputs.answers_prior_name }}", path: build/gate/prior-answers, run-id: "${{ needs.seed.outputs.answers_prior_run }}", github-token: "${{ secrets.GITHUB_TOKEN }}" }
       - name: start
         run: |
           mkdir -p gate-kept build/gate/in

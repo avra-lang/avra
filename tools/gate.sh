@@ -420,6 +420,8 @@ answers_merged() {
             b=${f##*/}
             case $b in verdict-*) cat "$f" >>"$dest/$b" ;; vouch-* | inputs) ;; *) [ -e "$dest/$b" ] || cp "$f" "$dest/$b" ;; esac
         done
+        # each package's keyed answers, so the next gate's parts take what no change moved
+        [ ! -d "$am/answers/packages" ] || { mkdir -p "$dest/packages" && cp -R "$am/answers/packages/." "$dest/packages/"; }
     done
     "$root/build/avra" cache vouch "$dest" >/dev/null
 }
@@ -1349,6 +1351,10 @@ answers_part() {
     echo "fact std-answers part $k of $n: ${named:-no package}" >>"$out/rows"
     [ -n "$named" ] || return 0
     rm -rf build/answers
+    # THE ANSWERS AN EARLIER GATE JOINED, laid where this part's are made: each package whose key stands is taken
+    # as it was (tools/std_answers.sh), and only what a change moved is worked out
+    prior=$(ls build/gate/prior-answers/std-answers-*.tar.gz 2> /dev/null | head -1)
+    if [ -n "$prior" ] && tar -xzf "$prior" -C build; then echo "fact std-answers laid over $(basename "$prior")" >>"$out/rows"; fi
     # shellcheck disable=SC2086
     row std-answers-part env STD_ANSWERS_COMPILER=1 STD_ANSWERS_JOBS=3 sh tools/std_answers.sh "$root/build/avra" "$root/packages" "$root/build/answers" $named || return 1
     grep '^std_answers: [^ ]* took [0-9]*s$' "$out/std-answers-part.log" | sed 's/^std_answers: /fact std-answers-took /' >>"$out/rows"
