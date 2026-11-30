@@ -41,7 +41,7 @@ export type ToolRow = { name: string, from: Provenance, var: string?, default: s
 /// instructions and `memory` in MiB of the compiler's heap, resolved
 /// to the measured defaults where the manifest writes none.
 @codec
-export type Manifest = { name: string, version: string, bin: string?, lib: string?, deps: List<Dependency>, deps_at: Span?, excludes: List<string>, objects: List<string>, wasm_objects: List<string>, search: List<string>, libs: List<string>, headers: List<string> = [], include: List<string> = [], shared: string = "", dynamic_symbols: bool = false, instruments: bool = false, raw: List<string>, tools: List<ToolRow> = [], budgets: Budgets, dev_server: string? = null }
+export type Manifest = { name: string, version: string, bin: string?, lib: string?, deps: List<Dependency>, deps_at: Span?, excludes: List<string>, objects: List<string>, wasm_objects: List<string>, search: List<string>, libs: List<string>, shared: string = "", dynamic_symbols: bool = false, raw: List<string>, tools: List<ToolRow> = [], budgets: Budgets, dev_server: string? = null }
 
 /// A reader over one document: the source for positions, the
 /// document, and what it has said so far.
@@ -119,11 +119,8 @@ export fn manifest_read(src: SourceFile) -> ManifestRead {
         wasm_objects: r.linked("wasm_objects"),
         search: r.linked("search"),
         libs: r.linked("libs"),
-        headers: r.headers(),
-        include: r.linked("include"),
         shared: r.link_name("shared"),
         dynamic_symbols: r.link_flag("dynamic_symbols"),
-        instruments: r.build_flag("instruments"),
         raw: r.words_of("link.raw", "flags"),
         deps: r
             .dependencies("dependencies", false, name)
@@ -142,18 +139,13 @@ fn lawful_name(name: string) -> bool {
 }
 
 /// A package's name as a library stem: `@std/sqlite` becomes
-/// `std-sqlite` — ONE leading `@` dropped, every `/` a `-`. The one
-/// spelling: `wisp libs` reads it through `avra explain --libs`.
+/// `std-sqlite` — ONE leading `@` dropped, every `/` a `-`. The rule
+/// is spelled twice, here and in `tools/libs.py`, and the halves must
+/// be copyable into each other: "strip one leading `@`" is,
+/// "strip every `@`" is not.
 export fn library_stem(named: string) -> string {
     let stripped = if named.starts_with("@") { named.substring(1, named.length) } else { named }
     stripped.replace("/", "-")
-}
-
-/// A `[link]` header word: a non-empty path, or `<name>` with a name
-/// inside the brackets; a bracket anywhere else is neither.
-fn lawful_header(w: string) -> bool {
-    if w.starts_with("<") { return w.length > 2 && w.ends_with(">") && !w.substring(1, w.length - 1).contains("<") }
-    !w.is_empty() && !w.contains("<") && !w.contains(">")
 }
 
 /// `MAJOR.MINOR.PATCH`, an optional `-` suffix after.
@@ -211,22 +203,12 @@ fn known_key(section: string, key: string) -> bool {
     }
     if section == "bin" || section == "lib" { return key == "path" || key == "name" }
     if section == "link" {
-        return [
-            "objects",
-            "wasm_objects",
-            "search",
-            "libs",
-            "headers",
-            "include",
-            "shared",
-            "dynamic_symbols",
-        ]
+        return ["objects", "wasm_objects", "search", "libs", "shared", "dynamic_symbols"]
             .contains(key)
     }
     if section == "link.raw" { return key == "flags" }
     if section == "lifted" { return key == "steps" || key == "memory" }
     if section == "dev" { return key == "server" }
-    if section == "build" { return key == "instruments" }
     if section.starts_with("profile.") { return ["opt_level", "debug", "overflow_checks", "incremental", "coverage"].contains(key) }
     if section == "process" { return key == "max_capture" || key == "enforce" }
     if section == "process.env" { return key == "base" || key == "pass" || key == "set" }
@@ -246,21 +228,16 @@ fn link_shape(key: string) -> string {
         "objects" -> "object files, by path from the package root",
         "wasm_objects" -> "object files a wasm target links, by the same paths",
         "search" -> "directories",
-        "headers" -> "C headers, by path from the package root or as `<name.h>`",
-        "include" -> "header directories, by path from the package root",
-        "libs" -> "library names",
-        rest -> "words",
+        rest -> "library names",
     }
 }
 
 fn link_help(key: string) -> string {
     match key {
-        "objects" or "headers" -> "write the path alone",
+        "objects" -> "write the path alone",
         "wasm_objects" -> "write the path alone, as `objects`",
         "search" -> "write the directory alone — the `-L` is ours to add",
-        "include" -> "write the directory alone — the `-I` is ours to add",
-        "libs" -> "write the name alone — `m`, not `-lm`",
-        rest -> "write the word alone",
+        rest -> "write the name alone — `m`, not `-lm`",
     }
 }
 
@@ -282,7 +259,7 @@ fn lawful_opt_level(v: TomlValue) -> bool {
     match v {
         .Int(n) -> n >= 0 && n <= 3,
         .Str(s) -> s == "s" || s == "z",
-        .Float(_) or .Bool(_) or .Strs(_) or .Table(_) -> false,
+        .Bool(_) or .Strs(_) or .Table(_) -> false,
     }
 }
 
@@ -473,7 +450,7 @@ impl Reader {
         let e? = self.doc.entry("lifted", key) else { return null }
         let n: int? = match e.value {
             .Int(v) -> v,
-            .Str(_) or .Float(_) or .Bool(_) or .Strs(_) or .Table(_) -> null,
+            .Str(_) or .Bool(_) or .Strs(_) or .Table(_) -> null,
         }
         if n != null && n! >= 1 { return n }
         self
@@ -590,37 +567,14 @@ impl Reader {
         words
     }
 
-    /// The `[link]` headers: each a path from the package root, or a
-    /// system header spelled as C spells it, `<name.h>`.
-    fn headers() -> List<string> {
-        let words = self.linked("headers")
-        for w in words {
-            if !lawful_header(w) { self.speak(self.header_word(w)) }
-        }
-        words
-    }
-
     /// A `[link]` flag: `true` or `false`, absent read as `false`; any
     /// other value is refused and read as `false`.
     fn link_flag(key: string) -> bool {
         let e? = self.doc.entry("link", key) else { return false }
         match e.value {
             .Bool(b) -> b,
-            .Int(_) or .Float(_) or .Str(_) or .Strs(_) or .Table(_) -> {
+            .Int(_) or .Str(_) or .Strs(_) or .Table(_) -> {
                 self.speak(self.not_a_flag(e))
-                false
-            },
-        }
-    }
-
-    /// A `[build]` flag: `true` or `false`, absent read as `false`; any other value is refused and
-    /// read as `false`.
-    fn build_flag(key: string) -> bool {
-        let e? = self.doc.entry("build", key) else { return false }
-        match e.value {
-            .Bool(b) -> b,
-            .Int(_) or .Float(_) or .Str(_) or .Strs(_) or .Table(_) -> {
-                self.speak(self.not_a_build_flag(e))
                 false
             },
         }
@@ -631,7 +585,7 @@ impl Reader {
         let e? = self.doc.entry("link", key) else { return "" }
         match e.value {
             .Str(w) -> w,
-            .Bool(_) or .Int(_) or .Float(_) or .Strs(_) or .Table(_) -> {
+            .Bool(_) or .Int(_) or .Strs(_) or .Table(_) -> {
                 self.speak(self.not_a_name(e))
                 ""
             },
@@ -693,16 +647,6 @@ impl Reader {
         )
     }
 
-    fn header_word(word: string) -> Diag {
-        refusal(
-            "manifest.header_word",
-            self.entry_at(self.doc.entry("link", "headers")!),
-            "a header is a path from the package root or `<name.h>` — `${word}` is neither",
-            "here",
-            "write `\"vendor/x.h\"`, or a system header as `\"<x.h>\"`",
-        )
-    }
-
     fn not_a_name(e: TomlEntry) -> Diag {
         refusal(
             "manifest.link_name",
@@ -718,16 +662,6 @@ impl Reader {
             "manifest.link_flag",
             self.entry_at(e),
             "`${e.key}` under `[link]` is `true` or `false`",
-            "here",
-            "write `${e.key} = true`",
-        )
-    }
-
-    fn not_a_build_flag(e: TomlEntry) -> Diag {
-        refusal(
-            "manifest.build_flag",
-            self.entry_at(e),
-            "`${e.key}` under `[build]` is `true` or `false`",
             "here",
             "write `${e.key} = true`",
         )
@@ -890,22 +824,6 @@ export fn no_source(root: string) -> Diag {
         "nothing to check under `${root}`: no `src/` and no program files",
         "",
         "add a `src/` directory, or a `.av` file directly under this root",
-    )
-}
-
-/// The voice for a directory `check` is handed that holds no manifest: it is no package's root, so
-/// nothing was checked — never a pass. `root` is the package it stands in, where one does.
-export fn no_manifest(dir: string, root: string?) -> Diag {
-    refusal(
-        "manifest.no_manifest",
-        null,
-        "`${dir}` holds no `avra.toml`: nothing was checked",
-        "",
-        if root == null {
-            "check a package's root — the directory its `avra.toml` stands in — or a source file by its path"
-        } else {
-            "it stands in the package at `${root!}`: check that root, or a source file by its path"
-        },
     )
 }
 

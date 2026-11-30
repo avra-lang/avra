@@ -1,0 +1,13 @@
+# Local worktrees (capture finished)
+- 278 worktrees: 162 dirty pushed as handoff/20261129-1807/local/<name>, 15 unpushed HEADs pushed, 101 already on origin.
+- 10 pushes refused by GitHub (most likely the old 101 MB blob in their history). Their commits are kept LOCALLY as refs/handoff/20261129-1807/local/<name> in the main repo:
+  - avra-ho 2eebe0fe4d58d8c1756681a2db45d44630e046a1
+  - avra-ho-c 8e97bb47c36eae9958631343ace03b2671394152
+  - avra-ho-land db0a54819d01c349191a132f75433c3dbb15f8eb
+  - avra-memhunt-cf50948fab 1438974e33da2c32c39f971306151fed30b589d2
+  - avra-nodes-probe cb6470ec5305096206d23a2ca19f2729be36560a
+  - avra-wisp-closure 797f896a14b481eb1c0edfe5a0153f38a549a62d
+  - agent-a4cf71cbd24c37b9a 46bb4000cac8fe4fa007e1c36314f8c2d7cc9f78
+  - agent-a67ce66e799b3f0f7 06c1bc47cb111085aa7c40e8e4bd3c758b3b5388
+  - agent-adb384272a2e41eed f13217147b718bb5c5208041b518d7d6c197b47e
+  - agent-ae65a9cdf272cf65d cd2525a09a6a85118bf12a41b577961cee23de2a

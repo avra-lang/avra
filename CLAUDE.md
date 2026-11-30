@@ -64,10 +64,9 @@ the body exists, answer:
 
 1. Is any loop a MAP/FILTER/FLAT-MAP? Comprehension (`?` works in
    element and iterable; predicates hoist into named fns).
-2. Building head-plus-tail? `concat` (a list METHOD) / `flatten`:
-   in std-avrac, core's FREE fn `flatten(xs)`; in any other package,
-   the prelude's List verb `xs.flatten()`, never a private copy;
-   never push-ceremony.
+2. Building head-plus-tail? `concat` (a list METHOD) / `flatten`
+   (core's FREE fn — `flatten(xs)`, never `xs.flatten()`), never
+   push-ceremony.
 3. Is a projection being spelled twice? The second spelling names a
    verb (`cx.int_at`, `expr_fps`) or uses the existing one.
 4. Does absence read straight? (`?? `, `?.`, if-null early return —
@@ -387,7 +386,8 @@ registry is the idiom engine's spec, written by dogfooding.
   among them — it captures the table that holds the registry, and
   EVERY HOOK A `Decls` ARMS is cleared in `let_go`: the four producer
   doors were not, and each turned attempt stood beside the next
-  (419 MB against 77). THE
+  (419 MB against 77); `make hooks-released` diffs the hook fields
+  against `disarm`/`let_go` and names the one left armed. THE
   PROCESS: a relation's rows stand in a process-wide store under their
   Db until `close()`, whoever else died. `make turn-memory-attack`
   holds it by memory: a rebuild that turns twelve times, under a
@@ -553,7 +553,7 @@ registry is the idiom engine's spec, written by dogfooding.
   linker, turns a call of the name into a call of the body
   (`hosted_within`).
   AND A SYMBOL IS THE WHOLE LINK'S, so three things are held where the
-  host fn stands (compiler/item_hosts.av's `program_hosts_owed`). WHO OPENS IT: a
+  host fn stands (compiler/whole.av's `host_fn_owes`). WHO OPENS IT: a
   dependency's host fn is the program's export only when the program's
   OWN sources import that package (lower.host_fn_unasked), and a build
   lists each as `host fn: <package> <name>`, fresh or kept. AND A
@@ -1087,16 +1087,6 @@ registry is the idiom engine's spec, written by dogfooding.
   When a computation is keyed AND its artifact is NAMED, derive both
   from ONE value (`settled_symbol`); two spellings of the identity a
   cache depends on is a wrong answer waiting for a second caller.
-- A CHECK THAT ASKS CAN WRITE: deciding whether a stale reader holds
-  must never re-work its answer. Asking a question settles it, and
-  what this process settles the store keeps. The part-aware meet
-  asked what a reader no longer standing had read, to tell whether
-  that read still held; the answer came back worked out and was
-  written standing where no root reaches it (a method seat's
-  `lowered_method_seat_default` across a rename), and the walk from
-  the cut, which goes down only, never saw it return. A decision about what a change
-  reaches reads what is held; a reader that stands no more is met
-  without asking.
 - Every diagnostic names a registered kind — its own identity,
   unique by construction — carries help or a structured fix where
   expressible, and has a golden rendering test.
@@ -1705,7 +1695,7 @@ Syntax the grammar lacks:
 - Instantiation is a statement: as a fn's tail it answers `void` — bind, then return the name; a component block is `key: value` ("declares no `List` field, so its block holds settings only") — not pinned.
 - A shell `${VAR}` in a string is Avra's interpolation ("`HOME` is not defined", or silently the binding's value); write `$VAR`.
 - `_` is a parameter name nowhere ("`_` is a keyword"); an unread seat is `_q`, and `let _ = f()` is the binding spelling.
-- A map's keys are text or a word — an int, a bool, an enum whose variants carry nothing — and nothing else yet: `Map<float, int>` is "a map's keys are text or a word … not `float`".
+- A map's keys are strings only ("a map's keys are strings, not `int`").
 - `xs ++ ys` is "expected BREAK"; `xs.concat(ys)` or `[..xs, ..ys]`.
 - `List` has `all`, not `every`.
 - A spread's refusals are laws, not pending sugar (`..` is one spelling in a record literal, list, map, variadic seat, call's named seats and pattern): a record spreads only under its type's name (`{ ..a, x: 3 }` is a map: "`..` in a map spreads a map, found `P`"); a record pattern's `..` discards, so `P { x, ..rest }` is "expected `}` to close the `match`"; a list spreads only into its own element type; `f(..xs)` into fixed seats is "`..` spreads into a seat that takes the rest of the arguments"; `is` over a list or record pattern binds only under `if` (`type.is_bind`) and a refutable destructuring `let` needs its `else` (`type.let_pattern`).
@@ -1734,7 +1724,7 @@ Wants the typer does not carry yet:
 - A bound method as a value (`xs.any(self.rides)`) is read as a property ("no field `rides` on `S`"); write `(k) -> self.rides(k)`.
 - `it` through a self-method wrapper (`xs.any(self.rides(it))`) is "`it` has no element here"; `it` binds to the nearest call, and a pipe stage is such a call.
 - `[1, 2].join(",")` is "`join` reads a list of text, this one holds `int`"; map to text first.
-- `==`, `contains`/`index_of` and a literal pattern compare by value — derived, never written: a record field by field, an enum by variant and then payload, a list by length and then element. A value with a part that does not compare (a float inside a composite, a fn, a cell, a map, a task, a type that holds itself) is refused, "`==` compares by value — a value whose every part does: …". A hand-rolled `fn same_<t>(a: T, b: T) -> bool` is `compiler.trait_family`'s finding: write `==`, or license the fn if it is another law (identity by index, a key over some fields).
+- `==`, `contains`/`index_of` and a literal pattern compare a scalar, text, a tagged enum, or a one-field record; two fields is "`==` compares by value — …", and an enum carrying a payload is refused too (help: match on it).
 - A named type is opaque at a seat and transparent at a read: a `Rows` seat refuses a computed `List<int>` ("wants `Rows`, found `List<int>`") and takes a literal.
 - `r catch null` answers the ok side, so `let x? = r catch null else { … }` is "a `catch` arm answers the ok side: `D`, this is `null`"; a `Result` read as absence is a `match` (`.Ok(d) -> d, .Err(_) -> null`).
 
@@ -1751,35 +1741,55 @@ Runtime facts, ours to ratify:
 
 ## How work lands
 
-- WORK LANDS THROUGH A TRAIN, AND ONLY A TRAIN. Program is the trunk;
-  nothing pushes to it but the landing.
-  1. A lane works on `lane/<lane>/<what>`, rebased onto `origin/program`.
-  2. PRE-FLIGHT, in the lane's own container: the tests the change
-     touches, `make keepers-static` (no compiler build: it runs the published wisp), every keeper over what it touches,
-     and `make try` (the compiler built twice) when it touches compiler
-     source. A keeper in `tools/gate/keepers.owed` that the change makes
-     pass has its line struck in the same branch. The lane then reports
-     `READY <branch> <sha>`.
-  3. THE TRAIN: the lead folds the ready branches into one commit over
-     program's head and pushes it to `gate/lane-train<N>`; `gate.yml`
-     runs every slice `tools/gate.sh list` names, from one seeded
-     compiler. Every keeper runs on every gate, and a red one is either
-     the train's or a line of `keepers.owed`, which names its owner.
-  4. A green train is pushed to program as that one commit (`land:
-     train<N> …`), and the landing makes its compiler the next gate's
-     builder.
+The single source for the landing path, Sprites, the watcher and the
+CI gates is `docs/2026_10_11_THE_PIPELINE.md`; the section below is the
+doctrine it expands.
 
-  `sh tools/work new|run|test|status|sprites|bind|unbind|done` keep the
-  lanes and their Sprites; none of them lands anything.
+- ALL WORK MOVES THROUGH SEVEN COMMANDS, and nothing else touches main:
+
+      sh tools/work new <name>   # a worktree ../avra-<name> off main, and its Sprite
+      sh tools/work run <cmd>    # run it on a GitHub runner (--sprite: the lane's Sprite), its exit status
+      sh tools/work test         # what this branch touches, on this lane's Sprite
+      sh tools/work land         # push, PR, arm auto-merge — no Sprite involved
+      sh tools/work status       # PRs and their merge state; each lane and its Sprite
+      sh tools/work sprites      # every Sprite at a glance; `--fix [name]` repairs
+      sh tools/work unbind       # end this lane's run, free its Sprite, keep the worktree
+      sh tools/work done --remove-worktree   # remove this lane too: ONLY with the owner's say-so
+
+  Main lives on GitHub (avra-lang/avra): squash merges, linear history,
+  no direct pushes. It requires the `test` check AND that a branch be up
+  to date with it, and auto-merge lands a green, current PR by itself,
+  one at a time. A local main
+  only follows `origin/main` (the reference-transaction hook refuses any
+  other update; a deliberate repair sets `AVRA_MAIN_OVERRIDE="<reason>"`).
+- THE PR IS THE TRAIN, AND THERE IS NO MERGE QUEUE (dropped 2026-10-11:
+  its only real value was testing `main` plus every PR ahead, which
+  "require up to date" gives back for free one PR at a time, while the
+  queue cost trains that tested many PRs at once — one red suite killed
+  them all — HEADGREEN batching and a rebase treadmill). A PR's `test`
+  check IS the gate, on the PR's own tree (`.github/workflows/
+  checks.yml`): fmt on its changed `.av`, idioms and suites over the
+  packages it TOUCHES, the compiler-dependent keepers, the seed check and
+  the affected packages' suites; a PR that touches no `.av`, no package
+  and no compiler source builds nothing. Before it builds anything it
+  runs the keepers that need NO COMPILER (`make keepers-static`, half a
+  minute), so a refusal one of them speaks stops on the PR. Because the
+  branch must be up to date, the tree it tests already holds `main`, so a
+  cross-PR interaction (two individually-green PRs
+  colliding on a latent bug) is caught on the later PR's own run. THE
+  COMPILER IS CACHED BY
+  ITS OWN SOURCE (`tools/compiler_paths.sh`): a tree whose compiler is
+  main's takes main's binary; otherwise the newest cached binary builds
+  the tree twice (the generation law), and one too old to read it — new
+  syntax, a new refusal about its own source — fails that build and the
+  tree BOOTSTRAPS from the committed seed. Main's own push run caches
+  the compiler every run starts from.
 - A LANE ITERATES WITH `make try`, NEVER `make avra`: it builds the
   compiler with the STANDING `build/avra` into `build/avra-try` and never
   replaces the builder, so its store stays warm (a leaf edit, ~4 s held
   464/466) and `./avra-try <cmd>` probes the change. `make avra` is for
   a change the compiler must READ to build itself — codegen, the front
   end, a refusal about its own source — and before landing.
-- THE TREE'S INSTRUMENTS ARE ONE PROGRAM, `./wisp <command>`
-  (packages/wisp); `./wisp --compiler <avra> <command>` names the compiler
-  that builds it.
 - A PRE-COMMIT HOOK refuses staged `.av` that is not canonical; the fix
   it prints is `build/avra fmt --write <files>`. Never `--no-verify`.
 - HEAVY RUNS GO ON SPRITES, ONE SPRITE A LANE: `sh tools/work run <cmd>`
@@ -1829,10 +1839,10 @@ Runtime facts, ours to ratify:
   hold is asked under a name made to fit and ITS ANSWER IS READ. A run
   that stood still says for how long in its own output, and `work
   sprites` shows it beside how long the run has been quiet.
-- A BRANCH IS REBASED ONTO `origin/program` ONLY, never onto another
+- A BRANCH IS REBASED ONTO `origin/main` ONLY, never onto another
   unlanded branch: that lands the other branch's work unverified. A
-  branch built on a stale base moves with `git rebase --onto
-  origin/program <old-base> <branch>`, which carries only its own commits.
+  branch built on a stale local main moves with `git rebase --onto
+  origin/main main <branch>`, which carries only its own commits.
 - A PID IS CHECKED BEFORE IT IS KILLED. A recorded pid is reused once
   its process exits; read `ps -o command= -p <pid>` first.
 - A TOOL IS RUN FOR REAL ONCE BEFORE IT BECOMES A DEFAULT. Fixtures
@@ -1860,11 +1870,21 @@ Runtime facts, ours to ratify:
   `main` deadlocked the merge queue — main could not move because that
   lane's own PR was failing the train.)
 
-- THE GATE IS THE TRAIN'S, AND THE PRE-FLIGHT IS THE LANE'S.
-  `tools/gate_changed.sh` is the changed-file checks in one definition —
-  the static keepers, `fmt --check` on the changed `.av`, `check
-  --baseline` on every affected package — and a lane runs it
-  (`--no-keepers` once its keepers ran) before it reports ready.
+- GITHUB'S RUNNERS ARE THE ONLY GATE. `tools/gate_changed.sh` is the
+  gate's checks in one definition — the static keepers, `fmt --check`
+  on the changed `.av`, `check --baseline` on every affected package —
+  and checks.yml runs it on every PR, plus the compiler-dependent
+  keepers, the seed check and the affected packages' suites.
+  `tools/work land`
+  checks formatting alone, with the compiler the worktree already
+  holds, and asks no other machine; a lane that wants the whole gate
+  before pushing runs that script through `work run`.
+- A GREEN PR LANDS ITSELF, AND A STALE ONE IS REFRESHED. An armed PR
+  that falls behind `main` is updated by the watcher
+  (`tools/pr_watcher.py`, `gh pr update-branch`) so "up to date" is met
+  without a human; the watcher also arms a green PR, names a conflict
+  and cancels a closed PR's run. `work status` shows each PR's check,
+  its merge state and whether auto-merge is armed.
 - MEASURE, THEN CHANGE. `make census CMD="check <pkg>"` gives EXACT
   retain/release/list-write counts and, with the per-caller tables,
   who causes them; `AVRA_SAMPLE=<secs> sh tools/watch.sh 6000 ./avra
@@ -1912,8 +1932,8 @@ Runtime facts, ours to ratify:
   that agree hide the one that forks.
 - A `check` HIT ON `.avra-cache` EXAMINES NOTHING, AND A SECOND
   BINARY ON UNCHANGED SOURCE CAN SILENTLY HIT THE FIRST'S ENTRY.
-  A check's and a build's kept answers are keyed by the
-  COMPILER'S OWN BYTES digest (`own_print`, cli's commands/disk_host.av)
+  `Workspace.checked`/`build_program` key their store by the
+  COMPILER'S OWN BYTES digest (`compiler_print`, compiler/build.av)
   beside a `.avra-cache` directory, so building or checking with a
   SECOND binary over the SAME source can read the FIRST binary's
   kept warnings or kept binary outright — a differential build

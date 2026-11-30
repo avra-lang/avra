@@ -53,7 +53,7 @@ use features.{
     arg_lit,
     bound_decl_of,
 }
-use features.enums.{binders}
+use features.enums.{answering_arms, binders}
 use @std.errors.{Loc}
 use @std.meta.{Subject}
 
@@ -213,9 +213,6 @@ export enum RuleType {
 /// name.
 export type DeclaredType = { package: string, name: string }
 
-/// A free `fn` declaration's own name and its written answer, spelled (`void` where it writes none).
-export type FnHead = { name: string, answer: string }
-
 fn interned_rule_type(t: Ty?, decls: Decls) -> RuleType? {
     let held? = t else { return null }
     RuleType.Interned(held, decls)
@@ -354,19 +351,6 @@ impl Code {
         }
     }
 
-    /// This node's own NAME AND ANSWER — a free `fn` declaration's — absent for every other shape,
-    /// an `extern fn` among them: a rule reading a fn's whole signature reads its params through
-    /// `fn_params` and the rest here.
-    fn fn_head() -> FnHead? {
-        match self.at {
-            .Stmt(id) -> match self.of.view.store.stmt(id) {
-                .FnDecl(name, _, _, ret, _) -> FnHead { name: name.text(), answer: ret?.text() ?? "void" },
-                _ -> null,
-            },
-            _ -> null,
-        }
-    }
-
     /// Whether this node is a struct literal — false for every other
     /// seat, `.Field` included: a rule guards `lit.is_struct_lit()`
     /// before reading `lit.kids()` as its fields.
@@ -485,6 +469,15 @@ impl Code {
     /// call, never a name merely read as a method's own RECEIVER.
     fn call_args() -> List<Code> { [self.held(a) for a in self.syntax().call_args()] }
 
+    /// What a name USE resolves to — null for a Stmt/Pat seat and
+    /// for an expression that names nothing.
+    fn binding() -> Binding? {
+        match self.at {
+            .Expr(id) -> self.analysed().names.binding(id),
+            .Stmt(_) or .Pat(_) or .Field(_, _) or .Param(_, _) -> null,
+        }
+    }
+
     /// The type this expression was typed at — null for a Stmt/Pat
     /// seat, since only an expression answers one.
     fn type() -> RuleType? {
@@ -492,6 +485,13 @@ impl Code {
             .Expr(id) -> self.of.facts.type_at(id),
             .Stmt(_) or .Pat(_) or .Field(_, _) or .Param(_, _) -> null,
         }
+    }
+
+    /// The bound name's DECLARED type — the annotation or signature
+    /// that named it, never a later narrow.
+    fn declared() -> Ty? {
+        let b? = self.binding() else { return null }
+        declared_ty(self.analysed(), self.at, b)
     }
 
     /// PURITY: evaluating this code has no effect and answers the
@@ -516,6 +516,39 @@ impl Code {
             .Expr(id) -> pure_at(self.of, id),
             .Stmt(_) or .Pat(_) or .Field(_, _) or .Param(_, _) -> false,
         }
+    }
+
+    /// A `match`'s ANSWERING-ARM count — the same count F2040 reads
+    /// to tell a PROJECTION (one) from a REGISTRY (two or more);
+    /// null for anything that is not a `match`.
+    fn answering() -> int? {
+        match self.at {
+            .Expr(id) -> match self.of.view.store.expr(id) {
+                .Match(_, arms) -> answering_arms(self.of.view.store, self.analysed().names, arms),
+                _ -> null,
+            },
+            .Stmt(_) or .Pat(_) or .Field(_, _) or .Param(_, _) -> null,
+        }
+    }
+
+    /// Whether this `match` is a REGISTRY (two or more answering
+    /// arms) — false for a projection and for anything that is not
+    /// a `match` at all.
+    fn is_registry() -> bool {
+        match self.answering() {
+            n? -> n >= 2
+            null -> false
+        }
+    }
+
+    /// This node's own declaration's `///` doc, its lines joined — null
+    /// where it wrote none, and for every node that is not a declaring
+    /// statement itself (a call inside a body answers null, not its
+    /// enclosing fn's doc).
+    fn doc() -> string? {
+        let d? = self.declaring() else { return null }
+        let lines? = self.analysed().view.decls.doc_of(d) else { return null }
+        lines.join("\n")
     }
 
     /// This fn declaration's own body, in this code's store; absent for any other node.
@@ -727,7 +760,7 @@ impl Code {
     /// `.Param(i)` index never collides with another fn's.
     fn names_this(e: ExprId, b: Binding) -> bool {
         match self.analysed().names.binding(e) {
-            x? -> root_binding(self.analysed().names, x) == b
+            x? -> same_binding(root_binding(self.analysed().names, x), b)
             null -> false
         }
     }
@@ -1084,12 +1117,18 @@ fn filter_cond(c: CompClause) -> ExprId? {
     match c { .Head(_, _, _, _) -> null, .Filter(cond) -> cond }
 }
 
+fn same_span(a: Span?, b: Span?) -> bool {
+    let av? = a else { return b == null }
+    let bv? = b else { return false }
+    av.lo == bv.lo && av.hi == bv.hi
+}
+
 /// Whether `other` is a REAL, DIFFERENT span from `mine` — absent
 /// (a generated node) is never a sibling, and neither is one sharing
 /// `mine`'s own span.
 fn sibling_span(mine: Span?, other: Span?) -> bool {
     let ov? = other else { return false }
-    mine != ov
+    !same_span(mine, ov)
 }
 
 /// `e`'s own FORCE subject — the value under `!` — null for every

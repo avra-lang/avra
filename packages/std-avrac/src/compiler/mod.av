@@ -28,9 +28,8 @@
 //!   format/    the AST's source projection (`avra fmt`)
 //!   dev/       the compiler's own proofs: attacks, diagnostic witnesses
 use @std.program.token_columns.{TokenRoles, token_roles}
-use core.{flatten, some_list, row_for, PayloadRow, node_payload_rows, has_anchor, wreck}
+use core.{flatten, some_list, row_for, PayloadRow, node_payload_rows, has_anchor, engine_parse}
 use @std.meta.{Field}
-use @std.relation.stable.{text_hash}
 use @std.grammar.{Grammar, Build, Seq, Diagnostic, Ready, ready, node_builder_name, defect}
 use grammar.{avra_known_terminals, avra_lexeme, token_classes_worn}
 use compiler.format.{rule_scale, worded_nodes}
@@ -107,8 +106,6 @@ use features.collects.{collects}
 /// keyword list.
 export type Language = {
     features: List<LanguageFeature>,
-    // which language this is: its features' names, in order, which is the language
-    identity: int,
     // every builder under its name — the parse dispatches a node's
     // build through one lookup, where it walked every feature's rows
     builders: Map<string, BuilderRow>,
@@ -157,7 +154,6 @@ export fn assemble(features: List<LanguageFeature>) -> Language {
     if !defects.is_empty() { return unassembled(features, defects) }
     Language {
         features: features,
-        identity: language_identity(features),
         builders: with_nodes(builder_index(features), rows, refusal_builders(features), g),
         syntax: rd,
         wordings: wordings.found,
@@ -281,15 +277,11 @@ fn rows_of(features: List<LanguageFeature>, codes: List<DiagCode>) -> LanguageRo
     }
 }
 
-/// A language's identity: its features' names, in order, since feature order is the language.
-fn language_identity(features: List<LanguageFeature>) -> int { text_hash(features.map(it.name).join(",")) }
-
 /// Assembly refused: the defects, projected, are the language's
 /// diagnostics.
 fn unassembled(features: List<LanguageFeature>, defects: List<Diagnostic>) -> Language {
     Language {
         features: features,
-        identity: language_identity(features),
         builders: {},
         syntax: null,
         wordings: {},
@@ -435,33 +427,20 @@ export fn language_features() -> List<LanguageFeature> {
 /// merge, the validation and the first sets are one value the
 /// whole run shares.
 export once fn avra() -> Language {
-    let lang = avra_assembled()
+    let lang = assemble(language_features())
     lang with { untold: generated_parse(lang) }
 }
 
-/// The language as its grammar alone, read by the engine: the GENERATOR's own input (`avra
-/// grammar`), never a parse of a program. A stale parser is made again from it.
-export once fn avra_assembled() -> Language {
-    assemble(language_features())
-}
-
-/// The generated parser's tables for `lang`; absent only where it has no grammar. Avra's own grammar
-/// parses through the generated parser alone: one made from another grammar than this compiler's
-/// TRAPS, naming how to make it again — there is no engine path to fall back to.
+/// The generated parser's tables for `lang`, absent where its grammar is not the one the parser
+/// was made from, or the engine is asked to run every parse.
 fn generated_parse(lang: Language) -> UntoldParse? {
     let rd? = lang.syntax else { return null }
-    if grammar_print(rd) != avra_print { wreck(stale_parser()) }
+    if engine_parse() || grammar_print(rd) != avra_print { return null }
     UntoldParse {
         rows: [lang.builders.get(name) for name in avra_builders],
         kinds: [avra_lexeme().kind_of(term) for term in avra_terms],
         worn: token_classes_worn(),
     }
-}
-
-/// One nameless source parsed on the grammar engine, whatever the generated parser's state: how the
-/// generator writes its own output canonically.
-export fn parse_on_engine(text: string) -> Parsed {
-    parse_program(avra_assembled(), new_source_file("<source>", text), BlockWords {})
 }
 
 /// The canonical language over one nameless source — a lone source
@@ -470,8 +449,9 @@ export fn parse_source(text: string) -> Parsed {
     parse_program(avra(), new_source_file("<source>", text), BlockWords {})
 }
 
-fn stale_parser() -> string {
-    "avra: compiler/untold_parser.av was made from another grammar than this compiler's — regenerate it with `./wisp parser --write --avra <this compiler>` and build again"
+/// The canonical language's whole pipeline over one nameless source.
+export fn analyze_source(text: string) -> Analysis {
+    avra().analyze(new_source_file("<source>", text))
 }
 
 fn no_computed_fn(by: string) -> string {

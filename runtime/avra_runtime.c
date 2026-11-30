@@ -60,7 +60,6 @@
 #include <time.h>
 #include <unistd.h>
 #include "avra_box.h"
-#include "avra_settings.h"
 // THE SLABS (below, beside `fresh`) need a reserved address range, which a wasm module has no way to
 // ask for: there the small blocks stay malloc's. `-DAVRA_SLABS=0` builds a host runtime without them,
 // the control a measurement of them runs against.
@@ -106,8 +105,8 @@ static void words_put(Words* w, const char* s, size_t n) {
     }
 }
 
-static void words_fill(Words* w, int n, char c) {
-    for (; n > 0; n--) words_put(w, &c, 1);
+static void words_fill(Words* w, int n) {
+    for (; n > 0; n--) words_put(w, " ", 1);
 }
 
 // `v` in `base`, written backwards from `end`; answers its first digit.
@@ -119,12 +118,9 @@ static char* digits_before(char* end, unsigned long long v, unsigned base) {
 static void rt_vfmt(Words* w, const char* fmt, va_list ap) {
     for (; *fmt; fmt++) {
         if (*fmt != '%') { words_put(w, fmt, 1); continue; }
-        int left = 0, zero = 0;
-        for (fmt++; *fmt == '-' || *fmt == '0'; fmt++) {
-            if (*fmt == '-') left = 1; else zero = 1;
-        }
+        int left = *++fmt == '-';
+        if (left) fmt++;
         int width = 0;
-        int number = 0;
         while (*fmt >= '0' && *fmt <= '9') width = width * 10 + (*fmt++ - '0');
         char held[24];
         char* end = held + sizeof held;
@@ -137,14 +133,12 @@ static void rt_vfmt(Words* w, const char* fmt, va_list ap) {
             s = end++;
         } else if (*fmt == 'd' || (fmt[0] == 'l' && fmt[1] == 'l' && fmt[2] == 'd')) {
             long long v = *fmt == 'd' ? va_arg(ap, int) : va_arg(ap, long long);
-            number = 1;
             if (*fmt == 'l') fmt += 2;
             char* at = digits_before(end, v < 0 ? 0ULL - (unsigned long long)v : (unsigned long long)v, 10);
             if (v < 0) *--at = '-';
             s = at;
         } else if (fmt[0] == 'l' && fmt[1] == 'l' && fmt[2] == 'x') {
             fmt += 2;
-            number = 1;
             s = digits_before(end, va_arg(ap, unsigned long long), 16);
         } else if (*fmt == 'p') {
             char* at = digits_before(end, (unsigned long long)(uintptr_t)va_arg(ap, void*), 16);
@@ -158,15 +152,9 @@ static void rt_vfmt(Words* w, const char* fmt, va_list ap) {
             end = (char*)fmt + 1;
         }
         int n = (int)(end - s);
-        // `0` pads a number with zeros after its sign, as printf does
-        if (zero && number && !left) {
-            if (*s == '-') { words_put(w, s, 1); s++; n--; width--; }
-            words_fill(w, width - n, '0');
-        } else if (!left) {
-            words_fill(w, width - n, ' ');
-        }
+        if (!left) words_fill(w, width - n);
         words_put(w, s, (size_t)n);
-        if (left) words_fill(w, width - n, ' ');
+        if (left) words_fill(w, width - n);
     }
 }
 
@@ -349,7 +337,7 @@ int64_t g_rc_retains, g_rc_releases, g_rc_frees, g_list_gets;
 int64_t g_list_pushes;
 static int64_t g_empty_made, g_empty_grown;
 static int64_t g_once_reads, g_once_steps;
-static int64_t g_copies, g_streqs, g_empty_opens;
+static int64_t g_copies, g_streqs;
 static int64_t g_boxes_made, g_bufs_made;
 static int64_t g_made_by_kind[8];
 
@@ -439,34 +427,10 @@ static void note_empty(Site* table, int64_t* slots, void* site, int64_t* total) 
     if (s) s->made++;
 }
 
-// A RETAIN AND THE RELEASE THAT CANCELS IT: a box retained, then released with no count moved
-// between, by the pair of sites (the move-at-last-use census). And A FREE AND THE ALLOC IT COULD
-// HAVE BEEN: a box freed, then the next box made of the same size class (the reuse census).
-typedef struct { void* made; void* dropped; int64_t n; int64_t bytes; } Pair;
-#define SITE_PAIRS (1 << 18)
-static Pair g_move_pairs[SITE_PAIRS];
-static int64_t g_move_slots = 0;
-static Pair g_reuse_pairs[SITE_PAIRS];
-static int64_t g_reuse_slots = 0;
-// A TEXT COMPARE BY ITS CALLER AND ITS CALLER'S CALLER: a compare a map's probe makes is the map row's,
-// and the row's caller is the fn that asked by text — the identity-by-text census.
-static Pair g_streq_pairs[SITE_PAIRS];
-static int64_t g_streq_pair_slots = 0;
-static void* g_retained_box = NULL;
-static void* g_retained_at = NULL;
-static void* g_freed_at = NULL;
-static int g_freed_row = 0;
-static void pair_in(Pair* table, int64_t size, int64_t* slots, void* made, void* dropped, int64_t bytes);
-static void report_pairs(const char* label, Pair* table, int64_t size, intptr_t slide);
-
 static void note_made(void* site, void* up, int64_t bytes) {
     g_last_box_bytes = bytes;
     g_last_made_site = site;
     note_block(bytes);
-    if (g_freed_at != NULL) {
-        if (size_row(bytes) == g_freed_row) pair_in(g_reuse_pairs, SITE_PAIRS, &g_reuse_slots, g_freed_at, site, bytes);
-        g_freed_at = NULL;
-    }
     if (!g_sites_census) return;
     Site* s = site_in(g_made_sites, &g_made_slots, site);
     if (s) { s->made++; s->count += bytes; }
@@ -487,18 +451,6 @@ static void note_copy(void* site) {
     if (s) s->made++;
 }
 
-// An open of the binary's own empty literal (`[]`, `{}`): no cell crosses, so it is no copy — it is
-// the allocation a first write into a fresh empty pays, by the Avra fn that wrote.
-static Site g_empty_open_sites[SITES];
-static int64_t g_empty_open_slots = 0;
-
-static void note_empty_open(void* site) {
-    g_empty_opens++;
-    if (!g_sites_census) return;
-    Site* s = site_in(g_empty_open_sites, &g_empty_open_slots, site);
-    if (s) s->made++;
-}
-
 // A RETAIN'S CALLER. The conditional ABI's prize is the retain
 // traffic at CALL SEATS, and `retained_args` reaches `.Call`/`.CallPtr`
 // alone — a managed list read (`avra_array_get_owned`) and a cell
@@ -510,24 +462,11 @@ static void note_empty_open(void* site) {
 static Site g_retain_sites[SITES];
 static int64_t g_retain_slots = 0;
 
-
-void note_retain(void* box, void* site) {
+void note_retain(void* site) {
     if (!g_sites_census) return;
-    g_retained_box = box;
-    g_retained_at = site;
     Site* s = site_in(g_retain_sites, &g_retain_slots, site);
     if (s) s->made++;
 }
-
-void note_release(void* box, void* site) {
-    if (!g_sites_census) return;
-    if (box == g_retained_box) pair_in(g_move_pairs, SITE_PAIRS, &g_move_slots, g_retained_at, site, 0);
-    g_retained_box = NULL;
-}
-
-// The strings `avra_streq` compares, by the Avra fn that asked.
-static Site g_streq_sites[SITES];
-static int64_t g_streq_slots = 0;
 
 // Boxes a row answered owned, by what they are: each label is a type
 // and the row (`List<int> by avra_array_sized`), counted where the
@@ -698,7 +637,6 @@ static void acc_report(void) {
     avra_say("alloc: %lld boxes, %lld list buffers\n",
             (long long)g_boxes_made, (long long)g_bufs_made);
     avra_say("rc: %lld copies, %lld string compares\n", (long long)g_copies, (long long)g_streqs);
-    avra_say("rc: %lld opens of an empty literal\n", (long long)g_empty_opens);
     for (int k = 0; k < ACC_KINDS; k++) {
         if (g_made_by_kind[k]) avra_say("alloc:   %-13s %lld\n", g_acc_name[k], (long long)g_made_by_kind[k]);
     }
@@ -718,10 +656,10 @@ static void acc_report(void) {
     intptr_t slide = image_slide();
 #ifdef AVRA_CENSUS
     if (g_sites_census) {
-        const char* top = getenv(AVRA_SET_CENSUS_TOP);
-        report_made("copy", g_copy_sites, top ? (int)avra_number(top, 10) : 12, slide);
+        report_made("copy", g_copy_sites, 12, slide);
         report_made("append", g_append_sites, 16, slide);
         report_made("push", g_push_sites, 16, slide);
+        const char* top = getenv("AVRA_CENSUS_TOP");
         report_made("made", g_made_sites, top ? (int)avra_number(top, 10) : 30, slide);
         report_made("made-up", g_made_up_sites, 30, slide);
         report_made("empty", g_empty_sites, top ? (int)avra_number(top, 10) : 30, slide);
@@ -729,20 +667,15 @@ static void acc_report(void) {
         report_made("insist", g_insist_sites, top ? (int)avra_number(top, 10) : 20, slide);
         report_made("retain", g_retain_sites, top ? (int)avra_number(top, 10) : 20, slide);
         report_labelled_sites("typed", g_type_at_sites, top ? (int)avra_number(top, 10) : 30, slide);
-        const char* rows_top = getenv(AVRA_SET_CENSUS_ROWS_TOP);
+        const char* rows_top = getenv("AVRA_CENSUS_ROWS_TOP");
         report_labelled_sites("rowcall", g_row_sites, rows_top ? (int)avra_number(rows_top, 10) : 30, slide);
-        report_made("streq", g_streq_sites, top ? (int)avra_number(top, 10) : 30, slide);
-        report_made("empty-open", g_empty_open_sites, top ? (int)avra_number(top, 10) : 30, slide);
-        report_pairs("move", g_move_pairs, SITE_PAIRS, slide);
-        report_pairs("reuse", g_reuse_pairs, SITE_PAIRS, slide);
-        report_pairs("streq-pair", g_streq_pairs, SITE_PAIRS, slide);
     }
-    const char* types_top = getenv(AVRA_SET_CENSUS_TYPES_TOP);
+    const char* types_top = getenv("AVRA_CENSUS_TYPES_TOP");
     report_types(types_top ? (int)avra_number(types_top, 10) : 40);
     report_sizes();
     report_deaths(slide);
 #endif
-    const char* wanted = getenv(AVRA_SET_MEM_SITES);
+    const char* wanted = getenv("AVRA_MEM_SITES");
     int limit = wanted ? (int)avra_number(wanted, 10) : 24;
     for (int shown = 0; shown < limit; shown++) {
         Site* top = NULL;
@@ -761,9 +694,9 @@ static void acc_report(void) {
     // AVRA_MEM_SITE=<unslid hex> replays that one site's sample
     // whatever its count; without it, every site whose sample never
     // balanced
-    const char* asked = getenv(AVRA_SET_MEM_SITE);
+    const char* asked = getenv("AVRA_MEM_SITE");
     uintptr_t asked_at = asked ? (uintptr_t)avra_number(asked, 16) + (uintptr_t)slide : 0;
-    if (avra_set_rc_guard()) {
+    if (getenv("AVRA_RC_GUARD")) {
         int replayed = 0;
         for (int i = 0; i < SITES && replayed < 6; i++) {
             Site* st = &g_sites[i];
@@ -787,54 +720,34 @@ static void acc_report(void) {
 #if AVRA_MEASURES_MEMORY
 static int64_t g_mem_ceiling;
 static int64_t g_mem_next;
-static const AvraPool* g_pool;
-
-// The pool's answers, or what a process with no pool installed answers: nothing to wait for and
-// nothing held.
-static int64_t pool_allowed(int64_t in_use) { return g_pool ? g_pool->allowed(in_use) : INT64_MAX; }
-static int64_t pool_let_go(int64_t in_use) { return g_pool ? g_pool->let_go(in_use) : INT64_MAX; }
-static int64_t pool_spare_at(void) { return g_pool ? g_pool->spare_at() : INT64_MIN; }
-static int64_t pool_held(void) { return g_pool ? g_pool->held() : 0; }
-static int64_t pool_free_bytes(void) { return g_pool ? g_pool->free_bytes() : INT64_MAX; }
+int64_t avra_pool_allowed(int64_t in_use);
+int64_t avra_pool_let_go(int64_t in_use);
+int64_t avra_pool_spare_at(void);
+int64_t avra_pool_held(void);
+int64_t avra_pool_free_bytes(void);
 #endif
-
-void avra_pool_install(const AvraPool* pool) {
-#if AVRA_MEASURES_MEMORY
-    g_pool = pool;
-    int64_t first_look = pool_free_bytes();
-    if (first_look < g_mem_next) g_mem_next = first_look;
-#else
-    (void)pool;
-#endif
-}
-
-void avra_pool_forked(void) {
-#if AVRA_MEASURES_MEMORY
-    if (g_pool) g_pool->forked();
-#endif
-}
 
 // Settled at load, for the reason `rc_guard_init` gives: a lazy
 // getenv inside this carries into every allocation's fast path.
 __attribute__((constructor))
 static void acc_settled(void) {
 #if AVRA_INSTRUMENTS
-    g_acc_on = avra_set_mem_stats();
+    g_acc_on = getenv("AVRA_MEM_STATS") != NULL;
 #endif
     g_acc_pid = acc_process();
     if (g_acc_on) atexit(acc_report);
-    const char* dump = getenv(AVRA_SET_MEM_DUMP_AT);
+    const char* dump = getenv("AVRA_MEM_DUMP_AT");
     if (g_acc_on && dump && *dump) g_dump_at = (int64_t)avra_number(dump, 10) << 20;
-    const char* wide = getenv(AVRA_SET_MEM_WIDE);
+    const char* wide = getenv("AVRA_MEM_WIDE");
     if (wide && *wide) g_wide_cells = (int64_t)avra_number(wide, 10);
 #if AVRA_MEASURES_MEMORY
-    const char* ceiling = getenv(AVRA_SET_MEM_CEILING_MB);
+    const char* ceiling = getenv("AVRA_MEM_CEILING_MB");
     if (ceiling && *ceiling) g_mem_ceiling = (int64_t)avra_number(ceiling, 10) << 20;
-    int64_t first_look = pool_free_bytes();
+    int64_t first_look = avra_pool_free_bytes();
     g_mem_next = first_look < g_mem_ceiling ? first_look : g_mem_ceiling;
 #endif
-    CENSUS(g_sites_census = avra_set_census_sites());
-    CENSUS(g_deaths_on = avra_set_census_deaths());
+    CENSUS(g_sites_census = getenv("AVRA_CENSUS_SITES") != NULL);
+    CENSUS(g_deaths_on = getenv("AVRA_CENSUS_DEATHS") != NULL);
 }
 
 static inline int accounting(void) { return g_acc_on; }
@@ -936,7 +849,7 @@ static int64_t g_mem_low = INT64_MIN;
 static void mem_looks(int64_t live, int64_t used, int64_t allowed) {
     int64_t limit = allowed < g_mem_ceiling ? allowed : g_mem_ceiling;
     g_mem_next = live + (limit - used);
-    int64_t spare = pool_spare_at();
+    int64_t spare = avra_pool_spare_at();
     g_mem_low = spare == INT64_MIN ? INT64_MIN : live - (used - spare);
 }
 
@@ -950,10 +863,19 @@ static void mem_ceiling_measure(int64_t taking) {
                (long long)(g_mem_ceiling >> 20));
         avra_trap(msg); // LICENSED traps.process_limit: the memory ceiling is a limit of the process
     }
-    int64_t allowed = pool_allowed(used);
+    int64_t allowed = avra_pool_allowed(used);
     if (allowed < 0) {
         char msg[160];
-        avra_fmt(msg, sizeof msg, g_pool->refused(allowed), (long long)(used >> 20));
+        if (allowed == -1) {
+            avra_fmt(msg, sizeof msg, "this run needs more than the machine's whole memory pool: %lld MB in use (AVRA_MEM_POOL_MB)",
+                   (long long)(used >> 20));
+        } else if (allowed == -2) {
+            avra_fmt(msg, sizeof msg, "other runs held the machine's memory pool past this run's wait: %lld MB in use (AVRA_MEM_POOL_WAIT_MS)",
+                   (long long)(used >> 20));
+        } else {
+            avra_fmt(msg, sizeof msg, "the machine's memory pool is held wholly by runs waiting for more, and this run holds the least of it: %lld MB in use",
+                   (long long)(used >> 20));
+        }
         avra_trap(msg); // LICENSED traps.process_limit: the pool is a limit of the machine
     }
     mem_looks(g_live_bytes + taking, used, allowed);
@@ -976,9 +898,9 @@ void avra_mem_settle(void) {
 #if AVRA_MEASURES_MEMORY
     if (g_mem_ceiling <= 0) return;
     int64_t used = mem_in_use();
-    int64_t held = pool_held();
-    int64_t allowed = pool_let_go(used);
-    if (pool_held() < held) mem_relieved();
+    int64_t held = avra_pool_held();
+    int64_t allowed = avra_pool_let_go(used);
+    if (avra_pool_held() < held) mem_relieved();
     mem_looks(g_live_bytes, used, allowed);
 #endif
 }
@@ -1312,6 +1234,7 @@ static void list_death_noted(AvraArray* a) {
     g_dead_len_cells[owned][row] += a->len;
     g_dead_laid[a->data == (int64_t*)(a + 1)]++;
 }
+typedef struct { void* made; void* dropped; int64_t n; int64_t bytes; } Pair;
 #define PAIRS (1 << 21)
 static Pair g_pairs[PAIRS];
 static int64_t g_pair_slots = 0;
@@ -1345,32 +1268,18 @@ static void death_born(Header* h) {
 #endif
 }
 
-static void pair_in(Pair* table, int64_t size, int64_t* slots, void* made, void* dropped, int64_t bytes) {
+__attribute__((unused)) static void pair_noted(void* made, void* dropped, int64_t bytes) {
     uint64_t k = ((uint64_t)(uintptr_t)made * 0x9E3779B97F4A7C15ull) ^ (uint64_t)(uintptr_t)dropped;
-    uint64_t i = (k >> 11) & (uint64_t)(size - 1);
+    uint64_t i = (k >> 11) & (PAIRS - 1);
     for (int step = 0; step < 64; step++) {
-        Pair* p = &table[i];
+        Pair* p = &g_pairs[i];
         if (p->n && p->made == made && p->dropped == dropped) { p->n++; p->bytes += bytes; return; }
         if (p->n == 0) {
-            if (*slots >= size / 2) return;
-            p->made = made; p->dropped = dropped; p->n = 1; p->bytes = bytes; (*slots)++;
+            if (g_pair_slots >= PAIRS / 2) return;
+            p->made = made; p->dropped = dropped; p->n = 1; p->bytes = bytes; g_pair_slots++;
             return;
         }
-        i = (i + 1) & (uint64_t)(size - 1);
-    }
-}
-
-__attribute__((unused)) static void pair_noted(void* made, void* dropped, int64_t bytes) {
-    pair_in(g_pairs, PAIRS, &g_pair_slots, made, dropped, bytes);
-}
-
-// Every pair a table holds, as `<label>: <first site> <second site> <count> <bytes>`, unslid.
-static void report_pairs(const char* label, Pair* table, int64_t size, intptr_t slide) {
-    for (int64_t i = 0; i < size; i++) {
-        Pair* p = &table[i];
-        if (p->n == 0) continue;
-        avra_say("%s: %p %p %lld %lld\n", label, p->made ? (void*)((char*)p->made - slide) : NULL,
-                p->dropped ? (void*)((char*)p->dropped - slide) : NULL, (long long)p->n, (long long)p->bytes);
+        i = (i + 1) & (PAIRS - 1);
     }
 }
 
@@ -1382,8 +1291,6 @@ static void death_noted(Header* h, int64_t block) {
     g_death_n[kind][row]++;
     g_death_b[kind][row] += block;
     g_cascade_boxes++;
-    g_freed_at = g_cascade_site;
-    g_freed_row = size_row(block);
 #if AVRA_SLABS
     if (!is_slab(h) || g_births == NULL) return;
     uint64_t* at = &g_births[((char*)h - g_slab_base) >> 4];
@@ -1596,7 +1503,7 @@ static void array_reclaim(void* p);
 static void array_poison(void* p);
 static void map_reclaim(void* p);
 static void guard_kept(void* p, Header* h);
-static inline int64_t index_bytes(AvraMap* m);
+static inline int64_t index_words(AvraMap* m);
 static void* box_clone(void* p);
 
 // DEBUG GUARD (AVRA_RC_GUARD=1): a box that reaches rc 0 is KEPT,
@@ -1612,14 +1519,10 @@ int avra_rc_guard_on = 0;
 // Settling it here keeps that path a load, an add and a store.
 __attribute__((constructor))
 static void rc_guard_init(void) {
-    avra_rc_guard_on = avra_set_rc_guard();
-    const char* budget = getenv(AVRA_SET_RC_LOG_BUDGET);
+    avra_rc_guard_on = getenv("AVRA_RC_GUARD") != NULL;
+    const char* budget = getenv("AVRA_RC_LOG_BUDGET");
     if (budget) g_log_budget = (size_t)avra_number(budget, 10);
 }
-#else
-// The word a program's inlined leaves read (the compiler carries them built with instruments):
-// here it is always off.
-const int avra_rc_guard_off __asm__(AVRA_LABEL(avra_rc_guard_on)) = 0;
 #endif
 static void* g_chain[64];
 static int g_chain_len = 0;
@@ -1784,12 +1687,12 @@ static char* sized_moved(char* p, size_t need) {
     }
     mem_ceiling_check((int64_t)(sizeof(Header) + room + 1));
     Header* moved = (Header*)realloc(h, sizeof(Header) + room + 1);
-    if (moved == NULL) avra_trap(WORDS("out of memory growing a value in place"));
+    if (moved == NULL) avra_trap("out of memory growing a value in place");
     return (char*)(moved + 1);
 }
 
 static char* sized_grown(char* p, size_t need) {
-    if (need >= UINT32_MAX) avra_trap(WORDS("a value is longer than its header can carry"));
+    if (need >= UINT32_MAX) avra_trap("a value is longer than its header can carry");
     Header* h = (Header*)p - 1;
     char* out = need <= sized_capacity(h) ? p : sized_moved(p, need);
     sized_resized((Header*)out - 1, need);
@@ -1934,7 +1837,7 @@ char avra_case_path[128] = {0};
 // Under AVRA_TRAP_TRACE, the stack a trap stood on, one frame a line, to stderr.
 static void trap_traced(void) {
 #ifndef __wasm__
-    if (!avra_set_trap_trace()) return;
+    if (!getenv("AVRA_TRAP_TRACE")) return;
     void* frames[64];
     backtrace_symbols_fd(frames, backtrace(frames, 64), 2);
 #endif
@@ -1947,8 +1850,8 @@ void avra_trap(const char* msg) {
         fputs("avra: while running ", stderr);
         fputs(g_case, stderr);
         if (avra_case_schedule >= 0) {
-            if (avra_case_path[0]) fprintf(stderr, " under path %s — " AVRA_SET_SCHED_PATH "=%s replays it", avra_case_path, avra_case_path);
-            else fprintf(stderr, " under schedule %lld — " AVRA_SET_SCHED_SEED "=%lld replays it", (long long)avra_case_schedule, (long long)avra_case_schedule);
+            if (avra_case_path[0]) fprintf(stderr, " under path %s — " "AVRA_SCHED_PATH" "=%s replays it", avra_case_path, avra_case_path);
+            else fprintf(stderr, " under schedule %lld — AVRA_SCHED_SEED=%lld replays it", (long long)avra_case_schedule, (long long)avra_case_schedule);
         }
         fputc('\n', stderr);
     }
@@ -1991,16 +1894,6 @@ void avra_puts(const char* s) {
 // scanned to the first difference.
 int64_t avra_streq(const char* a, const char* b) {
     CENSUS(g_streqs++);
-#ifdef AVRA_CENSUS
-    if (g_sites_census) {
-        Site* s = site_in(g_streq_sites, &g_streq_slots, AVRA_CALLER());
-        if (s) s->made++;
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wframe-address"
-        pair_in(g_streq_pairs, SITE_PAIRS, &g_streq_pair_slots, AVRA_CALLER(), __builtin_return_address(1), 0);
-#pragma clang diagnostic pop
-    }
-#endif
     // one box is one text: a literal compared at its own call site is
     // the same static box every time
     if (a == b) return 1;
@@ -2018,7 +1911,7 @@ int64_t avra_streq(const char* a, const char* b) {
 // Division by -1 is negation, which WRAPS on the smallest int as `-`
 // does; C leaves that one quotient undefined, so it is spelled.
 int64_t avra_int_div(int64_t a, int64_t b) {
-    if (b == 0) { avra_trap(WORDS("division by zero")); }
+    if (b == 0) { avra_trap("division by zero"); }
     if (b == -1) { return (int64_t)((uint64_t)0 - (uint64_t)a); }
     return a / b;
 }
@@ -2050,7 +1943,7 @@ int64_t avra_int_shl_overflows(int64_t a, int64_t b) {
 }
 
 int64_t avra_int_mod(int64_t a, int64_t b) {
-    if (b == 0) { avra_trap(WORDS("division by zero")); }
+    if (b == 0) { avra_trap("division by zero"); }
     if (b == -1) { return 0; }
     return a % b;
 }
@@ -2271,7 +2164,7 @@ static void array_marks(AvraArray* a, int words) {
 // or absent cell in a list made for scalars.
 __attribute__((noinline, cold, noreturn))
 static void packed_marked(void) {
-    avra_trap(WORDS("defect: an owned or absent cell written into a packed list")); // LICENSED traps.defect: a packed list is made only for a scalar element
+    avra_trap("defect: an owned or absent cell written into a packed list"); // LICENSED traps.defect: a packed list is made only for a scalar element
 }
 
 static inline void mark_put(AvraArray* a, int64_t i, uint8_t mark) {
@@ -2332,7 +2225,7 @@ void* avra_array_new_words(void) { return array_made(0, AVRA_CALLER(), 1); }
 // written by one fill. A count below zero makes the empty list.
 void* avra_array_filled_words(int64_t n, int64_t w) {
     if (n < 0) n = 0;
-    if (n >= CELL_CEILING) avra_trap(WORDS("a list grew past any possible size — a corrupted box")); // LICENSED traps.defect: no list holds more cells than this
+    if (n >= CELL_CEILING) avra_trap("a list grew past any possible size — a corrupted box"); // LICENSED traps.defect: no list holds more cells than this
     AvraArray* a = array_made(n, AVRA_CALLER(), 1);
     if (w == 0) memset(a->data, 0, (size_t)n * sizeof(int64_t));
     else for (int64_t i = 0; i < n; i++) a->data[i] = w;
@@ -2362,7 +2255,7 @@ static void guard_kept(void* p, Header* h) {
         if (a->site) acc_site(a->site, -array_bytes(a), -1);
         if (!laid_out(a)) acc_add(ACC_BUF, -(int64_t)array_buf_bytes(a));
     } else if (avra_kind(h) == KIND_MAP) {
-        acc_add(ACC_INDEX, -index_bytes((AvraMap*)p));
+        acc_add(ACC_INDEX, -index_words((AvraMap*)p) * (int64_t)sizeof(int64_t));
     }
     acc_box(avra_kind(h), -(int64_t)(sizeof(Header) + box_bytes(h)));
     avra_set_kind(h, KIND_DEAD);
@@ -2561,7 +2454,7 @@ __attribute__((noinline))
 static void push_grown(AvraArray* a, int64_t v, uint8_t mark, void* pusher) {
     if (mark != 0 && avra_packed(a)) packed_marked();
     if (a->len == a->cap) {
-        if (a->cap >= CELL_CEILING || a->cap < 0) avra_trap(WORDS("a list grew past any possible size — a corrupted box")); // LICENSED traps.defect: a corrupted box
+        if (a->cap >= CELL_CEILING || a->cap < 0) avra_trap("a list grew past any possible size — a corrupted box"); // LICENSED traps.defect: a corrupted box
         array_grow(a, pusher);
     }
     a->data[a->len] = v;
@@ -2588,7 +2481,7 @@ void avra_push_moved_grown(void* arr, void* v) {
 void avra_array_reserve(void* arr, int64_t spare) {
     AvraArray* a = (AvraArray*)arr;
     while (a->cap - a->len < spare) {
-        if (a->cap >= CELL_CEILING || a->cap < 0) avra_trap(WORDS("a list grew past any possible size — a corrupted box"));
+        if (a->cap >= CELL_CEILING || a->cap < 0) avra_trap("a list grew past any possible size — a corrupted box");
         array_grow(a, __builtin_return_address(0));
     }
 }
@@ -2608,7 +2501,7 @@ void avra_array_reserve(void* arr, int64_t spare) {
 // scope releases both the subject and the answer, and a reference
 // that escapes through `!` must survive its subject's release.
 void* avra_insist(void* p) {
-    if (!p) { avra_trap(WORDS("unwrapped an absent value")); }
+    if (!p) { avra_trap("unwrapped an absent value"); }
     CENSUS(note_insist(__builtin_return_address(0)));
     avra_rc_retain(p);
     return p;
@@ -2618,13 +2511,13 @@ void* avra_insist(void* p) {
 // memory pass chooses it wherever the subject stands past every use of
 // the answer, and the owned twin below everywhere else.
 void* avra_unwrap(void* p) {
-    if (!p) { avra_trap(WORDS("unwrapped an absent value")); }
+    if (!p) { avra_trap("unwrapped an absent value"); }
     return p;
 }
 
 // `v!` whose answer outlives its subject: the same box, its own +1.
 void* avra_unwrap_owned(void* p) {
-    if (!p) { avra_trap(WORDS("unwrapped an absent value")); }
+    if (!p) { avra_trap("unwrapped an absent value"); }
     CENSUS(note_insist(__builtin_return_address(0)));
     avra_rc_retain(p);
     return p;
@@ -2684,7 +2577,7 @@ static void once_grow(void) {
     int cap = g_once_cap == 0 ? 256 : g_once_cap * 2;
     OnceSlot* slots = (OnceSlot*)realloc(g_once, (size_t)cap * sizeof(OnceSlot));
     int* ix = (int*)calloc((size_t)cap * 4, sizeof(int));
-    if (slots == NULL || ix == NULL) { avra_trap(WORDS("out of memory growing the `once` cache")); } // LICENSED traps.process_limit: out of memory is a limit of the process
+    if (slots == NULL || ix == NULL) { avra_trap("out of memory growing the `once` cache"); } // LICENSED traps.process_limit: out of memory is a limit of the process
     g_once = slots;
     g_once_cap = cap;
     free(g_once_ix);
@@ -2744,7 +2637,7 @@ static int64_t own_bytes(Header* h) {
     if (k == KIND_STATIC || k == KIND_DEAD) return 0;
     switch (KIND_SHAPE(k)) {
         case KIND_ARRAY: return array_bytes((AvraArray*)(h + 1));
-        case KIND_MAP: return (int64_t)(sizeof(Header) + sizeof(AvraMap)) + index_bytes((AvraMap*)(h + 1));
+        case KIND_MAP: return (int64_t)(sizeof(Header) + sizeof(AvraMap)) + index_words((AvraMap*)(h + 1)) * (int64_t)sizeof(int64_t);
         case KIND_STR:
         case KIND_BYTES: return (int64_t)(sizeof(Header) + h->len + 1);
         default: return (int64_t)(sizeof(Header) + h->len);
@@ -2890,7 +2783,7 @@ void avra_once_slot_commit(void* key, void* value, void** slot) {
 
 // `v!` on a PAIR nullable — the flag guards, the value passes.
 int64_t avra_insist_scalar(int64_t present, int64_t value) {
-    if (!present) { avra_trap(WORDS("unwrapped an absent value")); }
+    if (!present) { avra_trap("unwrapped an absent value"); }
     return value;
 }
 
@@ -3053,7 +2946,7 @@ static int g_alias_log = 0;
 
 __attribute__((constructor))
 static void alias_log_init(void) {
-    g_alias_log = avra_set_alias_log();
+    g_alias_log = getenv("AVRA_ALIAS_LOG") != NULL;
 }
 #else
 enum { g_alias_log = 0 };
@@ -3087,6 +2980,7 @@ void avra_cell_forget(void* slot) {
 void* avra_cell_unique(void* slot) {
     void* p = *(void**)slot;
     if (!is_shared(p)) return p;
+    CENSUS(note_copy(AVRA_CALLER()));
     g_clone_site = AVRA_CALLER();
     void* c = box_clone(p);
     alias_log_clone(g_clone_site, c);
@@ -3115,7 +3009,7 @@ void* avra_cell_thawed(void* slot) {
 // A seat its caller must open was handed the binary's own data.
 __attribute__((noinline, cold, noreturn))
 void avra_seat_static(void) {
-    avra_trap(WORDS("defect: a writing seat was handed the binary's own data, unopened")); // LICENSED traps.defect: a caller left a writing seat's box unopened
+    avra_trap("defect: a writing seat was handed the binary's own data, unopened"); // LICENSED traps.defect: a caller left a writing seat's box unopened
     abort();
 }
 
@@ -3230,7 +3124,7 @@ void avra_slot_put_logged(void* arr, int64_t i, int64_t v) {
 // A write landed in the binary's own data.
 __attribute__((noinline, cold, noreturn))
 static void avra_wrote_static(void) {
-    avra_trap(WORDS("defect: a write landed in the binary's own data — a box never opened for writing")); // LICENSED traps.defect: a writer skipped the open of a static box
+    avra_trap("defect: a write landed in the binary's own data — a box never opened for writing"); // LICENSED traps.defect: a writer skipped the open of a static box
 }
 
 // A slot write into a box with a flag set: the binary's own data
@@ -3313,7 +3207,7 @@ void avra_slot_set_maybe_owned(void* arr, int64_t i, int64_t present, void* v) {
 // list traps as the pop would.
 int64_t avra_array_last_present(void* arr) {
     AvraArray* a = (AvraArray*)arr;
-    if (a->len == 0) avra_trap(WORDS("pop on an empty list"));
+    if (a->len == 0) avra_trap("pop on an empty list");
     return !(avra_mark_at(a, a->len - 1) & MARK_ABSENT);
 }
 
@@ -3327,7 +3221,7 @@ int64_t avra_slot_present(void* arr, int64_t i) {
 
 // Two arrays keep the written order (keys owned — the map holds
 // its own reference to every key; values marked owned at set) and
-// an index over key hashes finds a slot. Kind 2.
+// an open-addressing index over key hashes finds a slot. Kind 2.
 //
 // KEYS ARE REQUEST DATA — headers, query parameters, JSON object keys —
 // so a hash an adversary can predict is a probe chain an adversary can
@@ -3342,14 +3236,14 @@ int64_t avra_slot_present(void* arr, int64_t i) {
 // - A PROBE PAST THE TRIPWIRE REKEYS THE MAP under SipHash-1-3 —
 //   a seed-independent weakness in the fast hash, or a leaked seed,
 //   costs that one map a slower hash, never a quadratic one.
-// The index finds a key's slot; its shapes are below ("The index").
+// A probe steps by growing strides (1, 2, 3, …), which visits every
+// word of a power-of-two index and keeps runs short where a step of one
+// lets them merge. An index word holds the slot + 1 in its low half
+// (0 is empty) and the key's hash in its high half, so a probe passing
+// another key's word rarely reads that key's text. The word before the
+// index says which hash filed it.
 
-// The chunks a probe may step past its home before the map is filed
-// again keyed. An honest table five to a chunk walks up to a dozen at a
-// million keys, one more each time the table doubles; a chain an
-// adversary built fills a chunk per seven colliding keys and passes 64
-// within a few hundred.
-enum { PROBE_TRIPWIRE = 64 };
+enum { PROBE_TRIPWIRE = 128 };
 
 // The fast hash's seed and secret; then SipHash's key.
 static uint64_t g_text_key[2];
@@ -3399,7 +3293,7 @@ __attribute__((constructor(101)))
 static void hash_seeded(void) {
     uint64_t w[4];
 #if AVRA_INSTRUMENTS
-    const char* pinned = getenv(AVRA_SET_HASH_SEED);
+    const char* pinned = getenv("AVRA_HASH_SEED");
 #else
     const char* pinned = NULL;
 #endif
@@ -3478,165 +3372,21 @@ static uint64_t sip_hash(uint64_t k0, uint64_t k1, const char* s, size_t n) {
     return v0 ^ v1 ^ v2 ^ v3;
 }
 
-// ── The index ───────────────────────────────────────────────────
-//
-// A map's index is ONE block: a head, then what its mode keeps.
-// - UNBUILT (icap 0, no block): static data arrives so, and so does a
-//   fresh map; the first lookup builds the index its keys need.
-// - SMALL (icap -1): up to SMALL entries, in entry order an 8-bit tag of
-//   each key's hash and the hash's low 32 bits — the head, the tags and
-//   the bits 64 bytes. A lookup compares the eight tags at once, the
-//   bits where a tag matches, and the text only then — no table.
-// - CHUNKED (icap > 0, a power of two): `icap` chunks of one cache line
-//   each — seven tags, an overflow count, seven words. A word is an
-//   entry's slot + 1 in its low half (0 is none) and the low 32 bits of
-//   its key's hash above; its tag, 7 bits of the same hash with the top
-//   bit set (0 is an empty place). A lookup reads its home chunk, compares
-//   the seven tags at once, reads only the words whose tag matches and
-//   whose hash bits agree, and the text only then: one cache line, most
-//   often, for a hit or a miss. A chunk's OVERFLOW counts the keys whose
-//   probe passed it full, so a miss ends at the first chunk nothing
-//   passed — a remove frees its place and counts its passes back, and the
-//   index never holds a tombstone. Chunks step by growing strides (one,
-//   two, three, …), which visits every chunk of a power-of-two table. A
-//   word carries its key's hash bits, so the table grows without hashing
-//   a key again.
-//
-// A REMOVE LEAVES A HOLE IN THE ENTRIES, never a shift: the entry's key
-// and value are released and its cells zeroed (a hole's key is NULL), so
-// the rest keep their slots and their order. The holes close up in one
-// pass once they outnumber the live entries, which keeps a remove O(1)
-// amortized. A SMALL map has no holes: it shifts its eight cells at most.
-//
-// THE ENTRIES ARE SHARED, NEVER COPIED, by a walk and a clone: a walk
-// is handed the map's own arrays, retained, when they hold no hole, and a
-// write into the map copies an array first while anything else holds it
-// — so a walk reads the entries in place and still walks the snapshot it
-// began on, and a clone shares them until its first write.
-
-enum { SMALL = 8, CHUNK_SLOTS = 7, CHUNK_FILL = 5, CHUNK_BYTES = 64, GROW_FOUR_BELOW = 64 };
-
-typedef struct {
-    uint8_t tag[CHUNK_SLOTS];
-    uint8_t overflow;  // the probes that passed this chunk full; 255 is past counting, and never falls
-    int64_t word[CHUNK_SLOTS];
-} Chunk;
-_Static_assert(sizeof(Chunk) == CHUNK_BYTES, "a chunk is one cache line");
-
-typedef struct {
-    uint64_t meta;  // the generation << 1 | which hash filed it (set: the keyed fallback)
-    int64_t filed;  // the words a table holds
-    int64_t holes;  // entries a remove emptied, not yet closed up
-} IndexHead;
-
-// The head sits in its own cache line before a table's chunks, so the
-// chunks are aligned; a SMALL index is the head, its tags and its hash
-// bits, 64 bytes.
-enum { HEAD_BYTES = CHUNK_BYTES };
-_Static_assert(sizeof(IndexHead) <= HEAD_BYTES, "the index head fits its line");
-typedef struct { uint8_t tag[SMALL]; uint32_t h32[SMALL]; } SmallIndex;
-enum { SMALL_BYTES = sizeof(IndexHead) + sizeof(SmallIndex) };
-_Static_assert(SMALL_BYTES <= CHUNK_BYTES, "a small index fits one cache line");
-
-#if __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
-#error "the map's tags are read as little-endian words"
-#endif
-
-// Lanes compared a word at a time. A match may be reported past a true
-// one (a borrow crossing a lane); every match is checked against its
-// word or its tag, so a false one costs a compare and no more.
-static const uint64_t LANES8_LO = 0x0101010101010101ull;
-// the seven tag lanes of a chunk's first word, its overflow byte left out
-static const uint64_t TAG_LANES = 0x0080808080808080ull;
-
-static inline uint64_t word_at(const void* p) { uint64_t v; memcpy(&v, p, 8); return v; }
-
-static inline uint64_t tags_matching(uint64_t tags, uint8_t tag) {
-    uint64_t x = tags ^ (LANES8_LO * tag);
-    return (x - LANES8_LO) & ~x & TAG_LANES;
-}
-
-static inline uint64_t tags_empty(uint64_t tags) { return ~tags & TAG_LANES; }
-
-// the same over all eight lanes: a SMALL index's tags
-static inline uint64_t tags_matching_all(uint64_t tags, uint8_t tag) {
-    uint64_t x = tags ^ (LANES8_LO * tag);
-    return (x - LANES8_LO) & ~x & (TAG_LANES | 0x8000000000000000ull);
-}
-
-static inline int lane_of(uint64_t bits) { return __builtin_ctzll(bits) >> 3; }
-
-// The head begins the block: a SMALL index follows it at once, a table's
-// chunks at the next cache line.
-static inline int64_t head_bytes(int64_t icap) { return icap < 0 ? (int64_t)sizeof(IndexHead) : HEAD_BYTES; }
-static inline IndexHead* index_head(AvraMap* m) { return (IndexHead*)((char*)m->index - head_bytes(m->icap)); }
-
-// A block for an index of `icap`, zeroed: a SMALL one from the slab a
-// box comes from — it needs no alignment — and a table's aligned by hand
-// to the cache line its chunks fill, the allocation it came from kept in
-// the head line's last word. The system allocator's aligned path costs a
-// growing map more than its growth: measured, a third of a thousand-key
-// build.
-enum { HEAD_RAW = HEAD_BYTES / (int)sizeof(void*) - 1 };
-_Static_assert(sizeof(IndexHead) <= HEAD_RAW * sizeof(void*), "the head leaves its line's last word free");
-
-static void* index_block(int64_t icap, size_t bytes) {
-    if (icap < 0) {
-#if AVRA_SLABS
-        void* small = slab_alloc(bytes);
-        memset(small, 0, bytes);
-        return small;
-#else
-        void* small = calloc(1, bytes);
-        if (small == NULL) avra_trap("out of memory"); // LICENSED traps.defect: the system refused memory
-        return small;
-#endif
-    }
-    char* raw = (char*)calloc(1, bytes + CHUNK_BYTES);
-    if (raw == NULL) avra_trap("out of memory"); // LICENSED traps.defect: the system refused memory
-    void** block = (void**)(((uintptr_t)raw + CHUNK_BYTES - 1) & ~(uintptr_t)(CHUNK_BYTES - 1));
-    block[HEAD_RAW] = raw;
-    return block;
-}
-
-static void index_block_freed(void* block, int64_t icap) {
-    if (icap < 0) {
-#if AVRA_SLABS
-        if (is_slab(block)) { slab_free(block); return; }
-#endif
-        mem_freed(block);
-        return;
-    }
-    mem_freed(((void**)block)[HEAD_RAW]);
-}
-static inline Chunk* index_chunks(AvraMap* m) { return (Chunk*)m->index; }
-static inline SmallIndex* index_small(AvraMap* m) { return (SmallIndex*)m->index; }
-
-static inline uint8_t chunk_tag(uint32_t h32) { return (uint8_t)(0x80 | ((h32 >> 25) & 0x7f)); }
-// a SMALL tag reads the hash's top bits, apart from the 32 its entry keeps
-static inline uint8_t small_tag(uint64_t h) { return (uint8_t)(0x80 | (h >> 57)); }
-
-// The generations: a number no other building of any index is given,
-// so a probe's word can say which index it walked. The last number is
-// SPENT: an index that wears it hands out no word at all.
+// THE WORD BEFORE A BUILT INDEX: bit 0 says which hash filed it (set:
+// the keyed fallback); the rest is the index's GENERATION — a number no
+// other building of any index is given, so a probe's word can say which
+// index it walked. The last number is SPENT: an index that wears it
+// hands out no word at all.
 enum { GEN_BITS = 36 };
 static const uint64_t GEN_SPENT = ((uint64_t)1 << GEN_BITS) - 1;
 static uint64_t g_index_gen;
 
+static inline int map_keyed(AvraMap* m) { return (int)(m->index[-1] & 1); }
+static inline uint64_t map_gen(AvraMap* m) { return (uint64_t)m->index[-1] >> 1; }
+
 static uint64_t gen_minted(void) {
     uint64_t gen = __atomic_add_fetch(&g_index_gen, 1, __ATOMIC_RELAXED);
     return gen < GEN_SPENT ? gen : GEN_SPENT;
-}
-
-static inline int map_keyed(AvraMap* m) { return m->index ? (int)(index_head(m)->meta & 1) : 0; }
-static inline uint64_t map_gen(AvraMap* m) { return index_head(m)->meta >> 1; }
-static inline int64_t map_holes(AvraMap* m) { return m->index ? index_head(m)->holes : 0; }
-
-// A new generation for an index whose places a probe's word may name:
-// what a remove does, since it frees a place an earlier miss passed.
-static inline void index_regenerated(AvraMap* m) {
-    IndexHead* h = index_head(m);
-    h->meta = (gen_minted() << 1) | (h->meta & 1);
 }
 
 __attribute__((always_inline))
@@ -3645,194 +3395,58 @@ static inline uint64_t key_hash(int keyed, const char* key) {
     return __builtin_expect(keyed, 0) ? sip_hash(g_sip_key[0], g_sip_key[1], key, n) : fast_hash(key, n);
 }
 
-
-// A map's key is one word: a text box's address, or the key itself when
-// the map holds words. These three read it by the map's class.
-typedef int64_t MapKey;
-
-__attribute__((always_inline))
-static inline uint64_t word_hash(int keyed, int64_t k) {
-    return __builtin_expect(keyed, 0) ? sip_hash(g_sip_key[0], g_sip_key[1], (const char*)&k, 8)
-                                      : wide_mix((uint64_t)k ^ g_text_key[0], g_text_key[1]);
+static inline int64_t index_word(uint64_t hash, int64_t slot) {
+    return (int64_t)((hash & 0xffffffff00000000ull) | (uint64_t)(slot + 1));
 }
 
-__attribute__((always_inline))
-static inline uint64_t map_key_hash(const AvraMap* m, int keyed, MapKey k) {
-    return m->words ? word_hash(keyed, k) : key_hash(keyed, (const char*)(uintptr_t)k);
-}
-
-__attribute__((always_inline))
-static inline int map_key_same(const AvraMap* m, MapKey a, MapKey b) {
-    return a == b || (!m->words && avra_streq((const char*)(uintptr_t)a, (const char*)(uintptr_t)b));
-}
-
-// Whether entry `i` stands: a text map's hole is a null key, a word map's
-// a key marked absent, since every word is some key.
-static inline int map_entry_live(const AvraMap* m, const AvraArray* keys, int64_t i) {
-    return m->words ? !(avra_mark_at(keys, i) & MARK_ABSENT) : keys->data[i] != 0;
-}
-
-static inline int64_t index_word(uint32_t h32, int64_t slot) {
-    return (int64_t)(((uint64_t)h32 << 32) | (uint64_t)(slot + 1));
-}
-
-// The index block's bytes, its head included; none while unbuilt.
-static inline int64_t index_bytes(AvraMap* m) {
-    if (!m->index) return 0;
-    return m->icap < 0 ? SMALL_BYTES : HEAD_BYTES + m->icap * CHUNK_BYTES;
-}
+// The index's words, the keying word included; none while unbuilt.
+static inline int64_t index_words(AvraMap* m) { return m->index ? m->icap + 1 : 0; }
 
 static void index_free(AvraMap* m) {
-    acc_add(ACC_INDEX, -index_bytes(m));
-    if (m->index) index_block_freed(index_head(m), m->icap);
+    acc_add(ACC_INDEX, -index_words(m) * (int64_t)sizeof(int64_t));
+    if (m->index) mem_freed(m->index - 1);
     m->index = NULL;
     m->icap = 0;
 }
 
-// A fresh block for `icap` (SMALL's -1, or a table's chunks), zeroed —
-// every place empty, every count nothing — keyed as asked and carrying
-// the map's holes over.
-static void index_made(AvraMap* m, int64_t icap, int keyed) {
-    if (icap >= CELL_CEILING || icap == 0 || icap < -1) avra_trap(WORDS("a map grew past any possible size — a corrupted box")); // LICENSED traps.defect: a corrupted box
-    int64_t holes = map_holes(m);
+// Every key filed afresh in `icap` words under the hash `keyed` names. A
+// key placed past the tripwire by the fast hash files them all again,
+// keyed.
+static void map_index_rebuild(AvraMap* m, int64_t icap, int keyed) {
+    if (icap >= CELL_CEILING || icap <= 0) avra_trap("a map grew past any possible size — a corrupted box"); // LICENSED traps.defect: a corrupted box
     index_free(m);
-    size_t bytes = icap < 0 ? SMALL_BYTES : HEAD_BYTES + (size_t)icap * CHUNK_BYTES;
-    void* block = index_block(icap, bytes);
-    IndexHead* h = (IndexHead*)block;
-    // a SMALL index wears no generation: a word handed to it is checked against its own tags
-    // (a miss) or its slot's key (a hit), so the mint — an atomic add — is spent only on a table
-    h->meta = (icap < 0 ? 0 : gen_minted() << 1) | (keyed ? 1 : 0);
-    h->filed = 0;
-    h->holes = holes;
-    m->index = (int64_t*)((char*)block + head_bytes(icap));
+    int64_t* words = (int64_t*)calloc((size_t)icap + 1, sizeof(int64_t));
+    words[0] = (int64_t)((gen_minted() << 1) | (keyed ? 1 : 0));
+    m->index = words + 1;
     m->icap = icap;
-    acc_add(ACC_INDEX, index_bytes(m));
+    acc_add(ACC_INDEX, index_words(m) * (int64_t)sizeof(int64_t));
     mem_ceiling_check(0);
-}
-
-// The chunk a probe from `home` reaches after `walked` steps.
-static inline uint64_t chunk_step(uint64_t c, int64_t walked, uint64_t mask) { return (c + (uint64_t)walked) & mask; }
-
-// Files slot `s` under hash bits `h32` in the first chunk of its probe
-// with an empty place, counting a pass on each full chunk before it;
-// answers how many chunks past home that was.
-static int64_t index_filed(AvraMap* m, uint32_t h32, int64_t s) {
-    Chunk* chunks = index_chunks(m);
-    uint64_t mask = (uint64_t)m->icap - 1, c = h32 & mask;
-    int64_t walked = 0;
-    uint64_t free;
-    while ((free = tags_empty(word_at(chunks[c].tag))) == 0) {
-        if (chunks[c].overflow != 255) chunks[c].overflow++;
-        c = chunk_step(c, ++walked, mask);
+    uint64_t mask = (uint64_t)icap - 1;
+    for (int64_t s = 0; s < m->keys->len; s++) {
+        uint64_t h = key_hash(keyed, (const char*)(uintptr_t)m->keys->data[s]);
+        uint64_t i = h & mask;
+        int64_t walked = 0;
+        for (; m->index[i] != 0; i = (i + ++walked) & mask) {}
+        if (walked > PROBE_TRIPWIRE && !keyed) { map_index_rebuild(m, icap, 1); return; }
+        m->index[i] = index_word(h, s);
     }
-    int lane = lane_of(free);
-    chunks[c].tag[lane] = chunk_tag(h32);
-    chunks[c].word[lane] = index_word(h32, s);
-    index_head(m)->filed++;
-    return walked;
 }
 
-// The chunks a map of `n` entries files into: the least power of two
-// that holds them six to a chunk.
-static int64_t table_for(int64_t n) {
-    int64_t icap = 1;
-    while (n > icap * CHUNK_FILL) icap *= 2;
-    return icap;
-}
-
-static void index_rehashed(AvraMap* m, int64_t icap, int keyed);
-
-// A probe past the tripwire, in chunks; and a map that passed it, filed
-// again under the keyed hash.
-static inline int past_tripwire(int64_t walked) { return walked > PROBE_TRIPWIRE; }
-
+// A map whose probe passed the tripwire: every key filed again, keyed.
 __attribute__((noinline, cold))
 static void map_rekeyed(AvraMap* m) {
-    index_rehashed(m, m->icap, 1);
+    map_index_rebuild(m, m->icap, 1);
 }
 
-// Every live entry filed afresh, its key HASHED again, into a table of
-// `icap` chunks (or the tags of a SMALL index, for -1) under the hash
-// `keyed` names. A key the fast hash files past the tripwire files them
-// all again, keyed.
-static void index_rehashed(AvraMap* m, int64_t icap, int keyed) {
-    index_made(m, icap, keyed);
-    AvraArray* keys = m->keys;
-    if (icap < 0) {
-        for (int64_t s = 0; s < keys->len; s++) {
-            uint64_t h = map_key_hash(m, 0, keys->data[s]);
-            index_small(m)->tag[s] = small_tag(h);
-            index_small(m)->h32[s] = (uint32_t)h;
-        }
-        return;
-    }
-    for (int64_t s = 0; s < keys->len; s++) {
-        if (!map_entry_live(m, keys, s)) continue;
-        if (past_tripwire(index_filed(m, (uint32_t)map_key_hash(m, keyed, keys->data[s]), s)) && !keyed) { index_rehashed(m, icap, 1); return; }
-    }
-}
-
-// The words of a table filed again into one of `icap` chunks, by the
-// hash bits each word carries — no key is read — then slot `s` under
-// `h32` when `s` is not negative. A word filed past the tripwire hashes
-// every key again, keyed; a keyed table files on, having no stronger
-// hash to fall back to.
-static void index_refiled(AvraMap* m, int64_t icap, uint32_t h32, int64_t s) {
-    int64_t old_cap = m->icap;
-    IndexHead* old = index_head(m);
-    int64_t holes = old->holes;
-    int keyed = (int)(old->meta & 1);
-    Chunk* chunks = index_chunks(m);
-    // detached, so index_made leaves the old block to be read
-    acc_add(ACC_INDEX, -index_bytes(m));
-    m->index = NULL;
-    m->icap = 0;
-    index_made(m, icap, keyed);
-    index_head(m)->holes = holes;
-    int passed = 0;
-    for (int64_t c = 0; c < old_cap && !(passed && !keyed); c++) {
-        for (int lane = 0; lane < CHUNK_SLOTS; lane++) {
-            int64_t w = chunks[c].word[lane];
-            if ((uint32_t)w == 0) continue;
-            passed |= past_tripwire(index_filed(m, (uint32_t)((uint64_t)w >> 32), (int64_t)(uint32_t)w - 1));
-        }
-    }
-    index_block_freed(old, old_cap);
-    if (!(passed && !keyed) && s >= 0) passed |= past_tripwire(index_filed(m, h32, s));
-    if (passed && !keyed) index_rehashed(m, icap, 1);
-}
-
-// A SMALL index outgrown by slot `s`: its entries filed into a table by
-// the hash bits each kept — no key is read — then `s` under `h32`.
-static void index_grown(AvraMap* m, uint32_t h32, int64_t s) {
-    SmallIndex held = *index_small(m);
-    index_made(m, table_for(s + 1), 0);
-    for (int64_t i = 0; i < s; i++) index_filed(m, held.h32[i], i);
-    index_filed(m, h32, s);
-}
-
-static AvraMap* map_made(int64_t n, int64_t words) {
+void* avra_map_new(void) {
     AvraMap* m = (AvraMap*)box_alloc(sizeof(AvraMap), KIND_MAP);
-    m->keys = (AvraArray*)(n > 0 ? avra_array_sized(n) : avra_array_new());
-    m->vals = (AvraArray*)(n > 0 ? avra_array_sized(n) : avra_array_new());
+    m->keys = (AvraArray*)avra_array_new();
+    m->vals = (AvraArray*)avra_array_new();
     m->index = NULL;
     m->icap = 0;
-    m->words = words;
-    if (n > SMALL) index_made(m, table_for(n), 0);
+    map_index_rebuild(m, 16, 0);
     return m;
 }
-
-void* avra_map_new(void) { return map_made(0, 0); }
-
-// A map keyed by machine words: an int, a bool, a payload-free enum.
-void* avra_map_w_new(void) { return map_made(0, 1); }
-
-// A map that will hold `n` keys — a literal of `n` pairs: its arrays reserved for them, and past
-// a SMALL map's count its table made at the size they need, so the writes that fill it grow
-// nothing.
-void* avra_map_sized(int64_t n) { return map_made(n, 0); }
-
-void* avra_map_w_sized(int64_t n) { return map_made(n, 1); }
 
 // Releases both arrays (their owned slots follow), then the map.
 __attribute__((noinline))
@@ -3844,41 +3458,21 @@ static void map_reclaim(void* p) {
     box_free(m);
 }
 
-// THE FIRST LOOKUP BUILDS THE INDEX, out of line — a hot lookup pays
-// one predictable compare. A STATIC map arrives with none: the backend
-// lays out its keys and values and leaves the hash to the runtime, so
-// there is ONE hash and not a copy of it in the compiler. A map of
-// SMALL keys or fewer takes tags; a larger one a table SIZED FOR ITS
-// KEYS under the load it keeps — a table too small for them has no
-// EMPTY byte, and a miss's probe never ends.
+// A STATIC map arrives with no index: the backend lays out its keys
+// and values and leaves the hash to the runtime, so there is ONE
+// hash and not a copy of it in the compiler. Built on the first
+// lookup, out of line — a hot lookup pays one predictable compare —
+// and SIZED FOR ITS KEYS under the load factor a set keeps: a table
+// too small for them has no empty slot and a probe never ends.
 __attribute__((noinline, cold))
 static void map_index_first(AvraMap* m) {
-    int64_t n = m->keys->len;
-    index_rehashed(m, n <= SMALL ? -1 : table_for(n), 0);
+    int64_t icap = 16;
+    while (m->keys->len * 10 >= icap * 7) icap *= 2;
+    map_index_rebuild(m, icap, 0);
 }
 
 static inline void map_indexed(AvraMap* m) {
     if (__builtin_expect(m->icap == 0, 0)) map_index_first(m);
-}
-
-// AN ARRAY THE MAP WRITES IS ITS OWN: one a walk, a clone or a list
-// answered by `keys` still holds is copied first, holes and all, so
-// every slot the index names stays where it was.
-__attribute__((noinline, cold))
-static void array_unshared(AvraArray** a) {
-    AvraArray* c = (AvraArray*)array_clone(*a);
-    avra_rc_release(*a);
-    *a = c;
-}
-
-static inline AvraArray* map_keys_owned(AvraMap* m) {
-    if (__builtin_expect(is_shared(m->keys), 0)) array_unshared(&m->keys);
-    return m->keys;
-}
-
-static inline AvraArray* map_vals_owned(AvraMap* m) {
-    if (__builtin_expect(is_shared(m->vals), 0)) array_unshared(&m->vals);
-    return m->vals;
 }
 
 // THE PROBES, COUNTED (AVRA_MAP_STATS=1): every walk of an index, said
@@ -3886,396 +3480,154 @@ static inline AvraArray* map_vals_owned(AvraMap* m) {
 static int g_map_stats;
 static int64_t g_map_probes;
 
-#if AVRA_INSTRUMENTS
 static void map_stats_report(void) {
     avra_say("map: %lld probes\n", (long long)g_map_probes);
 }
-#endif
 
 __attribute__((constructor))
 static void map_stats_settled(void) {
 #if AVRA_INSTRUMENTS
-    g_map_stats = avra_set_map_stats();
-    if (g_map_stats) atexit(map_stats_report);
+    g_map_stats = getenv("AVRA_MAP_STATS") != NULL;
 #endif
+    if (g_map_stats) atexit(map_stats_report);
 }
 
-// Where a key's probe ended: its slot or -1; where — a hit's place, a
-// miss's place to file the key (the first empty place of its probe, or a
-// SMALL map's next tag) — and the key's hash and how many chunks past
-// home that place is. A place is its chunk * 8 + its lane.
+// Where a key's probe ended: its slot or -1, and for a miss the empty
+// word it stopped at, the key's hash and how far it walked.
 typedef struct { int64_t slot; uint64_t hash; uint64_t at; int64_t walked; } Probe;
 
 __attribute__((always_inline))
-static inline Probe small_probe(AvraMap* m, MapKey key, uint64_t h) {
-    const SmallIndex* x = index_small(m);
-    const int64_t* keys = m->keys->data;
-    int64_t n = m->keys->len;
-    uint32_t h32 = (uint32_t)h;
-    // a place past the entries holds tag 0, which no tag equals
-    for (uint64_t b = tags_matching_all(word_at(x->tag), small_tag(h)); b; b &= b - 1) {
-        int64_t s = lane_of(b);
-        if (s < n && x->h32[s] == h32 && map_key_same(m, keys[s], key)) return (Probe){ s, h, (uint64_t)s, 0 };
-    }
-    return (Probe){ -1, h, (uint64_t)n, 0 };
-}
-
-// A table's probe. `placing` asks where a miss would file the key, which
-// may lie past the chunk the miss ends at: that chunk ends the search
-// when nothing passed it, full or not.
-__attribute__((always_inline))
-static inline Probe chunk_probe(AvraMap* m, MapKey key, uint64_t h, int placing) {
-    uint64_t mask = (uint64_t)m->icap - 1;
-    uint32_t h32 = (uint32_t)h;
-    uint8_t tag = chunk_tag(h32);
-    const Chunk* chunks = index_chunks(m);
-    const int64_t* keys = m->keys->data;
-    uint64_t at = UINT64_MAX;
-    int64_t at_walked = 0;
-    uint64_t c = h32 & mask;
-    for (int64_t walked = 0;; c = chunk_step(c, ++walked, mask)) {
-        const Chunk* ch = &chunks[c];
-        uint64_t tags = word_at(ch->tag);
-        for (uint64_t b = tags_matching(tags, tag); b; b &= b - 1) {
-            int lane = lane_of(b);
-            int64_t w = ch->word[lane];
-            if ((uint32_t)((uint64_t)w >> 32) != h32 || (uint32_t)w == 0) continue;
-            int64_t s = (int64_t)(uint32_t)w - 1;
-            if (map_key_same(m, keys[s], key)) return (Probe){ s, h, c * 8 + (uint64_t)lane, walked };
-        }
-        if (placing && at == UINT64_MAX) {
-            uint64_t e = tags_empty(tags);
-            if (e) { at = c * 8 + (uint64_t)lane_of(e); at_walked = walked; }
-        }
-        if (ch->overflow == 0) {
-            if (!placing || at != UINT64_MAX) return (Probe){ -1, h, at, at_walked };
-            // the key is not here; its place lies further on
-            uint64_t e;
-            while ((e = tags_empty(word_at(chunks[c = chunk_step(c, ++walked, mask)].tag))) == 0) {}
-            return (Probe){ -1, h, c * 8 + (uint64_t)lane_of(e), walked };
-        }
-    }
-}
-
-__attribute__((always_inline))
-static inline Probe map_probed(AvraMap* m, MapKey key, int placing) {
+static inline Probe map_probe(AvraMap* m, const char* key) {
     map_indexed(m);
     if (__builtin_expect(g_map_stats, 0)) g_map_probes++;
-    // a SMALL map is never keyed: eight keys build no chain
-    if (m->icap < 0) return small_probe(m, key, map_key_hash(m, 0, key));
-    return chunk_probe(m, key, map_key_hash(m, map_keyed(m), key), placing);
+    uint64_t mask = (uint64_t)m->icap - 1;
+    uint64_t h = key_hash(map_keyed(m), key);
+    uint64_t i = h & mask;
+    int64_t walked = 0;
+    for (int64_t w; (w = m->index[i]) != 0; i = (i + ++walked) & mask) {
+        if (((uint64_t)w ^ h) >> 32) continue;
+        int64_t s = (int64_t)((uint64_t)w & 0xffffffffu) - 1;
+        if (avra_streq((const char*)(uintptr_t)m->keys->data[s], key)) return (Probe){ s, h, i, walked };
+    }
+    return (Probe){ -1, h, i, walked };
 }
-
-__attribute__((always_inline))
-static inline Probe map_probe(AvraMap* m, MapKey key) { return map_probed(m, key, 1); }
 
 // The slot a key names, or -1.
-static inline int64_t map_find(AvraMap* m, MapKey key) {
-    return map_probed(m, key, 0).slot;
+static inline int64_t map_find(AvraMap* m, const char* key) {
+    return map_probe(m, key).slot;
 }
 
-// Slot `s` filed at the place `at` names, `walked` chunks past home —
-// -1 when a probe's word named the place and not the walk, which is
-// then found, and stays -1 for a place no probe of these hash bits
-// reaches — counting a pass on each chunk its probe steps over; answers
-// how many that was.
-static int64_t chunk_placed(AvraMap* m, uint32_t h32, uint64_t at, int64_t walked, int64_t s) {
-    Chunk* chunks = index_chunks(m);
-    uint64_t mask = (uint64_t)m->icap - 1, c = h32 & mask, home = at >> 3;
-    if (walked < 0) {
-        walked = 0;
-        for (; c != home; c = chunk_step(c, ++walked, mask)) {
-            if (walked >= m->icap) return -1;
-        }
-        c = h32 & mask;
-    }
-    for (int64_t k = 0; k < walked; c = chunk_step(c, ++k, mask)) {
-        if (chunks[c].overflow != 255) chunks[c].overflow++;
-    }
-    chunks[home].tag[at & 7] = chunk_tag(h32);
-    chunks[home].word[at & 7] = index_word(h32, s);
-    index_head(m)->filed++;
-    return walked;
-}
-
-// A NEW key appended in written order and filed where its miss said, the
-// map taking its own reference to it — the index growing first where it
-// must. The fresh slot's value is the caller's to push.
-__attribute__((always_inline))
-static inline int64_t map_filed(AvraMap* m, MapKey key, Probe p) {
-    if (m->words) avra_array_push(map_keys_owned(m), key);
-    else avra_array_push_owned(map_keys_owned(m), (void*)(uintptr_t)key);
-    int64_t s = m->keys->len - 1;
-    if (m->icap < 0) {
-        if (s < SMALL) {
-            index_small(m)->tag[s] = small_tag(p.hash);
-            index_small(m)->h32[s] = (uint32_t)p.hash;
-        } else {
-            index_grown(m, (uint32_t)p.hash, s);
-        }
-        return s;
-    }
-    uint32_t h32 = (uint32_t)p.hash;
-    if (index_head(m)->filed + 1 > m->icap * CHUNK_FILL) {
-        // a young table quadruples: half the re-files and the tables a growing map makes, and a
-        // map still filling ends at the size doubling reaches
-        index_refiled(m, (m->icap < GROW_FOUR_BELOW ? 4 : 2) * m->icap, h32, s);
-        return s;
-    }
-    int64_t walked = chunk_placed(m, h32, p.at, p.walked, s);
-    if (walked < 0) walked = index_filed(m, h32, s);
-    if (__builtin_expect(past_tripwire(walked) && !map_keyed(m), 0)) map_rekeyed(m);
-    return s;
-}
-
-// The slot a key names — a NEW key appended and filed. `*fresh` says which.
-__attribute__((always_inline))
-static inline int64_t map_claimed(AvraMap* m, MapKey key, int* fresh) {
+// The slot a key names — a NEW key appended in written order and
+// filed, the map taking its own reference to it. `*fresh` says which;
+// a fresh slot's value is the caller's to push.
+static int64_t map_claim(AvraMap* m, const char* key, int* fresh) {
     Probe p = map_probe(m, key);
     *fresh = p.slot < 0;
     if (p.slot >= 0) return p.slot;
-    return map_filed(m, key, p);
+    avra_array_push_owned(m->keys, (void*)key);
+    int64_t s = m->keys->len - 1;
+    if (m->keys->len * 10 >= m->icap * 7) map_index_rebuild(m, m->icap * 2, map_keyed(m));
+    else if (__builtin_expect(p.walked > PROBE_TRIPWIRE && !map_keyed(m), 0)) map_rekeyed(m);
+    else m->index[p.at] = index_word(p.hash, s);
+    return s;
 }
-
-// `map_claimed`, out of line: the one copy every write but a plain `set` shares.
-__attribute__((noinline))
-static int64_t map_claim(AvraMap* m, MapKey key, int* fresh) { return map_claimed(m, key, fresh); }
 
 // A PROBE AS ONE WORD, so the write that follows a read walks nothing:
 // a hit is its slot; a miss is negative — the sign bit, the generation
-// of the index it walked, where it would be filed. A miss past the
-// tripwire, past what the word can hold, or in an index whose generation
-// is spent is -1 and says nothing.
+// of the index it walked, the empty word the walk stopped at. A miss
+// past the tripwire, past what the word can hold, or in an index whose
+// generation is spent is -1 and says nothing.
 enum { TOKEN_AT_BITS = 27 };
 static const uint64_t TOKEN_AT_MASK = ((uint64_t)1 << TOKEN_AT_BITS) - 1;
 
 static inline int64_t probe_token(AvraMap* m, Probe p) {
     if (p.slot >= 0) return p.slot;
     uint64_t gen = map_gen(m);
-    if (past_tripwire(p.walked) || p.at >> TOKEN_AT_BITS || gen == GEN_SPENT) return -1;
+    if (p.walked > PROBE_TRIPWIRE || p.at >> TOKEN_AT_BITS || gen == GEN_SPENT) return -1;
     return (int64_t)(((uint64_t)1 << 63) | (gen << TOKEN_AT_BITS) | p.at);
 }
 
 // `map_claim` for a key whose probe a word may still hold. THE WORD IS
 // BELIEVED ONLY WHERE THE MAP ITSELF CONFIRMS IT, whatever the caller
-// proved: a hit's slot must hold this very key; a miss must be of the
-// index the probe walked — the same generation — and its place still
-// free: within one generation places only fill (a remove mints a new
-// one), and this key's own arrival would have filled that one. A SMALL
-// map's miss is checked against its own tags. Anything else is probed
-// afresh. One copy, out of line, for every write under a token.
-__attribute__((noinline))
-static int64_t map_claim_at(AvraMap* m, MapKey key, int64_t token, int* fresh) {
-    if (token == -1) return map_claim(m, key, fresh);
+// proved: a hit's slot must hold this very key; a miss's empty word
+// must be in the index the probe walked — the same generation — and
+// still empty, since within one building words only fill, and this
+// key's own arrival would have filled that one. Anything else is
+// probed afresh.
+static int64_t map_claim_at(AvraMap* m, const char* key, int64_t token, int* fresh) {
     if (token >= 0) {
         if (token < m->keys->len) {
-            if (map_entry_live(m, m->keys, token) && map_key_same(m, m->keys->data[token], key)) { *fresh = 0; return token; }
+            const char* held = (const char*)(uintptr_t)m->keys->data[token];
+            if (held == key || avra_streq(held, key)) { *fresh = 0; return token; }
         }
         return map_claim(m, key, fresh);
     }
     uint64_t at = (uint64_t)token & TOKEN_AT_MASK;
     uint64_t gen = ((uint64_t)token >> TOKEN_AT_BITS) & GEN_SPENT;
-    if (token == -1 || m->icap == 0 || gen != map_gen(m)) return map_claim(m, key, fresh);
-    Probe p;
-    if (m->icap < 0) {
-        // a SMALL map checks its own tags: the filing hashes the key either way, and one compare
-        // of eight tags says whether it arrived since — so its remove need mint no generation
-        p = small_probe(m, key, map_key_hash(m, 0, key));
-        if (p.slot >= 0) { *fresh = 0; return p.slot; }
-    } else if ((at >> 3) >= (uint64_t)m->icap || (at & 7) >= CHUNK_SLOTS || index_chunks(m)[at >> 3].tag[at & 7] != 0) {
+    if (token == -1 || m->icap == 0 || gen != map_gen(m) || at >= (uint64_t)m->icap || m->index[at] != 0) {
         return map_claim(m, key, fresh);
-    } else {
-        p = (Probe){ -1, map_key_hash(m, map_keyed(m), key), at, -1 };
     }
     *fresh = 1;
-    return map_filed(m, key, p);
+    avra_array_push_owned(m->keys, (void*)key);
+    int64_t s = m->keys->len - 1;
+    if (m->keys->len * 10 >= m->icap * 7) map_index_rebuild(m, m->icap * 2, map_keyed(m));
+    else m->index[at] = index_word(key_hash(map_keyed(m), key), s);
+    return s;
 }
 
 int64_t avra_map_len(void* map) {
-    AvraMap* m = (AvraMap*)map;
-    return m->keys->len - map_holes(m);
-}
-
-// The cells of `a` whose key in `keys` is not a hole, in order, as a
-// fresh list — owned cells retained.
-static void* array_closed(const AvraMap* m, AvraArray* a) {
-    const AvraArray* keys = m->keys;
-    int64_t live = 0;
-    for (int64_t i = 0; i < keys->len; i++) live += map_entry_live(m, keys, i);
-    AvraArray* c = array_made(live > 0 ? live : ARRAY_FIRST, AVRA_CALLER(), avra_packed(a));
-    for (int64_t i = 0; i < keys->len; i++) {
-        if (!map_entry_live(m, keys, i)) continue;
-        c->data[c->len] = a->data[i];
-        if (a->marks) {
-            c->marks[c->len] = a->marks[i];
-            if (a->marks[i] & MARK_OWNED) avra_rc_retain((void*)(uintptr_t)a->data[i]);
-        }
-        c->len++;
-    }
-    return c;
+    return ((AvraMap*)map)->keys->len;
 }
 
 // The map's keys in insertion order, as a fresh list — the map keeps
 // its own reference to each, so the copy retains them.
 void* avra_map_keys(void* map) {
-    AvraMap* m = (AvraMap*)map;
-    return map_holes(m) == 0 ? array_clone(m->keys) : array_closed(m, m->keys);
+    return array_clone(((AvraMap*)map)->keys);
 }
 
 // The map's values in insertion order, as a fresh list.
 void* avra_map_vals(void* map) {
-    AvraMap* m = (AvraMap*)map;
-    return map_holes(m) == 0 ? array_clone(m->vals) : array_closed(m, m->vals);
+    return array_clone(((AvraMap*)map)->vals);
 }
 
-// WHAT A WALK READS: the map's keys, and its values, in insertion order —
-// its own array, retained, when it holds no hole, else a fresh list of
-// the live ones. A walk only reads it, and a write into the map while the
-// walk holds it copies the array first, so the walk reads its snapshot in
-// place. Never a list a program can write: `keys` and `values` answer a
-// fresh one, which a binding they seed may write in place.
-void* avra_map_walk_keys(void* map) {
-    AvraMap* m = (AvraMap*)map;
-    if (map_holes(m) == 0) { avra_rc_retain(m->keys); return m->keys; }
-    return array_closed(m, m->keys);
-}
-
-void* avra_map_walk_vals(void* map) {
-    AvraMap* m = (AvraMap*)map;
-    if (map_holes(m) == 0) { avra_rc_retain(m->vals); return m->vals; }
-    return array_closed(m, m->vals);
-}
-
-// Both arrays' holes closed up in one pass, the live entries keeping
-// their order and their references, then every key filed again.
-static void map_closed_up(AvraMap* m) {
-    AvraArray* keys = map_keys_owned(m);
-    AvraArray* vals = map_vals_owned(m);
-    int64_t j = 0;
-    for (int64_t i = 0; i < keys->len; i++) {
-        if (!map_entry_live(m, keys, i)) continue;
-        keys->data[j] = keys->data[i];
-        if (keys->marks) keys->marks[j] = keys->marks[i];
-        vals->data[j] = vals->data[i];
-        if (vals->marks) vals->marks[j] = vals->marks[i];
-        j++;
+// The slot at `at` dropped: an owned element released, the rest
+// moved down, the length one shorter.
+static void array_drop(AvraArray* a, int64_t at) {
+    if (avra_mark_at(a, at) & MARK_OWNED) avra_rc_release((void*)(uintptr_t)a->data[at]);
+    int64_t n = a->len - at - 1;
+    if (n > 0) {
+        memmove(a->data + at, a->data + at + 1, (size_t)n * sizeof(int64_t));
+        if (a->marks) memmove(a->marks + at, a->marks + at + 1, (size_t)n);
     }
-    for (int64_t i = j; i < keys->len; i++) {
-        keys->data[i] = 0;
-        if (keys->marks) keys->marks[i] = 0;
-        vals->data[i] = 0;
-        if (vals->marks) vals->marks[i] = 0;
-    }
-    keys->len = j;
-    vals->len = j;
-    int keyed = map_keyed(m);
-    index_head(m)->holes = 0;
-    index_rehashed(m, table_for(j), keyed);
+    a->len--;
+    mark_put(a, a->len, 0);
 }
 
-// Cell `s` of an array the map holds alone, emptied: what it owned released, its word and mark zeroed.
-static inline void hole_left(AvraArray* a, int64_t s) {
-    uint8_t mark = avra_mark_at(a, s);
-    int64_t old = a->data[s];
-    a->data[s] = 0;
-    if (mark != 0) a->marks[s] = 0;
-    if (mark & MARK_OWNED) avra_rc_release((void*)(uintptr_t)old);
-}
-
-// Slot `s` of a key whose hash is `h` taken out: its key and value
-// released, the rest keeping their insertion order. A table empties the
-// key's place — `at`, `walked` chunks past home — counts the passes its
-// filing made back, and leaves a hole in the entries, closing the holes
-// up once they outnumber the live entries; and it takes a new
-// generation, since a place a miss passed is free now. A SMALL map shifts
-// its few cells.
-static void map_removed(AvraMap* m, int64_t s, uint64_t h, uint64_t at, int64_t walked) {
-    if (m->icap < 0) {
-        // eight cells at most, moved down in one loop: the calls a memmove each would cost more
-        AvraArray* keys = map_keys_owned(m);
-        AvraArray* vals = map_vals_owned(m);
-        if (avra_mark_at(keys, s) & MARK_OWNED) avra_rc_release((void*)(uintptr_t)keys->data[s]);
-        if (avra_mark_at(vals, s) & MARK_OWNED) avra_rc_release((void*)(uintptr_t)vals->data[s]);
-        SmallIndex* x = index_small(m);
-        int64_t n = keys->len - 1;
-        for (int64_t i = s; i < n; i++) {
-            keys->data[i] = keys->data[i + 1];
-            vals->data[i] = vals->data[i + 1];
-            if (keys->marks) keys->marks[i] = keys->marks[i + 1];
-            if (vals->marks) vals->marks[i] = vals->marks[i + 1];
-            x->tag[i] = x->tag[i + 1];
-            x->h32[i] = x->h32[i + 1];
-        }
-        keys->len = n;
-        vals->len = n;
-        mark_put(keys, n, 0);
-        mark_put(vals, n, 0);
-        x->tag[n] = 0;
-        x->h32[n] = 0;
-        return;
-    }
-    Chunk* chunks = index_chunks(m);
-    uint64_t mask = (uint64_t)m->icap - 1, c = (uint32_t)h & mask;
-    chunks[at >> 3].tag[at & 7] = 0;
-    chunks[at >> 3].word[at & 7] = 0;
-    for (int64_t k = 0; k < walked; c = chunk_step(c, ++k, mask)) {
-        if (chunks[c].overflow != 255) chunks[c].overflow--;
-    }
-    index_head(m)->filed--;
-    hole_left(map_keys_owned(m), s);
-    if (m->words) mark_put(m->keys, s, MARK_ABSENT);
-    hole_left(map_vals_owned(m), s);
-    IndexHead* hd = index_head(m);
-    hd->holes++;
-    index_regenerated(m);
-    if (hd->holes * 2 > m->keys->len) map_closed_up(m);
-}
-
-// A key removed. A key that is not there removes nothing.
-static inline void keyed_remove(void* map, MapKey key) {
+// A key removed: its key and value drop, the rest keep their
+// insertion order, and the index is rebuilt since every later slot
+// moved. A key that is not there removes nothing.
+void avra_map_remove(void* map, const char* key) {
     AvraMap* m = (AvraMap*)map;
-    Probe p = map_probed(m, key, 0);
-    if (p.slot >= 0) map_removed(m, p.slot, p.hash, p.at, p.walked);
+    int64_t s = map_find(m, key);
+    if (s < 0) return;
+    array_drop(m->keys, s);
+    array_drop(m->vals, s);
+    map_index_rebuild(m, m->icap, map_keyed(m));
 }
 
-// A key removed at the slot its read's word named, which a hit's read
-// before the remove already found: the word is believed only where the
-// slot holds this very key, else the key is probed afresh. The text is
-// not compared again where the slot holds the very box, and a table finds
-// the key's place by the word naming the slot, comparing no text at all.
-static inline void keyed_remove_at(void* map, MapKey key, int64_t token) {
-    AvraMap* m = (AvraMap*)map;
-    if (token < 0 || token >= m->keys->len || m->icap == 0) { keyed_remove(map, key); return; }
-    if (!map_entry_live(m, m->keys, token) || !map_key_same(m, m->keys->data[token], key)) { keyed_remove(map, key); return; }
-    // a SMALL map shifts its cells by the slot alone: no hash, no place
-    if (m->icap < 0) { map_removed(m, token, 0, 0, 0); return; }
-    uint64_t h = map_key_hash(m, map_keyed(m), key);
-    const Chunk* chunks = index_chunks(m);
-    uint64_t mask = (uint64_t)m->icap - 1, c = (uint32_t)h & mask;
-    int64_t want = index_word((uint32_t)h, token);
-    for (int64_t walked = 0; walked <= m->icap; c = chunk_step(c, ++walked, mask)) {
-        for (uint64_t b = tags_matching(word_at(chunks[c].tag), chunk_tag((uint32_t)h)); b; b &= b - 1) {
-            int lane = lane_of(b);
-            if (chunks[c].word[lane] == want) { map_removed(m, token, h, c * 8 + (uint64_t)lane, walked); return; }
-        }
-        if (chunks[c].overflow == 0) break;
-    }
-    keyed_remove(map, key);
-}
-
-static inline int64_t keyed_has(void* map, MapKey key) {
+int64_t avra_map_has(void* map, const char* key) {
     return map_find((AvraMap*)map, key) >= 0;
 }
 
 // The value under a key — read only after avra_map_has said so.
-static inline int64_t keyed_get(void* map, MapKey key) {
+int64_t avra_map_get(void* map, const char* key) {
     AvraMap* m = (AvraMap*)map;
     int64_t s = map_find(m, key);
     return s < 0 ? 0 : m->vals->data[s];
 }
 
-static inline void* keyed_get_owned(void* map, MapKey key) {
-    void* v = (void*)(uintptr_t)keyed_get(map, key);
+void* avra_map_get_owned(void* map, const char* key) {
+    void* v = (void*)(uintptr_t)avra_map_get(map, key);
     avra_rc_retain(v);
     return v;
 }
@@ -4284,7 +3636,7 @@ static inline void* keyed_get_owned(void* map, MapKey key) {
 // that is not there. The reads below take that slot, so `get` hashes
 // once whatever it asks after — and a write handed the word back
 // (`avra_map_set_at`) walks nothing where the map confirms it.
-static inline int64_t keyed_slot(void* map, MapKey key) {
+int64_t avra_map_slot(void* map, const char* key) {
     AvraMap* m = (AvraMap*)map;
     return probe_token(m, map_probe(m, key));
 }
@@ -4308,113 +3660,74 @@ int64_t avra_map_present_at(void* map, int64_t slot) {
 // A write under a key: an existing slot is overwritten (the old
 // owned value released), a new key appends in written order and
 // the map takes its own reference to the key. Answers the slot.
-__attribute__((always_inline))
-static inline int64_t map_put_at(AvraMap* m, MapKey key, int64_t token, int64_t v) {
+static int64_t map_put_at(AvraMap* m, const char* key, int64_t token, int64_t v) {
     int fresh;
     int64_t s = map_claim_at(m, key, token, &fresh);
-    if (fresh) avra_array_push(map_vals_owned(m), v);
-    else avra_slot_set(map_vals_owned(m), s, v);
+    if (fresh) avra_array_push(m->vals, v);
+    else avra_slot_set(m->vals, s, v);
     return s;
 }
 
-// A write under a key no probe's word names — the commonest write, so its claim is its own.
-static inline int64_t map_put(AvraMap* m, MapKey key, int64_t v) {
-    int fresh;
-    int64_t s = map_claimed(m, key, &fresh);
-    if (fresh) avra_array_push(map_vals_owned(m), v);
-    else avra_slot_set(map_vals_owned(m), s, v);
-    return s;
+static int64_t map_put(AvraMap* m, const char* key, int64_t v) {
+    return map_put_at(m, key, -1, v);
 }
 
-static inline void keyed_set(void* map, MapKey key, int64_t v) {
+void avra_map_set(void* map, const char* key, int64_t v) {
     map_put((AvraMap*)map, key, v);
 }
 
 // A nullable scalar under a key: its word, its absence in the value
 // cell's mark — the slots' own law, one table over.
-static inline void keyed_set_maybe(void* map, MapKey key, int64_t present, int64_t v) {
+void avra_map_set_maybe(void* map, const char* key, int64_t present, int64_t v) {
     AvraMap* m = (AvraMap*)map;
     int64_t s = map_put(m, key, present ? v : 0);
     m->vals->marks[s] = present ? 0 : MARK_ABSENT;
 }
 
 // Whether the value under a key is there — 0 for a key that is not.
-static inline int64_t keyed_value_present(void* map, MapKey key) {
+int64_t avra_map_value_present(void* map, const char* key) {
     AvraMap* m = (AvraMap*)map;
     int64_t s = map_find(m, key);
     return s >= 0 && !(m->vals->marks[s] & MARK_ABSENT);
 }
 
-static inline void keyed_set_owned(void* map, MapKey key, void* v) {
+void avra_map_set_owned(void* map, const char* key, void* v) {
     AvraMap* m = (AvraMap*)map;
     int fresh;
     int64_t s = map_claim(m, key, &fresh);
-    if (fresh) avra_array_push_owned(map_vals_owned(m), v);
-    else avra_slot_set_owned(map_vals_owned(m), s, v);
+    if (fresh) avra_array_push_owned(m->vals, v);
+    else avra_slot_set_owned(m->vals, s, v);
 }
 
-static inline void keyed_set_maybe_owned(void* map, MapKey key, int64_t present, void* v) {
-    if (present) keyed_set_owned(map, key, v);
-    else keyed_set_maybe(map, key, 0, 0);
+void avra_map_set_maybe_owned(void* map, const char* key, int64_t present, void* v) {
+    if (present) avra_map_set_owned(map, key, v);
+    else avra_map_set_maybe(map, key, 0, 0);
 }
 
 // THE SET FAMILY UNDER A TOKEN: the write `avra_map_slot`'s word
 // already found the place for. Each is its twin above, less the probe.
-static inline void keyed_set_at(void* map, MapKey key, int64_t token, int64_t v) {
+void avra_map_set_at(void* map, const char* key, int64_t token, int64_t v) {
     map_put_at((AvraMap*)map, key, token, v);
 }
 
-static inline void keyed_set_at_maybe(void* map, MapKey key, int64_t token, int64_t present, int64_t v) {
+void avra_map_set_at_maybe(void* map, const char* key, int64_t token, int64_t present, int64_t v) {
     AvraMap* m = (AvraMap*)map;
     int64_t s = map_put_at(m, key, token, present ? v : 0);
     m->vals->marks[s] = present ? 0 : MARK_ABSENT;
 }
 
-static inline void keyed_set_at_owned(void* map, MapKey key, int64_t token, void* v) {
+void avra_map_set_at_owned(void* map, const char* key, int64_t token, void* v) {
     AvraMap* m = (AvraMap*)map;
     int fresh;
     int64_t s = map_claim_at(m, key, token, &fresh);
-    if (fresh) avra_array_push_owned(map_vals_owned(m), v);
-    else avra_slot_set_owned(map_vals_owned(m), s, v);
+    if (fresh) avra_array_push_owned(m->vals, v);
+    else avra_slot_set_owned(m->vals, s, v);
 }
 
-static inline void keyed_set_at_maybe_owned(void* map, MapKey key, int64_t token, int64_t present, void* v) {
-    if (present) keyed_set_at_owned(map, key, token, v);
-    else keyed_set_at_maybe(map, key, token, 0, 0);
+void avra_map_set_at_maybe_owned(void* map, const char* key, int64_t token, int64_t present, void* v) {
+    if (present) avra_map_set_at_owned(map, key, token, v);
+    else avra_map_set_at_maybe(map, key, token, 0, 0);
 }
-
-// THE KEYED ROWS, twice: under a text key, and under a word key for a map
-// made by `avra_map_w_new`.
-int64_t avra_map_has(void* map, const char* key) { return keyed_has(map, (MapKey)(uintptr_t)key); }
-int64_t avra_map_w_has(void* map, int64_t key) { return keyed_has(map, key); }
-int64_t avra_map_get(void* map, const char* key) { return keyed_get(map, (MapKey)(uintptr_t)key); }
-int64_t avra_map_w_get(void* map, int64_t key) { return keyed_get(map, key); }
-void* avra_map_get_owned(void* map, const char* key) { return keyed_get_owned(map, (MapKey)(uintptr_t)key); }
-void* avra_map_w_get_owned(void* map, int64_t key) { return keyed_get_owned(map, key); }
-int64_t avra_map_slot(void* map, const char* key) { return keyed_slot(map, (MapKey)(uintptr_t)key); }
-int64_t avra_map_w_slot(void* map, int64_t key) { return keyed_slot(map, key); }
-void avra_map_set(void* map, const char* key, int64_t v) { keyed_set(map, (MapKey)(uintptr_t)key, v); }
-void avra_map_w_set(void* map, int64_t key, int64_t v) { keyed_set(map, key, v); }
-void avra_map_set_owned(void* map, const char* key, void* v) { keyed_set_owned(map, (MapKey)(uintptr_t)key, v); }
-void avra_map_w_set_owned(void* map, int64_t key, void* v) { keyed_set_owned(map, key, v); }
-void avra_map_set_maybe(void* map, const char* key, int64_t present, int64_t v) { keyed_set_maybe(map, (MapKey)(uintptr_t)key, present, v); }
-void avra_map_w_set_maybe(void* map, int64_t key, int64_t present, int64_t v) { keyed_set_maybe(map, key, present, v); }
-void avra_map_set_maybe_owned(void* map, const char* key, int64_t present, void* v) { keyed_set_maybe_owned(map, (MapKey)(uintptr_t)key, present, v); }
-void avra_map_w_set_maybe_owned(void* map, int64_t key, int64_t present, void* v) { keyed_set_maybe_owned(map, key, present, v); }
-int64_t avra_map_value_present(void* map, const char* key) { return keyed_value_present(map, (MapKey)(uintptr_t)key); }
-int64_t avra_map_w_value_present(void* map, int64_t key) { return keyed_value_present(map, key); }
-void avra_map_remove(void* map, const char* key) { keyed_remove(map, (MapKey)(uintptr_t)key); }
-void avra_map_w_remove(void* map, int64_t key) { keyed_remove(map, key); }
-void avra_map_remove_at(void* map, const char* key, int64_t token) { keyed_remove_at(map, (MapKey)(uintptr_t)key, token); }
-void avra_map_w_remove_at(void* map, int64_t key, int64_t token) { keyed_remove_at(map, key, token); }
-void avra_map_set_at(void* map, const char* key, int64_t token, int64_t v) { keyed_set_at(map, (MapKey)(uintptr_t)key, token, v); }
-void avra_map_w_set_at(void* map, int64_t key, int64_t token, int64_t v) { keyed_set_at(map, key, token, v); }
-void avra_map_set_at_maybe(void* map, const char* key, int64_t token, int64_t present, int64_t v) { keyed_set_at_maybe(map, (MapKey)(uintptr_t)key, token, present, v); }
-void avra_map_w_set_at_maybe(void* map, int64_t key, int64_t token, int64_t present, int64_t v) { keyed_set_at_maybe(map, key, token, present, v); }
-void avra_map_set_at_owned(void* map, const char* key, int64_t token, void* v) { keyed_set_at_owned(map, (MapKey)(uintptr_t)key, token, v); }
-void avra_map_w_set_at_owned(void* map, int64_t key, int64_t token, void* v) { keyed_set_at_owned(map, key, token, v); }
-void avra_map_set_at_maybe_owned(void* map, const char* key, int64_t token, int64_t present, void* v) { keyed_set_at_maybe_owned(map, (MapKey)(uintptr_t)key, token, present, v); }
-void avra_map_w_set_at_maybe_owned(void* map, int64_t key, int64_t token, int64_t present, void* v) { keyed_set_at_maybe_owned(map, key, token, present, v); }
 
 // The index walks so far, counted from the first ask — for the
 // runtime's own tests.
@@ -4424,25 +3737,18 @@ int64_t avra_map_probes(void) {
 }
 
 // THE INDEX, MEASURED — for the runtime's own tests, never a hot path:
-// the longest walk any present key takes from its home, in chunks
-// stepped past it,
-// whether the map fell back to its keyed hash, and the fast hash a fresh
-// map files text by.
+// the longest walk any present key takes from its home, whether the map
+// fell back to its keyed hash, and the fast hash a fresh map files text by.
 int64_t avra_map_worst_probe(void* map) {
     AvraMap* m = (AvraMap*)map;
     map_indexed(m);
-    if (m->icap < 0) return 0;
     uint64_t mask = (uint64_t)m->icap - 1;
     int64_t worst = 0;
-    for (int64_t c = 0; c < m->icap; c++) {
-        for (int lane = 0; lane < CHUNK_SLOTS; lane++) {
-            int64_t w = index_chunks(m)[c].word[lane];
-            if ((uint32_t)w == 0) continue;
-            uint64_t d = (uint32_t)((uint64_t)w >> 32) & mask;
-            int64_t walked = 0;
-            while (d != (uint64_t)c) d = chunk_step(d, ++walked, mask);
-            if (walked > worst) worst = walked;
-        }
+    for (int64_t s = 0; s < m->keys->len; s++) {
+        uint64_t i = key_hash(map_keyed(m), (const char*)(uintptr_t)m->keys->data[s]) & mask;
+        int64_t walked = 0;
+        for (; ((uint64_t)m->index[i] & 0xffffffffu) != (uint64_t)(s + 1); i = (i + ++walked) & mask) {}
+        if (walked > worst) worst = walked;
     }
     return worst;
 }
@@ -4461,47 +3767,23 @@ uint64_t avra_sip_hash_keyed(uint64_t k0, uint64_t k1, const char* s, int64_t n)
     return sip_hash(k0, k1, s, (size_t)n);
 }
 
-// A map's shallow clone: both arrays SHARED (a write copies them), the
-// index copied whole under a generation of its own. A fresh box, rc 1.
+// A map's shallow clone: both arrays cloned (their owned slots
+// retained), the index rebuilt under the same keying. A fresh box, rc 1.
 static void* map_clone(AvraMap* m) {
+    map_indexed(m);
     AvraMap* c = (AvraMap*)box_alloc(sizeof(AvraMap), KIND_MAP);
-    avra_rc_retain(m->keys);
-    avra_rc_retain(m->vals);
-    c->keys = m->keys;
-    c->vals = m->vals;
+    c->keys = (AvraArray*)array_clone(m->keys);
+    c->vals = (AvraArray*)array_clone(m->vals);
     c->index = NULL;
     c->icap = 0;
-    c->words = m->words;
-    if (m->index) {
-        int64_t bytes = index_bytes(m);
-        void* block = index_block(m->icap, (size_t)bytes);
-        // the head, its spare word aside, and the body
-        memcpy(block, index_head(m), sizeof(IndexHead));
-        memcpy((char*)block + head_bytes(m->icap), m->index, (size_t)(bytes - head_bytes(m->icap)));
-        IndexHead* h = (IndexHead*)block;
-        if (m->icap > 0) h->meta = (gen_minted() << 1) | (h->meta & 1);
-        c->index = (int64_t*)((char*)block + head_bytes(m->icap));
-        c->icap = m->icap;
-        acc_add(ACC_INDEX, bytes);
-        mem_ceiling_check(0);
-    }
+    map_index_rebuild(c, m->icap, map_keyed(m));
     return c;
 }
 
-// Whether a box is the binary's own empty literal: laid out static, holding nothing.
-__attribute__((unused)) static int empty_literal(void* p, const Header* h) {
-    if (h == NULL || !box_is_static(h)) return 0;
-    if (KIND_SHAPE(avra_kind(h)) != KIND_MAP) return ((AvraArray*)p)->len == 0;
-    AvraArray* keys = ((AvraMap*)p)->keys;
-    return keys == NULL || keys->len == 0;
-}
-
-// The clone a place opens — by the box's kind, counted once under the Avra fn that opened it: an open
-// of an empty literal apart from a copy.
+// The clone a place opens — by the box's kind.
 static void* box_clone(void* p) {
+    CENSUS(note_copy(AVRA_CALLER()));
     Header* h = hdr(p);
-    CENSUS(void* site = g_clone_site ? g_clone_site : AVRA_CALLER());
-    CENSUS(if (empty_literal(p, h)) note_empty_open(site); else note_copy(site));
     return (h && KIND_SHAPE(avra_kind(h)) == KIND_MAP) ? map_clone((AvraMap*)p) : array_clone((AvraArray*)p);
 }
 
@@ -4576,15 +3858,15 @@ const char* avra_strs_text(void* arr) {
 // not), so the answer is owned either way.
 int64_t avra_array_pop(void* arr) {
     AvraArray* a = (AvraArray*)arr;
-    if (a->len == 0) avra_trap(WORDS("pop on an empty list"));
+    if (a->len == 0) avra_trap("pop on an empty list");
     a->len--;
-    if (avra_mark_at(a, a->len) & MARK_OWNED) avra_trap(WORDS("a managed slot popped as a scalar"));
+    if (avra_mark_at(a, a->len) & MARK_OWNED) avra_trap("a managed slot popped as a scalar");
     return a->data[a->len];
 }
 
 void* avra_array_pop_owned(void* arr) {
     AvraArray* a = (AvraArray*)arr;
-    if (a->len == 0) avra_trap(WORDS("pop on an empty list"));
+    if (a->len == 0) avra_trap("pop on an empty list");
     a->len--;
     void* v = (void*)(uintptr_t)a->data[a->len];
     if (avra_mark_at(a, a->len) & MARK_OWNED) {
@@ -4696,12 +3978,12 @@ static struct { const void* box; int64_t k; } g_stride_seen[STRIDE_SEEN];
 __attribute__((noinline, cold))
 void avra_stride_checked(void* arr, int64_t k) {
     AvraArray* a = (AvraArray*)arr;
-    if (k < 1 || a->len % k != 0) avra_trap(WORDS("defect: a strided list holds a part of an element")); // LICENSED traps.defect: every write of a strided list writes whole elements
+    if (k < 1 || a->len % k != 0) avra_trap("defect: a strided list holds a part of an element"); // LICENSED traps.defect: every write of a strided list writes whole elements
     uint64_t h = ((uint64_t)(uintptr_t)arr >> 4) * 0x9E3779B97F4A7C15ull;
     for (int64_t n = 0; n < STRIDE_SEEN; n++) {
         int64_t at = (int64_t)((h + (uint64_t)n) & (STRIDE_SEEN - 1));
         if (g_stride_seen[at].box == arr) {
-            if (g_stride_seen[at].k != k) avra_trap(WORDS("defect: a strided list read at two strides")); // LICENSED traps.defect: a site's stride is its element type's
+            if (g_stride_seen[at].k != k) avra_trap("defect: a strided list read at two strides"); // LICENSED traps.defect: a site's stride is its element type's
             return;
         }
         if (g_stride_seen[at].box == NULL) {
@@ -4717,7 +3999,7 @@ void avra_stride_checked(void* arr, int64_t k) {
 int64_t avra_stride_last(void* arr, int64_t k) {
     AvraArray* a = (AvraArray*)arr;
     if (__builtin_expect(avra_rc_guard_on, 0)) avra_stride_checked(arr, k);
-    if (a->len < k) avra_trap(WORDS("pop on an empty list"));
+    if (a->len < k) avra_trap("pop on an empty list");
     return a->len - k;
 }
 
@@ -4902,7 +4184,7 @@ int64_t avra_float_ge(int64_t a, int64_t b) { return as_double(a) >= as_double(b
 static size_t bytes_len(const char* b) { return (size_t)((const Header*)b - 1)->len; }
 
 static char* bytes_box(size_t n) {
-    if (n >= UINT32_MAX) avra_trap(WORDS("a Bytes value is longer than its header can carry"));
+    if (n >= UINT32_MAX) avra_trap("a Bytes value is longer than its header can carry");
     char* b = sized_box(n, KIND_BYTES);
     b[n] = '\0';
     return b;
@@ -4933,9 +4215,9 @@ static const char* bytes_owned(const void* p, size_t n) {
    cannot tell a wrong length from a right one by looking, so the only
    lengths it refuses are the ones that cannot be true. */
 const char* avra_bytes_adopted(const void* p, int64_t n) {
-    if (n < 0) avra_trap(WORDS("a foreign buffer is shorter than nothing"));
+    if (n < 0) avra_trap("a foreign buffer is shorter than nothing");
     if (p == NULL) {
-        if (n > 0) avra_trap(WORDS("a foreign buffer claims octets and no address"));
+        if (n > 0) avra_trap("a foreign buffer claims octets and no address");
         return bytes_box(0);
     }
     return bytes_owned(p, (size_t)n);
@@ -4945,7 +4227,7 @@ const char* avra_bytes_adopted(const void* p, int64_t n) {
 // length zero, so appends fill the block in place until the room is
 // spent — `sized_moved` asks the block before it moves anything.
 const char* avra_bytes_with_room(int64_t n) {
-    if (n < 0) avra_trap(WORDS("a buffer's room is less than nothing"));
+    if (n < 0) avra_trap("a buffer's room is less than nothing");
     char* b = bytes_box((size_t)n);
     sized_resized((Header*)b - 1, 0);
     return b;
@@ -4977,7 +4259,7 @@ static char* cell_bytes_grown(void* cell, size_t m) {
 // `width` octets of `word`, the most significant first, appended to the
 // bytes `cell` holds. A word is one to eight octets.
 void avra_cell_bytes_word(void* cell, int64_t word, int64_t width) {
-    if (width < 1 || width > 8) avra_trap(WORDS("a word appends one to eight octets"));
+    if (width < 1 || width > 8) avra_trap("a word appends one to eight octets");
     size_t n = bytes_len((const char*)(uintptr_t)((AvraArray*)cell)->data[0]);
     char* out = cell_bytes_grown(cell, (size_t)width) + n;
     for (int64_t k = 0; k < width; k++) out[k] = (char)(((uint64_t)word >> (8 * (width - 1 - k))) & 255);
@@ -5321,7 +4603,7 @@ typedef struct {
 } AvraMmap;
 
 static AvraMmap* mmap_handle(void* h) {
-    if (h == NULL) avra_trap(WORDS("a memory-mapped file's handle is null"));
+    if (h == NULL) avra_trap("a memory-mapped file's handle is null");
     return (AvraMmap*)h;
 }
 
@@ -5330,7 +4612,7 @@ static AvraMmap* mmap_handle(void* h) {
 // door can map). Absent is the null pointer; nothing else answers it.
 void* avra_mmap_open(const char* path) {
     Header* ph = hdr((void*)path);
-    if (ph != NULL && strlen(path) != (size_t)ph->len) avra_trap(WORDS("a mapped path holds an embedded NUL"));
+    if (ph != NULL && strlen(path) != (size_t)ph->len) avra_trap("a mapped path holds an embedded NUL");
     int fd = open(path, O_RDONLY);
     if (fd < 0) return NULL;
     struct stat st;
@@ -5343,7 +4625,7 @@ void* avra_mmap_open(const char* path) {
     }
     close(fd);  // the mapping outlives the descriptor that made it
     AvraMmap* out = (AvraMmap*)malloc(sizeof(AvraMmap));
-    if (out == NULL) avra_trap(WORDS("out of memory mapping a file"));
+    if (out == NULL) avra_trap("out of memory mapping a file");
     out->base = base;
     out->len = (int64_t)st.st_size;
     return out;
@@ -5431,12 +4713,11 @@ int64_t avra_own_pid(void) {
 // THE ONE DOOR THROUGH WHICH FOREIGN BYTES BECOME A VALUE. A package's
 // own C opens files and sockets and answers descriptors; what flows
 // through a descriptor becomes a Bytes here and nowhere else, because
-// only the runtime may mint a managed box. A read lands in the READING
-// TASK'S own slot and answers a TOKEN the take must present: tasks that
-// interleave between a read and its take each take their own bytes, and
-// a take of a token that is not the task's last read traps, so a read
-// landing between a read and its take in the same task (a deferred call
-// is how that happens) is a loud wreck and never a stranger's bytes. The count is the box's length;
+// only the runtime may mint a managed box. A read lands in ONE scratch
+// and answers a TOKEN — the scratch's generation — that the take must
+// present: a take with a stale token traps, so a read landing between
+// a read and its take (a deferred call is how that happens) is a loud
+// wreck and never a stranger's bytes. The count is the box's length;
 // 0 is EOF and needs no take. A write takes a box from an offset and
 // answers what the descriptor accepted; a short count is normal. Both
 // answer -EAGAIN when a nonblocking descriptor has nothing to give or
@@ -5448,6 +4729,7 @@ int64_t avra_own_pid(void) {
 
 enum { FD_SCRATCH = 1 << 20 };
 static char g_fd_buf[FD_SCRATCH];
+static int64_t g_fd_len = 0;
 static int64_t g_fd_gen = 0;
 
 // A take presents a token, and three values are not one: 0 is EOF,
@@ -5463,20 +4745,17 @@ static void trap_take(int64_t token) {
     else if (token < 0)
         avra_fmt(msg, sizeof msg, "a take of an error — `read` answered %lld, not a token", (long long)token);
     else
-        avra_fmt(msg, sizeof msg, "a take of read %lld, but read %lld has landed since", (long long)token, (long long)avra_task_local->landed);
+        avra_fmt(msg, sizeof msg, "a take of read %lld, but read %lld has landed since", (long long)token, (long long)g_fd_gen);
     avra_trap(msg);
     abort();
 }
 
-// The `n` bytes at `from` landed in the running task's slot, minted
-// before anything else can run: the token the take must present. The
-// runtime's own producers enter through here.
-static int64_t fd_landed(const void* from, int64_t n) {
-    void* old = avra_task_local->slot[AVRA_SLOT_LANDED];
-    avra_task_local->slot[AVRA_SLOT_LANDED] = (void*)bytes_owned(from, (size_t)n);
-    avra_rc_release(old);
-    avra_task_local->landed = ++g_fd_gen;
-    return avra_task_local->landed;
+// Bytes landed in the scratch by whoever produced them: the token the
+// take must present. The runtime's own producers enter through here.
+static int64_t fd_landed(int64_t n) {
+    g_fd_len = n;
+    g_fd_gen++;
+    return g_fd_gen;
 }
 
 // Up to `max` bytes (capped at 1 MiB) into the scratch: the token of
@@ -5498,7 +4777,7 @@ void (*avra_fd_drained_hook)(int64_t fd) = NULL;
 
 AvraTaskLocal avra_main_local;
 AvraTaskLocal* avra_task_local = &avra_main_local;
-_Static_assert(AVRA_SLOT_HEARD < AVRA_SLOT_KEYS && AVRA_SLOT_KEYS <= AVRA_SLOT_LANDED && AVRA_SLOT_LANDED < AVRA_TASK_SLOTS, "a slot key outside the table");
+_Static_assert(AVRA_SLOT_ASKER < AVRA_TASK_SLOTS && AVRA_SLOT_FLOW < AVRA_TASK_SLOTS, "a slot key outside the table");
 
 // THE RUNNING TASK'S UNWIND BIT: set where a cancel meets a cancel
 // point, and read after every call that may reach one. A switch saves
@@ -5507,27 +4786,18 @@ uint8_t avra_unwinding = 0;
 
 int64_t avra_main_asker = 0;
 
-// The words a cancelled main says, as one format over the canceller `by`; the program's exit
-// prints them with stdio and allocates nothing.
-static const char* cancelled_format(int64_t by) {
-    if (by & AVRA_SCOPE_IDS) return "main was cancelled — awaiting a task cancelled by a `within` limit";
-    if (by == 0) return "main was cancelled — awaiting a task cancelled by main";
-    return "main was cancelled — awaiting a task cancelled by task %lld";
-}
-
 const char* avra_main_cancelled_words(int64_t by) {
     char words[96];
-    avra_fmt(words, sizeof words, cancelled_format(by), (long long)by);
+    if (by & AVRA_SCOPE_IDS) avra_fmt(words, sizeof words, "main was cancelled — awaiting a task cancelled by a `within` limit");
+    else if (by == 0) avra_fmt(words, sizeof words, "main was cancelled — awaiting a task cancelled by main");
+    else avra_fmt(words, sizeof words, "main was cancelled — awaiting a task cancelled by task %lld", (long long)by);
     return str_static(words);
 }
 
 __attribute__((noinline, cold))
 static int32_t main_cancelled(void) {
-    int64_t by = avra_main_asker - 1;
     fflush(stdout);
-    fputs("avra: ", stderr);
-    fprintf(stderr, cancelled_format(by), (long long)by);
-    fputc('\n', stderr);
+    fprintf(stderr, "avra: %s\n", avra_main_cancelled_words(avra_main_asker - 1));
     return 1;
 }
 
@@ -5536,7 +4806,7 @@ int32_t avra_main_ended(int32_t code) {
 }
 
 __attribute__((noinline, cold, noreturn))
-static void slot_refused(void) { avra_trap(WORDS("a task has four slots, and this is none of them")); }
+static void slot_refused(void) { avra_trap("a task has four slots, and this is none of them"); }
 
 __attribute__((noinline))
 static void* slot_retained(void* v) {
@@ -5546,14 +4816,14 @@ static void* slot_retained(void* v) {
 
 // An empty slot answers from a load and a test.
 void* avra_task_slot(int64_t key) {
-    if (__builtin_expect((uint64_t)key >= AVRA_SLOT_KEYS, 0)) slot_refused();
+    if (__builtin_expect((uint64_t)key >= AVRA_TASK_SLOTS, 0)) slot_refused();
     void* v = avra_task_local->slot[key];
     if (!v) return NULL;
     return slot_retained(v);
 }
 
 void avra_task_slot_set(int64_t key, void* v) {
-    if (__builtin_expect((uint64_t)key >= AVRA_SLOT_KEYS, 0)) slot_refused();
+    if (__builtin_expect((uint64_t)key >= AVRA_TASK_SLOTS, 0)) slot_refused();
     void* old = avra_task_local->slot[key];
     avra_rc_retain(v);
     avra_task_local->slot[key] = v;
@@ -5631,53 +4901,14 @@ void avra_ctx_back(void) {
 // runs later is made under.
 void* avra_ctx_frame(void) { return avra_ctx_now ? slot_retained(avra_ctx_now) : NULL; }
 
-// Whether the frame `f` holds a cell for `key`.
-static int ctx_holds(AvraArray* f, int64_t key) {
-    if (!f) return 0;
-    for (int64_t i = 1; i + 1 < f->len; i += 2) {
-        if (f->data[i] == key) return 1;
-    }
-    return 0;
-}
-
-// The frame `under` replaced by one holding the pairs of `over` laid over
-// its own: each key `over` sets holds `over`'s cell, every other key
-// `under`'s, and `under` is the frame its back puts back.
-static void* ctx_laid(void* under, AvraArray* over) {
-    AvraArray* u = (AvraArray*)under;
-    void* next = avra_array_sized((u ? u->len : 1) + (over ? over->len : 1));
-    if (under) avra_array_push_owned(next, under);
-    else avra_array_push(next, 0);
-    for (int64_t i = 1; u && i + 1 < u->len; i += 2) {
-        if (ctx_holds(over, u->data[i])) continue;
-        avra_array_push(next, u->data[i]);
-        avra_array_push_owned(next, (void*)(uintptr_t)u->data[i + 1]);
-    }
-    for (int64_t i = 1; over && i + 1 < over->len; i += 2) {
-        avra_array_push(next, over->data[i]);
-        avra_array_push_owned(next, (void*)(uintptr_t)over->data[i + 1]);
-    }
-    return next;
-}
-
 // A body made under `frame` entered: where `frame` is the one in force,
 // nothing changes and the answer is 0; else the frame made current holds
-// `frame`'s contexts laid over the ones in force, so a context `frame`
-// sets reads as it was made and any other as where the body runs, and the
-// end of the body takes it back as a set's end does; the answer is 1.
+// `frame`'s contexts over the one in force, so the end of the body takes
+// it back as a set's end does, and the answer is 1.
 int64_t avra_ctx_enter(void* frame) {
     if (frame == avra_ctx_now) return 0;
     void* old = avra_task_local->slot[AVRA_SLOT_CTX];
-    // Entered under the very frame `frame` was set over, the frame laid is
-    // `frame` itself: its first slot is the one in force, and it holds every
-    // context of that one it doesn't set. It is made current as it stands.
-    AvraArray* f = (AvraArray*)frame;
-    if (f && f->len > 0 && (void*)(uintptr_t)f->data[0] == old) {
-        avra_rc_retain(frame);
-        ctx_made(frame);
-        return 1;
-    }
-    ctx_made(ctx_laid(old, f));
+    ctx_made(ctx_over(old, (AvraArray*)frame, 0, 0, NULL));
     return 1;
 }
 
@@ -5721,146 +4952,9 @@ static void ctx_restored(void* frame) {
     ctx_made(frame);
 }
 
-// WHAT A RUNNING QUERY HEARS OF CONTEXTS. A context read inside a query
-// body is one of the answer's reads, as a Db read is: the answer stands
-// while every context it read holds what it held. The running task's
-// slot holds a stack of recordings, one per query open on it, each a
-// list of triples — a context's key, how its value is told apart, and
-// the word that tells it — and `avra_ctx_heard_now` is that stack, NULL
-// where no query is open: the one word a context read tests. Every
-// other cost is the cold path's, out of line.
-void* avra_ctx_heard_now = NULL;
-
-// How a context's value is told apart: by its one word (a number, a
-// truth, a word enum), by its text, or not at all — an answer that read
-// one of those is kept by no cell. A default read is told apart from
-// every set, the default being the same value every time.
-enum { CTX_WORD = 0, CTX_TEXT = 1, CTX_UNTOLD = 2, CTX_DEFAULT = 3 };
-
-// What tells the value `cell` holds apart, as `kind` tells it.
-static int64_t ctx_word(int64_t kind, void* cell) {
-    if (!cell) return 0;
-    int64_t v = ((AvraArray*)cell)->data[0];
-    if (kind == CTX_TEXT) return v ? (int64_t)avra_text_hash((const char*)(uintptr_t)v) : 0;
-    return v;
-}
-
-// The stack of recordings the running task holds, made where `make`.
-static AvraArray* ctx_heard_stack(int make) {
-    AvraArray* st = (AvraArray*)avra_task_local->slot[AVRA_SLOT_HEARD];
-    if (st || !make) return st;
-    st = (AvraArray*)avra_array_sized(2);
-    avra_task_local->slot[AVRA_SLOT_HEARD] = st;
-    return st;
-}
-
-// The recording at `at` of the stack `st`, made where none was heard into yet.
-static AvraArray* ctx_recording(AvraArray* st, int64_t at) {
-    AvraArray* r = (AvraArray*)(uintptr_t)st->data[at];
-    if (r) return r;
-    r = (AvraArray*)avra_array_sized(6);
-    st->data[at] = (int64_t)(uintptr_t)r;
-    if (!avra_packed(st)) st->marks[at] |= MARK_OWNED;
-    return r;
-}
-
-// The cell the running task's frame holds for `key`, as a word, 0 where
-// nothing set it: what tells two places apart by the set in force at
-// each, with no reference taken and no value read.
-int64_t avra_ctx_entry(int64_t key) {
-    AvraArray* frame = (AvraArray*)avra_task_local->slot[AVRA_SLOT_CTX];
-    for (int64_t i = 1; frame && i + 1 < frame->len; i += 2) {
-        if (frame->data[i] == key) return frame->data[i + 1];
-    }
-    return 0;
-}
-
-// The word a task switched to reads: its stack where a query is open on it, else NULL.
-void* avra_ctx_heard_of(void** slots) {
-    AvraArray* st = (AvraArray*)slots[AVRA_SLOT_HEARD];
-    return st && st->len > 0 ? st : NULL;
-}
-
-// THE COLD PATH: a context read inside a query body, its key `key`, its
-// value told apart as `kind`, the cell a set gave it or NULL for its
-// default — filed on the innermost recording, made at its first read.
-__attribute__((noinline, cold))
-void avra_ctx_heard(int64_t key, int64_t kind, void* cell) {
-    AvraArray* st = ctx_heard_stack(0);
-    if (!st || st->len == 0) return;
-    AvraArray* top = ctx_recording(st, st->len - 1);
-    int64_t k = cell ? kind : CTX_DEFAULT;
-    avra_array_push(top, key);
-    avra_array_push(top, k);
-    avra_array_push(top, ctx_word(k, cell));
-}
-
-// A query body about to run: a recording opened over the ones open — an
-// empty place, made into a list only where the body reads a context.
-void avra_ctx_listen(void) {
-    AvraArray* st = ctx_heard_stack(1);
-    avra_array_push(st, 0);
-    avra_ctx_heard_now = st;
-}
-
-// The body ran: its recording closed and answered, the caller's own, NULL
-// where it heard nothing; what it heard is heard by the query open around
-// it too, which reads this one's answer.
-void* avra_ctx_listened(void) {
-    AvraArray* st = ctx_heard_stack(0);
-    if (!st || st->len == 0) return NULL;
-    st->len -= 1;
-    AvraArray* heard = (AvraArray*)(uintptr_t)st->data[st->len];
-    st->data[st->len] = 0;
-    if (!avra_packed(st)) st->marks[st->len] = 0;
-    if (st->len > 0) {
-        if (heard) {
-            AvraArray* outer = ctx_recording(st, st->len - 1);
-            for (int64_t i = 0; i < heard->len; i++) avra_array_push(outer, heard->data[i]);
-        }
-    } else {
-        // No query is open on the task: the word reads NULL, and the stack stays for the next.
-        avra_ctx_heard_now = NULL;
-    }
-    return heard;
-}
-
-// A recording no cell keeps any longer, let go.
-void avra_ctx_heard_drop(void* heard) { avra_rc_release(heard); }
-
-// An answer reused inside a query body: what it heard is heard again by
-// the query open, which stands on it as it stands on the answer.
-void avra_ctx_reheard(void* heard) {
-    AvraArray* h = (AvraArray*)heard;
-    AvraArray* st = ctx_heard_stack(0);
-    if (!h || !st || st->len == 0) return;
-    AvraArray* top = ctx_recording(st, st->len - 1);
-    for (int64_t i = 0; i < h->len; i++) avra_array_push(top, h->data[i]);
-}
-
-// Whether every context `heard` records holds now, in the frame in force,
-// what it held when it was heard: an answer that read one told apart by
-// nothing never does.
-int64_t avra_ctx_holds(void* heard) {
-    AvraArray* h = (AvraArray*)heard;
-    if (!h) return 1;
-    AvraArray* frame = (AvraArray*)avra_task_local->slot[AVRA_SLOT_CTX];
-    for (int64_t i = 0; i + 2 < h->len; i += 3) {
-        int64_t key = h->data[i], kind = h->data[i + 1], word = h->data[i + 2];
-        if (kind == CTX_UNTOLD) return 0;
-        void* cell = NULL;
-        for (int64_t j = 1; frame && j + 1 < frame->len; j += 2) {
-            if (frame->data[j] == key) { cell = (void*)(uintptr_t)frame->data[j + 1]; break; }
-        }
-        if (kind == CTX_DEFAULT) { if (cell) return 0; continue; }
-        if (!cell || ctx_word(kind, cell) != word) return 0;
-    }
-    return 1;
-}
-
 int64_t avra_fd_read(int64_t fd, int64_t max) {
     if (__builtin_expect(max < 0, 0)) return -EINVAL;
-    if (max == 0) return fd_landed(g_fd_buf, 0);
+    if (max == 0) return fd_landed(0);
     size_t n = max > FD_SCRATCH ? FD_SCRATCH : (size_t)max;
     for (;;) {
         // A DESCRIPTOR MAY BLOCK: stdin, a pipe a program opened itself.
@@ -5869,7 +4963,7 @@ int64_t avra_fd_read(int64_t fd, int64_t max) {
         avra_clock_hold(-1);
         if (got > 0) {
             if ((size_t)got < n && avra_fd_drained_hook) avra_fd_drained_hook(fd);
-            return fd_landed(g_fd_buf, got);
+            return fd_landed(got);
         }
         if (got == 0) return 0;
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
@@ -5890,14 +4984,14 @@ int64_t avra_errno_invalid(void) { return EINVAL; }
 // The errno for a wait whose budget ran out — the platform's word.
 int64_t avra_errno_timed_out(void) { return ETIMEDOUT; }
 
-// The bytes a token names, handed over once: a second take of the same
-// token answers the empty box, and a take of anything that is not the
-// task's last read traps.
+// The bytes a token names, as a fresh box, once: a second take of the
+// same token answers the empty box, and a take of anything that is
+// not the current token traps.
 const char* avra_fd_taken(int64_t token) {
-    if (__builtin_expect(token <= 0 || token != avra_task_local->landed, 0)) trap_take(token);
-    const char* b = avra_task_local->slot[AVRA_SLOT_LANDED];
-    avra_task_local->slot[AVRA_SLOT_LANDED] = NULL;
-    return b ? b : bytes_owned(g_fd_buf, 0);
+    if (__builtin_expect(token <= 0 || token != g_fd_gen, 0)) trap_take(token);
+    const char* b = bytes_owned(g_fd_buf, (size_t)g_fd_len);
+    g_fd_len = 0;
+    return b;
 }
 
 // The box's bytes from `from` written as far as the descriptor takes
@@ -6021,7 +5115,7 @@ int64_t avra_fd_tty_raw(int64_t fd, int64_t mode) {
 void avra_fd_exit_writes(int64_t fd, const char* bytes) {
     size_t n = bytes_len(bytes);
     char* copy = n > 0 ? malloc(n) : NULL;
-    if (n > 0 && !copy) avra_trap(WORDS("out of memory keeping the bytes a terminal is left with"));
+    if (n > 0 && !copy) avra_trap("out of memory keeping the bytes a terminal is left with");
     if (n > 0) memcpy(copy, bytes, n);
     char* old = g_leave_bytes;
     g_leave_len = 0;
@@ -6124,7 +5218,7 @@ static void sw_room(SavedWriter* w, size_t more) {
     size_t cap = w->cap ? w->cap : 256;
     while (cap < w->len + more) cap *= 2;
     w->buf = realloc(w->buf, cap);
-    if (!w->buf) avra_trap(WORDS("a saved answer's writer could not grow")); // LICENSED traps.process_limit: the allocator ran out of memory
+    if (!w->buf) avra_trap("a saved answer's writer could not grow"); // LICENSED traps.process_limit: the allocator ran out of memory
     w->cap = cap;
 }
 
@@ -6160,7 +5254,7 @@ static void sw_label(SavedWriter* w, int width, int64_t variant, int64_t length)
 
 void* avra_sw_new(int64_t room) {
     SavedWriter* w = calloc(1, sizeof *w);
-    if (!w) avra_trap(WORDS("a saved answer's writer could not be made")); // LICENSED traps.process_limit: the allocator ran out of memory
+    if (!w) avra_trap("a saved answer's writer could not be made"); // LICENSED traps.process_limit: the allocator ran out of memory
     sw_room(w, room > 0 ? (size_t)room : 256);
     return w;
 }
@@ -6172,7 +5266,7 @@ void avra_sw_push(void* h, int64_t held, int64_t word) {
     if (w->height + 2 > w->slot_cap) {
         size_t cap = w->slot_cap ? w->slot_cap * 2 : 64;
         w->slots = realloc(w->slots, cap * sizeof *w->slots);
-        if (!w->slots) avra_trap(WORDS("a saved answer's writer could not grow")); // LICENSED traps.process_limit: the allocator ran out of memory
+        if (!w->slots) avra_trap("a saved answer's writer could not grow"); // LICENSED traps.process_limit: the allocator ran out of memory
         w->slot_cap = cap;
     }
     w->slots[w->height++] = held;
@@ -6424,17 +5518,13 @@ const char* avra_str_concat_reusing(const char* a, const char* b) {
 #if !defined(__wasm32__)
 // A child's cwd bound through a file action: POSIX-2024's name where
 // the SDK has it (macOS 26), the `_np` spelling before (Darwin
-// 10.15, glibc 2.29); elsewhere — iOS among them — a cwd is refused
-// as unsupported.
+// 10.15, glibc 2.29); elsewhere a cwd is refused as unsupported.
 #if defined(__APPLE__)
 #include <Availability.h>
-#include <TargetConditionals.h>
-#if TARGET_OS_OSX
 #if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
 #define AVRA_ADDCHDIR posix_spawn_file_actions_addchdir
 #else
 #define AVRA_ADDCHDIR posix_spawn_file_actions_addchdir_np
-#endif
 #endif
 #elif defined(__GLIBC__)
 #if __GLIBC_PREREQ(2, 29)
@@ -6442,18 +5532,6 @@ const char* avra_str_concat_reusing(const char* a, const char* b) {
 #endif
 #endif
 extern char** environ;
-
-// The cwd `dir` bound to a child's file actions: nonzero where the
-// platform binds none.
-static int cwd_bound(posix_spawn_file_actions_t* acts, const char* dir) {
-#if defined(AVRA_ADDCHDIR)
-    return AVRA_ADDCHDIR(acts, dir);
-#else
-    (void)acts;
-    (void)dir;
-    return -1;
-#endif
-}
 #endif
 #include <dirent.h>
 #include <time.h>
@@ -6522,7 +5600,7 @@ static int64_t clock_real(void) {
 // SETTING, `AVRA_CLOCK_ASKS`, read once when a clock first freezes; 0
 // never traps. It is a watchdog, not a law: a task that reads the clock
 // that often while working, and never waits, is told the same.
-#define CLOCK_ASKS_SETTING AVRA_SET_CLOCK_ASKS
+#define CLOCK_ASKS_SETTING "AVRA_CLOCK_ASKS"
 enum { CLOCK_ASKS_UNSET = -1, CLOCK_ASKS_DEFAULT = 1 << 24 };
 static int64_t g_clock_asks_most = CLOCK_ASKS_UNSET;
 
@@ -6615,14 +5693,14 @@ void avra_clock_hold(int64_t by) {
     avra_clock.held += (int32_t)by;
     avra_task_local->clock_holds += by;
     if (by < 0) avra_task_local->clock_asks = 0;
-    if (avra_clock.held < 0) avra_trap(WORDS("the world was let go more often than it was held — a hold on the clock is a count"));
+    if (avra_clock.held < 0) avra_trap("the world was let go more often than it was held — a hold on the clock is a count");
     clock_settled();
 }
 
 void avra_clock_holds_let_go(int64_t n) {
     if (n <= 0) return;
     avra_clock.held -= (int32_t)n;
-    if (avra_clock.held < 0) avra_trap(WORDS("defect: abandoned tasks were charged more holds on the world than stand"));
+    if (avra_clock.held < 0) avra_trap("defect: abandoned tasks were charged more holds on the world than stand");
     clock_settled();
 }
 
@@ -6648,7 +5726,7 @@ void avra_clock_run_begins(void) {
     if (g_clock_runs == g_clock_runs_cap) {
         g_clock_runs_cap = g_clock_runs_cap ? g_clock_runs_cap * 2 : 8;
         g_clock_outer = realloc(g_clock_outer, g_clock_runs_cap * sizeof(AvraClock));
-        if (!g_clock_outer) avra_trap(WORDS("the runtime ran out of memory for a run's clock"));
+        if (!g_clock_outer) avra_trap("the runtime ran out of memory for a run's clock");
     }
     g_clock_outer[g_clock_runs++] = avra_clock;
     avra_clock.held = 0;
@@ -6659,7 +5737,7 @@ void avra_clock_run_begins(void) {
 int64_t avra_clock_run_depth(void) { return (int64_t)g_clock_runs; }
 
 void avra_clock_run_ends(void) {
-    if (g_clock_runs == 0) avra_trap(WORDS("defect: a run's clock ended that never began"));
+    if (g_clock_runs == 0) avra_trap("defect: a run's clock ended that never began");
     avra_clock = g_clock_outer[--g_clock_runs];
     clock_run_turned();
 }
@@ -6713,7 +5791,7 @@ static int64_t write_whole(const char* path, const char* content) {
     size_t n = strlen(path);
     char* tmp = (char*)malloc(n + 32);
     memcpy(tmp, path, n);
-    avra_fmt(tmp + n, 32, ".tmpav%010lld", (long long)getpid());
+    avra_fmt(tmp + n, 32, ".tmpav%lld", (long long)getpid());
     FILE* f = fopen(tmp, "wb");
     if (!f) { int64_t e = -errno; free(tmp); return e; }
     // the HEADER's length, never strlen: a text may hold NUL bytes, and
@@ -6747,29 +5825,18 @@ void avra_eputs(const char* s) {
     fflush(stderr);
 }
 
-static int g_debug_lines = 0;
-static int g_qtrace_lines = 0;
-
-// Settled at load: a malformed switch stops the program there, and a
-// line's row is a flag read.
-__attribute__((constructor))
-static void trace_lines_settled(void) {
-    g_debug_lines = avra_set_debug();
-    g_qtrace_lines = avra_set_qtrace();
-}
-
 // A DEBUG LINE, only under AVRA_DEBUG — the compiler's own instrument.
 // A no-op otherwise, so a probe can stand in any pass without breaking
 // the self-compile, whose environment has no such flag.
 void avra_debug(const char* s) {
-    if (s && g_debug_lines) fputs(s, stderr);
+    if (s && getenv("AVRA_DEBUG")) fputs(s, stderr);
 }
 
 // A QUERY-KERNEL TRACE LINE, only under AVRA_QTRACE — its own flag,
 // separate from AVRA_DEBUG, for a gen-N vs gen-N+1 differential
 // (CLAUDE.md, Working discipline). A no-op otherwise.
 void avra_qtrace(const char* s) {
-    if (s && g_qtrace_lines) fputs(s, stderr);
+    if (s && getenv("AVRA_QTRACE")) fputs(s, stderr);
 }
 
 /* `embed` is answered by the compiler, at compile time, under the
@@ -6777,7 +5844,7 @@ void avra_qtrace(const char* s) {
    outside a const. */
 const char* avra_embed(const char* path) {
     (void)path;
-    avra_trap(WORDS("`embed` reads a file at compile time, into a const — this program reached it at run time"));
+    avra_trap("`embed` reads a file at compile time, into a const — this program reached it at run time");
     return "";
 }
 
@@ -6785,7 +5852,7 @@ const char* avra_embed(const char* path) {
    by the compiler, at compile time, under the const's own directory. */
 const char* avra_embed_octets(const char* path) {
     (void)path;
-    avra_trap(WORDS("`embed_octets` reads a file at compile time, into a const — this program reached it at run time"));
+    avra_trap("`embed_octets` reads a file at compile time, into a const — this program reached it at run time");
     return "";
 }
 
@@ -6794,7 +5861,7 @@ const char* avra_embed_octets(const char* path) {
    outside a const. */
 const char* avra_embed_digest(const char* path) {
     (void)path;
-    avra_trap(WORDS("`embed_digest` reads a file at compile time, into a const — this program reached it at run time"));
+    avra_trap("`embed_digest` reads a file at compile time, into a const — this program reached it at run time");
     return "";
 }
 
@@ -6819,7 +5886,7 @@ void avra_box_changed(void* payload) {
     if (g_changes_len == g_changes_cap) {
         g_changes_cap = g_changes_cap ? g_changes_cap * 2 : 64;
         g_changes = (int64_t*)realloc(g_changes, g_changes_cap * sizeof(int64_t));
-        if (g_changes == NULL) avra_trap(WORDS("out of memory logging a change")); // LICENSED traps.process_limit: out of memory is a limit of the process
+        if (g_changes == NULL) avra_trap("out of memory logging a change"); // LICENSED traps.process_limit: out of memory is a limit of the process
     }
     g_changes[g_changes_len++] = (int64_t)(uintptr_t)payload;
 }
@@ -6885,15 +5952,7 @@ void* avra_changes_take(void) {
    never calls this body at all. */
 void* avra_type_named(const char* name) {
     (void)name;
-    avra_trap(WORDS("`type_named` resolves a declaration at compile time — this program reached it at run time"));
-    return NULL;
-}
-
-/* `avra_fn_declared` is answered by the compiler's declaration table too,
-   reached only by the interpreter's arm. */
-void* avra_fn_declared(const char* key) {
-    (void)key;
-    avra_trap(WORDS("`decl` reads a declaration at compile time — this program reached it at run time"));
+    avra_trap("`type_named` resolves a declaration at compile time — this program reached it at run time");
     return NULL;
 }
 
@@ -6925,9 +5984,9 @@ int64_t avra_io_list(const char* path) {
     // and answers a token whose take is the empty box, which is the
     // first case this had to answer and not the last.
     if (n > FD_SCRATCH) { avra_rc_release((void*)joined); return -E2BIG; }
-    int64_t token = fd_landed(joined, (int64_t)n);
+    memcpy(g_fd_buf, joined, n);
     avra_rc_release((void*)joined);
-    return token;
+    return fd_landed((int64_t)n);
 }
 
 // Every directory along the path made; one already standing is fine,
@@ -7061,7 +6120,7 @@ int64_t avra_spawn_in(const char* dir, const char* prog, void* args) {
     fflush(NULL);
     posix_spawn_file_actions_t acts;
     if (posix_spawn_file_actions_init(&acts) != 0) { free(argv); return 127; }
-    if (cwd_bound(&acts, dir) != 0) { posix_spawn_file_actions_destroy(&acts); free(argv); return 127; }
+    if (AVRA_ADDCHDIR(&acts, dir) != 0) { posix_spawn_file_actions_destroy(&acts); free(argv); return 127; }
     pid_t pid;
     avra_mem_settle();
     int started = posix_spawnp(&pid, prog, &acts, NULL, argv, environ);
@@ -7176,24 +6235,24 @@ static int g_cap_file = -1;
 #if defined(__wasm32__)
 
 // A wasm module has one process and no descriptor table to redirect.
-void avra_capture_begin(void) { avra_trap(WORDS("capture is not available on wasm32")); }
-const char* avra_capture_end(void) { avra_trap(WORDS("capture is not available on wasm32")); }
+void avra_capture_begin(void) { avra_trap("capture is not available on wasm32"); }
+const char* avra_capture_end(void) { avra_trap("capture is not available on wasm32"); }
 
 #else
 
 void avra_capture_begin(void) {
-    if (g_cap_file >= 0) avra_trap(WORDS("capture: begun twice"));
+    if (g_cap_file >= 0) avra_trap("capture: begun twice");
     fflush(stdout);
     char path[] = "/tmp/avra-capture-XXXXXX";
     g_cap_file = mkstemp(path);
-    if (g_cap_file < 0) avra_trap(WORDS("capture: no temp file"));
+    if (g_cap_file < 0) avra_trap("capture: no temp file");
     unlink(path);
     g_cap_saved = dup(1);
     dup2(g_cap_file, 1);
 }
 
 const char* avra_capture_end(void) {
-    if (g_cap_file < 0) avra_trap(WORDS("capture: ended before it began"));
+    if (g_cap_file < 0) avra_trap("capture: ended before it began");
     fflush(stdout);
     dup2(g_cap_saved, 1);
     close(g_cap_saved);

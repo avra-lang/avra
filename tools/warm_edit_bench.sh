@@ -9,15 +9,13 @@
 # unchanged and 21 819 ms for one edit stood with nothing to fail.
 #
 # TWO EXISTING DEFINITIONS, never a second copy:
-#   - the MECHANISM is `benchmarks/db/warm_edit.sh`'s: a `check --time`,
+#   - the MECHANISM is `tools/db_measure/warm_edit.sh`'s: a `check --time`,
 #     ONE string literal in ONE body moved to fresh text per round so a
 #     round is never a store hit, the wall read from the clock.
-#   - the CEILINGS are the ledger's `warm:` and `work:` rows
-#     (`the record under cost/`): this script measures and hands its raw stream
-#     to tools/ledger_rows.sh, and `wisp cost`, the ONE reader of that
-#     file, REFUSES past a row and names each by how much. On CI the clock is
-#     told, never judged (a shared runner's wall is a fact); the work is judged
-#     everywhere.
+#   - the CEILINGS are `tools/speed_ratchet.py`'s budget
+#     (`tools/speed.budget`): this script measures and hands its raw stream
+#     to `speed_ratchet.py --warm --raw`, the ONE reader of that file, which
+#     REFUSES past a ceiling and names each by how much.
 #
 # stdout is the raw measurement the judge reads (`host <key>`,
 # `warm unchanged <ms>`, `warm edit <ms>`); every word of its own goes to
@@ -179,7 +177,7 @@ echo "warm_edit_bench: net_wall edit ${1:-0} ms with the net on (not judged; the
 
 # THE WORK, COUNTED: what the unchanged check and one more fresh edit DID, as the
 # compiler counts it (`check --counts`, compiler/work.av) — exact on every machine,
-# so the ledger holds it as `work:` rows with no slack. One round each, the edit never
+# so tools/work_ratchet.py holds it with no slack. One round each, the edit never
 # a store hit.
 counted() { # <scenario>: `counts <scenario> <counter> <n>` rows from one check, its whole-read attribution to stderr
     out=$("$avra" check --counts "$target" 2>&1 >/dev/null)
@@ -187,25 +185,17 @@ counted() { # <scenario>: `counts <scenario> <counter> <n>` rows from one check,
     printf '%s\n' "$out" | grep '^counts:' | tail -n 1 | tr ' ' '\n' | grep = \
         | while IFS== read -r name n; do printf 'counts %s %s %s\n' "$1" "$name" "$n"; done
 }
-# A STAMP IS WITHHELD FROM A FILE WRITTEN IN ITS LAST TWO SECONDS (io.stamp), and the last timed round
-# checked the edited file just after writing it, so no stamp of it was kept and the next check reads it
-# again. One check past the window keeps it, so the unchanged count is the compiler's noop
-sleep 3
-"$avra" check "$target" > /dev/null 2>&1
 counted unchanged >> "$raw"
 edit "counts"
 counted edit >> "$raw"
 
 cat "$raw"
-# `WARM_EDIT_ACCEPT="<cause>"` records this host's warm clocks as measured, the cause on each file
-# the record moved in; `WORK_ACCEPT="<cause>"` the work counts.
-clock=judge
-[ -z "${WARM_EDIT_ACCEPT:-}" ] || clock=accept
-[ "${GITHUB_ACTIONS:-}" != true ] || [ -n "${WARM_EDIT_ACCEPT:-}" ] || clock=tell
-sh tools/ledger_rows.sh "$raw" warm-clock clock "$clock" "${WARM_EDIT_ACCEPT:-}"
+# `WARM_EDIT_ACCEPT` lowers this host's warm ceilings to what was measured
+# (never raises one); a human sets it when a real run landed under them.
+[ -z "${WARM_EDIT_ACCEPT:-}" ] || echo "warm_edit_bench: --accept — the warm ceilings may only fall" >&2
+python3 tools/speed_ratchet.py --warm ${WARM_EDIT_ACCEPT:+--accept} --raw "$raw"
 st=$?
-work=judge
-[ -z "${WORK_ACCEPT:-}" ] || work=accept
-sh tools/ledger_rows.sh "$raw" warm-work work "$work" "${WORK_ACCEPT:-}" >&2 || st=1
+# `WORK_ACCEPT` lowers the work-count ceilings to what was counted (never raises one).
+python3 tools/work_ratchet.py ${WORK_ACCEPT:+--accept} --raw "$raw" >&2 || st=1
 rm -f "$raw"
 exit $st

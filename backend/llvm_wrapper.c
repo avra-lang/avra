@@ -20,7 +20,6 @@
 #include <string.h>
 void avra_trap(const char* msg);
 #include <stdio.h>
-#include <stdarg.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -559,11 +558,6 @@ LLVMTypeRef avra_llvm_return_type_of(LLVMValueRef fn_val) {
     return LLVMGetReturnType(avra_llvm_fn_type_of(fn_val));
 }
 
-/* the type a value has: one per context, so two are the same type exactly when they are equal */
-LLVMTypeRef avra_llvm_type_of(LLVMValueRef v) {
-    return LLVMTypeOf(v);
-}
-
 // ── Globals ──
 
 // ── Basic blocks ──
@@ -898,7 +892,7 @@ _Static_assert(offsetof(AvraArray, cap) == 0 && offsetof(AvraArray, len) == 8 &&
                offsetof(AvraArray, marks) == 24 && offsetof(AvraArray, site) == 32 && sizeof(AvraArray) == 40,
                "the static array layout mirrors AvraArray");
 _Static_assert(offsetof(AvraMap, keys) == 0 && offsetof(AvraMap, vals) == 8 && offsetof(AvraMap, index) == 16 &&
-               offsetof(AvraMap, icap) == 24 && offsetof(AvraMap, words) == 32 && sizeof(AvraMap) == 40,
+               offsetof(AvraMap, icap) == 24 && sizeof(AvraMap) == 32,
                "the static map layout mirrors AvraMap");
 
 // The header as constant fields: tag, kind, count, length.
@@ -1060,58 +1054,28 @@ LLVMValueRef avra_llvm_static_array(LLVMModuleRef m, const char* name, LLVMValue
     return LLVMConstInBoundsGEP2(i8, g, &offset, 1);
 }
 
-// A text-keyed map laid out whole over its two static arrays; the index is
+// A map laid out whole over its two static arrays; the index is
 // left UNBUILT (capacity zero) for the runtime to hash on first use.
 LLVMValueRef avra_llvm_static_map(LLVMModuleRef m, const char* name, LLVMValueRef keys, LLVMValueRef vals) {
     LLVMContextRef ctx = LLVMGetModuleContext(m);
     LLVMTypeRef i64 = LLVMInt64TypeInContext(ctx);
     LLVMTypeRef ptr = LLVMPointerTypeInContext(ctx, 0);
-    LLVMValueRef map_fields[5] = { keys, vals, LLVMConstPointerNull(ptr), LLVMConstInt(i64, 0, 0), LLVMConstInt(i64, 0, 0) };
-    // the target's own size, not the compiler's: a wasm32 AvraMap is smaller
-    LLVMTypeRef map_ty = LLVMStructTypeInContext(ctx, (LLVMTypeRef[]){ ptr, ptr, ptr, i64, i64 }, 5, 0);
+    LLVMValueRef map_fields[4] = { keys, vals, LLVMConstPointerNull(ptr), LLVMConstInt(i64, 0, 0) };
+    // the target's own size, not the compiler's: a wasm32 AvraMap is 24 bytes
+    LLVMTypeRef map_ty = LLVMStructTypeInContext(ctx, (LLVMTypeRef[]){ ptr, ptr, ptr, i64 }, 4, 0);
     LLVMTargetDataRef td = LLVMGetModuleDataLayout(m);
     uint32_t map_bytes = td != NULL && LLVMPointerSize(td) == 4 ? (uint32_t)LLVMABISizeOfType(td, map_ty) : (uint32_t)sizeof(AvraMap);
     LLVMValueRef fields[2] = {
         header_const(ctx, KIND_IMMORTAL(KIND_MAP), map_bytes),
-        LLVMConstStructInContext(ctx, map_fields, 5, 0),
+        LLVMConstStructInContext(ctx, map_fields, 4, 0),
     };
     return headered_global(m, LLVMConstStructInContext(ctx, fields, 2, 0), name, 0);
 }
 
-// A headered global another module lays out, declared here so a read
-// finds it by name; its payload stands 16 bytes in, as every one's does.
-// A static's name is a logical one, so a global modules share wears it as
-// the linker's (`avra_mangle_symbol`), as a fn's does.
-void avra_llvm_static_declared(LLVMModuleRef m, const char* name) {
-    char* linked = avra_mangle_symbol(name);
-    if (!LLVMGetNamedGlobal(m, linked)) {
-        LLVMValueRef g = LLVMAddGlobal(m, LLVMInt8TypeInContext(LLVMGetModuleContext(m)), linked);
-        LLVMSetLinkage(g, LLVMExternalLinkage);
-    }
-    free(linked);
-}
-
-// A headered global laid out here, made the other modules' to read under
-// the linker's name for it.
-void avra_llvm_static_shared(LLVMModuleRef m, const char* name) {
-    LLVMValueRef g = LLVMGetNamedGlobal(m, name);
-    if (!g) { avra_trap("compiler defect: a shared static names no data"); }
-    char* linked = avra_mangle_symbol(name);
-    LLVMSetValueName2(g, linked, strlen(linked));
-    LLVMSetLinkage(g, LLVMExternalLinkage);
-    free(linked);
-}
-
-// The payload address of a headered global already laid out, or of one
-// another module lays out (`avra_llvm_static_declared`).
+// The payload address of a headered global already laid out.
 LLVMValueRef avra_llvm_global_payload(LLVMModuleRef m, const char* name) {
     LLVMContextRef ctx = LLVMGetModuleContext(m);
     LLVMValueRef g = LLVMGetNamedGlobal(m, name);
-    if (!g) {
-        char* linked = avra_mangle_symbol(name);
-        g = LLVMGetNamedGlobal(m, linked);
-        free(linked);
-    }
     if (!g) { avra_trap("compiler defect: a static read names no data"); }
     LLVMValueRef offset = LLVMConstInt(LLVMInt64TypeInContext(ctx), 16, 0);
     return LLVMConstInBoundsGEP2(LLVMInt8TypeInContext(ctx), g, &offset, 1);
@@ -1301,22 +1265,6 @@ int64_t avra_llvm_print_module_to_file(LLVMModuleRef m, const char* path) {
     return 0;
 }
 
-// ONE LINE, ONE WRITE: objects are emitted side by side, and stderr's formatting may write a line in
-// pieces, which another emitter's words then split — so each line is formatted whole, then written
-// once (whole, as a pipe takes any write under PIPE_BUF), cut to fit with its newline kept.
-static void said_line(const char* fmt, ...) {
-    char said[1024];
-    va_list args;
-    va_start(args, fmt);
-    int len = vsnprintf(said, sizeof said, fmt, args);
-    va_end(args);
-    if (len <= 0) return;
-    size_t whole = (size_t)len < sizeof said ? (size_t)len : sizeof said - 1;
-    said[whole - 1] = '\n';
-    ssize_t wrote = write(2, said, whole);
-    (void)wrote;
-}
-
 // A FILE WRITTEN WHOLE, OR WHY NOT IN WORDS: `bytes` written to `tmp` and
 // flushed; a disk that fills mid-write is named — the file it was writing,
 // how many of its bytes did not reach it, and what the disk had free —
@@ -1324,7 +1272,7 @@ static void said_line(const char* fmt, ...) {
 static int file_put(const char* tmp, const char* path, const char* bytes, size_t n) {
     int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (fd < 0) {
-        said_line("avra: %s couldn't be written — %s\n", path, strerror(errno));
+        fprintf(stderr, "avra: %s couldn't be written — %s\n", path, strerror(errno));
         return 1;
     }
     size_t done = 0;
@@ -1344,10 +1292,10 @@ static int file_put(const char* tmp, const char* path, const char* bytes, size_t
     if (err == ENOSPC || err == EDQUOT) {
         struct statvfs fs;
         long long left = statvfs(tmp, &fs) == 0 ? (long long)fs.f_bavail * (long long)fs.f_frsize : -1;
-        said_line("avra: the disk is full: %s needed %zu bytes and %zu of them could not be written (%lld bytes free there)\n",
+        fprintf(stderr, "avra: the disk is full: %s needed %zu bytes and %zu of them could not be written (%lld bytes free there)\n",
             path, n, n - done, left);
     } else {
-        said_line("avra: %s couldn't be written — %s\n", path, strerror(err));
+        fprintf(stderr, "avra: %s couldn't be written — %s\n", path, strerror(err));
     }
     remove(tmp);
     return 1;
@@ -1963,14 +1911,12 @@ int64_t avra_file_bytes(const char* path) {
 
 // THE FILE `from` PLACED AT `to` WITHOUT A BYTE WRITTEN: linked beside `to`, then renamed onto it, so
 // `to` is the old file or the new and never half of one. 0, or -errno where the two stand on file
-// systems a link can't join (the caller copies then). The link beside `to` never outlives the call:
-// a rename onto a link of the same file succeeds and moves nothing (POSIX), so it is unlinked after.
+// systems a link can't join (the caller copies then).
 int64_t avra_file_placed(const char* from, const char* to) {
     char tmp[4096];
     if (snprintf(tmp, sizeof(tmp), "%s.placing.%d", to, (int)getpid()) >= (int)sizeof(tmp)) return -ENAMETOOLONG;
     unlink(tmp);
     if (link(from, tmp) != 0) return -errno;
     if (rename(tmp, to) != 0) { int e = errno; unlink(tmp); return -e; }
-    unlink(tmp);
     return 0;
 }

@@ -32,9 +32,7 @@
 #include <sys/sysctl.h>
 #endif
 #include "avra_door.h"
-#include "avra_settings.h"
 #include "avra_platform.h"
-#include "avra_runtime.h"
 
 #if AVRA_MEASURES_MEMORY && !defined(__wasm32__)
 
@@ -70,7 +68,7 @@ static int64_t machine_bytes(void) {
 // A forked child holds none of its parent's slots: its memory is its own, and the parent's copy
 // of each descriptor keeps the parent's lock. The child asks this itself, first, while the
 // numbers are still the slots'.
-static void pool_forked(void) {
+void avra_pool_forked(void) {
     for (int i = 0; i < g_held_count; i++) close(g_held[i]);
     g_held_count = 0;
 }
@@ -80,12 +78,12 @@ static void pool_forked(void) {
 static void pool_settled(void) {
     if (g_slot_count >= 0) return;
     g_slot_count = 0;
-    const char* sized = getenv(AVRA_SET_MEM_POOL_MB);
+    const char* sized = getenv("AVRA_MEM_POOL_MB");
     int64_t bytes = sized && *sized ? (int64_t)atoll(sized) << 20 : machine_bytes() / 100 * POOL_PERCENT;
-    const char* waits = getenv(AVRA_SET_MEM_POOL_WAIT_MS);
+    const char* waits = getenv("AVRA_MEM_POOL_WAIT_MS");
     if (waits && *waits) g_wait_ms = atoll(waits);
     if (bytes <= 0) return;
-    const char* placed = getenv(AVRA_SET_MEM_POOL_DIR);
+    const char* placed = getenv("AVRA_MEM_POOL_DIR");
     if (placed && *placed) {
         snprintf(g_dir, sizeof g_dir, "%s", placed);
     } else {
@@ -106,7 +104,6 @@ static int slot_taken(void) {
         snprintf(path, sizeof path, "%s/slot-%d", g_dir, i);
         int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
         if (fd < 0) continue;
-        // the clock: LOCK_NB answers at once, taken or not
         if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
             char pid[24];
             int n = snprintf(pid, sizeof pid, "%d\n", (int)getpid());
@@ -136,7 +133,6 @@ static int deadlock_ends_here(void) {
         snprintf(path, sizeof path, "%s/slot-%d", g_dir, i);
         int fd = open(path, O_RDONLY | O_CLOEXEC);
         if (fd < 0) return 0;
-        // the clock: LOCK_NB answers at once, taken or not
         int free_now = flock(fd, LOCK_SH | LOCK_NB) == 0;
         char text[32] = {0};
         ssize_t got = free_now ? 0 : pread(fd, text, sizeof text - 1, 0);
@@ -178,7 +174,6 @@ static void holders_said(char* out, size_t room) {
         snprintf(path, sizeof path, "%s/slot-%d", g_dir, i);
         int fd = open(path, O_RDONLY | O_CLOEXEC);
         if (fd < 0) continue;
-        // the clock: LOCK_NB answers at once, taken or not
         int free_now = flock(fd, LOCK_SH | LOCK_NB) == 0;
         char text[24] = {0};
         ssize_t got = free_now ? 0 : pread(fd, text, sizeof text - 1, 0);
@@ -200,9 +195,6 @@ static void holders_said(char* out, size_t room) {
 
 static void napped(int64_t ms) {
     struct timespec t = { (time_t)(ms / 1000), (long)(ms % 1000) * 1000000L };
-    // A HOLD WOULD BE WRONG HERE: it would move a virtual clock by however long another process kept
-    // its memory, and give every growth a path to the clock's own traps.
-    // the clock: a wait for another process's memory, timed by its own naps
     nanosleep(&t, NULL);
 }
 
@@ -264,27 +256,18 @@ int64_t avra_pool_held(void) { return g_held_count; }
 // What a process may use before it first asks the pool.
 int64_t avra_pool_free_bytes(void) { return FREE_BYTES; }
 
-static const char* pool_refused(int64_t code) {
-    if (code == -1) return "this run needs more than the machine's whole memory pool: %lld MB in use (AVRA_MEM_POOL_MB)";
-    if (code == -2) return "other runs held the machine's memory pool past this run's wait: %lld MB in use (AVRA_MEM_POOL_WAIT_MS)";
-    return "the machine's memory pool is held wholly by runs waiting for more, and this run holds the least of it: %lld MB in use";
-}
+#else
 
-static const AvraPool pool = {
-    .allowed = avra_pool_allowed,
-    .let_go = avra_pool_let_go,
-    .spare_at = avra_pool_spare_at,
-    .held = avra_pool_held,
-    .free_bytes = avra_pool_free_bytes,
-    .forked = pool_forked,
-    .refused = pool_refused,
-};
+void avra_pool_forked(void) {}
 
-__attribute__((constructor))
-static void pool_installed(void) { avra_pool_install(&pool); }
+int64_t avra_pool_allowed(int64_t in_use) { (void)in_use; return INT64_MAX; }
+
+int64_t avra_pool_let_go(int64_t in_use) { (void)in_use; return INT64_MAX; }
+
+int64_t avra_pool_spare_at(void) { return INT64_MIN; }
+
+int64_t avra_pool_held(void) { return 0; }
+
+int64_t avra_pool_free_bytes(void) { return INT64_MAX; }
 
 #endif
-
-// What a build names (`-u avra_pool_linked`) to link the pool: nothing in the runtime reaches this
-// member, so a build that does not name it carries no pool.
-const int avra_pool_linked = 1;

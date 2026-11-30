@@ -1,7 +1,7 @@
 //! The node store: append-only arenas in one table, side tables keyed
 //! by id, and the mint/access seam. The node MODEL lives in nodes.av.
 use @std.meta.{derive, identity, plain_field}
-use @std.relation.engine.{list_cell}
+use @std.relation.engine.{list_cell, map_cell}
 use @std.program.dense_window.{DenseWindow, dense_window}
 
 /// How a sugar's meaning is minted beside it: the language's own door,
@@ -295,7 +295,7 @@ export type SyntaxArena = {
     @copied_by_hand("minted_expr: mean re-mints what a sugar means") @taped(expr, meaning_read) meaning: SideColumn<ExprId?>,
     // the statements a statement means, by the statement — few, so kept
     // by key; none for a statement no meaning rewrote
-    @not_copied("a statement's meaning is made by elaboration, never by a copy") @remade("elaborated: elaboration makes a statement's meaning again once a tape is read") stmt_meanings: SideColumn<List<StmtId>?>,
+    @not_copied("a statement's meaning is made by elaboration, never by a copy") @remade("elaborated: elaboration makes a statement's meaning again once a tape is read") stmt_meanings: Cell<Map<string, List<StmtId>>>,
     // what a sugar node says its meaning is, by the sugar — the one
     // sentence `avra expand` prints and a refusal about a minted
     // node carries
@@ -378,7 +378,7 @@ export fn new_node_store(file: string = "") -> SyntaxArena {
         minted_by: side_column<ExprId?>(null),
         mints: side_column(no_expr_ids()),
         meaning: side_column<ExprId?>(null),
-        stmt_meanings: side_column<List<StmtId>?>(null),
+        stmt_meanings: map_cell(),
         means_notes: side_column<string?>(null),
         extensions: side_column(no_expr_ids()),
         instance_owners: side_column<StmtId?>(null),
@@ -431,7 +431,7 @@ impl SyntaxArena {
             minted_by: self.minted_by.forked(),
             mints: self.mints.forked(),
             meaning: self.meaning.forked(),
-            stmt_meanings: self.stmt_meanings.forked(),
+            stmt_meanings: Cell.new(self.stmt_meanings.get()),
             means_notes: self.means_notes.forked(),
             extensions: self.extensions.forked(),
             instance_owners: self.instance_owners.forked(),
@@ -769,10 +769,10 @@ impl SyntaxArena {
     }
 
     /// Gives the statement `sugar` the statements it means.
-    fn stmt_means_as(sugar: StmtId, meant: List<StmtId>) { self.stmt_meanings.set_at(sugar.index, meant) }
+    fn stmt_means_as(sugar: StmtId, meant: List<StmtId>) { self.stmt_meanings.put("${sugar.index}", meant) }
 
     /// The statements `s` means; null for a statement no meaning rewrote.
-    fn stmt_meant(s: StmtId) -> List<StmtId>? { self.stmt_meanings.at(s.index) }
+    fn stmt_meant(s: StmtId) -> List<StmtId>? { self.stmt_meanings.get().get("${s.index}") }
 
     /// The root of what `sugar` means; null for any other node.
     fn meant(e: ExprId) -> ExprId? {
@@ -883,10 +883,9 @@ impl SyntaxArena {
         self.instance_owners.at(e.index)
     }
 
-    /// The type arguments a literal or a method call writes after its
-    /// name — part of the expression's identity: `Box<int> { … }` and
-    /// `Box<string> { … }` are different literals even where their
-    /// fields read alike.
+    /// The type arguments a literal writes after its name — part of
+    /// the expression's identity: `Box<int> { … }` and `Box<string> {
+    /// … }` are different literals even where their fields read alike.
     fn mark_struct_targs(e: ExprId, args: List<TypeRef>) {
         self.struct_targs.set_at(e.index, args)
         if !args.is_empty() {
@@ -894,7 +893,7 @@ impl SyntaxArena {
         }
     }
 
-    /// The written type arguments a literal or a method call carries, in written order.
+    /// The written type arguments a literal carries, in written order.
     fn struct_targs_of(e: ExprId) -> List<TypeRef> { self.struct_targs.at(e.index) }
 
     /// The type arguments a literal OR instance writes. An instance's are its
@@ -1186,15 +1185,6 @@ impl SyntaxArena {
     /// for any other node.
     fn instance_value(e: ExprId) -> ExprId? { self.expansions.at(e.index)?.literal }
 
-    /// Whether the instance `e` wears a key: its literal holds one, whether
-    /// it walks as the literal or as the `check` call judging it.
-    fn keyed(e: ExprId) -> bool {
-        self
-            .walked(e)
-            .concat(some_list(self.instance_value(e)))
-            .any((x) -> self.struct_lit_parts(x)?.fields?.contains("key") ?? false)
-    }
-
     /// The `check` call an instance's component judges it by; null for a
     /// component that declares none.
     fn checked_by(e: ExprId) -> ExprId? { self.expansions.at(e.index)?.check }
@@ -1417,7 +1407,7 @@ impl SyntaxArena {
     /// The pronoun's own seat, minted for one implicit `it` lambda: a seat the source never wrote.
     fn pronoun_seat() -> Param {
         Param {
-            name: scoped("it"),
+            name: Scoped("it"),
             ty: null,
             default: null,
             promises: plain_mark,
@@ -1449,7 +1439,7 @@ impl SyntaxArena {
     /// node: a hole is not a sub-pattern.
     fn pattern_binds(id: PatId) -> List<Binder> {
         match self.pat(id) {
-            .Bind(name) or .Typed(name, _) or .Member(_, name) -> [Binder { pat: id, name: name.text() }],
+            .Bind(name) or .Typed(name, _) or .Member(_, name) -> [Binder { pat: id, name: name.of }],
             .Variant(_, args) -> flatten([self.pattern_binds(a) for a in args]),
             .Fields(_, fields, _) -> flatten([self.pattern_binds(f.pat) for f in fields]),
             .Seq(before, middle, after) -> flatten([self.pattern_binds(a) for a in before.concat(middle).concat(after)]),
@@ -1461,7 +1451,7 @@ impl SyntaxArena {
 
     /// A binding pattern's name; absence for any other pattern.
     fn bind_name(id: PatId) -> string? {
-        match self.pat(id) { .Bind(name) -> name.text(), _ -> null }
+        match self.pat(id) { .Bind(name) -> name.of, _ -> null }
     }
 
     /// A pattern nothing can refuse: a hole or a name.
@@ -1478,13 +1468,13 @@ impl SyntaxArena {
         match p {
             .Wild -> fp(50, []),
             .Rest -> fp(51, []),
-            .Bind(name) -> fp(52, [fp_str(name.text())]),
+            .Bind(name) -> fp(52, [fp_str(name.of)]),
             .Variant(name, args) -> fp(53, [fp_str(name.of), fp_list([self.pat_fingerprint(a) for a in args])]),
             .Lit(v) -> fp(54, [self.expr_fingerprint(v)]),
             .Format(head, parts) -> fp(129, [fp_str(head), fp_list([hole_fp(p) for p in parts])]),
             .Quote(body) -> fp(143, [self.expr_fingerprint(body)]),
-            .Typed(name, ty) -> fp(196, [fp_str(name.text()), type_fp(ty)]),
-            .Member(name, bind) -> fp(197, [fp_str(name.of), fp_str(bind.text())]),
+            .Typed(name, ty) -> fp(196, [fp_str(name.of), type_fp(ty)]),
+            .Member(name, bind) -> fp(197, [fp_str(name.of), fp_str(bind.of)]),
             .Seq(before, middle, after) -> fp(
                 315,
                 [
@@ -1827,18 +1817,17 @@ impl SyntaxArena {
         self.hoisted.get().any(same_stmt(it, s))
     }
 
-    /// A named instance at a file's top level is a declaration — a
-    /// `const` built once per run, kept for every read after, as a
-    /// module `state`'s box is — carrying what was written over it,
-    /// export included. The entry builds its own where they're written
-    /// (`runs_in_entry`); a module file's are built at their first read.
+    /// An EXPORTED named instance at a file's top level is a
+    /// declaration — a `const` built once per run at its first read,
+    /// never a statement of `main` — carrying what was written over it.
+    /// One not exported stays the statement it was written as.
     fn declared_instance(s: StmtId) -> StmtId {
-        if !self.is_component_inst(s) { return s }
+        if !self.is_component_inst(s) || !self.is_exported(s) { return s }
         let name? = self.let_name(s) else { return s }
         let value? = self.stmt_value(s) else { return s }
-        let d = self.alloc_stmt(Stmt.ConstDecl(scoped(name), null, value), self.stmt_span(s))
+        let d = self.alloc_stmt(Stmt.ConstDecl(Scoped(name), null, value), self.stmt_span(s))
         self.mark_component_inst(d, self.instance_of(s)!)
-        if self.is_exported(s) { self.mark_exported(d) }
+        self.mark_exported(d)
         let group = self.doc_group(s)
         if group != null { self.document(d, group!.lines, group!.at) }
         for a in self.annotations_of(s) { self.annotate(d, a) }
@@ -1932,19 +1921,9 @@ impl SyntaxArena {
     /// An expression's print derived again from what it is now, and its extensions'.
     fn resettled_expr(e: ExprId) {
         self.expr_prints.settling(e.index)
-        let node = self.expr(e)
-        // A bare name folds nothing but its own name, so unless it was replaced since the last
-        // settle, the identity it was given still stands: its name's print is not read again.
-        if !(node is .Ident && self.kept_since_settle(e)) { self.expr_prints.reidentified(e.index, node.identity(self)) }
+        self.expr_prints.reidentified(e.index, self.expr(e).identity(self))
         let roots = self.extended_by(e)
         if !roots.is_empty() { self.expr_prints.stamp(e.index, 198, fp_list([self.expr_fingerprint(r) for r in roots])) }
-    }
-
-    /// Whether `e` stands as it was when its identity was last derived: no node at or below it was
-    /// replaced since the last settle, which forgets the arena's rewrites.
-    fn kept_since_settle(e: ExprId) -> bool {
-        let from = self.exprs.rewritten_from()
-        from < 0 || e.index < from
     }
 
     /// A statement's print derived again from what it is now, and its annotations'.
@@ -2073,22 +2052,17 @@ impl SyntaxArena {
     /// The INDEX name a pairing loop binds — null for every other
     /// statement, and for a loop that names only its element.
     fn loop_index(s: StmtId) -> string? {
-        match self.stmt(s) { .ForEach(index, _, _, _) -> index?.text(), _ -> null }
+        match self.stmt(s) { .ForEach(index, _, _, _) -> index?.of, _ -> null }
     }
 
     /// A bare name's text; null for every other expression.
-    /// The name an identifier at `e` reads, as a name: absent for any other node.
-    fn ident_named(e: ExprId) -> Scoped? {
-        match self.expr(e) { .Ident(name) -> name, _ -> null }
-    }
-
     fn ident_name(e: ExprId) -> string? {
-        match self.expr(e) { .Ident(name) -> name.text(), _ -> null }
+        match self.expr(e) { .Ident(name) -> name.of, _ -> null }
     }
 
     /// A call-by-name's callee; null for every other expression.
     fn callee_name(e: ExprId) -> string? {
-        match self.expr(e) { .Call(callee, _, _) -> callee.text(), _ -> null }
+        match self.expr(e) { .Call(callee, _, _) -> callee.of, _ -> null }
     }
 
     /// Whether an expression APPLIES a fn — a direct call, or a fn
@@ -2117,10 +2091,10 @@ impl SyntaxArena {
     fn pronoun_rides(id: ExprId) -> bool {
         if self.body_fn(id) != null { return false }
         match self.expr(id) {
-            .Ident(name) -> name == pronoun_name(),
+            .Ident(name) -> name == "it",
             .Lambda(_, _) -> false,
             .MethodCall(subject, _, _) -> self.pronoun_rides(subject),
-            .Call(callee, _, args) -> callee == pronoun_name() || self.any_rides(args),
+            .Call(callee, _, args) -> callee == "it" || self.any_rides(args),
             .Body(_, _, holes, _) -> self.any_rides(holes),
             rest -> self.any_rides(self.reached(id)),
         }
@@ -2163,10 +2137,8 @@ impl SyntaxArena {
     }
 
     /// What under `e` runs where `e` does: a quote's holes, since the code it writes runs where it
-    /// lands; an instance its component judges, its literal, since the `check` runs where the
-    /// program is compiled; else what `reached` says.
+    /// lands; else what `reached` says.
     fn ran_with(e: ExprId) -> List<ExprId> {
-        if self.checked_by(e) != null { return some_list(self.instance_value(e)) }
         let body? = self.expr(e).body_of() else { return self.reached(e) }
         match body_behavior(body.word) {
             .Quote -> body.holes,
@@ -2287,8 +2259,8 @@ impl SyntaxArena {
             .Head(index, name, source, hi) -> fp(
                 151,
                 [
-                    fp_str(index?.text() ?? ""),
-                    fp_str(name.text()),
+                    fp_str(index?.of ?? ""),
+                    fp_str(name.of),
                     self.expr_fingerprint(source),
                     self.opt_fp(hi),
                 ],

@@ -75,8 +75,6 @@ env:
   AVRA_STORE_KEPT_HERE: "1"
   AVRA_CACHE_DIR: ${{ github.workspace }}/.avra-machine
   PR_BODY: ${{ github.event.pull_request.body }}
-  # THE BRANCH A DIFF IS MEASURED FROM: a PR's own base, else program, where trains land.
-  BASE: ${{ github.base_ref || 'program' }}
   PR_NUMBER: ${{ github.event.pull_request.number }}
   GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
@@ -120,10 +118,10 @@ jobs:
           path: .github/ci/suite-seconds.measured
           key: suite-seconds-${{ github.run_id }}
           restore-keys: suite-seconds-
-      # A PR diffs against its base, `origin/$BASE`; so does the train.
+      # A PR diffs against its base, `origin/main`; so does the train.
       - if: github.event_name != 'push'
         name: base
-        run: git fetch -q --depth=20 origin "$BASE:refs/remotes/origin/$BASE"
+        run: git fetch -q --depth=20 origin main
       # WHAT THIS RUN OWES, decided before anything is built. Both a PR and a
       # train check the packages a diff AFFECTS — touched plus every package
       # that reaches one (tools/affected_packages.sh, the ONE definition) —
@@ -150,28 +148,28 @@ jobs:
           cache=0
           codecs=0
           if [ "$event" != push ] && [ -z "${{ inputs.only }}" ]; then
-            changed=$(git diff --name-only --diff-filter=d "origin/$BASE" HEAD -- '*.av' | tr '\n' ' ')
+            changed=$(git diff --name-only --diff-filter=d origin/main HEAD -- '*.av' | tr '\n' ' ')
           fi
           # A DIFF UNDER runtime/ OWES THE LATENCY GATE: the scheduler's
           # transition rows, which no suite catches (#490's tick cost a
           # getpid() a transition, silently). Held over every event, main's
           # own push included (against its parent), so the gate is the
           # runtime path's, not a PR's own invention.
-          runtime_base="origin/$BASE"
+          runtime_base=origin/main
           if [ "$event" = push ]; then runtime_base=HEAD~1; fi
           if git diff --name-only "$runtime_base" HEAD -- 'runtime/' | grep -q .; then runtime=1; fi
           # THE C RUNTIME'S OWN TESTS owe a PR only a change they read (runtime/,
           # the Makefile rules and the memcap wrapper they run under). Main's push
-          # and a hand-run always carry them (packages/wisp/src/commands/ci_path_gate.av).
-          runtime_keep=$(git diff --name-only "$runtime_base" HEAD | ./wisp ci_path_gate runtime-keep --event "$event")
+          # and a hand-run always carry them (tools/src/commands/ci_path_gate.av).
+          runtime_keep=$(git diff --name-only "$runtime_base" HEAD | sh tools/avra_tools.sh ci_path_gate runtime-keep --event "$event")
           # THE LAYOUT SOLVER'S BROWSER ORACLE owes a PR only a change to what it
           # reads: std-ui, std-text and its own tools. Main's push and a hand-run
           # always carry it; the wide sweep is the nightly orders run's.
-          layout_oracle=$(git diff --name-only "$runtime_base" HEAD | ./wisp ci_path_gate layout-oracle --event "$event")
+          layout_oracle=$(git diff --name-only "$runtime_base" HEAD | sh tools/avra_tools.sh ci_path_gate layout-oracle --event "$event")
           # A PR AND A TRAIN OWE THE SAME CHECK SET: the affected closure. The
           # train adds the suites over it, never a package the PR skipped.
           if [ "$event" = merge_group ] || [ "$event" = pull_request ]; then
-            pkgs=$(sh tools/affected_packages.sh "origin/$BASE" HEAD "$PWD")
+            pkgs=$(sh tools/affected_packages.sh origin/main HEAD "$PWD")
           fi
           # THE BUILD CACHE'S OWN ATTACKS RUN WHEREVER THE STORE CAN MOVE: the
           # train always, main's own push (so a store change main just took is
@@ -181,7 +179,7 @@ jobs:
           # after it failed until the queue stalled.
           if [ "$event" = merge_group ] || [ "$event" = push ]; then cache=1; fi
           if [ "$event" = workflow_dispatch ] && [ -z "${{ inputs.only }}" ]; then cache=1; fi
-          if [ "$event" = pull_request ] && ! git diff --quiet "origin/$BASE"...HEAD -- \
+          if [ "$event" = pull_request ] && ! git diff --quiet origin/main...HEAD -- \
               packages/std-avrac/src/compiler/store \
               packages/std-avrac/src/compiler/build.av \
               packages/std-avrac/src/compiler/record.av \
@@ -197,12 +195,12 @@ jobs:
             pkgs=$(sh tools/packages.sh) || exit 1
           fi
           if [ "$event" = pull_request ]; then
-            if git diff --quiet "origin/$BASE"...HEAD -- $(sh tools/compiler_paths.sh) ':(exclude,glob)**/tests/**'; then compiler=0; fi
+            if git diff --quiet origin/main...HEAD -- $(sh tools/compiler_paths.sh) ':(exclude,glob)**/tests/**'; then compiler=0; fi
             if [ -z "$changed$pkgs" ] && [ "$compiler" = 0 ]; then build=0; fi
             # a compiler change moves how often the store settles, which the attacks count
             if [ "$compiler" = 1 ]; then cache=1; fi
             # a file a PR keeper holds to the compiler wants one built to hold it to
-            if ! git diff --quiet "origin/$BASE"...HEAD -- docs/DIAGNOSTICS.md DOGFOODING.md Makefile 'tools/footprint*' tools/attack.sh tools/ui_board_browser.sh 'tools/ui-board/*.mjs' .github/ci/packages-browser.txt; then build=1; fi
+            if ! git diff --quiet origin/main...HEAD -- docs/DIAGNOSTICS.md DOGFOODING.md Makefile 'tools/footprint*' tools/attack.sh tools/ui_board_browser.sh 'tools/ui-board/*.mjs' .github/ci/packages-browser.txt; then build=1; fi
           fi
           # The attacks need a compiler and its objects: a run that owes them
           # owes the build, even when the diff itself is only the harness.
@@ -214,7 +212,7 @@ jobs:
           # unregistered encoder/decoder pair on the PR instead of one train
           # later. The registry's round trip needs a whole compiler and stays
           # with the train.
-          if [ "$event" = pull_request ] && ! git diff --quiet "origin/$BASE"...HEAD -- \
+          if [ "$event" = pull_request ] && ! git diff --quiet origin/main...HEAD -- \
               packages/std-avrac/src tools/codecs.py; then codecs=1; fi
           key=$(sh tools/compiler_paths.sh --key)
           shards=$(printf '%s\n' "$pkgs" | python3 tools/shards.py --split 6)
@@ -231,7 +229,7 @@ jobs:
             pr_json=$(curl -fsS -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
               "https://api.github.com/repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }}") || pr_json=""
             [ -n "$pr_json" ] || echo "::warning::the PR's state could not be read; the full gate runs"
-            [ "$(printf '%s' "$pr_json" | ./wisp pr_mode)" = light ] && full=0
+            [ "$(printf '%s' "$pr_json" | sh tools/avra_tools.sh pr_mode)" = light ] && full=0
           fi
           # A LABELED RUN NEVER DOUBLES A GATE: when another run on this head is or was the
           # full one, this run waits for it and mirrors its verdict (tools/ci_dup_run.py).
@@ -240,7 +238,7 @@ jobs:
           dupflag=
           lab=plain
           if [ "$event" = pull_request ]; then
-            lab=$(./wisp pr_mode --event "${{ github.event.action }}" --label "${{ github.event.label.name }}")
+            lab=$(python3 tools/pr_mode.py --label-event "${{ github.event.action }}" "${{ github.event.label.name }}")
           fi
           [ "$lab" = ignore ] && dupflag=--any
           if [ "$lab" != plain ]; then
@@ -273,12 +271,12 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           echo "plan: $event — full=$full build=$build compiler-changed=$compiler runtime=$runtime cache=$cache codecs=$codecs packages: $(echo $pkgs)"
       # THE TOOLS THE PLAN BUILT OR FETCHED, HANDED DOWN: keepers-static runs them and builds none.
-      - name: wisp for keepers-static
+      - name: avra-tools for keepers-static
         if: github.event_name == 'pull_request'
         uses: actions/upload-artifact@v4
         with:
-          name: wisp
-          path: build/wisp/*/wisp
+          name: avra-tools
+          path: build/avra-tools/*/avra-tools
           if-no-files-found: error
           retention-days: 1
       # THE COMPILER, taken or built (.github/actions/compiler — lane-run.yml stands on the same
@@ -460,16 +458,16 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           chmod +x build/avra
-          key="${{ needs.prepare.outputs.key }}"; ./wisp --compiler build/avra release publish "${key#avrac-}" build/avra
+          python3 tools/compiler_release.py publish "${{ needs.prepare.outputs.key }}" build/avra
       # THE TOOLS ARE PUBLISHED BESIDE THE COMPILER, built by it from main's
-      # own packages/wisp and keyed by that source (./wisp --key): a PR that does
-      # not touch packages/wisp fetches this binary, never builds one.
-      - name: publish wisp
+      # own tools/ and keyed by that source (tools/tools_key.sh): a PR that does
+      # not touch tools/ fetches this binary, never builds one.
+      - name: publish avra-tools
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          built=$(./wisp --compiler build/avra --path)
-          ./wisp --compiler build/avra release publish "$(./wisp --key)" "$built" --asset-name wisp
+          built=$(AVRA_TOOLS_COMPILER=build/avra sh tools/avra_tools.sh --path)
+          python3 tools/compiler_release.py --asset avra-tools publish "tools-$(sh tools/tools_key.sh)" "$built"
 
   keepers-a:
     needs: [prepare]
@@ -499,8 +497,8 @@ jobs:
           AVRA_NO_SUPERVISOR_TESTS: "1"
           # THE WARM-EDIT GATE'S HOST IS ONE STABLE NAME: `SPEED_HOST` keys
           # the bench's numbers to `ci-warm`, never to whatever CPU the
-          # runner happens to have, so the ledger's `warm:ci-warm:` rows
-          # judge every run the same. `warm_skip` is the ONE hand-set way
+          # runner happens to have, so `tools/speed.budget`'s `ci-warm warm …`
+          # rows judge every run the same. `warm_skip` is the ONE hand-set way
           # to stand the gate down; unset, a run that cannot judge FAILS.
           SPEED_HOST: ci-warm
           WARM_EDIT_SKIP: ${{ inputs.warm_skip }}
@@ -521,18 +519,13 @@ jobs:
           key: speed-main-keepers
           save: ${{ job.status == 'success' && needs.prepare.outputs.main == '1' }}
   # THE SECOND HALF AND THE WASM PROOF, each alone on its own runner. Each
-  # runs one set of the keeper registry (`b`, `wasm`; `./wisp keepers --sets`)
-  # — never a second list kept in step by hand.
+  # runs one of the Makefile's lists (KEEPERS_B, KEEPERS_WASM) — never a
+  # second list kept in step by hand.
   keepers-b:
     needs: [prepare]
     if: needs.prepare.outputs.build == '1' && needs.prepare.outputs.full == '1'
     runs-on: ubuntu-latest
-    # THE BROWSER LEG'S MACHINE: the checks' image with WebKit's host libraries and gdb installed when it was
-    # built (.github/ci/Dockerfile.browser), so no step here fetches from a mirror
-    container: &ci-browser-image
-      image: ghcr.io/avra-lang/avra-ci:llvm22-browser
-      credentials: { username: "${{ github.actor }}", password: "${{ secrets.GITHUB_TOKEN }}" }
-      options: --cap-add=SYS_PTRACE
+    container: *ci-image
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -547,7 +540,7 @@ jobs:
         continue-on-error: true
         env:
           DEBIAN_FRONTEND: noninteractive
-        run: command -v gdb >/dev/null || { apt-get update -qq && apt-get install -y -qq --no-install-recommends gdb; }
+        run: apt-get update -qq && apt-get install -y -qq --no-install-recommends gdb
       - if: matrix.list == 'b'
         name: gdb attaches
         continue-on-error: true
@@ -566,7 +559,7 @@ jobs:
         continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: ./wisp defects --fetch-previous "${{ github.repository }}" --out build/defects-timings.prev.tsv
+        run: python3 tools/defects_previous.py --repo "${{ github.repository }}" --out build/defects-timings.prev.tsv
       # THE BROWSER LEG'S LIBRARIES, here and nowhere else: `make ui-browser` also runs the board in
       # Playwright's WebKit, whose host libraries (.github/ci/packages-browser.txt) no other job needs.
       # This costs about 40-60 s of apt per run of this job, by design: the image stays lean and the
@@ -576,7 +569,8 @@ jobs:
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
-          sh .github/ci/install_browser_libs.sh
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends $(grep -v '^#' .github/ci/packages-browser.txt | tr '\n' ' ')
       # npm: the image carries the distro's node alone, and the pinned Node ships npm.
       - name: node for the browser leg
         timeout-minutes: 5
@@ -851,8 +845,8 @@ jobs:
   # THE COMPILER-FREE FLOOR ON A PULL REQUEST. The gate runs these too, but a
   # PR runs them FIRST and for nothing, so a keeper that reads only the tree
   # refuses on the PR instead of after the objects build. The set is
-  # the registry's `static` set (packages/wisp/src/commands/keepers.av) — this
-  # job invokes the target, never a second list kept in step by hand.
+  # KEEPERS_STATIC, named once in the Makefile — this job invokes the target,
+  # never a second list kept in step by hand.
   keepers-static:
     needs: [prepare]
     if: github.event_name == 'pull_request'
@@ -862,22 +856,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
-        with: { name: wisp, path: build/wisp }
+        with: { name: avra-tools, path: build/avra-tools }
       - name: keepers-static
         run: |
-          chmod +x build/wisp/*/wisp
+          chmod +x build/avra-tools/*/avra-tools
           make -s keepers-static
-  # THE MAC'S /bin/bash IS 3.2, and it refuses shapes dash and bash 5 accept: every tracked script parsed
-  # under it on every pull request, beside keepers-static's Linux bash (tools/bash_parse.sh)
-  bash-parse-mac:
-    needs: [prepare]
-    if: github.event_name == 'pull_request' && needs.prepare.outputs.full == '1'
-    runs-on: macos-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-      - name: bash 3.2 parses every script
-        run: make -s bash-parse
   # THE RUNTIME KEEPERS HELD TO A CLOCK, ALONE ON THEIR OWN RUNNER. The
   # scheduler's own C tests, then the mutation run that breaks one line of
   # the scheduler at a time and demands a test fail for each — the longest
@@ -885,7 +868,7 @@ jobs:
   # a runner that held them beside another keeper, or let the mutation run
   # scale its workers by the CPU count, walked into the fork limit ("Cannot
   # fork") and died with nothing said. `memcap` bounds the tree's memory;
-  # `wisp mutations` fixes its worker count at four, on every machine. A
+  # `mutations.py` fixes its worker count at four, on every machine. A
   # refusal is a NAMED one: the guarded tree's own last word goes out as ONE
   # `::error::` annotation, so a runaway is read, never inferred from an
   # exit code.
@@ -895,7 +878,7 @@ jobs:
     runs-on: ubuntu-latest
     container: *ci-image
     timeout-minutes: 60
-    # THE BREAKS RUN IN TWO PARTS (`wisp mutations`, MUTATION_SHARD): the scheduler's
+    # THE BREAKS RUN IN TWO PARTS (runtime/tests/mutations.py, MUTATION_SHARD): the scheduler's
     # mutations were 10 of this job's 11 minutes, so each runner owns every other one.
     strategy:
       fail-fast: false
@@ -931,12 +914,12 @@ jobs:
   # THE LAYOUT SOLVER AGAINST THE WEB TARGET, in Firefox: std-ui's `place` and
   # the page the real html realizer writes, one fixed seed of 300 random trees,
   # every box in agreement (tools/layout-oracle). Owed only to a change it reads
-  # (packages/wisp/src/commands/ci_path_gate.av); the nine-seed sweep is the nightly orders run's.
+  # (tools/src/commands/ci_path_gate.av); the nine-seed sweep is the nightly orders run's.
   layout-oracle:
     needs: [prepare]
     if: needs.prepare.outputs.layout_oracle == '1' && needs.prepare.outputs.build == '1' && needs.prepare.outputs.full == '1'
     runs-on: ubuntu-latest
-    container: *ci-browser-image
+    container: *ci-image
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -948,7 +931,8 @@ jobs:
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
-          sh .github/ci/install_browser_libs.sh
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends $(grep -v '^#' .github/ci/packages-browser.txt | tr '\n' ' ')
       - name: node for the browser leg
         timeout-minutes: 5
         run: sh .github/ci/install_node.sh
@@ -973,7 +957,7 @@ jobs:
   # iff each of them succeeded or was skipped (`always()` so it still reports
   # when a needed job failed, rather than being skipped itself).
   test:
-    needs: [prepare, keepers-a, keepers-b, keepers-static, bash-parse-mac, runtime-keep, layout-oracle, seed-check, flow-gate, cache-attacks, codecs, gate, suites]
+    needs: [prepare, keepers-a, keepers-b, keepers-static, runtime-keep, layout-oracle, seed-check, flow-gate, cache-attacks, codecs, gate, suites]
     if: always()
     runs-on: ubuntu-latest
     permissions:
@@ -1019,3 +1003,19 @@ jobs:
         run: |
           echo '${{ toJSON(needs) }}' > needs.json
           sh tools/ci_verdict.sh --needs needs.json --workflow .github/workflows/checks.yml --job test
+      # THE WALL-CLOCK BUDGET: this PR check's per-job and whole wall time,
+      # ratcheted in tools/speed.budget. It reads the run's own jobs as GitHub
+      # reports them, so the queue and the hand-downs count; a ceiling may only
+      # fall (`make speed-accept`), and a host with no row is said out loud and
+      # not gated rather than passed in silence.
+      - if: always() && github.event_name == 'pull_request' && needs.prepare.outputs.full != '0'
+        name: wall budget
+        timeout-minutes: 4
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if sh tools/ci_wall.sh collect > wall.metrics 2>/dev/null; then
+            python3 tools/speed_ratchet.py --wall --raw wall.metrics
+          else
+            echo "::notice title=wall budget::the run's wall time could not be read from the jobs API — not gated"
+          fi

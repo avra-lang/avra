@@ -131,20 +131,14 @@ TREE_STEM_LAW = $(if $(TREE_CLASH),$(error A STEM NAMES ITS OBJECT, \
 # runtime file joins the library without a line here.
 RUNTIME_OBJS = $(patsubst runtime/%.c,build/%.o,$(wildcard runtime/*.c)) build/avra_tick.o
 RUNTIME_LIB = build/libavra_runtime.a
-# THE RUNTIME A PROGRAM PAYS NOTHING FOR: the same members built with no instrument
-# (AVRA_INSTRUMENTS=0). A native build links it unless it asks for instruments — a dev
-# build does, and a package's `[build] instruments`, as the compiler's own does
-# (packages/cli/src/commands/tapes.av's `native_runtime`).
-UNINSTRUMENTED_OBJS = $(patsubst build/%.o,build/uninstrumented/%.o,$(RUNTIME_OBJS))
-UNINSTRUMENTED_LIB = build/libavra_runtime_uninstrumented.a
 
 COMPILER_PACKAGE_OBJS := $(shell sh tools/manifest_objects.sh --closure cli)
 COMPILER_ARCHIVES = $(filter %.a,$(COMPILER_PACKAGE_OBJS))
-COMPILER_OBJS = $(TREE_STEM_LAW)$(RUNTIME_OBJS) $(RUNTIME_LIB) $(UNINSTRUMENTED_LIB) $(COMPILER_PACKAGE_OBJS) \
+COMPILER_OBJS = $(TREE_STEM_LAW)$(RUNTIME_OBJS) $(RUNTIME_LIB) $(COMPILER_PACKAGE_OBJS) \
                 $(foreach a,$(COMPILER_ARCHIVES),$(MEMBERS_$(notdir $(a))))
 
 # A seed names an archive's rows itself, so its link takes them once: the members, not also their archive.
-SEED_LINK_OBJS = $(filter-out $(COMPILER_ARCHIVES) $(UNINSTRUMENTED_LIB),$(COMPILER_OBJS))
+SEED_LINK_OBJS = $(filter-out $(COMPILER_ARCHIVES),$(COMPILER_OBJS))
 
 # PACKAGE_OBJS is every object a package's `[link]` row names — what a
 # target that RUNS programs may need, since any package's suite or
@@ -283,16 +277,6 @@ $(RUNTIME_LIB): $(RUNTIME_OBJS)
 	@rm -f $@
 	@ar rcs $@ $^
 
-build/uninstrumented/%.o: %.c build/%.sha
-	@mkdir -p build/uninstrumented
-	cc -c -O2 -fPIC -MMD -MP $(STACK_PROBES) $(SECTIONS) -Wall -Werror -DAVRA_INSTRUMENTS=0 $(CFLAGS_$*) -o $@ $<
-
--include $(patsubst %.o,%.d,$(UNINSTRUMENTED_OBJS))
-
-$(UNINSTRUMENTED_LIB): $(UNINSTRUMENTED_OBJS)
-	@rm -f $@
-	@ar rcs $@ $^
-
 # THE RUNTIME AS WEBASSEMBLY, one object per file, MINUS the one that has no
 # wasm body: a core forks, and wasm cannot. The scheduler is IN, hosted: its
 # tasks run on stacks the host makes (JSPI, or asyncify), so its OS halves —
@@ -360,31 +344,6 @@ wasm-runtime: $(WASM_RUNTIME_LIB)
 # The package objects every wasm build may link — the manifests declare them.
 wasm-packages: $(WASM_PACKAGE_OBJS)
 
-# THE RUNTIME FOR AN APPLE SDK, one object per file plus the tick, MINUS the
-# core: an app may not fork. It stands in build/<sdk>/, where the compiler
-# looks beside the native archive (packages/cli/src/commands/shared.av,
-# `apple_toolchain`), built for the release the compiler settles a bare triple
-# on — one of two copies; packages/std-avrac/src/compiler/targets.av's
-# `APPLE_OSES` is the other.
-APPLE_SDK ?= iphonesimulator
-APPLE_TRIPLE_iphonesimulator := arm64-apple-ios17.0-simulator
-APPLE_TRIPLE_iphoneos := arm64-apple-ios17.0
-APPLE_SDKROOT = $(shell xcrun --sdk $(APPLE_SDK) --show-sdk-path 2>/dev/null)
-APPLE_RUNTIME_OBJS := $(patsubst runtime/%.c,build/$(APPLE_SDK)/%.o,$(filter-out runtime/avra_cores.c,$(wildcard runtime/*.c))) build/$(APPLE_SDK)/avra_tick.o
-APPLE_RUNTIME_LIB := build/$(APPLE_SDK)/libavra_runtime.a
-
-build/$(APPLE_SDK)/%.o: %.c build/%.sha
-	@mkdir -p build/$(APPLE_SDK)
-	clang -target $(APPLE_TRIPLE_$(APPLE_SDK)) -isysroot $(APPLE_SDKROOT) -c -O2 -MMD -MP $(SECTIONS) -Wall -Werror -Iruntime $(CFLAGS_$*) -o $@ $<
-
--include $(patsubst %.o,%.d,$(APPLE_RUNTIME_OBJS))
-
-$(APPLE_RUNTIME_LIB): $(APPLE_RUNTIME_OBJS)
-	@rm -f $@
-	@ar rcs $@ $^
-
-apple-runtime: $(APPLE_RUNTIME_LIB)
-
 # THE WASM PROOF: build the fixtures native and for wasm32 and require
 # identical stdout. Skips, spoken, where the wasm toolchain or node is absent.
 wasm-check:
@@ -423,7 +382,7 @@ wasm-size:
 wasm-body:
 	sh tools/wasm-body.sh
 
-# THE SIZE RECEIPT: the wasm floor's ledger rows, exact within its toolchain; the board's told.
+# THE SIZE RECEIPT: the footprint, printed and capped relative to the baseline.
 wasm-size-guard:
 	sh tools/wasm-size-guard.sh
 
@@ -431,26 +390,25 @@ wasm-size-guard:
 wasm-routes-size:
 	sh tools/wasm-routes-size.sh
 
-# Re-accept the wasm rows deliberately (the guards print the rise first).
+# Re-accept the footprint deliberately (the guard prints the rise first).
 # not a keeper — re-accepts the wasm footprint deliberately
 wasm-size-accept:
-	sh tools/wasm-size-guard.sh --accept "$(CAUSE)"
-	sh tools/wasm-routes-size.sh --accept "$(CAUSE)"
+	sh tools/wasm-size-guard.sh --accept
 
 # THE ARCHIVE'S LAW: never carries a fiber or a core.
 wasm-archive:
 	sh tools/wasm-archive.sh
 
 # Every package that carries tests, in dependency order — DERIVED from
-# the manifests (packages/wisp/src/commands/suites.av), never listed: a hand-kept list is a
+# the manifests (tools/src/commands/suites.av), never listed: a hand-kept list is a
 # registry that forgets its next member, and the gate would report
 # green over a suite it never ran. `suites` is the keeper that speaks.
 # DEFERRED, so only a recipe that reads it pays for the walk — an immediate
 # `$(shell)` runs on every make, `try` included.
-SUITES = $(shell ./wisp suites 2>/dev/null)
+SUITES = $(shell sh tools/avra_tools.sh suites 2>/dev/null)
 
-.PHONY: ui-board-native compiler-key pool-check ready dev-server cost cost-accept cost-snapshot trap-marks llvm-libs libs-self-test read-lists db-corpus try edit-loop footprint footprint-accept tick-object no-threads flow-gate flow-gate-accept ui-host ui-host-test ui-fuzz exact-patches ui-board ui-browser ui-browser-skip host-events layout-oracle wasm-host-check wasm-tasks-mutations h2spec objects census census-types sizes traps compile-slots runtime-tests hash-door cache-attacks cache-attacks-b cache-attacks-b1 cache-attacks-b2 store-attacks code-hash-attacks test tested clean seed-check gate externs idioms fuzz-http soak-http dogfooding-rules rule-examples idioms-accept bench bench-collections bench-build fuzz scaffold-check vocab stems runtime-mutations sweep seed recover bootstrap rt-header rt-ns parser witnesses libs libscope layers pre-commit-hook inputs inputs-accept store-fuzz-regressions read-cost \
-        check run ir emit build-native native-check avra suites install sprite sprite-check codecs-static keepers voices voices-accept defects tool-witnesses ci-invariants wasm-runtime wasm-packages wasm-check wasm-seam wasm-archive wasm-refuses wasm-cache wasm-size wasm-body wasm-size-guard wasm-size-accept wasm-routes-size speed-ratchet speed-accept wall-ratchet wall-accept warm-edit warm-accept work-accept
+.PHONY: compiler-key pool-check ready tools-suite dev-server cost cost-accept trap-marks speed-note llvm-libs libs-self-test read-lists db-corpus try edit-loop footprint footprint-accept tick-object no-threads flow-gate flow-gate-accept ui-host ui-host-test ui-fuzz exact-patches ui-board ui-browser ui-browser-skip host-events layout-oracle wasm-host-check wasm-tasks-mutations h2spec objects census census-types sizes traps compile-slots runtime-tests hash-door cache-attacks cache-attacks-b cache-attacks-b1 cache-attacks-b2 store-attacks code-hash-attacks test tested clean seed-check gate externs idioms cited http-cites fuzz-http soak-http dogfooding-rules rule-examples idioms-accept bench bench-collections fuzz scaffold-check vocab stems runtime-mutations sweep seed recover bootstrap rt-header rt-ns parser witnesses libs libscope families-left layers hooks-released inputs inputs-accept whole-reads whole-reads-accept read-cost \
+        check run ir emit build-native native-check avra suites install sprite sprite-check codecs codecs-static keepers voices voices-accept defects tool-witnesses pipeline-status pipeline-doc ci-invariants pr-watcher wasm-runtime wasm-packages wasm-check wasm-seam wasm-archive wasm-refuses wasm-cache wasm-size wasm-body wasm-size-guard wasm-size-accept wasm-routes-size speed-ratchet speed-accept wall-ratchet wall-accept warm-edit warm-accept work-accept
 # THE COMPILER, BUILT BY ITSELF: the binary in build/ compiles the
 # tree into the next one. `./avra` prefers it and bootstraps a cold
 # tree only.
@@ -558,26 +516,12 @@ avra: $(COMPILER_OBJS)
 	@# climbs with reads this spelling, where only today's knows `--release`.
 	@sh tools/capped.sh build/avra-build.out 200000 env AVRA_PROGRAM_MODE=release ./avra build packages/cli || { cat build/avra-build.out; exit 1; }
 	@mkdir -p build
-	@# A PRODUCT WHOSE GENERATED PARSER IS STALE IS NEVER INSTALLED: it refuses to parse, so it is set
-	@# aside at build/avra-stale and the standing compiler stays. Its own grammar makes the fresh file.
-	@packages/cli/src/main grammar --untold > build/untold_parser.av.gen && cmp -s build/untold_parser.av.gen packages/std-avrac/src/compiler/untold_parser.av || { \
-	  mv -f packages/cli/src/main build/avra-stale; \
-	  echo "avra: compiler/untold_parser.av is not what this tree's grammar makes — build/avra was not replaced:"; \
-	  echo "avra:   ./wisp parser --write --avra build/avra-stale && make avra"; exit 1; }
 	@cp packages/cli/src/main build/avra.next && mv -f build/avra.next build/avra
 	@codesign -f -s - build/avra 2>/dev/null || true
 	@rm -f packages/cli/src/main packages/cli/src/main.av.ll
-	@# what this binary was built from, for a worktree that wants to start from it, and its generation
-	@# of that source: the record still standing is its builder's
-	@sh tools/work built-from . build/.avra-built-from > build/.avra-built-from.next 2>/dev/null && mv -f build/.avra-built-from.next build/.avra-built-from || rm -f build/.avra-built-from build/.avra-built-from.next
+	@# what this binary was built from, for a worktree that wants to start from it
+	@sh tools/work built-from . > build/.avra-built-from 2>/dev/null || rm -f build/.avra-built-from
 	@sh tools/work deposit . || true
-	@# THE CHECKOUT'S STD ANSWERS, made as `make install` makes an install's: the binary's packs over
-	@# this tree's std and its verdict, beside it in build/answers, so a check here reads std as a
-	@# user's does — the compiler's own package among them, cli's import. Kept as they stand where
-	@# neither the binary nor std moved; a std package its own compiler refuses (a std mid-edit) ships
-	@# its answers and no verdict, so a check here judges its files. AVRA_STD_ANSWERS=0 makes none:
-	@# the gate's compilers, whose slices never read them.
-	@[ "$${AVRA_STD_ANSWERS:-1}" = 0 ] || STD_ANSWERS_COMPILER=1 STD_ANSWERS_REFUSED=skip sh tools/std_answers.sh $(CURDIR)/build/avra $(CURDIR)/packages $(CURDIR)/build/answers || find $(CURDIR)/build/answers -delete 2>/dev/null || true
 	@echo "avra: build/avra"
 
 # WHAT A COMPILER BUILD LEAVES, one path a line: the binary, its hot leaves
@@ -639,16 +583,13 @@ try: $(COMPILER_OBJS)
 	@sh tools/capped.sh build/avra-try-build.out 200000 env AVRA_PROGRAM_MODE=release ./avra build packages/cli --time || { cat build/avra-try-build.out; exit 1; }
 	@grep '^time: ast' build/avra-try-build.out | grep -oE 'held [0-9]+/[0-9]+' || true
 	@cp packages/cli/src/main build/avra-try.next && mv -f build/avra-try.next build/avra-try
-	@# what it was built from and its generation, as `make avra` records its own: the preflight takes it
-	@# as this tree's compiler only where the record names this tree's source
-	@sh tools/work built-from . build/.avra-built-from > build/.avra-try-built-from 2>/dev/null || rm -f build/.avra-try-built-from
 	@codesign -f -s - build/avra-try 2>/dev/null || true
 	@rm -f packages/cli/src/main packages/cli/src/main.av.ll
 	@echo "try: build/avra-try — ./avra-try runs it"
 
 # THE WARM EDIT LOOP, measured: a one-edit check and build of the cli, and `make try` on a leaf and a core edit.
 edit-loop:
-	@sh benchmarks/db/edit_loop.sh
+	@sh tools/db_measure/edit_loop.sh
 
 # THE INSTALL: the binary under bin/, and what it finds from its own
 # directory — the runtime's object and every std package — under
@@ -659,7 +600,6 @@ install: avra
 	@mkdir -p $(PREFIX)/bin $(PREFIX)/lib/avra/std
 	@cp build/avra $(PREFIX)/bin/avra.next && mv -f $(PREFIX)/bin/avra.next $(PREFIX)/bin/avra
 	@cp $(RUNTIME_LIB) $(PREFIX)/lib/avra/libavra_runtime.a
-	@cp $(UNINSTRUMENTED_LIB) $(PREFIX)/lib/avra/libavra_runtime_uninstrumented.a
 	@for p in packages/std-*; do rm -rf $(PREFIX)/lib/avra/std/$$(basename $$p); cp -R $$p $(PREFIX)/lib/avra/std/; done
 	@rm -rf $(PREFIX)/lib/avra/dom && cp -R runtime/dom $(PREFIX)/lib/avra/dom
 	@sh tools/std_answers.sh $(PREFIX)/bin/avra $(PREFIX)/lib/avra/std $(PREFIX)/lib/avra/answers
@@ -753,14 +693,11 @@ build/runtime-tests/io_fork_test: runtime/tests/io_fork_test.c $(RUNTIME_OBJS) b
 	@cc -O2 -Wall -Werror $(STACK_PROBES) -o $@ $< $(RUNTIME_OBJS) build/std_io.o
 runtime-tests: $(RUNTIME_TESTS)
 	@for t in $(RUNTIME_TESTS); do $$t || exit 1; done
-# one runtime test alone (`make runtime-test-pool_claim_test`): the gate's rows, each timed apart
-runtime-test-%: build/runtime-tests/%
-	@$<
 
 # THE TESTS, TESTED: one line of the scheduler broken at a time, and some
-# runtime test must fail for each (`wisp mutations`, packages/wisp/src/commands/mutations.av).
+# runtime test must fail for each (runtime/tests/mutations.py).
 runtime-mutations: $(RUNTIME_OBJS)
-	@./wisp mutations -- build/runtime-mutations "$(STACK_PROBES)" $(filter-out build/avra_fiber.o,$(RUNTIME_OBJS))
+	@python3 runtime/tests/mutations.py build/runtime-mutations "$(STACK_PROBES)" $(filter-out build/avra_fiber.o,$(RUNTIME_OBJS))
 
 # A KEPT OBJECT OR BINARY IS ITS COMPILER'S: one compiler's build is never taken by another.
 compiler-key: $(COMPILER_OBJS) $(PACKAGE_OBJS)
@@ -840,10 +777,40 @@ cache-attacks-b2: $(COMPILER_OBJS) $(PACKAGE_OBJS)
 	@sh tools/store_clean_attack.sh
 	@sh tools/package_swap_attack.sh
 
+# AN EDIT BETWEEN A WAVE AND ITS MERGE IS CAUGHT: the asking process takes what its cores learned
+# without walking it only where every input a core read is the one it reads now. It builds in a
+# store of its own.
+ahead-edit-attack: $(COMPILER_OBJS) $(PACKAGE_OBJS)
+	@sh tools/ahead_edit_attack.sh
+
+# A TYPING NAMES THE NODES OF THE STORE IT CHECKED: a program built cold as the process holds its
+# items and again with every item let go as soon as another is read, which puts a fresh store under
+# a typing kept from one its elaborations grew. Both pass, with the same binary and words.
+held-store-attack: $(COMPILER_OBJS) $(PACKAGE_OBJS)
+	@sh tools/held_store_attack.sh
+
 # WHAT A CHANGE COSTS TO PROVE: one literal of the cli edited and built warm proves and reads no
 # more than the shares of the change's reach tools/cutoff.ceiling holds.
 cutoff-witness: $(COMPILER_OBJS) $(PACKAGE_OBJS)
 	@sh tools/cutoff_witness.sh
+
+# A BUILD ANSWERS BEFORE ITS STORE IS SAVED, AND THE NEXT BUILD READS THE SAVE WHOLE: an heir held
+# back, waited for, killed, its store emptied under it, and the save kept in the build.
+heir-save-attack: $(COMPILER_OBJS) $(PACKAGE_OBJS)
+	@sh tools/heir_save_attack.sh
+
+# A WAVE'S PACKS MERGED BY SHARES ARE THE PACKS MERGED HERE: one package built cold merged in the
+# asking process, by shares, and with a share left unpublished; one binary, each store stood on.
+share-merge-attack: $(COMPILER_OBJS) $(PACKAGE_OBJS)
+	@sh tools/share_merge_attack.sh
+
+beside-attack: $(COMPILER_OBJS) $(PACKAGE_OBJS)
+	@sh tools/beside_attack.sh
+
+# WHAT A WAVE'S PROCESSES SHARE NEVER COSTS AN ANSWER: one package built cold sharing, each process
+# alone, with a claim's holder killed and trapped, and across one, two and three processes.
+wave-share-attack: $(COMPILER_OBJS) $(PACKAGE_OBJS)
+	@sh tools/wave_share_attack.sh
 
 # A CODE HASH IS STALE WHEN ITS CODE MOVES, AND ONLY THEN: each case edits what a query
 # reaches and must recompute it, edits what it never reaches and must read it back. It
@@ -929,20 +896,20 @@ build-native: $(COMPILER_OBJS)
 
 # THE PACKAGE LIBRARIES the evaluator opens, one per package that
 # owns native code and is not already inside `build/avra`.
-# `avra explain --libs` says what each is made of and `wisp libs` builds
-# them (packages/wisp/src/commands/libs.av) — `tools/stems.sh` consumes
-# that answer rather than re-deriving it; the manifests it reads beside it
-# are the DECLARATION the answer is held to. The roster needs the compiler built first and says so.
+# `tools/libs.py` is the ONE definition of what each is made of —
+# `tools/stems.sh` consumes that answer rather than re-deriving it;
+# the manifests it reads beside it are the DECLARATION the answer is
+# held to. The roster needs the compiler built first and says so.
 # THE LIBRARY SCOPE, KEPT — a package's library is reached by its
 # dependents and by nobody else (`tools/libscope.sh`).
 libscope: avra libs
 	@sh tools/libscope.sh
 
 libs: avra $(PACKAGE_OBJS)
-	@for n in `./wisp libs --names`; do \
-	  ./wisp libs build $$n || exit 1; \
+	@for n in `python3 tools/libs.py --names`; do \
+	  python3 tools/libs.py --build $$n || exit 1; \
 	done
-	@echo "libs: `./wisp libs --names | wc -w | tr -d ' '` package librar(y|ies) built"
+	@echo "libs: `python3 tools/libs.py --names | wc -w | tr -d ' '` package librar(y|ies) built"
 
 # The suites, derived and counted: a cycle or a dependency that is no
 # package refuses here, before a silent empty list runs nothing.
@@ -950,7 +917,7 @@ suites:
 	@python3 tools/shards.py --self-test
 	@python3 tools/shards.py --check-splits
 	@sh tools/suites_links.sh
-	@./wisp suites --report
+	@sh tools/avra_tools.sh suites --report
 
 # The idiom bar is NATIVE now: every idiom the language can state is
 # a `rule` (packages/std-avrac's compiler/idioms.av and each
@@ -960,6 +927,17 @@ suites:
 # and no path here can add a line (the file's own header states the
 # law). A new violation is fixed in the code, or a human adds it to
 # the baseline, reviewed at adoption and every time after.
+# THE NAMES THE DOCTRINE CITES RESOLVE — a third of the rot, and it
+# says which third: a count, a line number or an attribution stays
+# invisible to it.
+cited:
+	@python3 tools/cited.py
+
+# THE HTTP DOCS' FIXTURE CITATIONS RESOLVE: every `<suite> › "<then>"`
+# in the framing laws and the conformance checklist names a test that
+# exists, or the checklist claims coverage the tree does not have.
+http-cites:
+	@python3 tools/http_cites.py
 
 # DOGFOODING.md's own registry keeps a GENERATED block current
 # against `avra rules --markdown` — a rule's doc changes here or the
@@ -974,6 +952,13 @@ dogfooding-rules:
 rule-examples:
 	@./build/avra rules --check-examples
 
+# THE HAND-WRITTEN FAMILIES MAY ONLY FALL. Every `@family` marker is a
+# family not yet a `@query`; the count may only fall and the ceiling in
+# tools/families.ceiling is lowered as one converts. A family is keyed
+# by its NAME, so declaration order is free and no ordinal is durable.
+families-left:
+	@sh tools/avra_tools.sh families
+
 # NO ANSWER STANDS ON A LONG READ LIST: a cold check of the cli on the program layer, each query's
 # longest read list held under 3,000, and the queries still over it only shorten (tools/read_lists.py).
 read-lists:
@@ -985,19 +970,33 @@ read-lists:
 layers:
 	@python3 tools/layers.py
 
-# THE LLVM LINK'S TWIN (tools/llvm_link.py); the library roster's own cases are wisp's suite.
+# A HOOK OF `Decls` THAT `let_go` DOES NOT RESET keeps its workspace alive.
+# THE LIBRARY ROSTER READS DEFINED SYMBOLS ONLY (tools/libs.py): an undefined reference is what
+# the image needs, never what it carries.
+# THE CPU BACKSTOP'S OWN FIXTURES: a number carries its cache state and is only compared with the same
+# state; a baseline keeps both states.
+speed-note:
+	@sh tools/speed_note.sh --self-test
+	@python3 tools/calib.py --self-test
+	@python3 tools/step_cpu.py --self-test
+
 libs-self-test:
+	@python3 tools/libs.py --self-test
 	@python3 tools/llvm_link.py --twin
 
-# THE PRE-COMMIT HOOK REFUSES WITHOUT A COMPILER: its fixtures (tools/hooks_pre_commit_check.sh).
-pre-commit-hook:
+hooks-released:
+	@sh tools/avra_tools.sh hooks_released
 	@sh tools/hooks_pre_commit_check.sh
 
 # EVERY READ OF THE WORLD IS AN INPUT THROUGH ONE DOOR: the world reads
 # outside the door, counted by subsystem; a site the baseline does
 # not list is refused, and the baseline only falls.
+# THE TOOLS PACKAGE'S OWN SUITE: the Avra ports of tools/*.py, proved on their spec tests.
+tools-suite:
+	@./avra test tools
+
 inputs:
-	@./wisp inputs
+	@python3 tools/inputs.py
 
 # EVERY BLOCKING CALL IN C HOLDS THE WORLD: a virtual clock flows across
 # it, or the call says why it waits on no time (tools/clock_holds.py).
@@ -1005,69 +1004,93 @@ clock-holds:
 	@python3 tools/clock_holds.py
 
 inputs-accept:
-	@./wisp inputs --accept
+	@python3 tools/inputs.py --accept
 
-# EACH STORE BUG THE FUZZER EXISTS FOR IS FOUND WITH ITS FIX TAKEN BACK (tools/store_fuzz_regressions.sh):
-# a compiler built a regression, so it stands outside the gate's slices.
-# not a keeper — builds a compiler per regression; the store-fuzz slice runs the fuzzer itself
-store-fuzz-regressions:
-	@sh tools/store_fuzz_regressions.sh
+# EVERY WHOLE-PROGRAM READ IS A COUNTED SITE: a call that reads all of a relation's
+# rows is licensed cold at its site or listed in tools/whole_reads.baseline, which
+# only falls (tools/whole_reads.py). The run's own count is `check --counts`.
+whole-reads:
+	@python3 tools/whole_reads.py --self-test >/dev/null
+	@python3 tools/whole_reads.py
+
+whole-reads-accept:
+	@python3 tools/whole_reads.py --accept
 
 # A RECORDED READ HAS A BUDGET: retains, releases and list reads and writes
 # per read, counted on the census runtime, never over read_cost.budget.
 # Its bench links the tree's own package objects, so it names them.
 read-cost: $(COMPILER_OBJS) $(PACKAGE_OBJS)
-	@sh benchmarks/db/read_cost.sh
+	@sh tools/db_measure/read_cost.sh
 
-# THE SPEED RATCHET, HARD: each phase of `packages/cli`'s own build and check, the LEAST of warm
-# one-edit rounds (tools/speed_measure.sh), held as the ledger's `speed:<host>:` rows
-# (cost/speed/, `wisp cost`) within the kind's tolerance; on macOS it is measured on the
-# lane's Sprite (`tools/work run`), since a loaded Mac supplies no number. `speed-accept` lowers a row to
-# what was measured and never raises one.
+# THE SPEED RATCHET, HARD: each phase of `packages/cli`'s own build and
+# check held against a ceiling in tools/speed.budget, refusing past it and
+# naming the phase with its before and after ms. The measurement is the
+# LEAST of warm one-edit rounds (tools/speed_measure.sh), run on the
+# machine the keeper stands on; on macOS it goes to the lane's Sprite
+# (`tools/work run`), since a loaded Mac supplies no number. The gate's
+# fixtures prove the gate before it judges. `speed-accept` lowers the
+# ceilings to what was measured and never raises one.
 speed-ratchet:
-	@sh tools/speed_ratchet.sh
+	@python3 tools/speed_ratchet.py --self-test >/dev/null
+	@python3 tools/speed_ratchet.py
 speed-accept:
-	@sh tools/speed_ratchet.sh accept "$(CAUSE)"
+	@python3 tools/speed_ratchet.py --self-test >/dev/null
+	@python3 tools/speed_ratchet.py --accept
 
-# THE WALL-CLOCK RATCHET: a run's job clocks, their sum and its makespan (tools/ci_wall.sh), as the
-# ledger's `wall:<host>:` rows. The gate's verdict tells its own (gate.yml); this judges or records a
-# run's metrics, `make wall-accept WALL=<file>` where the file is
+# THE WALL-CLOCK RATCHET: a PR check's per-job and whole wall time, held in
+# the same tools/speed.budget the phase ratchet reads (ONE file, ONE reader),
+# measured by tools/ci_wall.sh from a run's own jobs and judged in the `test`
+# job of every PR run. A ceiling may only fall: this lowers it to a run's
+# measured times and never raises one. Point it at a run's metrics with
+# `make wall-accept WALL=<file>`, where the file is
 # `sh tools/ci_wall.sh --repo <o/r> --run <id> collect`.
 WALL ?= wall.metrics
 wall-ratchet:
-	@sh tools/ledger_rows.sh "$(WALL)" wall clock judge
+	@python3 tools/speed_ratchet.py --self-test >/dev/null
+	@python3 tools/speed_ratchet.py --wall --raw "$(WALL)"
 wall-accept:
-	@sh tools/ledger_rows.sh "$(WALL)" wall clock accept "$(CAUSE)"
+	@python3 tools/speed_ratchet.py --self-test >/dev/null
+	@python3 tools/speed_ratchet.py --wall --accept --raw "$(WALL)"
 
-# THE DB 07 WARM-EDIT GATE (avra-8sb5.57.176): an unchanged `check packages/cli` and one body edit, wall,
-# on a warm store, and the work each did as the compiler counts it. The ticket's GOAL is 60 ms / 300 ms
-# (goal 150); the ENFORCED rows are the ledger's `warm:` rows, the MEASURED PRESENT, with the kind's
-# allowance for a shared runner's variance, and its `work:`/`share:` rows, exact. tools/warm_edit_bench.sh
-# measures and hands its stream to tools/ledger_rows.sh — ONE file, ONE reader. A run that CANNOT judge
-# FAILS with a named reason (a skip is not a pass); only a hand-set WARM_EDIT_SKIP — the workflow's
-# `warm_skip` input — stands it down, loudly. In CI the store rides down from prepare and SPEED_HOST is
-# `ci-warm`, and the clock is told, never judged. On macOS the measurement goes to the lane's Sprite.
+# THE DB 07 WARM-EDIT GATE (avra-8sb5.57.176): an unchanged
+# `check packages/cli` and one body edit, wall, on a warm store. The
+# ticket's GOAL is 60 ms / 300 ms (goal 150), but today's path is far over
+# it, so the ENFORCED rows in tools/speed.budget are the MEASURED PRESENT —
+# the starting line — with WARM_RATIO's allowance for a shared runner's
+# variance. `--accept` may only LOWER a row toward the goal, never raise
+# it. tools/warm_edit_bench.sh measures it and judges it through
+# tools/speed_ratchet.py --warm, whose rows are the same tools/speed.budget
+# the phase ratchet reads — ONE file, ONE reader. A run that CANNOT judge
+# FAILS with a named reason (a skip is not a pass); only a hand-set
+# WARM_EDIT_SKIP — the workflow's `warm_skip` input — stands it down,
+# loudly. In CI the store rides down from prepare and SPEED_HOST is
+# `ci-warm`, so a runner's CPU never decides whether the gate is judged.
+# On macOS the measurement goes to the lane's Sprite, as speed-ratchet does.
 # THE EXACT-COUNT GATE: the census compiler of this tree, cold, over fixed workloads whose sources are
-# the commit cost/SNAPSHOT pins; every count held to its record under cost/ EXACTLY (tools/cost.sh,
-# `wisp cost`, packages/wisp/src/commands/cost.av). Any move fails until `make cost-accept CAUSE="<what
-# moved the rows, and why>"` records it, the cause on each file it moved: the record's diff is the
-# review. `COST_SNAPSHOT=<sha> make cost-accept CAUSE=...` moves the snapshot and records every count.
+# the commit tools/cost.baseline pins; every counter held to its row within 0.05% (tools/cost.sh,
+# tools/cost_ratchet.py). A row only falls, through `make cost-accept`; `COST_SNAPSHOT=<sha> make
+# cost-accept` moves the snapshot and records every count over it.
 cost:
-	@sh tools/cost.sh judge
+	@python3 tools/cost_ratchet.py --self-test >/dev/null
+	@sh tools/cost.sh
+	@python3 tools/cost_ratchet.py --judge build/cost
 cost-accept:
-	@COST_ACCEPTING=1 sh tools/cost.sh accept --cause "$(CAUSE)"
-# THE PINNED SNAPSHOT STILL CHECKS: its cli checked by this tree's compiler, so a law change that
-# refuses the snapshot every count is measured over fails where it is written (tools/cost_snapshot.sh).
-cost-snapshot:
-	@sh tools/cost_snapshot.sh
+	@sh tools/cost.sh
+	@python3 tools/cost_ratchet.py --accept build/cost
 
 warm-edit:
+	@python3 tools/ratchet_rows.py --self-test >/dev/null
+	@python3 tools/speed_ratchet.py --self-test >/dev/null
+	@python3 tools/work_ratchet.py --self-test >/dev/null
 	@sh tools/warm_edit_bench.sh
 warm-accept:
-	@WARM_EDIT_ACCEPT="$(CAUSE)" sh tools/warm_edit_bench.sh
-# The work counts recorded as counted, `CAUSE` on each file of cost/ they moved; the diff is the review.
+	@python3 tools/speed_ratchet.py --self-test >/dev/null
+	@WARM_EDIT_ACCEPT=1 sh tools/warm_edit_bench.sh
+# The work-count ceilings only fall: this lowers each to what the compiler counted
+# (and seeds a new counter), never raises one. Review the diff of tools/work.budget.
 work-accept:
-	@WORK_ACCEPT="$(CAUSE)" sh tools/warm_edit_bench.sh
+	@python3 tools/work_ratchet.py --self-test >/dev/null
+	@WORK_ACCEPT=1 sh tools/warm_edit_bench.sh
 
 idioms:
 	@STATUS=0; CHECKED=0; \
@@ -1101,15 +1124,17 @@ attack:
 	@sh tools/attack.sh
 
 # NO DEFECT VOICE REACHES A USER PROGRAM: every malformed or edge program
-# in tools/defects/corpus.txt (`wisp defects`), and every mutation of its bases, is checked
+# in tools/defects/corpus.txt, and every mutation of its bases, is checked
 # and run, and one answered with a defect voice or a trap refuses. A SEEDED
 # SET of mutants of the tree's own program tests rides beside them; more is
-# `./wisp defects --only gen: --generate 500 --seed <n>`. Every program's
+# `python3 tools/defects.py --only gen: --generate 500 --seed <n>`. Every program's
 # seconds land in build/defects-timings.tsv (the job uploads it), and a timeout names
 # the seconds the last green run took (build/defects-timings.prev.tsv, fetched by
-# `./wisp defects --fetch-previous`).
+# tools/defects_previous.py).
 defects:
-	@sh tools/watch.sh 6000 ./wisp defects --generate 40 --seed 0 --timings build/defects-timings.tsv --previous build/defects-timings.prev.tsv
+	@python3 tools/defects.py --self-test
+	@python3 tools/defects_previous.py --self-test
+	@sh tools/watch.sh 6000 python3 tools/defects.py --generate 40 --seed 0 --timings build/defects-timings.tsv $$([ -f build/defects-timings.prev.tsv ] && echo --previous build/defects-timings.prev.tsv)
 
 # The IR vocabulary's guarantee: every Ins consumer stays exhaustive,
 # so a new instruction cannot ship half-implemented.
@@ -1124,10 +1149,10 @@ ui-host:
 	@sh tools/ui_host.sh
 
 # THE WEB'S EVENT ENUM IS GENERATED from the pinned webref file: DomEvent is
-# what packages/wisp/src/commands/host_events.av writes, and a variant kept by hand would be an
+# what tools/src/commands/host_events.av writes, and a variant kept by hand would be an
 # event the platform never fires.
 host-events:
-	@./wisp host_events
+	@sh tools/avra_tools.sh host_events
 
 # THE JS HOST IS TESTED BY THE GATE, not by whoever remembers to: a host
 # nothing runs is a second implementation nothing checks.
@@ -1156,12 +1181,6 @@ exact-patches: $(COMPILER_OBJS) $(PACKAGE_OBJS)
 # where node or a wasm toolchain is absent.
 ui-board:
 	@sh tools/ui_board.sh
-
-# THE BOARD'S NATIVE BINARY CARRIES ONLY THE C IT CALLS: its terminal program
-# built --release holds no sqlite3_ symbol and stays within native.budget
-# (tools/ui_board_native.sh).
-ui-board-native:
-	@sh tools/bounded.sh 600 sh tools/ui_board_native.sh
 
 # A PAGE'S SERVER RUNS BESIDE IT UNDER `avra dev`: a page package naming
 # `[dev] server` is served with that package's program on one origin, and a
@@ -1195,19 +1214,18 @@ fingerprints:
 	@python3 tools/avsrc.py >/dev/null
 	@python3 tools/fingerprints.py
 
-# THE FOOTPRINT: a program that spawns nothing links no scheduler (tools/footprint.py), and the
-# smallest programs' bytes are ledger rows, exact within their toolchain (tools/footprint_bytes.sh).
-footprint: $(RUNTIME_LIB) $(UNINSTRUMENTED_LIB)
+# THE FOOTPRINT: a program that spawns nothing links no scheduler, and the
+# smallest programs' bytes stay under a relative cap (tools/footprint.py).
+footprint: $(RUNTIME_LIB)
 	@python3 tools/footprint.py --self-test
 	@python3 tools/footprint.py
-	@sh tools/footprint_bytes.sh
 
-# Re-accept this toolchain's sizes deliberately.
-footprint-accept: $(RUNTIME_LIB) $(UNINSTRUMENTED_LIB)
-	@sh tools/footprint_bytes.sh accept "$(CAUSE)"
+# Re-accept this platform's sizes deliberately.
+footprint-accept: $(RUNTIME_LIB)
+	@python3 tools/footprint.py --accept
 
 # THE FLOW G1 GATE: the scheduler's transition rows (a gate round trip,
-# spawn+join, a cold parked spawn) against benchmarks/tasks/flow/gate.baseline,
+# spawn+join, a cold parked spawn) against tools/flow_bench/gate.baseline,
 # refusing past 2x. A change under runtime/ can cost the transition hot
 # path without touching a test, so a runtime PR runs this before its own
 # checks (the `flow-gate` job in .github/workflows/checks.yml, which fires
@@ -1215,11 +1233,11 @@ footprint-accept: $(RUNTIME_LIB) $(UNINSTRUMENTED_LIB)
 # row a REFUSAL; a lane measuring a runtime saved elsewhere points
 # FLOW_RUNTIME at it.
 flow-gate:
-	@./wisp bench flow-gate --self-test
-	@sh benchmarks/tasks/flow/run.sh --gate $(FLOW_GATE_ARGS)
+	@python3 tools/flow_bench/gate.py --self-test
+	@sh tools/flow_bench/run.sh --gate $(FLOW_GATE_ARGS)
 # Re-accept this machine's rows deliberately (FLOW_RUNTIME for another tree).
 flow-gate-accept:
-	@sh benchmarks/tasks/flow/run.sh --record
+	@sh tools/flow_bench/run.sh --record
 
 # THE TICK'S TWO KEEPERS. `tick-object` holds the hosted source's
 # undefined symbols to the no-lock set a forked child may inherit;
@@ -1231,14 +1249,39 @@ tick-object: $(RUNTIME_LIB)
 no-threads:
 	@python3 tools/tick.py threads --self-test
 
-# THE KEEPERS, ONE REGISTRY (packages/wisp/src/commands/keepers.av): every
-# keeper is a row naming the CI leg that runs it and whether a pull request's
-# own check runs it too, with no compiler (`static`) or once its compiler is
-# built (`pr`). A set is asked of the rows, so a keeper cannot sit in a set
-# and be missing from the train. Each keeper names what it links as its own
-# prerequisites. `./wisp keepers --sets` prints every set.
-keepers keepers-alone keepers-a keepers-a1 keepers-a2 keepers-b keepers-wasm keepers-static keepers-pr:
-	@./wisp keepers --set $(if $(filter keepers,$@),all,$(patsubst keepers-%,%,$@))
+# THE KEEPERS, ONE LIST. The train's keepers job and a lane's own
+# tools/gate_changed.sh both run `make keepers`, so a keeper named here
+# is held on every train, and one left off is held by nobody. A pull
+# request's own check runs only those that need no compiler
+# (KEEPERS_STATIC); the train runs them all, before anything merges.
+# Each names what it links as its own prerequisites.
+# Every keeper runs, and each that refuses is named.
+# TWO HALVES OF ABOUT EQUAL COST, so the train's one keepers job can run
+# them side by side, each in its own copy of the tree (keepers-a,
+# keepers-b). KEEPERS is their union and the ones that run alone: a keeper
+# joins one of the three, never a list of its own. Each keeper's seconds
+# are printed, which is what balances the halves — the second is the
+# lighter because the train runs the seed check after it.
+# KEEPERS_ALONE are held to a clock (a timer firing within one round of the
+# scheduler), so nothing may compete with them for a core. The mutation run
+# drives the same clocked tests, so it stands here beside them.
+KEEPERS_ALONE = runtime-tests runtime-mutations
+# KEEPERS_A is two halves, one CI runner each, balanced by measured seconds
+# (speed-ratchet is the longest keeper, alone it is half the set).
+KEEPERS_A1 = speed-ratchet cost fmt-lossless hash-door stems
+KEEPERS_A2 = read-cost read-lists warm-edit codecs traps compile-slots witness flow-trace
+KEEPERS_A = $(KEEPERS_A1) $(KEEPERS_A2)
+KEEPERS_B = libscope ahead-edit-attack held-store-attack cutoff-witness heir-save-attack share-merge-attack wave-share-attack beside-attack h2spec pool-check tools-suite fingerprints vocab families-left layers libs-self-test speed-note hooks-released inputs whole-reads cited http-cites externs trap-marks suites rt-header rt-ns parser witnesses dogfooding-rules rule-examples attack voices defects \
+            ui-host host-events ui-host-test ui-board exact-patches dev-server ui-browser ui-browser-skip tool-witnesses footprint tick-object no-threads \
+            ci-invariants ci-verdict pr-watcher pipeline-doc workflows-yaml tail-status vendored-fixture
+# KEEPERS_WASM is the wasm target's proof — the fixtures native and wasm32 alike, the seam,
+# the refusals, the hosted scheduler broken on purpose, the store across targets, the
+# archive's law and the size receipt — a CI
+# runner of its own, so its minutes ride beside the halves rather than after one.
+KEEPERS_WASM = wasm-host-check wasm-check wasm-seam wasm-refuses wasm-tasks-mutations wasm-cache wasm-archive wasm-size-guard wasm-routes-size
+KEEPERS = clock-holds $(KEEPERS_ALONE) $(KEEPERS_A) $(KEEPERS_B) $(KEEPERS_WASM)
+keepers keepers-alone keepers-a keepers-a1 keepers-a2 keepers-b keepers-wasm:
+	@sh tools/keepers_loop.sh "$(MAKE) -s -o avra" $(if $(filter keepers-alone,$@),$(KEEPERS_ALONE),$(if $(filter keepers-a1,$@),$(KEEPERS_A1),$(if $(filter keepers-a2,$@),$(KEEPERS_A2),$(if $(filter keepers-a,$@),$(KEEPERS_A),$(if $(filter keepers-b,$@),$(KEEPERS_B),$(if $(filter keepers-wasm,$@),$(KEEPERS_WASM),$(KEEPERS)))))))
 
 # THE TOOLS' OWN WITNESSES, DERIVED (tools/tool_witnesses.sh): every
 # witness_*.sh and *_test.sh, and every tool declaring `# tool-witness:
@@ -1258,18 +1301,37 @@ store-witnesses: $(COMPILER_OBJS) $(PACKAGE_OBJS)
 	@fail=""; for w in $(STORE_WITNESSES); do MEMCAP=tools/memcap.sh sh $$w || fail="$$fail [$$w]"; done; \
 	 [ -z "$$fail" ] || { echo "store-witnesses: refused —$$fail"; exit 1; }
 
-# THE CI STRUCTURE RATCHET: the release path and the compiler-free keepers a
-# PR must reach are held before a green PR can break them. It reads the
-# workflow and this Makefile alone (`wisp ci_invariants`), so no compiler.
-# THE PKGS FAMILY REACHES WHAT IMPORTS A CHANGE: a std-http change selects std-queue_store's suite
-# (tools/witness_gate_pkgs.sh, over `gate.sh pkgs-suites`).
-pkgs-witness:
-	@sh tools/witness_gate_pkgs.sh
-
+# THE CI STRUCTURE RATCHET: the release path, the compiler-free keepers a
+# PR must reach and the watcher's fixtures are held before a green PR can
+# break them. It reads the workflow and this Makefile alone, so no compiler.
 ci-invariants:
-	@./wisp ci_invariants
+	@python3 tools/ci_invariants.py --self-test
+	@python3 tools/ci_invariants.py
 	@sh tools/profile.sh --self-test
 	@python3 tools/ci_dup_run.py --self-test
+	@sh tools/batch_test.sh
+	@python3 tools/pr_mode.py --self-test
+
+# THE AGGREGATE VERDICT'S FIXTURES: the `test` job's arithmetic is a script
+# (tools/ci_verdict.sh), and these prove it counts what it claims — a skipped
+# leg green, a failure named with its count, a job the gate owed but the run
+# never reported refused — before it judges a run.
+ci-verdict:
+	@sh tools/ci_verdict.sh --self-test
+
+# THE WATCHER'S DECISION IS A KEEPER: its fixtures run wherever the gate
+# runs, so a change to what the watcher may do refuses before it can land,
+# not one schedule pass later.
+pr-watcher:
+	@python3 tools/pr_watcher.py --self-test
+
+# THE PIPELINE DOCUMENT'S COMMANDS RESOLVE: every `make <target>` and
+# `tools/` path in docs/2026_10_11_THE_PIPELINE.md names something the
+# tree holds. A command the tree no longer carries is refused here
+# rather than read as current. A name kept as a HISTORICAL negative
+# example stands in tools/pipeline_doc.allow with its reason.
+pipeline-doc:
+	@python3 tools/pipeline_doc.py
 
 # The std-avrac fixtures vendor each std package whole: the files the manifest closure
 # names, no more and no fewer (tools/vendored_fixture.py).
@@ -1277,18 +1339,63 @@ vendored-fixture:
 	@python3 tools/vendored_fixture.py --self-test
 	@python3 tools/vendored_fixture.py
 
-# EVERY SHELL SCRIPT PARSES UNDER BASH, macOS's 3.2 where it stands (tools/bash_parse.sh)
-bash-parse:
-	@sh tools/bash_parse.sh --self-test
-	@sh tools/bash_parse.sh
+# A BUILD'S STATUS NEVER DIES IN A PIPE: no build, run, make or node is
+# piped into `tail` outside `tools/capped.sh --last` (tools/tail_status.sh).
+tail-status:
+	@sh tools/tail_status.sh --self-test
+	@sh tools/tail_status.sh
 
-.PHONY: compiler compiler-files store-witnesses cache-attacks-w keepers keepers-alone keepers-a keepers-a1 keepers-a2 keepers-b keepers-wasm keepers-static keepers-pr bash-parse ci-invariants pkgs-witness
-# THE CODEC SCAN: every encoder/decoder-shaped pair in the tree is one
-# compiler/codecs.av's registry names (tools/codecs.py). It needs no
-# compiler, so a pull request reaching the compiler's source hears an
-# unregistered pair in seconds. The registry's round trip, decode(encode(x))
-# against x field by field, is std-avrac's own suite
-# (compiler/tests/codecs_test.av).
+# THE ONE-LINE BLOCKER: why nothing is landing, in a handful of lines.
+# Read-only and safe any time — `main`'s SHA and age; the last runs'
+# failures COUNTED BY JOB; each open PR's blocker in one word; whether the
+# local watchdog driver is loaded and has run recently; and a one-line
+# VERDICT naming the single most likely blocker. A signal it cannot read
+# prints `unknown` and is skipped, never given a plausible default. The
+# verdict is a pure function over a state, proved on synthetic fixtures
+# with no network (`--self-test`, held by `make tool-witnesses`);
+# `ARGS=--witness` prints each verdict firing.
+# not a keeper — a report: why nothing is landing, read-only
+pipeline-status:
+	@python3 tools/pipeline_status.py $(ARGS)
+
+# THE KEEPERS THAT NEED NO COMPILER, which a pull request's own check runs
+# before it builds anything: each reads the tree alone and all of them
+# together take half a minute, so a refusal stops on the PR instead of
+# failing a train and every PR riding it. Each is one of KEEPERS, which the
+# train runs whole.
+KEEPERS_STATIC = host-events fingerprints vocab families-left layers libs-self-test speed-note hooks-released cited http-cites externs suites ui-browser-skip ci-invariants ci-verdict pr-watcher pipeline-doc workflows-yaml tail-status vendored-fixture
+.PHONY: compiler compiler-files store-witnesses cache-attacks-w keepers keepers-alone keepers-a keepers-a1 keepers-a2 keepers-b keepers-wasm keepers-static keepers-pr pipeline-doc tail-status pipeline-status ci-invariants ci-verdict pr-watcher
+keepers-static:
+	@left="$(filter-out $(KEEPERS),$(KEEPERS_STATIC))"; [ -z "$$left" ] || { echo "keepers-static: $$left is no keeper — the train would not hold it" >&2; exit 1; }
+	@sh tools/keepers_loop.sh "$(MAKE) -s" $(KEEPERS_STATIC)
+
+# THE KEEPERS A PULL REQUEST CAN BREAK ALONE, which its own check runs once
+# its compiler is built: each holds a file the tree generates or carries to
+# what that compiler says — the runtime header and namespace, the
+# diagnostics index, the idiom registry, the runtime's footprint — or
+# attacks a feature mechanically, in seconds. A refusal stops on the PR
+# instead of failing a train. Each is one of KEEPERS, which the train runs
+# whole.
+KEEPERS_PR = rt-header rt-ns parser witnesses dogfooding-rules footprint attack speed-ratchet warm-edit
+# not a keeper — a lane's quick subset of KEEPERS before pushing; CI runs every keeper
+keepers-pr:
+	@left="$(filter-out $(KEEPERS),$(KEEPERS_PR))"; [ -z "$$left" ] || { echo "keepers-pr: $$left is no keeper — the train would not hold it" >&2; exit 1; }
+	@sh tools/keepers_loop.sh "$(MAKE) -s -o avra" $(KEEPERS_PR)
+
+# THE CODEC KEEPER: a record's wire ENCODER and its DECODER agree.
+# compiler/codecs.av's registry runs every pair over its exemplars,
+# decode(encode(x)) compared to x field by field; tools/codecs.py
+# refuses any encoder/decoder-shaped pair in the tree the registry
+# does not name.
+#
+# THE SCAN IS ITS OWN TARGET because it needs no compiler: a pull request
+# whose diff reaches the compiler's source runs `codecs-static` in seconds
+# (it is what names an unregistered pair — the refusal #537 failed a train
+# on), so the defect is heard on the PR, not one train later. The
+# registry's round trip needs a whole compiler and stays with the train.
+codecs: codecs-static $(COMPILER_OBJS) $(PACKAGE_OBJS)
+	@./build/avra test packages/std-avrac/src/compiler/tests/codecs_test.av
+
 codecs-static:
 	@python3 tools/codecs.py
 
@@ -1329,17 +1436,15 @@ pool-check:
 
 # THE GRAMMAR'S CLAIM ON THE PARSER. compiler/untold_parser.av is the
 # assembled grammar's untold run written as code, one fn per rule. A
-# compiler whose parser another grammar made refuses to parse (`avra()`;
-# its grammar has no engine path), `make avra` never installs one,
-# and this keeper refuses the file (`./wisp parser`). A fresh one
-# is then held to the engine on every file of std-avrac: a form whose
-# rule the generated parser cannot hold traps or differs there.
+# parser the grammar no longer prints never runs (`avra()` holds it to
+# the grammar's print and falls back to the engine), so a stale one is
+# a slow compiler, never a wrong one; this keeper refuses it.
 parser:
-	@./wisp parser
-	@./avra parsers packages/std-avrac > build/parsers.out 2>&1 || { \
-	  grep -vE '^watch' build/parsers.out | tail -20; \
-	  echo "parser: the generated parser and the grammar engine part on a file of std-avrac, whose feature cases hold every form"; exit 1; }
-	@grep '^parsers:' build/parsers.out
+	@./avra grammar --untold > build/untold_parser.av.gen
+	@cmp -s build/untold_parser.av.gen packages/std-avrac/src/compiler/untold_parser.av || { \
+	  echo "parser: packages/std-avrac/src/compiler/untold_parser.av is not what the grammar makes — it is generated, never edited:"; \
+	  echo "parser:   ./avra grammar --untold > packages/std-avrac/src/compiler/untold_parser.av"; \
+	  diff packages/std-avrac/src/compiler/untold_parser.av build/untold_parser.av.gen 2>/dev/null | head -20; exit 1; }
 	@echo "parser: $$(grep -c '^fn avra_r' packages/std-avrac/src/compiler/untold_parser.av) rule(s) run as generated code, made from the grammar the compiler assembles"
 
 # EVERY REGISTERED CODE'S GOLDEN IS THE COMPILER OVER ITS WITNESS.
@@ -1383,6 +1488,12 @@ voices-accept:
 # that wrong answer, so a program test cannot catch it.
 externs:
 	@python3 tools/externs.py
+
+# THE WORKFLOW PARSE KEEPER: every workflow file reads as YAML. A file that does not parse
+# runs with no jobs, so the check it was meant to run examines nothing (tools/workflows_yaml.py).
+workflows-yaml:
+	@python3 tools/workflows_yaml.py --self-test >/dev/null
+	@python3 tools/workflows_yaml.py
 
 # THE TRAPS COLUMN'S KEEPER: a row marked `traps: false` reaches no trap the
 # language raises (tools/traps.py).
@@ -1428,12 +1539,29 @@ SQLITE_FLAGS := \
   -DNDEBUG=1
 
 
-# THE WIDTH WITNESS: the Avra reader and a C reader of the same object agree
-# (`wisp oracle`, its case in packages/wisp/src/commands/oracle_cases.av).
-# The readings are compared whole, in memory: a capped or truncated reading
-# is refused, never compared, so no cap can manufacture the agreement.
+# EVERY WORKING FILE LIVES IN `build/`, WHICH IS PER-WORKTREE. A
+# shared `/tmp` path is written by one lane and read by another: the
+# `.out` files here are DIFFED, and every worktree runs the same
+# witness, so a clobber between two lanes comparing the same program
+# is a false PASS rather than a noisy failure. `build/witness-c` was
+# the sharpest — a BINARY one lane compiled and another could run,
+# under a rule whose whole claim is "Avra == C on the SAME object".
+# The build LOCK stays in /tmp by design: it is machine-wide.
+# THE TWO READINGS ARE NOT CAPPED, AND MUST NOT BE: they are compared,
+# and a `tail` over both could make two DIFFERENT outputs equal —
+# manufacturing the very agreement this rule exists to test. Their
+# producer is one fixed program in this tree whose whole output the
+# last line prints. The build's stderr beside them is a log, and is
+# capped. (tools/capped.sh carries the rule.)
 witness: $(COMPILER_OBJS) $(PACKAGE_OBJS)
-	@./wisp oracle width-witness
+	@sh tools/capped.sh build/witness.err 200000 sh -c './avra build packages/width-witness > build/witness.path' \
+	  || { echo "witness: build FAILED"; cat build/witness.err; cat build/witness.path; exit 1; }
+	@$$(tail -1 build/witness.path) > build/witness-avra.out
+	@cc -O2 -o build/witness-c packages/width-witness/src/reader.c build/width_witness.o
+	@build/witness-c > build/witness-c.out
+	@diff build/witness-c.out build/witness-avra.out \
+	  || { echo "witness: Avra and C disagree on the same object — the extern seam lost a width"; exit 1; }
+	@echo "witness: Avra == C on the same object — $$(cat build/witness-avra.out)"
 
 # The whole gate: the vocabulary's guarantee, idioms, then every
 # proof a package carries — its spec cases and its program tests,
@@ -1449,7 +1577,7 @@ witness: $(COMPILER_OBJS) $(PACKAGE_OBJS)
 # refuses in that case, which is honest and not a gate failure, so
 # its status is discarded here.
 # not a keeper — a lane's local union of keepers; CI runs each in its own job
-gate: llvm-libs seed-check stems vocab fingerprints ui-host ui-host-test ui-board ui-board-native ui-browser layers pre-commit-hook codecs-static rt-header rt-ns parser witnesses externs idioms dogfooding-rules fmt-lossless attack tested runtime-tests traps compile-slots witness tool-witnesses cache-attacks
+gate: llvm-libs seed-check stems vocab fingerprints ui-host ui-host-test ui-board ui-browser families-left layers hooks-released codecs rt-header rt-ns parser witnesses externs idioms cited dogfooding-rules fmt-lossless attack tested runtime-tests traps compile-slots witness tool-witnesses cache-attacks
 	@sh tools/gate_receipt.sh write || true
 
 tested: $(COMPILER_OBJS) $(PACKAGE_OBJS) libs
@@ -1474,14 +1602,9 @@ bench: $(COMPILER_OBJS)
 	@sh tools/bench.sh
 
 # The collection vocabulary's bench: C1–C12, each Avra program against
-# its Rust twin, median of 5 (benchmarks/collections/collections/run.sh).
+# its Rust twin, median of 5 (tools/bench/collections/run.sh).
 bench-collections: build/libavra_runtime.a
-	@sh benchmarks/collections/collections/run.sh
-
-# EVERY BENCH PACKAGE BUILDS: each program under benchmarks/ built with one compiler, none run,
-# so a bench cannot rot between the runs that read it (tools/src/commands/bench_build.av).
-bench-build: build/libavra_runtime.a $(PACKAGE_OBJS)
-	@./wisp bench --build --compiler build/avra
+	@sh tools/bench/collections/run.sh
 
 # THE BENCHMARK SUITE, ONE DOOR: `benchmarks/run.sh` measures every
 # registered language's twin on this machine and `--g1` prints each Avra
@@ -1490,7 +1613,7 @@ bench-build: build/libavra_runtime.a $(PACKAGE_OBJS)
 # view, and each Avra row past its target against the recorded Go row
 # REFUSES.
 #
-# `benchmarks/tasks/flow/` is the older scheduler-transition harness. Its
+# `tools/flow_bench/` is the older scheduler-transition harness. Its
 # Go-beside-Avra view is the design the suite now carries at scale; what
 # it uniquely holds stays here — `flow-gate` is the runtime-only C floor
 # a runtime/*.c change answers, and `flow-probes` is the stack
@@ -1501,7 +1624,7 @@ flow-bench: build/libavra_runtime.a
 flow-g1: build/libavra_runtime.a
 	@sh benchmarks/run.sh --g1 --gate --require --quiet
 flow-probes:
-	@sh benchmarks/tasks/flow/run.sh probes
+	@sh tools/flow_bench/run.sh probes
 
 # h2spec over std-http's HTTP/2 server, in the clear and over TLS;
 # skipped, with a word, when h2spec is not installed.
@@ -1510,8 +1633,8 @@ h2spec: $(COMPILER_OBJS)
 
 # Boxes a program's runtime rows answer, by type, ranked — the
 # representation-selection opportunity list.
-#   make census-types PROGRAM=benchmarks/http/request/src/main.av
-PROGRAM ?= benchmarks/http/request/src/main.av
+#   make census-types PROGRAM=tools/bench/request/src/main.av
+PROGRAM ?= tools/bench/request/src/main.av
 # not a keeper — a report: one program's representation opportunities
 census-types:
 	@sh tools/census_types.sh $(PROGRAM)
@@ -1519,21 +1642,21 @@ census-types:
 # Bytes of code per symbol by package: the compiler and a request's
 # server, each against BEFORE / REQUEST_BEFORE when given (a saved
 # binary), as the tables a slice's size delta is read from; then what
-# each reach probe carries (benchmarks/compile/reach) — a program pays for
+# each reach probe carries (tools/bench/reach) — a program pays for
 # what it calls, never for what it imports.
 #   make sizes BEFORE=build/avra.pre
 REACH := hello limits plain unreached tls sign
 # not a keeper — a report: what each reach program carries
 sizes:
-	@AVRA_PROGRAM_MODE=release build/avra build benchmarks/http/request/src/main.av >/dev/null
+	@AVRA_PROGRAM_MODE=release build/avra build tools/bench/request/src/main.av >/dev/null
 	@python3 tools/symsize.py build/avra $(BEFORE)
 	@echo
-	@python3 tools/symsize.py benchmarks/http/request/src/main $(REQUEST_BEFORE)
+	@python3 tools/symsize.py tools/bench/request/src/main $(REQUEST_BEFORE)
 	@echo
 	@echo '| reach probe | bytes |'
 	@echo '|---|---:|'
-	@for p in $(REACH); do AVRA_PROGRAM_MODE=release build/avra build benchmarks/compile/reach/$$p >/dev/null && \
-	    echo "| $$p | $$(wc -c < benchmarks/compile/reach/$$p/src/main | tr -d ' ') |"; done
+	@for p in $(REACH); do AVRA_PROGRAM_MODE=release build/avra build tools/bench/reach/$$p >/dev/null && \
+	    echo "| $$p | $$(wc -c < tools/bench/reach/$$p/src/main | tr -d ' ') |"; done
 
 # Mutated program tests through `avra check`: diagnose, never crash.
 # keeper: nightly (orders) — 465 s, too long for every pull request

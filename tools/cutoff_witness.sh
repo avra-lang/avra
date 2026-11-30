@@ -7,10 +7,6 @@
 # ceilings in tools/cutoff.ceiling are shares of what the frontier held, never counts, so they hold
 # as the program grows: per ten thousand answers held, at most `proved` proved and at most `reads`
 # reads checked. They pin what a cut-off costs now, and are lowered as it tightens.
-# THE CEILINGS HOLD PROVED AND READS, NEVER REACHED: an input that truly moved is reached, and so is
-# the one query that cuts on it — a directory the build wrote its binary into, read again as the same
-# sources — so reached may differ between two trees by that input and its cut, while what the change
-# costs to prove does not.
 #
 #   sh tools/cutoff_witness.sh [compiler]   (default build/avra)
 set -u
@@ -25,19 +21,11 @@ F=packages/cli/src/commands/cache.av
 before='println("avra cache log: no pack")'
 after='println("avra cache log: no packs")'
 cp "$F" "$R/orig.av"
-# THE CHECKOUT'S SHIPPED STD ANSWERS ARE SET ASIDE, as a gate's compiler never makes them: with them std
-# is read from packs, and the answers the frontier holds are another program's count.
-answers=build/answers
-[ ! -d "$answers.cutoff" ] || fail "$answers.cutoff stands from a run that did not finish — move it back first"
-[ ! -d "$answers" ] || mv "$answers" "$answers.cutoff"
-trap 'cp "$R/orig.av" "$F"; [ ! -d "$answers.cutoff" ] || mv "$answers.cutoff" "$answers"' EXIT
+trap 'cp "$R/orig.av" "$F"' EXIT
 
 # The cli built cold over a store of its own, then warm.
 for d in $(find packages -name .avra-cache -type d -prune); do find "$d" -mindepth 1 -delete; done
 find "$AVRA_CACHE_DIR" -mindepth 1 -delete 2>/dev/null
-# THE COLD BUILD STARTS FROM A FRESH CHECKOUT'S TREE, which holds no built cli: a binary an earlier build
-# left beside the sources would otherwise decide what the cold build lists there.
-rm -f packages/cli/src/main
 steps=$((steps + 1))
 "$A" build packages/cli > "$R/cold.log" 2>&1 || fail "the cold build failed: $(tail -3 "$R/cold.log")"
 [ "$(grep -cF "$before" "$F")" = 1 ] || fail "the literal edited is not one line of $F"

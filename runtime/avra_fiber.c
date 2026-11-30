@@ -31,7 +31,6 @@
 #include <unistd.h>
 
 #include "avra_box.h"
-#include "avra_settings.h"
 #include "avra_door.h"
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
@@ -451,13 +450,13 @@ SETTLED_AT_LOAD
 static void trace_settle(void) {
     avra_clock_turned_hook = clock_turned;
     avra_clock_spun_hook = case_spun;
-    const char* env = getenv(AVRA_SET_FLOW_TRACE);
+    const char* env = getenv("AVRA_FLOW_TRACE");
     if (!env || !*env) return;
     if (strcmp(env, "1") != 0) {
         g_trace_fd = open(env, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
         if (g_trace_fd < 0) g_trace_fd = 2;
     }
-    const char* cap = getenv(AVRA_SET_FLOW_TRACE_CAP);
+    const char* cap = getenv("AVRA_FLOW_TRACE_CAP");
     g_trace_left = cap ? (int64_t)avra_number(cap, 0) : (int64_t)256 << 20;
     g_flow_trace = 1;
 }
@@ -482,10 +481,10 @@ static int64_t whole_above_zero(const char* name, const char* value) {
 // whichever is sooner.
 SETTLED_AT_LOAD
 static void tick_settle(void) {
-    const char* us = getenv(AVRA_SET_TICK_US);
-    if (us && *us) avra_tick_us = whole_above_zero(AVRA_SET_TICK_US, us);
-    const char* turns = getenv(AVRA_SET_TIMER_TURNS);
-    if (turns && *turns) g_timer_turns = whole_above_zero(AVRA_SET_TIMER_TURNS, turns);
+    const char* us = getenv("AVRA_TICK_US");
+    if (us && *us) avra_tick_us = whole_above_zero("AVRA_TICK_US", us);
+    const char* turns = getenv("AVRA_TIMER_TURNS");
+    if (turns && *turns) g_timer_turns = whole_above_zero("AVRA_TIMER_TURNS", turns);
 }
 
 #define TRACING __builtin_expect(g_flow_trace, 0)
@@ -743,7 +742,7 @@ static int64_t g_polls = 0;
 // re-run.
 enum { PATH_OFF, PATH_ENUM, PATH_REPLAY };
 #define PATH_MAX 64
-#define SCHED_PATH_SETTING AVRA_SET_SCHED_PATH
+#define SCHED_PATH_SETTING "AVRA_SCHED_PATH"
 static int g_path_mode = PATH_OFF;
 static uint64_t g_path[PATH_MAX];
 static int64_t g_path_len = 0;
@@ -1575,7 +1574,7 @@ static void stack_give(Stack s) { free(s.base); }
 static void pool_trim(void) { overs_trimmed(); }
 #else
 static void guards_settle(void) {
-    const char* env = getenv(AVRA_SET_FIBER_GUARDS);
+    const char* env = getenv("AVRA_FIBER_GUARDS");
     // A VALUE ASKS FOR PAGES BY NAME, so it is given them whatever the
     // kernel has: `all` is a page under every stack and the ceiling that
     // comes with it, and a count is how the policy past K is run and
@@ -1615,7 +1614,7 @@ static void stacks_settle(void) {
     if (g_page) return;
     g_page = (size_t)sysconf(_SC_PAGESIZE);
     size_t want = (size_t)avra_task_stack_bytes;
-    const char* env = getenv(AVRA_SET_FIBER_STACK);
+    const char* env = getenv("AVRA_FIBER_STACK");
     if (env) {
         long long v = atoll(env);
         if (v > 0) want = (size_t)v;
@@ -1913,7 +1912,6 @@ static void switched_to_fresh(Fiber* self, Fiber* next) {
     g_current = next;
     avra_task_local = next->local;
     avra_ctx_now = next->local->slot[AVRA_SLOT_CTX];
-    avra_ctx_heard_now = avra_ctx_heard_of(next->local->slot);
     self->unwinding = avra_unwinding;
     avra_unwinding = next->unwinding;
     fiber_switched(self, next);
@@ -1935,7 +1933,6 @@ static inline void switch_to(Fiber* next) {
     g_current = next;
     avra_task_local = next->local;
     avra_ctx_now = next->local->slot[AVRA_SLOT_CTX];
-    avra_ctx_heard_now = avra_ctx_heard_of(next->local->slot);
     self->unwinding = avra_unwinding;
     avra_unwinding = next->unwinding;
     fiber_switched(self, next);
@@ -2942,15 +2939,13 @@ int64_t avra_vtask_tick_cold(int64_t t) {
     Fiber* f = virtual_at(t);
     // A CANCEL IS HEARD BEFORE THE TURN IS COUNTED: a schedule decides who
     // runs next, never whether a request is heard, and a task that
-    // unwinds draws nothing from it. A CHECKED BACK-EDGE IN A SHIELDED TASK
-    // RAISES NOTHING, as the compiled one's (`avra_tick_cold`): a deferred
-    // call that loops runs to its end under a cancel.
+    // unwinds draws nothing from it.
     if (g_seeded) {
-        if (!f->shield_depth && f->cancel_by != 0) { f->unwinding = 1; return 0; }
+        if (f->cancel_by != 0) { f->unwinding = 1; return 0; }
         return tick_turn_comes(f);
     }
     if (g_timers_len > 0) fire_due_timers(now_ns());
-    if (!f->shield_depth && (deadline_passed(f) || f->cancel_by != 0)) f->unwinding = 1;
+    if (deadline_passed(f) || f->cancel_by != 0) f->unwinding = 1;
     return g_ready_head != NULL;
 }
 
@@ -3602,8 +3597,8 @@ static int64_t case_holds_cleared(void) {
 static int of_the_case(const Fiber* f) { return f != g_current && !f->virtual && (uint64_t)id_of(f) > g_case_first && f->state != FIBER_DONE; }
 
 // The two settings a schedule is named by.
-#define SCHED_RUNS_SETTING AVRA_SET_SCHED_RUNS
-#define SCHED_SEED_SETTING AVRA_SET_SCHED_SEED
+#define SCHED_RUNS_SETTING "AVRA_SCHED_RUNS"
+#define SCHED_SEED_SETTING "AVRA_SCHED_SEED"
 
 // Every task of the case still alive, named oldest first — as a
 // deadlock's, or as outliving the case — and then abandoned. How many.
@@ -3765,7 +3760,7 @@ static int64_t whole_setting(const char* name, int64_t least, int64_t fallback) 
 // A CASE RUNS ON THE VIRTUAL CLOCK unless `AVRA_CLOCK=real` says the
 // wall's: a sleep in it takes no time, and a wait on the world still
 // takes the world's (`make clock-holds`).
-#define CLOCK_SETTING AVRA_SET_CLOCK
+#define CLOCK_SETTING "AVRA_CLOCK"
 static int g_case_clock_virtual = 1;
 static int g_any_failed = 0;
 
@@ -4241,7 +4236,7 @@ void avra_tasks_listed(FILE* out) {
 static void tasks_door_named(void) {
     if (!g_door_open) return;
     DoorNames* next = &g_doors[!g_door_at];
-    const char* chosen = getenv(AVRA_SET_TASKS_DIR);
+    const char* chosen = getenv("AVRA_TASKS_DIR");
     if (chosen && *chosen) {
         // a relative directory means two places to the asker and to us: none
         snprintf(next->dir, sizeof next->dir, "%s", chosen[0] == '/' ? chosen : "");

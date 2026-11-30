@@ -191,9 +191,6 @@ impl SignedType {
     /// be null or is dynamic.
     fn mapped() -> SignedType? { if self.args.length == 2 && self.owns(OwnType.Map) { self.args[1] } else { null } }
 
-    /// A map's key type: absent for anything else.
-    fn map_key() -> SignedType? { if self.args.length == 2 && self.owns(OwnType.Map) { self.args[0] } else { null } }
-
     /// The name of the type the language owns this is, held directly: absent for a type the language
     /// doesn't own, and for one that may be null or is dynamic.
     fn owned() -> string? {
@@ -345,14 +342,6 @@ impl SignedType {
         let at? = match self.head { .Parameter(index, _) -> index, rest -> null } else { return inner }
         let fill? = found.get("${at}") else { return inner }
         fill with { nulls: fill.nulls + self.nulls, dynamic: fill.dynamic || self.dynamic }
-    }
-
-    /// This type with each type parameter `found` names filled, and every other one `never`: a type
-    /// that fits whatever fills those, pinning nothing of them.
-    fn filled_or_never(found: Map<string, SignedType>) -> SignedType {
-        mut all = found
-        for at in self.parameters() { if !all.has("${at}") { all.set("${at}", headed_type(TypeHead.Never)) } }
-        self.filled(all)
     }
 
     /// This type with each type parameter `found` names filled, and every other one left for the
@@ -583,7 +572,7 @@ impl SignedType {
             self.args.length != other.args.length ||
             self.seats.length != other.seats.length ||
             self.alternatives.length != other.alternatives.length ||
-            self.head != other.head ||
+            !same_head(self.head, other.head) ||
             !same_answer(self.answer, other.answer) { return false }
         for i, a in self.args { if !a.same_type(other.args[i]) { return false } }
         for i, seat in self.seats {
@@ -596,7 +585,6 @@ impl SignedType {
 }
 
 /// Whether two fn answers are one: both absent, or the same type.
-// LICENSED compiler.trait_family: two absent answers agree, and a type agrees by the type law
 fn same_answer(a: SignedType?, b: SignedType?) -> bool {
     let x? = a else { return b == null }
     let y? = b else { return false }
@@ -604,12 +592,16 @@ fn same_answer(a: SignedType?, b: SignedType?) -> bool {
 }
 
 /// Whether two heads name one thing.
-// LICENSED compiler.trait_family: a file is one file by its key, the field derived from the other two
 fn same_head(a: TypeHead, b: TypeHead) -> bool {
     match a {
         .Owned(name) -> match b { .Owned(n) -> n == name, rest -> false },
         .Parameter(index, name) -> match b { .Parameter(i, n) -> i == index && n == name, rest -> false },
-        .Declared(file, name) -> match b { .Declared(f, n) -> n == name && f.same_as(file), rest -> false },
+        .Declared(file, name) -> match b {
+            .Declared(f, n) -> n == name &&
+                f.path_in_package == file.path_in_package &&
+                f.package_name == file.package_name,
+            rest -> false,
+        },
         .Unnamed(name) -> match b { .Unnamed(n) -> n == name, rest -> false },
         .Inferred or .Function or .Union or .Never or .Meta -> head_tag(a) == head_tag(b),
     }

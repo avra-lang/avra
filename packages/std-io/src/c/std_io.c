@@ -15,7 +15,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
-#include "avra_settings.h"
 #include <pthread.h>
 
 #include "avra_door.h"
@@ -185,13 +184,6 @@ int64_t avra_io_mkdir(const char* path) {
 /* A file, or an empty directory, gone. */
 int64_t avra_io_remove(const char* path) {
     return remove(path) == 0 ? 0 : -errno;
-}
-
-/* The file at `from` known by a second name, `to`: one file, two names,
-   never a copy. A name that stands at `to` already, or a `to` on another
-   volume (EXDEV), refuses; the caller copies instead. */
-int64_t avra_io_link(const char* from, const char* to) {
-    return link(from, to) == 0 ? 0 : -errno;
 }
 
 /* ── The durable write ────────────────────────────────────────────
@@ -547,12 +539,12 @@ int64_t avra_io_compile_slot(void) {
     // own tools take one, and a wasm program is never one of them.
     return -1;
 #else
-    const char* held = getenv(AVRA_SET_COMPILE_SLOT);
+    const char* held = getenv("AVRA_COMPILE_SLOT");
     if (held && *held) return -1;
-    const char* max = getenv(AVRA_SET_MAX_COMPILES);
+    const char* max = getenv("AVRA_MAX_COMPILES");
     long n = (max && *max) ? strtol(max, NULL, 10) : 3;
     if (n <= 0) return -1;
-    const char* dir = getenv(AVRA_SET_SLOT_DIR);
+    const char* dir = getenv("AVRA_SLOT_DIR");
     if (!dir || !*dir) dir = "/tmp/avra-slots";
     mkdir(dir, 0777);
     int mine;

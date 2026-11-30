@@ -5,7 +5,7 @@
 //! node no rule lowers yet is named, never guessed at.
 use @std.meta.{derive}
 use @std.program.saved_derive.{Saved}
-use @std.program.address.{SourceFileAddress, source_file}
+use @std.program.address.{SourceFileAddress}
 
 /// What a lowering reads of the program: what the checked program answers, what a top-level name
 /// the body reads or calls is, the declared method a value of a type has by a name, and the static
@@ -47,9 +47,6 @@ export type LoweredProgram = {
     /// The methods a `dyn` of a trait has, in the trait's order; absent for a type that's no trait the
     /// program declares.
     traits: fn(SignedType) -> List<TraitMember>?,
-    /// Whether a `dyn` of a trait is placed: its trait wears `@std/meta`'s `placed`, so a box of it is
-    /// drawn under the frame of contexts it was placed under.
-    placed: fn(SignedType) -> bool,
     /// The symbol a type the program declares is known by, absent for any other.
     type_symbol: fn(SignedType) -> string?,
     /// The types tagged so far, each once.
@@ -83,9 +80,6 @@ export type LoweredProgram = {
     /// Where a node was written, as a task's site names it to a trace — its file and its line — absent
     /// for a node no source line wrote.
     written_at: fn(ExprId) -> string? = written_nowhere,
-    /// The identity a trait a body names takes, read as `named` reads a value — the key `marks` asks
-    /// an annotation's derive by; absent where the name names no trait.
-    trait_key: fn(string, string?) -> string? = no_trait_key,
     /// Whether a pattern's bare name names a top-level value it compares with, read among written
     /// names alone where the pattern reads its names (`home`, a template's file, else the body's own):
     /// a binder's question never asks what generators make, so it's absent for a name only a
@@ -397,7 +391,7 @@ export type Lowering = {
     /// Each node's type in the core, by its index.
     types: List<SignedType?>,
     /// The type each node's seat wants, by its index, where its seat names one.
-    seats: List<SignedType?>,
+    seats: Map<string, SignedType>,
     /// What the body's fn answers.
     answer: SignedType,
     /// The instructions, in order.
@@ -413,7 +407,7 @@ export type Lowering = {
     /// How many loops stand open around what's being lowered.
     loops: Cell<int>,
     /// The type each register was made as, by its index, where its node's type says more.
-    worn: SideColumn<SignedType?>,
+    worn: Cell<Map<string, SignedType>>,
     /// Whether each `mut` binding's cell, by its register's index, was seeded with a value read from
     /// a place.
     seeds: Cell<Map<string, bool>>,
@@ -428,9 +422,6 @@ export type Lowering = {
     /// The labels of each loop open around what's being lowered, innermost last: a `for` is labelled by
     /// the names it binds.
     labels: Cell<List<List<string>>>,
-    /// The register the last block that left answered: a hollow no one reads, which a region it is an
-    /// arm of answers in the region's own layout.
-    left: Cell<int>,
     /// Whether the body is a task's, which answers its value in a one-cell list.
     tasked: bool = false,
     /// The task tests met, each lowered beside the instructions and placed once the program's reach
@@ -509,7 +500,7 @@ export fn lowering(
     store: SyntaxArena,
     program: LoweredProgram,
     types: List<SignedType?>,
-    seats: List<SignedType?>,
+    seats: Map<string, SignedType>,
     answer: SignedType,
 ) -> Lowering {
     let ins: Cell<List<Ins>> = Cell.new([])
@@ -518,14 +509,13 @@ export fn lowering(
     let missing: Cell<List<string>> = Cell.new([])
     let callees: Cell<List<CalledFn>> = Cell.new([])
     let loops: Cell<int> = Cell.new(0)
-    let worn = side_column<SignedType?>(null)
+    let worn: Cell<Map<string, SignedType>> = Cell.new({})
     let seeds: Cell<Map<string, bool>> = Cell.new({})
     let walks: Cell<List<int>> = Cell.new([])
     let endings: Cell<List<List<Ending>>> = Cell.new([no_endings()])
     let cleanups: Cell<int> = Cell.new(0)
     let loop_floors: Cell<List<int>> = Cell.new([])
     let labels: Cell<List<List<string>>> = Cell.new([])
-    let left: Cell<int> = Cell.new(-1)
     let tests: Cell<List<TaskTest>> = Cell.new([])
     let gathers: Cell<List<Gathering>> = Cell.new([])
     let withins: Cell<List<WithinMark>> = Cell.new([])
@@ -554,7 +544,6 @@ export fn lowering(
         cleanups: cleanups,
         loop_floors: loop_floors,
         labels: labels,
-        left: left,
         tests: tests,
         gathers: gathers,
         withins: withins,
@@ -697,7 +686,7 @@ impl Lowering {
     fn reading_as(e: ExprId, ty: SignedType) -> Lowering { self with { types: [if at == e.index { ty } else { t } for at, t in self.types] } }
 
     /// The type `e`'s seat wants, absent where its seat names none.
-    fn seat_at(e: ExprId) -> SignedType? { if e.index < self.seats.length { self.seats[e.index] } else { null } }
+    fn seat_at(e: ExprId) -> SignedType? { self.seats.get("${e.index}") }
 
     /// A binding's type: as the statement `s` writes it, read where its template stands, else its
     /// value's.
@@ -939,8 +928,12 @@ impl Lowering {
     /// binding's value.
     mut fn lane_value(b: Bound) -> Reg { self.shared_cell(b) ?? self.held(b) }
 
-    /// What a box carries in the lane `name`: what the binding `name` holds.
-    mut fn lane_of(name: string) -> Reg { self.lane_value(self.bound(name)!) }
+    /// What a box carries in the lane `name`: the frame in force for a framed lambda's frame lane, else
+    /// what the binding `name` holds.
+    mut fn lane_of(name: string) -> Reg {
+        if name == FRAME_LANE { return self.call_row(Layout.Boxed(BoxKind.List), rt_sig_of("avra_ctx_frame")!, []) }
+        self.lane_value(self.bound(name)!)
+    }
 
     // ── Registers ───────────────────────────────────────────────────
     // A register is minted with the instruction that defines it, after every register that
@@ -973,26 +966,6 @@ impl Lowering {
 
     /// What register `r` is to the machine.
     fn layout_of(r: Reg) -> Layout { self.layouts.get()[r.index] }
-
-    /// The row a map answers `row` by under the key `k`, read off the key's own layout.
-    mut fn map_row(row: string, k: Reg) -> RtSig { self.keyed_by(row, self.layout_of(k)) }
-
-    /// The row that makes a map of `ty`, keyed as its key's layout says: text where `ty` names none.
-    mut fn made_map_row(row: string, ty: SignedType) -> RtSig {
-        let key? = ty.map_key() ?? self.named_over(ty)?.map_key() else { return rt_sig_of(row)! }
-        self.keyed_by(row, self.laid_out(key))
-    }
-
-    /// The row a map of keys laid out as `key` answers `row` by. Typing refuses a key no map files,
-    /// so one reaching here is the compiler's defect, noted.
-    mut fn keyed_by(row: string, key: Layout) -> RtSig {
-        let keys? = key.map_keys() else {
-            self
-                .missed("a map keyed by a `${key.spelled()}` value, which no map files, past typing")
-            return rt_sig_of(row)!
-        }
-        keyed_row(row, keys)
-    }
 
     // ── Constants ───────────────────────────────────────────────────
 
@@ -1220,10 +1193,9 @@ impl Lowering {
     ) -> Reg {
         // LICENSED compiler.if_start_raw: this IS the verb
         self.emit(Ins.IfStart(cond))
-        let first = taken(self)
         // LICENSED compiler.arm_end_raw: this IS the verb
-        self.emit(Ins.ArmEnd(self.arm_answer(first, l)))
-        let last = self.arm_answer(other(self), l)
+        self.emit(Ins.ArmEnd(taken(self)))
+        let last = other(self)
         let dst = self.mint(l)
         // LICENSED compiler.region_end_raw: this IS the verb
         self.emit(Ins.RegionEnd(dst, last))
@@ -1235,11 +1207,10 @@ impl Lowering {
     mut fn switched(selector: Reg, cases: List<int>, l: Layout, arm: fn(mut Lowering, int) -> Reg) -> Reg {
         self.emit(Ins.SwitchStart(selector, cases))
         for j in 0..cases.length {
-            let answered = arm(self, j)
             // LICENSED compiler.arm_end_raw: this IS the verb
-            self.emit(Ins.ArmEnd(self.arm_answer(answered, l)))
+            self.emit(Ins.ArmEnd(arm(self, j)))
         }
-        let last = self.arm_answer(arm(self, cases.length), l)
+        let last = arm(self, cases.length)
         let dst = self.mint(l)
         // LICENSED compiler.region_end_raw: this IS the verb
         self.emit(Ins.RegionEnd(dst, last))
@@ -1400,9 +1371,8 @@ impl Lowering {
 
     /// A walk over the map `m` whose keys are `key`s: its keys and its values read once, side by side.
     mut fn walk_map(m: Reg, key: SignedType) -> MapWalk {
-        let keys = self.call_row(Layout.Boxed(BoxKind.List), rt_sig_of("avra_map_walk_keys")!, [m])
-        let values = self
-            .call_row(Layout.Boxed(BoxKind.List), rt_sig_of("avra_map_walk_vals")!, [m])
+        let keys = self.call_row(Layout.Boxed(BoxKind.List), rt_sig_of("avra_map_keys")!, [m])
+        let values = self.call_row(Layout.Boxed(BoxKind.List), rt_sig_of("avra_map_vals")!, [m])
         MapWalk { keys: self.walk_list(keys, key), values: values }
     }
 
@@ -1496,18 +1466,6 @@ impl Lowering {
     // A value of a type that's never read but must be total: what an arm that left yields, and what
     // a block ending in a statement answers.
 
-    /// What a block that leaves answers: a hollow of the fn's answer, which the fn's own exit takes,
-    /// marked so a region it is an arm of answers one of its own layout.
-    mut fn left_hollow() -> Reg {
-        let r = self.hollow_of(self.answer)
-        self.left.set(r.index)
-        r
-    }
-
-    /// An arm's value as a region of layout `l` joins it: a hollow of `l` where the arm left, else the
-    /// value.
-    mut fn arm_answer(r: Reg, l: Layout) -> Reg { if r.index == self.left.get() { self.zero_of(l) } else { r } }
-
     /// A value of `ty` nobody reads: a nullable's absence, else its type's zero.
     mut fn hollow_of(ty: SignedType) -> Reg {
         let l = self.laid_out(ty)
@@ -1561,28 +1519,6 @@ fn wider_than_a_word(row: RtSig) -> string { "a value wider than a word crossing
 /// An enum's spare tag: the one no variant has, which its nullable spends on absence.
 export const ABSENT_TAG: int = -1
 
-/// THE IDENTITY A DECLARED FN IS ASKED AFTER BY, the key an annotation naming it carries: the file
-/// that declares it, spelled by package and path, and its name.
-export fn decl_key(file: SourceFileAddress, name: string) -> string { "${file.package_name}/${file.path_in_package}.${name}" }
-
-/// The file and name a `decl_key` spells, absent where it spells none: a scoped package's name holds
-/// one `/` of its own, a path ends in `.av`, and a name holds no `.`.
-export fn decl_keyed(key: string) -> DeclKeyed? {
-    let dotted = key.split(".")
-    if dotted.length < 2 { return null }
-    let parts = dotted.take(dotted.length - 1).join(".").split("/")
-    let scoped = parts.first()?.starts_with("@") ?? false
-    let head = if scoped { 2 } else { 1 }
-    if parts.length <= head { return null }
-    DeclKeyed {
-        file: source_file(parts.take(head).join("/"), parts.drop(head).join("/")),
-        name: dotted.last()!,
-    }
-}
-
-/// A declared fn's file and name, as its key spells them.
-export type DeclKeyed = { file: SourceFileAddress, name: string }
-
 /// The symbol of the body that answers `target`'s code hash.
 export fn code_hash_symbol(target: string) -> string { "${CODE_HASH_PREFIX}${target}" }
 
@@ -1605,7 +1541,10 @@ export fn template_home(file: SourceFileAddress) -> string { "${file.package_nam
 export fn template_file(home: string) -> SourceFileAddress? {
     let at = home.index_of(":")
     if at < 0 { return null }
-    source_file(home.substring(0, at), home.substring(at + 1, home.length))
+    SourceFileAddress {
+        package_name: home.substring(0, at),
+        path_in_package: home.substring(at + 1, home.length),
+    }
 }
 
 /// A const a body declares that settled, as a const after it that reads it is handed it: its name,
@@ -1614,7 +1553,5 @@ export type ConstSeed = { name: string, ty: SignedType, value: NamedValue }
 
 /// A program that settles no const a body declares.
 fn written_nowhere(_e: ExprId) -> string? { null }
-
-fn no_trait_key(_name: string, _home: string?) -> string? { null }
 
 fn unsettled_in_body(_s: StmtId, _ty: SignedType, _seeds: List<ConstSeed>) -> NamedValue { NamedValue.Unsettled("a const a body declares, which this program doesn't settle") }

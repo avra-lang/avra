@@ -10,8 +10,10 @@ Everything here was read against the tree it describes — the Makefile,
 from an older note. Where an older document disagreed with the code, the
 code is kept and the older claim is called out in "Provenance".
 
-No keeper holds this doc's commands to the tree, so a `make` target or a
-`tools/` path named here is a claim about the day it was written.
+This doc is held by a keeper: `make pipeline-doc`
+(`tools/pipeline_doc.py`) refuses if it names a `make` target or a
+`tools/` path that does not exist. A command that is not in the tree is
+therefore either fixed here or recorded as a known gap, never left to rot.
 
 ---
 
@@ -133,7 +135,7 @@ before anything else. The compiler is **keyed by its own source**
 
 1. **Cache** (`.avra-cache` rides with the binary) — a hit is 0 s of
    build.
-2. **Release asset** — `./wisp release fetch`, a
+2. **Release asset** — `python3 tools/compiler_release.py fetch`, a
    binary `main` published under its own source digest. This exists
    because a GitHub cache is **scope-bound**: a run restores from its
    own branch and `main`, never a sibling's. A release asset crosses
@@ -156,9 +158,9 @@ so no PR run publishes a binary.
 | `keepers-a` / `keepers-b` | any non-push run with `build=1`; `keepers-a` is two shards (`keepers-a1`, `keepers-a2`) and `keepers-b` one, each on its own runner |
 | `seed-check` | any non-push run with `build=1`; the committed seed must compile HEAD |
 | `gate` | any non-push run with a changed `.av` or an affected package; `fmt` + idioms |
-| `cache-attacks` | whenever `cache=1` (a push to `main`, a hand-run gate, or a PR that reaches the store or the attacks); three shards, a runner each: `cache-attacks-b1` and `cache-attacks-b2` (the store's attacks, `tools/*_attack.sh`, plus `code-hash-attacks`) and `cache-attacks-w` (`tools/wasm-cache-attacks.sh`) |
+| `cache-attacks` | whenever `cache=1` (a push to `main`, a hand-run gate, or a PR that reaches the store or the attacks); two shards: `cache-attacks-a` (`tools/cache_attacks.sh`) and `cache-attacks-b` (the other attacks, plus `code-hash-attacks`) |
 | `flow-gate` | whenever `runtime/` moved |
-| `runtime-keep` | the C runtime's own tests and mutation breaks: on a PR only when `runtime/`, the Makefile or `tools/memcap.sh` changed (`./wisp ci_path_gate`); always on main's push and a hand-run |
+| `runtime-keep` | the C runtime's own tests and mutation breaks: on a PR only when `runtime/`, the Makefile or `tools/memcap.sh` changed (`sh tools/avra_tools.sh ci_path_gate`); always on main's push and a hand-run |
 | `suites` | any non-push run with a non-empty affected closure; sharded (4 shards) |
 | `codecs` | a PR whose diff reaches the compiler source or the reader |
 | `test` | the aggregate required check, every run |
@@ -174,7 +176,7 @@ and the batcher, which read `test` for SUCCESS, refuse it. A light run
 judges `fmt` and the idioms with the tree's own compiler only. When the tree's
 compiler is not the published one, the `gate` job is skipped and the light run
 says so: a skipped gate is not a pass, and the full run on ready is the verdict.
-The mode is read from the PR's API answer at run time (`./wisp pr_mode`), so a
+The mode is read from the PR's API answer at run time (`tools/pr_mode.py`), so a
 queued run cannot keep the light mode after the PR is ready. Readying the PR,
 or labelling it `full-ci`, is what starts the whole run; the `ready_for_review`
 and `labeled` events are in the trigger list for that reason.
@@ -392,23 +394,23 @@ that make "nothing is landing" hard.
 
 A **keeper** is a mechanical refusal: a script that reads the tree (or
 runs the compiler over it) and refuses a shape the project decided is
-wrong. Keepers are declared in **one registry**
-(packages/wisp/src/commands/keepers.av, `./wisp keepers --sets`), and that
-registry decides where each runs. A keeper not in the list is held
+wrong. Keepers are declared in the Makefile, in **one list**, and that
+list is what decides where each runs. A keeper not in the list is held
 by nobody.
 
 ### The three keeper layers
 
 | target | what it is | who runs it |
 |---|---|---|
-| `make keepers-static` | the keepers that need no compiler build: they run the published wisp | a PR before it builds anything; a lane before pushing |
+| `make keepers-static` | the keepers that need no compiler, ~half a minute | a PR before it builds anything; a lane before pushing |
 | `make keepers-pr` | the keepers a PR can break alone | a lane before pushing |
 | `make keepers-a` / `make keepers-b` | the two halves a gate run splits onto separate runners | the PR's `test` check |
 | `make keepers` | every keeper, union of the above | `tools/gate_changed.sh` when not told `--no-keepers` |
 | `make gate` | the full local gate: keepers plus suites plus the vocabulary proofs | a lane proving a whole tree |
 
-Every set is asked of the registry's rows, so a keeper cannot sit in
-`static` or `pr` and be missing from the train.
+`KEEPERS_STATIC` and `KEEPERS_PR` are quoted in `make keepers-static` and
+`make keepers-pr`, so a keeper named there but absent from the one
+`KEEPERS` list is refused by the target itself.
 
 ### What each keeper protects
 
@@ -416,9 +418,12 @@ Every set is asked of the registry's rows, so a keeper cannot sit in
 |---|---|
 | `make fingerprints` | every node kind's fingerprint tag is unique inside its fold space |
 | `make vocab` | every `Ins` consumer stays exhaustive, so an instruction cannot ship half-implemented |
+| `make families-left` | the hand-written families may only fall, and a family is keyed by its name |
 | `make layers` | layering is one-way: `core -> grammar -> features -> compiler`, and `@std/relation` never names the compiler |
 | `make inputs` | every read of the world is an input through one door; a new site is refused and the baseline only falls |
 | `make clock-holds` | every blocking C call holds the world (a virtual clock flows across, or it says why it waits on no time) |
+| `make cited` | the names the live doctrine cites (`CLAUDE.md`, `DOGFOODING.md`) resolve |
+| `make http-cites` | every `<suite> › "<then>"` in the HTTP framing laws names a test that exists |
 | `make externs` | Avra's 64-bit `int` and C's 32-bit `int` — a C body answering narrow and a negative reading large |
 | `make suites` | the test roster derives with no cycle and no missing package |
 | `make rt-header` | `runtime/avra_rt.h` is what `rt_sigs()` says (generated, never edited) |
@@ -429,7 +434,7 @@ Every set is asked of the registry's rows, so a keeper cannot sit in
 | `make attack` | the set of malformed mutants the compiler accepts has not moved (`tools/attack.baseline`) |
 | `make speed-ratchet` | each phase of `packages/cli`'s build/check is under its ceiling (§5) |
 | `make read-cost` | retains, releases and list reads/writes per read are over no budget |
-| `make codecs-static` | every encoder/decoder-shaped pair is one the codec registry names; the registry's round trip is std-avrac's suite |
+| `make codecs` | every record's encoder and decoder agree (`decode(encode(x)) == x`) |
 | `make traps` | a trap is a verdict (exit 2) and its words name the fault, held exactly |
 | `make compile-slots` | the parallel build's slot accounting |
 | `make witness` | Avra and C agree reading the same object — the extern width seam |
@@ -456,29 +461,16 @@ stands alone on its own runner because it is itself a compiler build —
 run beside the two keeper halves on one runner, the OOM killer took the
 whole job with nothing said.
 
-### wisp, the tree's instruments
-
-`./wisp <command>` runs the tree's own tool program (packages/wisp). Its
-binary is keyed by the package's source (`./wisp --key`): a stored one, else
-the published `wisp-<key>` asset (Linux x86-64), else built by
-`./wisp --compiler <avra>`, main's published compiler or `build/avra`. A keeper is never
-judged by the compiler under test.
-
 ### The changed-file gate
 
 `sh tools/gate_changed.sh` is the one definition of "what a changed tree
 owes", shared by a lane and a PR's own check so they can never be two
 instruments:
 
-    sh tools/gate_changed.sh [--no-keepers]
     sh tools/gate_changed.sh --refs <base> <head> [--no-keepers]
     sh tools/gate_changed.sh --files <f…> --packages <p…> [--no-keepers]
 
-Named nothing, it examines what the working tree changed since its trunk —
-its merge-base with program where that holds a commit main lacks, else with
-main — uncommitted and untracked `.av` included, and it says how many `.av`
-it examined against what; a run that examines none on a tree that changed
-some refuses. It runs the keepers (unless `--no-keepers`) — the wasm target's proof is
+It runs the keepers (unless `--no-keepers`) — the wasm target's proof is
 among them, in `keepers-b` — then `fmt --check` on the changed `.av` and
 `check <pkg> --baseline tools/idioms.baseline` on each affected package. A
 lane runs it as
@@ -696,7 +688,7 @@ auto-merge (§0). None of these is a command to run.
 | `sh tools/work done --remove-worktree` | remove this lane too, only with the owner's say-so |
 | `sh tools/work command <stage> …` | the hand-off's words: stage word then link plans |
 | `sh tools/gate_changed.sh --refs origin/main HEAD --no-keepers` | the changed-file gate |
-| `make keepers-static` | the keepers that need no compiler build: they run the published wisp |
+| `make keepers-static` | the compiler-free keepers |
 | `make keepers-pr` | the keepers a PR can break alone |
 | `make try` | build `build/avra-try` with the standing compiler |
 | `make bootstrap` | the cold path: recover the seed, then build twice |
