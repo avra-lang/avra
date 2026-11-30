@@ -78,25 +78,59 @@ export type TraitAt = { file: SourceFileAddress, name: string }
 @derive(Saved)
 type Filed = { impls: List<FiledImpl> }
 
-/// Every impl a package's written items hold, one part per name of the type its target resolves to
-/// from the impl's own file, so an import's other name files with the type it names, and a reader of
-/// one type's impls stands when another's move.
+/// Every impl the written items of a package's library hold — its sources outside its tests — one
+/// part per name of the type its target resolves to from the impl's own file, so an import's other
+/// name files with the type it names, and a reader of one type's impls stands when another's move. A
+/// package's tests never change what its dependents compile, so no impl of its tests files here.
 @cut_parted_query("summary")
-export fn package_impls(engine: QueryEngine, package: string) -> AnswerParts { impls_filed(engine, package, false) }
+export fn package_impls(engine: QueryEngine, package: string) -> AnswerParts { impls_filed(engine, package, false, false) }
 
-/// Every impl a package's generators made, filed as `package_impls` files the written ones.
+/// Every impl a package's library's generators made, filed as `package_impls` files the written ones.
 @cut_parted_query("summary")
-export fn package_generated_impls(engine: QueryEngine, package: string) -> AnswerParts { impls_filed(engine, package, true) }
+export fn package_generated_impls(engine: QueryEngine, package: string) -> AnswerParts { impls_filed(engine, package, true, false) }
 
-/// The impls of a package's generated items when `generated`, else of its written ones, one part
+/// Every impl the written items of a package's tests hold, filed as `package_impls` files the
+/// library's: read only for a type its tests declare, which nothing outside them names.
+@cut_parted_query("summary")
+export fn package_tests_impls(engine: QueryEngine, package: string) -> AnswerParts { impls_filed(engine, package, false, true) }
+
+/// Every impl a package's tests' generators made, filed as `package_tests_impls` files the written ones.
+@cut_parted_query("summary")
+export fn package_tests_generated_impls(engine: QueryEngine, package: string) -> AnswerParts { impls_filed(engine, package, true, true) }
+
+/// The written impls `package` files for the type `file` declares as `name`: its library's, and its
+/// tests' too where `file` stands in a module's tests.
+fn written_filed(engine: QueryEngine, package: string, name: string, file: SourceFileAddress) -> List<
+    FiledImpl,
+> {
+    let library = impls_in(package_impls_part(engine, package, name), file)
+    if !declared_in_tests(file) { return library }
+    library.concat(impls_in(package_tests_impls_part(engine, package, name), file))
+}
+
+/// The generated impls `package` files for the type `file` declares as `name`, as `written_filed`
+/// reads the written ones.
+fn generated_filed(engine: QueryEngine, package: string, name: string, file: SourceFileAddress) -> List<
+    FiledImpl,
+> {
+    let library = impls_in(package_generated_impls_part(engine, package, name), file)
+    if !declared_in_tests(file) { return library }
+    library.concat(impls_in(package_tests_generated_impls_part(engine, package, name), file))
+}
+
+/// Whether `file` stands in a module's tests.
+fn declared_in_tests(file: SourceFileAddress) -> bool { module_segments(file).contains(TESTS_DIR) }
+
+/// The impls of a package's generated items when `generated`, else of its written ones, of its tests
+/// when `tests`, else of its library, one part
 /// per name of the type each impl's target resolves to: read where the template that wrote the impl
 /// stands first, then from its file. A written impl's names are read as what is written names them,
 /// so filing the written impls runs no generator — a generator may ask them; a written impl of a
 /// type only a generator declares files with the generated ones, where any generator declares.
-fn impls_filed(engine: QueryEngine, package: string, generated: bool) -> AnswerParts {
+fn impls_filed(engine: QueryEngine, package: string, generated: bool, tests: bool) -> AnswerParts {
     mut by_type: Map<string, List<FiledImpl>> = {}
-    let generators_declare = generated && generators_declare_any(engine, package)
-    for path in package_sources(engine, package, "src") {
+    let generators_declare = generated && generators_declare_any(engine, package, tests)
+    for path in if tests { tests_sources(engine, package) } else { library_sources(engine, package) } {
         let f = source_file(package, path)
         let by_item = if generated { generated_impls(engine, f) } else { written_impls(engine, f) }
         for k, held in by_item {
@@ -149,11 +183,12 @@ fn impls_filed(engine: QueryEngine, package: string, generated: bool) -> AnswerP
 
 /// Whether a generator of `package`, or of a package it depends on, declares anything: where none
 /// does, no written impl is of a type only a generator declares, and the generated impls read none of
-/// the written ones, so an edit to them leaves the generated impls standing.
-fn generators_declare_any(engine: QueryEngine, package: string) -> bool {
+/// the written ones, so an edit to them leaves the generated impls standing. Its own tests' are asked
+/// where `tests`; a dependency's tests never are.
+fn generators_declare_any(engine: QueryEngine, package: string, tests: bool) -> bool {
     depended_on(engine, [package], [])
         .any(
-            (p) -> package_sources(engine, p, "src")
+            (p) -> if tests && p == package { package_sources(engine, p, "src") } else { library_sources(engine, p) }
                 .any((path) -> !generated_declares(engine, source_file(p, path)).names.is_empty()),
         )
 }
@@ -253,8 +288,8 @@ fn declared_params(engine: QueryEngine, file: SourceFileAddress, name: string) -
 
 /// The impls the type `file` declares as `name` has in its package: the written, then the generated.
 fn impls_of(engine: QueryEngine, file: SourceFileAddress, name: string) -> List<FiledImpl> {
-    impls_in(package_impls_part(engine, file.package_name, name), file)
-        .concat(impls_in(package_generated_impls_part(engine, file.package_name, name), file))
+    written_filed(engine, file.package_name, name, file)
+        .concat(generated_filed(engine, file.package_name, name, file))
 }
 
 /// The impls a part files for the type `file` declares.
@@ -277,13 +312,13 @@ export fn impls_with(
 ) -> List<ImplAt> {
     let written = copies_once(
         engine,
-        [i for i in impls_in(package_impls_part(engine, file.package_name, name), file) if gives(i, method, statics)],
+        [i for i in written_filed(engine, file.package_name, name, file) if gives(i, method, statics)],
     )
     if !written.is_empty() { return written }
     if statics && variant_named(engine, file, name, method) { return [] }
     copies_once(
         engine,
-        [i for i in impls_in(package_generated_impls_part(engine, file.package_name, name), file) if gives(i, method, statics)],
+        [i for i in generated_filed(engine, file.package_name, name, file) if gives(i, method, statics)],
     )
 }
 
@@ -317,7 +352,7 @@ export fn impls_given(
     let own = impls_with(engine, file, name, method, statics)
     let package? = reader else { return own }
     if !own.is_empty() { return own }
-    let reached = package_reach(engine, package).packages
+    let reached = library_reach(engine, package).packages
     let others = [p for p in if reached.contains(package) { reached } else { [package].concat(reached) } if p != file.package_name]
     [ats for p in others for ats in [foreign_impls(engine, p, file, name, method, statics)] if !ats.is_empty()]
         .first() ?? []
@@ -332,18 +367,14 @@ export fn generated_gives(
     member: string,
     statics: bool,
 ) -> bool {
-    impls_in(package_generated_impls_part(engine, file.package_name, name), file)
-        .any(gives(it, member, statics))
+    generated_filed(engine, file.package_name, name, file).any(gives(it, member, statics))
 }
 
 /// The methods the impls of the type `file` declares as `name` give it in its package, written and
 /// generated, each once, in the order they are filed: what a call of a method it lacks is offered.
 export fn methods_given(engine: QueryEngine, file: SourceFileAddress, name: string) -> List<string> {
-    let parts = [
-        package_impls_part(engine, file.package_name, name),
-        package_generated_impls_part(engine, file.package_name, name),
-    ]
-    let all = [m for part in parts for i in impls_in(part, file) for m in i.methods]
+    let all = [m for i in written_filed(engine, file.package_name, name, file)
+        .concat(generated_filed(engine, file.package_name, name, file)) for m in i.methods]
     [m for j, m in all if all.index_of(m) == j]
 }
 
@@ -359,13 +390,13 @@ fn foreign_impls(
 ) -> List<ImplAt> {
     copies_once(
         engine,
-        [i for i in impls_in(package_impls_part(engine, package, name), file) if gives(i, method, statics)],
+        [i for i in written_filed(engine, package, name, file) if gives(i, method, statics)],
     )
 }
 
 /// The traits the written impls of the type `file` declares as `name` implement, by name.
 fn written_traits(engine: QueryEngine, file: SourceFileAddress, name: string) -> List<string> {
-    [i.implements!.name for i in impls_in(package_impls_part(engine, file.package_name, name), file) if i.implements != null]
+    [i.implements!.name for i in written_filed(engine, file.package_name, name, file) if i.implements != null]
 }
 
 /// Whether the enum `file` declares as `name` has a variant named `variant`.
@@ -960,7 +991,7 @@ export fn language_gives(engine: QueryEngine, owner: SignedType, name: string, s
 
 /// Whether a value of `ty` implements the trait `bound` names, applied as `bound` applies it: as an
 /// impl says, written or generated, in the type's own package, in `reader`, or in any package
-/// `reader` reaches — the whole program a build of `reader` holds. The written impls are asked
+/// `reader`'s library reaches — the whole program a build of `reader` holds, whose tests are none of it. The written impls are asked
 /// first: a type one of them answers for runs no generator to say so, and only a type none does asks
 /// what the generators made — which a generator may make for a type it doesn't stand on. Absent where `ty` is no declared
 /// or owned type known whole, or `bound` names no declared trait.
@@ -970,15 +1001,14 @@ export fn implements(engine: QueryEngine, reader: string, ty: SignedType, bound:
     if declaring_item(engine, held.file, held.name, ItemKind.Trait) == null { return null }
     let d? = declared_at(ty) ?? own_declared(ty.owned() ?? "") else { return null }
     let packages = distinct(
-        [d.file.package_name, reader].concat(package_reach(engine, reader).packages),
+        [d.file.package_name, reader].concat(library_reach(engine, reader).packages),
     )
     let answers = (i: FiledImpl) -> i.implements != null &&
         i.implements!.name == held.name &&
         i.implements!.file == held.file &&
         applied_alike(impl_trait_args(engine, i.at), bound.args)
-    if packages.any((p) -> impls_in(package_impls_part(engine, p, d.name), d.file).any(answers)) { return true }
-    packages
-        .any((p) -> impls_in(package_generated_impls_part(engine, p, d.name), d.file).any(answers))
+    if packages.any((p) -> written_filed(engine, p, d.name, d.file).any(answers)) { return true }
+    packages.any((p) -> generated_filed(engine, p, d.name, d.file).any(answers))
 }
 
 /// Whether an impl applying its trait to `written` answers a bound applying it to `asked`: each
