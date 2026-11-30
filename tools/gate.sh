@@ -311,7 +311,7 @@ heavy_apart() {
 # WHAT A GATE BUILDS BEFORE ANY SHARE RUNS, one unit a line, `<weight> <package> suite|programs <path>`: every
 # package's suite binary, and its program tests' objects — std-avrac's by its units (avrac_units, each heavy
 # program a unit of its own), so no part holds them all. A unit weighs the seconds the last landing measured it
-# at (tools/gate/built.seconds, `<mode> <path> <seconds>`), else its test files, a suite its spec files
+# at (tools/gate/built.seconds, `<mode> <path> <seconds>`), else a second a test file, a suite a second a spec file
 built_units() {
     built_counted | awk -v kept="$root/tools/gate/built.seconds" '
         BEGIN { while ((getline l < kept) > 0) { split(l, f, " "); if (l !~ /^#/ && f[3] != "") secs[f[1] " " f[2]] = f[3] } }
@@ -324,14 +324,14 @@ built_counted() {
         case " std-http-fuzz std-http-soak " in *" $p "*) continue ;; esac
         specs=$(find "$d/src" -path '*/tests/*' -name '*.av' | wc -l | tr -d ' ')
         [ "$specs" -gt 0 ] || continue
-        echo "$((specs + 40)) $p suite packages/$p"
+        echo "$specs $p suite packages/$p"
         [ "$p" != std-avrac ] || continue
         progs=$(find "$d/src" -name '*.expected' | wc -l | tr -d ' ')
-        [ "$progs" -eq 0 ] || echo "$((progs * 3)) $p programs packages/$p"
+        [ "$progs" -eq 0 ] || echo "$progs $p programs packages/$p"
     done
     { (cd "$root" && avrac_units); (cd "$root" && heavy_programs); } | while read -r u; do
         progs=$(find "$root/$u" -name '*.expected' 2> /dev/null | wc -l | tr -d ' ')
-        [ "$progs" -eq 0 ] || echo "$((progs * 3)) std-avrac programs $u"
+        [ "$progs" -eq 0 ] || echo "$progs std-avrac programs $u"
     done
 }
 # THE BUILD'S PARTS: built_units dealt into $BUILT_PARTS, said `<part> <package> suite|programs <path>` a line,
