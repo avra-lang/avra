@@ -53,6 +53,7 @@ jobs:
       frees_laid: ${{ steps.slices.outputs.frees_laid }}
       sha8: ${{ steps.slices.outputs.sha8 }}
       reuse: ${{ steps.reuse.outputs.run }}
+      landed: ${{ steps.program.outputs.key }}
       whole: ${{ steps.reuse.outputs.whole }}
       key: ${{ steps.reuse.outputs.key }}
       tree: ${{ steps.reuse.outputs.tree }}
@@ -112,21 +113,27 @@ jobs:
       # THE BUILDER IS ONE DEFINITION: the release `gate-builder`'s compiler, which landing replaces
       # with the gated compiler of the run that landed. A cache never carries it: a gate/<x> branch
       # restores only its own caches and the default branch's, never another gate's
+      # PROGRAM'S COMPILER KEY, the first 16 of `tools/compiler_paths.sh --key` over program's tree: the name
+      # every asset a landing publishes for that tree also stands under (`compiler-`, `builder-store-`,
+      # `cost-answers-<key16>.tar.gz`), never replaced, so no reader meets one mid-publish
+      - name: program's key
+        id: program
+        run: |
+          if git fetch -q --depth=1 origin program && git worktree add -q --detach "$RUNNER_TEMP/program" FETCH_HEAD; then
+            echo "key=$(sh tools/compiler_paths.sh --key "$RUNNER_TEMP/program" | cut -c1-16)" >> "$GITHUB_OUTPUT"
+            git worktree remove --force "$RUNNER_TEMP/program"
+          fi
       - name: builder
         if: steps.reuse.outputs.run == ''
         run: |
           # THE NAME A LANDING PUBLISHES THIS TREE'S PACK UNDER (`compiler-<key16>.tar.gz`), said where the
           # landing reads it
           echo "builder: this tree's compiler key $(sh tools/compiler_paths.sh --key . | cut -c1-16)"
-          # THE LANDED COMPILER'S OWN PACK, named by its compiler key (`compiler-<key16>.tar.gz`, the first 16 of
-          # `tools/compiler_paths.sh --key` over program's tree), which a landing uploads and never replaces: a
-          # seed never reads a pack mid-publish, and a landing that moves no compiler source names the pack
-          # before it. Where program's key has none yet, the release's current compiler.tar.gz, said
-          landed=
-          if git fetch -q --depth=1 origin program && git worktree add -q --detach "$RUNNER_TEMP/program" FETCH_HEAD; then
-            landed=$(sh tools/compiler_paths.sh --key "$RUNNER_TEMP/program" | cut -c1-16)
-            git worktree remove --force "$RUNNER_TEMP/program"
-          fi
+          # THE LANDED COMPILER'S OWN PACK, named by its compiler key (`compiler-<key16>.tar.gz`), which a landing
+          # uploads and never replaces: a seed never reads a pack mid-publish, and a landing that moves no compiler
+          # source names the pack before it. Where program's key has none yet, the release's current
+          # compiler.tar.gz, said
+          landed='${{ steps.program.outputs.key }}'
           if [ -n "$landed" ] && curl -fsSL --retry 3 -o gate-builder.tar.gz "https://github.com/avra-lang/avra/releases/download/gate-builder/compiler-$landed.tar.gz"; then
             echo "builder: program's compiler key $landed, by its own pack"
           else
@@ -140,9 +147,17 @@ jobs:
           sh tools/gate.sh unpack gate-builder.tar.gz || tar xzf gate-builder.tar.gz build/avra
           build/avra --version
           # WHERE THE SOURCE MOVED, GENERATION 1 IS BUILT OVER THE BUILDER'S OWN STORES, kept beside it by
-          # the landing (the landed gate's build slice packs them): a pack holding anything but the cli's
-          # stores and a machine store is refused, and a miss builds as before
-          if [ ! -f build/gate/.unpacked ] && curl -fsSL --retry 3 -o builder-store.tar.gz https://github.com/avra-lang/avra/releases/download/gate-builder/builder-store.tar.gz \
+          # the landing (the landed gate's build slice packs them) under program's key; where that key has none,
+          # the release's builder-store.tar.gz, said, which a landing replaces. A pack holding anything but the
+          # cli's stores and a machine store is refused, and a miss builds as before
+          store_asset=builder-store.tar.gz
+          if [ -n "$landed" ] && curl -fsSIL --retry 3 -o /dev/null "https://github.com/avra-lang/avra/releases/download/gate-builder/builder-store-$landed.tar.gz"; then
+            store_asset="builder-store-$landed.tar.gz"
+            echo "builder stores: program's key $landed, by its own store"
+          else
+            echo "builder stores: program's key ${landed:-unread} has no store of its own yet — the release's builder-store.tar.gz, which a landing may be replacing"
+          fi
+          if [ ! -f build/gate/.unpacked ] && curl -fsSL --retry 3 -o builder-store.tar.gz "https://github.com/avra-lang/avra/releases/download/gate-builder/$store_asset" \
               && tar -tzf builder-store.tar.gz | awk '$0 !~ /^(packages\/cli\/(.*\/)?\.avra-cache|build\/gate\/[^\/]+\/machine)(\/|$)/ || $0 ~ /(^|\/)\.\.(\/|$)/ { bad = 1 } END { exit bad }'; then
             mkdir -p build/gate/builder-store && tar -xzf builder-store.tar.gz -C build/gate/builder-store && echo "builder stores: laid aside for generation 1"
           else
@@ -652,9 +667,17 @@ jobs:
       - name: cost answers
         if: steps.holds.outputs.answers == '1' && steps.answers.outputs.run == ''
         run: |
-          if curl -fsSL --retry 3 -o cost-answers.tar.gz https://github.com/avra-lang/avra/releases/download/gate-builder/cost-answers.tar.gz \
+          # under program's key, never replaced; where that key has none, the release's cost-answers.tar.gz, said
+          landed='${{ needs.seed.outputs.landed }}'
+          asset=cost-answers.tar.gz
+          if [ -n "$landed" ] && curl -fsSIL --retry 3 -o /dev/null "https://github.com/avra-lang/avra/releases/download/gate-builder/cost-answers-$landed.tar.gz"; then
+            asset="cost-answers-$landed.tar.gz"
+          else
+            echo "cost answers: program's key ${landed:-unread} has none of its own yet — the release's cost-answers.tar.gz, which a landing may be replacing"
+          fi
+          if curl -fsSL --retry 3 -o cost-answers.tar.gz "https://github.com/avra-lang/avra/releases/download/gate-builder/$asset" \
               && tar -tzf cost-answers.tar.gz | awk '$0 !~ /^cost-answers(\/|$)/ { bad = 1 } END { exit bad }'; then
-            mkdir -p build && tar -xzf cost-answers.tar.gz -C build && echo "cost answers: the release's, laid down"
+            mkdir -p build && tar -xzf cost-answers.tar.gz -C build && echo "cost answers: the release's $asset, laid down"
           else
             echo "cost answers: the release holds none this gate can read — the slice writes them"
           fi
