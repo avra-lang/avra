@@ -119,7 +119,8 @@ self_test() {
     # a blank field.
     gitless="$tmp/gitless"
     mkdir -p "$gitless"
-    if receipt_write "$gitless" > /dev/null 2>"$tmp/gitless.err"; then
+    # git stops at the scratch, so a scratch standing inside a checkout (a slice's TMPDIR) is gitless all the same
+    if GIT_CEILING_DIRECTORIES="$tmp" receipt_write "$gitless" > /dev/null 2>"$tmp/gitless.err"; then
         echo "gate_receipt: a GITLESS tree's write did not refuse"; return 1
     fi
     [ ! -f "$gitless/build/.gate-green" ] || { echo "gate_receipt: a GITLESS tree wrote a receipt"; return 1; }
