@@ -1677,13 +1677,18 @@ if compiler; then
             row cost-answers-gen2 env COST_PART=answers sh tools/cost.sh --uncounted
             ;;
         cost-rows-agree)
+            # a shell fn is no command `row` can bound, so the kept runs are compared here and judged
             if [ -d build/cost-made/cost-ledger-warm ] && [ -d build/cost-made/cost-matrix-check-bare ]; then
-                row cost-rows-agree rows_agree_kept build/cost-made/cost-ledger-warm build/cost-made/cost-matrix-check-bare
-                return
+                rows_agree_kept build/cost-made/cost-ledger-warm build/cost-made/cost-matrix-check-bare >"$out/cost-rows-agree.log" 2>&1
+                judged cost-rows-agree $?
+            else
+                gen2_made
+                if census_stands || census_made; then
+                    row cost-rows-agree env COST_PART=agree COST_COMPILER=build/avra.census sh tools/cost.sh
+                else
+                    judged census 1
+                fi
             fi
-            gen2_made
-            census_stands || census_made || { judged census 1; return; }
-            row cost-rows-agree env COST_PART=agree COST_COMPILER=build/avra.census sh tools/cost.sh
             ;;
         cost-laid) slice_cost laid ;;
         cost-ledger-cold-a) slice_cost ledger-cold-a ;;
