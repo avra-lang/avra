@@ -226,6 +226,35 @@ error[lower.entry_only]: a module file holds declarations — only the entry `/w
 help: move it into the entry, or wrap it in a fn the entry calls
 ```
 
+## lower.library_runs
+
+a package with no program runs no statements
+
+```
+// /w/avra.toml
+[package]
+name = "app"
+version = "0.1.0"
+
+// /w/src/lib.av
+export fn f() -> int {
+    1
+}
+f()
+
+```
+
+```
+error[lower.library_runs]: a library runs no statements — only a program's entry does
+  ╭─[/w/src/lib.av:4:1]
+4 │ f()
+  · ┬
+  · ╰── runs here
+──╯
+help: wrap it in a fn, or make the package a program: a `src/main.av` beside its sources is its entry
+
+```
+
 ## lower.code_hash_const
 
 a const's value holds no code hash — at compile time the program is only what the const reaches
