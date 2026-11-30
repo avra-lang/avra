@@ -155,6 +155,10 @@ PACKAGE_OBJS := $(TREE_STEM_LAW)$(shell sh tools/manifest_objects.sh)
 # vendored amalgamation takes its author's whole flag set, which its
 # own suite asks the LIBRARY to confirm.
 CFLAGS_avra_tick := -Iruntime
+# THE RUNTIME'S SOURCE DIGEST rides runtime/avra_source.c's flags, so a compiler's answers are keyed
+# by what its runtime does (`queries_print`) and never by the flavour it was built in.
+RUNTIME_SOURCE_DIGEST := $(shell cat $(sort $(wildcard runtime/*.c runtime/*.h)) | shasum -a 256 | cut -c1-32)
+CFLAGS_avra_source := -DAVRA_RUNTIME_SOURCE_HIGH=0x$(shell echo $(RUNTIME_SOURCE_DIGEST) | cut -c1-16)ULL -DAVRA_RUNTIME_SOURCE_LOW=0x$(shell echo $(RUNTIME_SOURCE_DIGEST) | cut -c17-32)ULL
 CFLAGS_llvm_wrapper := -I$(LLVM_PREFIX)/include
 CFLAGS_ffi := -Iruntime
 CFLAGS_std_io := -Iruntime
