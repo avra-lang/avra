@@ -678,8 +678,11 @@ compiler:
 # store holds, stands from one edit to the next. `./avra-try` runs it. A
 # change the compiler must READ to build itself (codegen, the front end, a
 # refusal about its own source) reaches the product only through `make avra`.
+# ITS LLVM IS THE SHARED LIBRARY: a probe is linked on every edit and started a
+# handful of times, so the link it halves outweighs the start it lengthens —
+# the standing compiler, started by every command, links it statically.
 try: $(COMPILER_OBJS)
-	@sh tools/capped.sh build/avra-try-build.out 200000 env AVRA_PROGRAM_MODE=release ./avra build packages/cli --time || { cat build/avra-try-build.out; exit 1; }
+	@sh tools/capped.sh build/avra-try-build.out 200000 env AVRA_PROGRAM_MODE=release,llvm=shared ./avra build packages/cli --time || { cat build/avra-try-build.out; exit 1; }
 	@grep '^time: ast' build/avra-try-build.out | grep -oE 'held [0-9]+/[0-9]+' || true
 	@cp packages/cli/src/main build/avra-try.next && mv -f build/avra-try.next build/avra-try
 	@# what it was built from and its generation, as `make avra` records its own: the preflight takes it
