@@ -292,6 +292,10 @@ type OpenFrontier = {
     frontier: Frontier,
     changed: List<int>,
     suspects: List<bool>,
+    /// By place, whether the walk that decides the suspects has decided it unreached: while the
+    /// frontier opens, `suspects` is every place the change can reach past no cut, and a place stands
+    /// once the walk clears it.
+    cleared: Cell<List<bool>>,
     /// By place, whether it is stale.
     stale: List<bool>,
 }
@@ -679,7 +683,7 @@ impl QueryEngine {
         if open.stale[at] { return null }
         let entry = f.entry_at(at)
         if entry.input() { return null }
-        if open.suspects[at] && !self.reads_hold(open, entry) { return null }
+        if suspect(open, at) && !self.reads_hold(open, entry) { return null }
         self.stood_entry(f, at, entry)
     }
 
@@ -700,7 +704,7 @@ impl QueryEngine {
 
     /// Whether the frontier's answer at `r` is still its answer.
     fn read_holds(open: OpenFrontier, r: int) -> bool {
-        if !open.suspects[r] && !open.stale[r] { return true }
+        if !suspect(open, r) && !open.stale[r] { return true }
         let entry = open.frontier.entry_at(r)
         let settled? = self.settled_now(entry.question()) else { return false }
         settled.answer().same_as(entry.answer())
@@ -749,16 +753,25 @@ impl QueryEngine {
         let holds = [self.input_holds(f, at) for at in inputs]
         let changed = [at for i, at in inputs if !holds[i]]
         let reach? = f.reach_of(changed) else { return self.frontier.set(FrontierState.Unusable) }
-        let all? = f.settled(reach, (_at) -> NOT_CUT, (_reader, _by) -> true) else { return self.frontier.set(FrontierState.Unusable) }
+        let all? = f.settled(reach, (_at) -> NOT_CUT, (_reader, _by) -> true, (_at) -> 0) else { return self.frontier.set(FrontierState.Unusable) }
         let stale = f.stale_places()
+        let cleared: Cell<List<bool>> = Cell.new([false for _i in 0..all.length])
         self
             .frontier
             .set(
                 FrontierState
-                    .Open(OpenFrontier { frontier: f, changed: changed, suspects: all, stale: stale }),
+                    .Open(
+                        OpenFrontier {
+                            frontier: f,
+                            changed: changed,
+                            suspects: all,
+                            cleared: cleared,
+                            stale: stale,
+                        },
+                    ),
             )
         for i, at in inputs { if holds[i] { let _ = self.stood(f, at) } }
-        let suspects? = self.suspects_of(f, reach) else { return self.frontier.set(FrontierState.Unusable) }
+        let suspects? = self.suspects_of(f, reach, cleared) else { return self.frontier.set(FrontierState.Unusable) }
         self.reached.set(suspects.filter(it).length)
         self.held.set(f.length())
         self
@@ -770,6 +783,7 @@ impl QueryEngine {
                             frontier: f,
                             changed: changed,
                             suspects: suspects,
+                            cleared: cleared,
                             stale: stale,
                         },
                     ),
@@ -805,7 +819,7 @@ impl QueryEngine {
 
     /// Whether a change in `changed` reaches each answer of `f`; absent when its reads don't lie
     /// within it.
-    fn suspects_of(f: Frontier, reach: FrontierReach) -> List<bool>? {
+    fn suspects_of(f: Frontier, reach: FrontierReach, cleared: Cell<List<bool>>) -> List<bool>? {
         if reach.changed.is_empty() { return [false for _i in 0..f.length()] }
         let decided: HashKeyedTable<int> = hash_keyed_table()
         let readers: HashKeyedTable<ReaderRecord> = hash_keyed_table()
@@ -814,6 +828,7 @@ impl QueryEngine {
                 reach,
                 (at) -> self.cut_at(f, at, decided),
                 (reader, by) -> self.meets(f, reader, by, readers),
+                (at) -> cleared_at(cleared, at),
             )
     }
 
@@ -2030,4 +2045,14 @@ fn unread_key(keys: string) -> string { "a question's keys don't read back as a 
 
 fn spilled_record_gone(question: ContentHash) -> string {
     "a spilled answer is read back from its kept record, and the store no longer holds the record of ${word_name(question.high_word)}_${word_name(question.low_word)}"
+}
+
+/// Whether the answer at `at` of `open` may no longer stand: a place the change can reach that the
+/// walk deciding the suspects has not cleared.
+fn suspect(open: OpenFrontier, at: int) -> bool { open.suspects[at] && !open.cleared.get()[at] }
+
+/// `at` cleared in `cleared`: the walk decided the change doesn't reach it.
+fn cleared_at(cleared: Cell<List<bool>>, at: int) -> int {
+    cleared.set_at(at, true)
+    0
 }
