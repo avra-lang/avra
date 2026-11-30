@@ -1,0 +1,59 @@
+// A package's tests never change what its dependents compile: a program that imports `@std/lib`
+// reads none of its tests, and none of what only those tests import, so an impl written there is
+// no impl of the program's, and an edit to a package only those tests reach works nothing out.
+use @std.avrac.testing.held.{Held, empty_store, held_at}
+
+/// A program over `@std/lib`, whose tests give `Box` an impl and alone import `@std/other`; `main`
+/// is the program and `other` the text of `@std/other`'s one file.
+fn reach_held(main: string, other: string) -> Held {
+    held_at(
+        {
+            "/w/avra.toml": "[package]\nname = \"app\"\nversion = \"0.1.0\"\n",
+            "/w/src/main.av": main,
+            "/std/std-lib/avra.toml": "[package]\nname = \"@std/lib\"\nversion = \"0.1.0\"\n",
+            "/std/std-lib/src/lib.av": "export type Box = { n: int }\n\nexport trait Shown {\n    fn shown() -> int\n}\n",
+            "/std/std-lib/src/tests/shown_test.av": "use lib.{Box, Shown}\nuse @std.other.{seven}\n\nimpl Shown for Box {\n    fn shown() -> int { seven() }\n}\n",
+            "/std/std-other/avra.toml": "[package]\nname = \"@std/other\"\nversion = \"0.1.0\"\n",
+            "/std/std-other/src/other.av": other,
+        },
+        "/w",
+    )
+}
+
+/// The program that reads a field of `Box` and nothing its tests give it.
+const READS_FIELD: string = "use @std.lib.{Box}\n\nBox { n: 1 }.n\n"
+
+/// The program that calls the method only `@std/lib`'s tests give `Box`.
+const CALLS_TESTS_IMPL: string = "use @std.lib.{Box}\n\nBox { n: 1 }.shown()\n"
+
+const OTHER: string = "export fn seven() -> int {\n    7\n}\n"
+
+/// Every file the program's judging read the text of, under `dir`.
+fn read_under(main: string, dir: string) -> List<string> {
+    let held = reach_held(main, OTHER)
+    let _ = held.judged_at("/w/src/main.av")
+    held.files_read().filter(it.starts_with("${dir}/"))
+}
+
+/// What a second process works out judging the program over the store a first left, `@std/other`
+/// edited between the two.
+fn reworked_after_other_edit() -> List<string> {
+    let store = empty_store()
+    let _ = reach_held(READS_FIELD, OTHER).worked_judging("/w/src/main.av", store)
+    reach_held(READS_FIELD, "export fn seven() -> int {\n    8\n}\n")
+        .worked_judging("/w/src/main.av", store)
+}
+
+spec "compiler/library reach — a dependency's tests are none of its dependent's program" {
+    given "a program over a package whose tests give its type an impl" {
+        then "the program reads none of that package's tests" { read_under(READS_FIELD, "/std/std-lib/src/tests").is_empty() }
+        then "and no file of a package only those tests import" { read_under(READS_FIELD, "/std/std-other").is_empty() }
+        then "the program it is still compiles clean" { reach_held(READS_FIELD, OTHER).judged_at("/w/src/main.av").clean() }
+        then "the impl those tests write is no impl of the program's: calling its method is refused" {
+            !reach_held(CALLS_TESTS_IMPL, OTHER).judged_at("/w/src/main.av").clean()
+        }
+    }
+    given "a package only the dependency's tests import, edited between two judgings" {
+        then "the second judging works nothing out" { reworked_after_other_edit().is_empty() }
+    }
+}
