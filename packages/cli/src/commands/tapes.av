@@ -2909,7 +2909,8 @@ fn tested_within(a: Admitted, paths: List<string>, timed: bool, shape: SuiteShap
         let specs = if s.claims || !shape.runs() { s.specs } else { [] }
         if printing.is_empty() && specs.is_empty() { continue }
         s.disk.entered()
-        let binary = joined_path(s.disk.root, "build/suite")
+        // a laid run places its suite in the store, which no listing reads, so the world it checks stands
+        let binary = joined_path(s.disk.root, if shape.laid() { LAID_SUITE } else { "build/suite" })
         let run = run_placement(binary)
         if !specs.is_empty() {
             let refused = suite_placed(
@@ -2920,6 +2921,7 @@ fn tested_within(a: Admitted, paths: List<string>, timed: bool, shape: SuiteShap
                 timed,
                 shape.whole() && shape.runs(),
                 shape.laid(),
+                shape.runs(),
             )
             if refused != null { return refused! }
         }
@@ -3161,14 +3163,16 @@ fn suite_placed(
     timed: bool,
     shared: bool,
     laid: bool,
+    places: bool,
 ) -> int? {
     let packaged = linking(engine, disk)
     let kept = joined_path(
         disk.root,
         "${SUITE_KEPT}/suite-${suite_key(engine, disk, files, packaged)}.bin",
     )
-    let _ = make_dirs(dir_of(binary))
-    let run = run_placement(binary)
+    // a run that places nothing writes nothing beside the package's sources, so its world stands as read
+    let _ = make_dirs(dir_of(if places { binary } else { kept }))
+    let run = if places { run_placement(binary) } else { staged_beside(kept) }
     let stood = exists_at(kept) && file_placed(kept, run)
     if !stood && laid {
         eprintln(suite_unlaid(kept))
@@ -3180,6 +3184,10 @@ fn suite_placed(
     }
     if timed { eprintln(hit_line(stood)) }
     if shared && !stood { eprintln(whole_made_here()) }
+    if !places {
+        let _ = remove(run)
+        return null
+    }
     if !file_placed(run, binary) {
         let _ = remove(run)
         eprintln("avra: the suite couldn't be placed: ${binary}")
@@ -3556,6 +3564,9 @@ fn laid_list(root: string, roots: List<string>) -> string {
 
 /// The directories of a package's `.avra-cache` a laid run lays.
 const LAID_DIRS: List<string> = ["tapes", "tapes-build", "verdicts"]
+
+/// Where a laid run places the suite it runs, under the package's root.
+const LAID_SUITE: string = ".avra-cache/tapes-build/laid-suite"
 
 /// Where the build stage writes a package's artifact list, under its root.
 const LAID_LIST: string = ".avra-cache/laid.list"
