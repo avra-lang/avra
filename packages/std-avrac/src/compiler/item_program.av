@@ -96,9 +96,11 @@ use @std.program.saved_query.{
     definitions_of,
     folded_query,
     ListedQuery,
+    parted_query,
     query,
     query_definition,
 }
+use @std.program.answer_parts.{AnswerParts, NamedValue, answer_parts, part_in_saved_parts}
 use @std.program.saved_derive.{Saved}
 use @std.program.sorted.{first_not_before, order_by_words}
 use @std.meta.{derive}
@@ -2570,7 +2572,7 @@ export fn made_reaching(
 
 /// A body a walk took: the call it was met by, its facts where they lie, and which of its tests it
 /// keeps.
-type Met = { called: CalledFn, facts: FactsAt, kept: TestsKept }
+type Met = { called: CalledFn, facts: FactsAt, kept: TestsKept, asked: BodyAsked? = null }
 
 /// A BODY'S FACTS, READ WHERE THEY LIE: a walk reads of each body only what it asks, and of each
 /// body it calls only the symbol until it is one not met before. `named` is the symbol a call
@@ -2632,6 +2634,96 @@ impl FactsAt {
 /// declaration gives none.
 export fn facts_lying(engine: QueryEngine, c: CalledFn) -> FactsAt? {
     facts_in(engine.answer_to(body_facts_question(engine, body_asked(engine, c))), c.symbol)
+}
+
+/// A call's step in a walk: the query that lowers the body it runs, and the hashes of that body's
+/// facts and of its lowering, which a walk reads each by as its own reads of them.
+@derive(Saved)
+type WalkStep = { asked: BodyAsked, facts: ContentHash, body: ContentHash? }
+
+/// THE STEPS OF THE CALLS `calls` INTO `file`, A PART EACH BY ITS SYMBOL: every per-body read a walk
+/// makes is made here, so a walk reads a part of this per call it takes, and a body that moves
+/// moves its own part alone.
+@parted_query("lower")
+fn walk_steps(engine: QueryEngine, file: SourceFileAddress, calls: List<CalledFn>) -> AnswerParts {
+    answer_parts(
+        [NamedValue { name: c.symbol, value: step_of(engine, c).saved_bytes() } for c in calls],
+    )
+}
+
+/// The step of the call `c`: the query its body is lowered by, and the hashes the walk reads by.
+fn step_of(engine: QueryEngine, c: CalledFn) -> WalkStep {
+    let asked = body_asked(engine, c)
+    WalkStep {
+        asked: asked,
+        facts: engine.hash_of_answer_to(body_facts_question(engine, asked)),
+        body: some_list(asked_question(engine, asked)).map((q) -> engine.hash_of_answer_to(q)).first(),
+    }
+}
+
+/// Where a walk reads the step of a call: the file its calls lead into and the calls it took there
+/// in one wave, each once, by symbol.
+type StepKey = { file: SourceFileAddress, calls: List<CalledFn> }
+
+/// The step of `c` its wave's key holds. The walk reads the wave's steps into that file WHOLE, once:
+/// it took every call they name, so a part that moves meets it as the part's own read would.
+fn step_read(engine: QueryEngine, key: StepKey, c: CalledFn) -> WalkStep? {
+    let saved = engine.answer_to(walk_steps_question(engine, key.file, key.calls))
+    let part? = part_in_saved_parts(saved, content_hash(c.symbol.bytes())) else { return null }
+    WalkStep.from_saved_bytes(part.value)
+}
+
+/// THE KEYS OF ONE WAVE OF A WALK: each call the stretches `waves` name that the walk will step, as the
+/// loop that walks them will meet it, filed under its file's calls, each once, by symbol.
+fn wave_keys(
+    engine: QueryEngine,
+    waves: List<Calls>,
+    seen: Map<string, bool>,
+    held: Map<string, bool>,
+    lazy: bool,
+    program: string?,
+    roots: List<SourceFileAddress>,
+) -> Map<string, StepKey> {
+    mut taken: Map<string, bool> = {}
+    mut files: Map<string, SourceFileAddress> = {}
+    mut by_file: Map<string, List<CalledFn>> = {}
+    for calls in waves {
+        let count = match calls { .Held(listed) -> listed.length, .Lying(_, lying) -> lying.length }
+        for i in 0..count {
+            let c = match calls {
+                .Held(listed) -> met_for(engine, listed[i], program, roots),
+                .Lying(source, lying) -> {
+                    let call = lying.record_in(source, i)
+                    if seen.has(CalledFn.symbol_in(source, call)) { continue }
+                    met_for(engine, CalledFn.read_from(source, call), program, roots)
+                },
+            }
+            if seen.has(c.symbol) || taken.has(c.symbol) || c.external { continue }
+            taken.set(c.symbol, true)
+            if lazy && held.has(c.symbol) { continue }
+            let at = spelled_file(c.file)
+            files.set(at, c.file)
+            // LICENSED loops.push_loop: a file's calls grow as the wave meets them
+            by_file.set(at, (by_file.get(at) ?? []).concat([c]))
+        }
+    }
+    mut keys: Map<string, StepKey> = {}
+    for at, calls in by_file {
+        let key = StepKey {
+            file: files.get(at)!,
+            calls: sorted_by(calls, (a, b) -> text_before(a.symbol, b.symbol)),
+        }
+        for c in calls { keys.set(c.symbol, key) }
+    }
+    keys
+}
+
+/// The facts of the body `step` names, read by the hash the step holds: the step's part is the read.
+fn stepped_facts(engine: QueryEngine, step: WalkStep, c: CalledFn) -> FactsAt? {
+    engine.unrecorded_begun()
+    let facts = facts_in(engine.answer_to(body_facts_question(engine, step.asked)), c.symbol)
+    engine.recorded_again()
+    facts
 }
 
 /// The facts of the body a call of `c` runs, where `unit_facts` keeps them, named as `c` names it.
@@ -2748,8 +2840,22 @@ fn walked(
     mut bodiless: Map<string, bool> = {}
     let least = CallsHeld { texts: map_cell(), calls: map_cell() }
     mut stretch = 0
+    mut wave_end = 0
+    mut keys: Map<string, StepKey> = {}
     engine.kept_times()?.opened("the walk", TimedSide.Outside, Pass.Lower)
     while stretch < queue.length {
+        if stretch == wave_end {
+            wave_end = queue.length
+            keys = wave_keys(
+                engine,
+                queue.slice(stretch, wave_end),
+                seen,
+                held_as_value,
+                lazy,
+                program,
+                roots,
+            )
+        }
         let calls = queue[stretch]
         stretch = stretch + 1
         let count = match calls { .Held(held) -> held.length, .Lying(_, lying) -> lying.length }
@@ -2790,7 +2896,9 @@ fn walked(
                 deferred.push(c)
                 continue
             }
-            let facts = facts_lying(engine, c)
+            let key = keys.get(c.symbol)
+            let step = if key == null { null } else { step_read(engine, key!, c) }
+            let facts = if step == null { facts_lying(engine, c) } else { stepped_facts(engine, step!, c) }
             let tests = facts?.tests() ?? []
             let kept = survey.kept_at(facts?.sites_with(tests) ?? [], checks)
             let why = if facts == null { no_body_here() } else { facts_unmade(facts!.missing(), tests, kept) }
@@ -2808,7 +2916,7 @@ fn walked(
                 continue
             }
             let held = facts!
-            met.push(Met { called: c, facts: held, kept: kept })
+            met.push(Met { called: c, facts: held, kept: kept, asked: step?.asked })
             // LICENSED loops.push_loop: the walk's lists grow in place, where a concat copies each whole every turn
             for w in held.wrappers() { held_as_value.set(w.target, true) }
             // LICENSED loops.push_loop: the walk's own worklist grows while it is walked
@@ -2821,7 +2929,7 @@ fn walked(
     Walking
         .Met(
             Walked {
-                met: [m with { called: least.call(m.called) } for m in met],
+                met: [m with { called: least.call(m.called), asked: if called_text(least.call(m.called)) == called_text(m.called) { m.asked } else { null } } for m in met],
                 externs: [least.call(e) for e in externs if !(e.external && seen.has(e.symbol))],
                 unlowered: unlowered,
                 deferred: [least.call(d) for d in deferred],
@@ -2886,13 +2994,23 @@ fn taken_walk(engine: QueryEngine, walked: Walked) -> Walk {
     Walk {
         taken: [Taken {
             called: m.called,
-            body: placed_frames(engine, reached_body(engine, m.called)!.placed_keeping(m.kept)),
+            body: placed_frames(engine, taken_body(engine, m)!.placed_keeping(m.kept)),
             kept: m.kept,
         } for m in walked.met],
         externs: walked.externs,
         unlowered: walked.unlowered,
         deferred: walked.deferred,
     }
+}
+
+/// The body a walk met as `m`, lowered: read by the step the walk took it by, whose part it read, or
+/// asked of its call where it took none.
+fn taken_body(engine: QueryEngine, m: Met) -> LoweredFn? {
+    let asked? = m.asked else { return reached_body(engine, m.called) }
+    engine.unrecorded_begun()
+    let body = asked_body(engine, asked)
+    engine.recorded_again()
+    body
 }
 
 /// The program a walk from `root` met, made: its bodies, wrappers, data and externs, then with

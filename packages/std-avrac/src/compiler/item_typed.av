@@ -5,6 +5,7 @@ use features.{NodeVariant, meta_moved_from}
 use features.annotations.{meta_foreign}
 use diagnostics.{Diag, said_as}
 use core.{
+    sorted_by,
     Resource,
     RtKind,
     MethodParts,
@@ -51,9 +52,19 @@ use core.{
 use @std.meta.{derive}
 use @std.program.address.{SourceFileAddress}
 use @std.program.answer_record.{content_hash}
+use @std.text.{text_before}
+use @std.program.saved_layout.{SavedBytes}
 use @std.program.query_engine.{QueryDefinition, QueryEngine}
 use @std.program.saved_derive.{Saved}
-use @std.program.saved_query.{ListedQuery, cut_query, definitions_of, query, query_definition}
+use @std.program.saved_query.{
+    ListedQuery,
+    cut_query,
+    definitions_of,
+    parted_query,
+    query,
+    query_definition,
+}
+use @std.program.answer_parts.{AnswerParts, NamedValue, answer_parts, part_in_saved_parts}
 
 /// A body's types: each node's, by its index in the item read back, where its feature has a rule.
 /// The index runs over the item's store AS THIS TYPING LEFT IT: typing mints nodes into the store,
@@ -721,26 +732,102 @@ fn declared_item(engine: QueryEngine, file: SourceFileAddress, name: string, kin
 /// through a body.
 fn consts_read(engine: QueryEngine, first: RunBody, through_bodies: bool) -> List<DeclaredAt> {
     mut consts: List<DeclaredName> = []
-    mut bodies = [first]
+    mut wave = [ref_of(first)]
     mut walked: Map<string, bool> = {}
-    mut at = 0
-    while at < bodies.length {
-        let b = bodies[at]
-        at = at + 1
-        if walked.has(b.key) { continue }
-        walked.set(b.key, true)
-        let read = declared_read(engine, b.file, b.item.store, b.root, b.seats)
-        consts = consts.concat([d for d in read if d.kind == ItemKind.Const])
-        if through_bodies {
-            bodies = bodies
-                .concat(
-                    [f! for d in read if d.kind == ItemKind.Fn for f in [fn_body(engine, d)] if f != null],
-                )
-                .concat(methods_run(engine, b))
+    while !wave.is_empty() {
+        mut fresh: List<BodyRef> = []
+        for b in wave {
+            if walked.has(b.key) { continue }
+            walked.set(b.key, true)
+            // LICENSED loops.push_loop: a wave keeps the bodies it meets first, in the order it meets them
+            fresh.push(b)
         }
+        let steps = wave_steps(engine, fresh, through_bodies)
+        consts = consts.concat(flatten([s.consts for s in steps]))
+        wave = flatten([s.next for s in steps])
     }
     [declared_place(d.file, d.name) for d in consts]
 }
+
+/// A body a const's settling runs, as a key: what a `RunBody` names apart from the item it reads back.
+@derive(Saved)
+type BodyRef = { file: SourceFileAddress, at: ItemId, root: int, seats: List<string>, key: string, settles: string? = null }
+
+/// What one body a const's settling runs reads: the consts it names, and the bodies it runs next.
+@derive(Saved)
+type ConstsStep = { consts: List<DeclaredName>, next: List<BodyRef> }
+
+fn ref_of(b: RunBody) -> BodyRef {
+    BodyRef {
+        file: b.file,
+        at: b.at,
+        root: b.root.index,
+        seats: b.seats,
+        key: b.key,
+        settles: b.settles,
+    }
+}
+
+/// The steps of `bodies`, in their order: each file's bodies stepped by one question, read whole once.
+fn wave_steps(engine: QueryEngine, bodies: List<BodyRef>, through_bodies: bool) -> List<ConstsStep> {
+    mut by_file: Map<string, List<BodyRef>> = {}
+    // LICENSED loops.push_loop: a file's bodies grow as the wave meets them
+    for b in bodies { by_file.set(spelled_at(b.file), (by_file.get(spelled_at(b.file)) ?? []).concat([b])) }
+    mut saved: Map<string, SavedBytes> = {}
+    for at, refs in by_file {
+        let sorted = sorted_by(refs, (a, b) -> text_before(a.key, b.key))
+        saved
+            .set(
+                at,
+                engine
+                    .answer_to(consts_steps_question(engine, refs[0].file, sorted, through_bodies)),
+            )
+    }
+    [ConstsStep
+        .from_saved_bytes(part_in_saved_parts(saved.get(spelled_at(b.file))!, content_hash(b.key.bytes()))!.value) for b in bodies]
+}
+
+/// THE STEPS OF THE BODIES `bodies` OF `file` A CONST'S SETTLING RUNS, A PART EACH BY ITS KEY: every
+/// per-body read the settling makes is made here, so its reads grow with the files it reaches.
+@parted_query("typing")
+fn consts_steps(
+    engine: QueryEngine,
+    file: SourceFileAddress,
+    bodies: List<BodyRef>,
+    through_bodies: bool,
+) -> AnswerParts {
+    answer_parts(
+        [NamedValue { name: b.key, value: consts_step(engine, b, through_bodies).saved_bytes() } for b in bodies],
+    )
+}
+
+/// What the body `b` reads: the consts it names, and where `through_bodies`, the bodies of the fns it
+/// names or calls and of the methods and statics it calls.
+fn consts_step(engine: QueryEngine, ref: BodyRef, through_bodies: bool) -> ConstsStep {
+    let b = RunBody {
+        file: ref.file,
+        at: ref.at,
+        item: read_item(engine, ref.file, ref.at),
+        root: ExprId { index: ref.root },
+        seats: ref.seats,
+        key: ref.key,
+        settles: ref.settles,
+    }
+    let read = declared_read(engine, b.file, b.item.store, b.root, b.seats)
+    let next = if through_bodies {
+        [f! for d in read if d.kind == ItemKind.Fn for f in [fn_body(engine, d)] if f != null]
+            .concat(methods_run(engine, b))
+    } else {
+        []
+    }
+    ConstsStep {
+        consts: [d for d in read if d.kind == ItemKind.Const],
+        next: [ref_of(n) for n in next],
+    }
+}
+
+/// A file as a map key.
+fn spelled_at(f: SourceFileAddress) -> string { "${f.package_name}/${f.path_in_package}" }
 
 /// The body of the fn `f`, absent where it has none here.
 fn fn_body(engine: QueryEngine, f: DeclaredName) -> RunBody? {
