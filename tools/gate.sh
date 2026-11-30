@@ -90,6 +90,7 @@ keepers-clock clock-holds, the keeper that reads a stopwatch, alone on its runne
 keepers-heavy-1 witness_place_kill, a tools witness too long to share (892 s on train35), alone, its budget 1500 s
 keepers-heavy-2 witness_machine_store, a tools witness too long to share (412-712 s), alone
 keepers-seat-mutants seat-mutants, a share of the program tests' `let`s each given a type its value is not and refused by check, the share moving with HEAD, a worker a core
+keepers-work-moved work-moved, store_fuzz's model edits each warm over the one before, held to what its step reached, alone
 EOF
     splits | while IFS='|' read -r family parts what; do
         n=1
@@ -204,6 +205,7 @@ keepers-b|7|every keeper of KEEPERS_B no other slice runs, a row each, a planted
 keepers-tw|7|tool-witnesses, its witnesses dealt by their measured seconds (tools/gate/path.seconds), every witness its seconds
 keepers-determinism|5|determinism, the cli checked cold and warm as legs that must agree to the line: the first leg and a block of the rest (`--part`), alone
 keepers-alone|8|KEEPERS_ALONE, held to a clock and alone on its runner: runtime-mutations' part (MUTATION_SHARD); the runtime tests are program's rows
+keepers-warm-cold|4|warm-cold, the cost harness's warm edits dealt in turn, each share over a cold check of its own, its warm checks held to the cold ones and to what each edit reached
 EOF
 }
 
@@ -1910,6 +1912,7 @@ part_of() {
         witness-b) rows_dealt witness_b_rows "$2" "$3" ;;
         cost-warm-edits) slice_cost warm-edits "$2/$3" ;;
         cost-matrix-build-bare | cost-matrix-build-laid | cost-matrix-check-laid) slice_uncounted "${1#cost-}" "$2/$3" ;;
+        keepers-warm-cold) keeper_make="PART=$2/$3" keepers_run warm-cold ;;
         keepers-b)
             planted_enough KEEPERS_B "$3" || return
             # A PART HOLDS ONE PLANTED KEEPER FIRST, pinned (the first `$3` of planted_first), and the rest are dealt by
@@ -2082,6 +2085,7 @@ if compiler; then
         keepers-heavy-1) [ -x build/avra-try ] || cp build/avra build/avra-try; row witness-place-kill env AVRA_NO_SUPERVISOR_TESTS=1 sh tools/witness_place_kill.sh; planted_row witness-place-kill ;;
         keepers-heavy-2) [ -x build/avra-try ] || cp build/avra build/avra-try; row witness-machine-store env AVRA_NO_SUPERVISOR_TESTS=1 sh tools/witness_machine_store.sh; planted_row witness-machine-store ;;
         keepers-seat-mutants) keepers_run seat-mutants ;;
+        keepers-work-moved) keepers_run work-moved ;;
         keepers-clock)
             keepers_run clock-holds
             planted_row clock-holds
