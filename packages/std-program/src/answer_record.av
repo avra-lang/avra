@@ -400,6 +400,18 @@ impl KeptRecord {
                 [self.part_reads.at(i * PART_READ_WORDS + k) for i in 0..self.part_reads.length() / PART_READ_WORDS for k in 0..HASH_WORDS],
             )
     }
+
+    /// The part each read is of, one for one with `read_question_words` and packed
+    /// (`parts_packed`): 0 for a whole read, else its part's `part_word`.
+    fn read_parts() -> List<int> {
+        if self.part_read_count() == 0 { return [] }
+        parts_packed(
+            [0 for _i in 0..self.whole_read_count()]
+                .concat(
+                    [part_word(self.part_reads.hash_at(i * PART_READ_WORDS + 4)) for i in 0..self.part_read_count()],
+                ),
+        )
+    }
 }
 
 impl RecordedRead {
@@ -447,3 +459,38 @@ export fn scoped_print(print: string, program: string) -> string {
 
 /// The binary a frontier's print names, the program it's scoped to aside.
 export fn binary_of(print: string) -> string { print.split(SCOPE_MARK)[0] }
+
+/// A part read as the frontier keeps it: its part's name folded to one word of 14 bits, never 0,
+/// the word a whole read is kept as, and rising with the name's high word. Two names may fold to
+/// one word, and a reader of either is then held to both, which never misses a part that moved.
+export fn part_word(name: ContentHash) -> int { (name.high_word >> 50) + WORD_BIAS }
+
+/// The least high word a name folding to `word` (`part_word`) carries.
+export fn word_floor(word: int) -> int { word - WORD_BIAS << 50 }
+
+/// `part_word`'s offset, lifting the lowest name's word to 1.
+const WORD_BIAS = 8193
+
+/// Part words four to an int, the first in the lowest bits; none when every word is 0.
+export fn parts_packed(words: List<int>) -> List<int> {
+    if !words.any(it != 0) { return [] }
+    [packed_four(words, at * 4) for at in 0..(words.length + 3) / 4]
+}
+
+/// The four words of `words` from `from` packed into one int, the words past its end 0.
+fn packed_four(words: List<int>, from: int) -> int {
+    word_or_none(words, from) +
+        (word_or_none(words, from + 1) << 16) +
+        (word_or_none(words, from + 2) << 32) +
+        (word_or_none(words, from + 3) << 48)
+}
+
+/// The word at `at` of `words`, 0 past its end.
+fn word_or_none(words: List<int>, at: int) -> int { if at < words.length { words[at] } else { 0 } }
+
+/// The word at `at` of the words `packed` holds (`parts_packed`); 0, a whole read, when it holds
+/// none.
+export fn packed_part(packed: List<int>, at: int) -> int {
+    if packed.is_empty() { return 0 }
+    (packed[at / 4] >> 16 * (at % 4)) % 65536
+}
