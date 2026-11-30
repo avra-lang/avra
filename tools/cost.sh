@@ -198,6 +198,9 @@ cache=$place/cache
 # starts bare.
 counted() {
     name=$1; shift
+    # THE LEDGER RIDES ITS COUNTED RUN: an instrument moves no count (the census's quiet mark), so a run
+    # whose workload keeps a ledger asks for its passes, and its pass rows are its ledger twin's
+    if [ -n "${ledger:-}" ]; then sub=$1; shift; set -- "$sub" --passes --passes-rows "$@"; fi
     machine=0
     [ "${store:-off}" = off ] || machine=1
     sleep 3
@@ -213,6 +216,12 @@ counted() {
         sh "$root/tools/memcap.sh" "${COST_CAP_MB:-8000}" taskset -c 0 build/avra "$@" \
         > "$root/$out/$name.stdout" 2> "$root/$out/$name.out") || {
         tail -20 "$out/$name.out"; echo "cost: $name failed ($*)"; exit 1; }
+    if [ -n "${ledger:-}" ]; then
+        grep -E '^(pass-row|counts: |worked: )' "$out/$name.out" > "$out/ledger-$name.out" || :
+        grep -q '^pass-row' "$out/ledger-$name.out" || { echo "cost: $name printed no pass rows"; exit 1; }
+        case $name in settle | back-*) ;; *) ledger_summary "ledger-$name" "$out/$name.out"; echo "ledger-$name" >> "$out/workloads" ;; esac
+        grep -v '^pass-row' "$out/$name.out" > "$out/$name.out.counted" && mv "$out/$name.out.counted" "$out/$name.out"
+    fi
     echo "cost: $name $(($(date +%s) - started)) s"
 }
 
@@ -273,12 +282,11 @@ proofs_rows() {
     echo "cost: proofs, the cutoff's $proved proved, $reads reads"
 }
 
-# THE PASS LEDGER IS MEASURED APART FROM THE COUNTS, which an instrument must not move: no counted run
-# keeps a ledger, and the ledger's parts (`ledger-cold`, the cold runs of `cold-a` and `cold-b` — or
-# `ledger-cold-a` and `ledger-cold-b`, each one's alone;
-# `ledger-warm`, the cli's cold check and the warm edits) make the same runs again, each its own slice
-# beside the counted ones, over the same snapshot by the same census compiler, uncounted, with
-# `--passes --passes-rows`. ledgered <name> <command…>: one such run, its `pass-row` lines the rows of
+# THE PASS LEDGER RIDES THE COUNTED RUN (`counted`, its `ledger`): an instrument moves no count, so a
+# counted run asks for its passes and its pass rows are its ledger twin's. The ledger's parts
+# (`ledger-cold`, `ledger-cold-a`, `ledger-cold-b`, `ledger-warm`) still make the same runs again alone,
+# uncounted, by the same census compiler with `--passes --passes-rows`, for a run that wants the ledger
+# without the counts. ledgered <name> <command…>: one such run, its `pass-row` lines the rows of
 # the workload <name> (`wisp cost`), its table the step's summary.
 ledgered() {
     ran=$1; sub=$2; shift 2
@@ -344,6 +352,7 @@ noop_check() {
     mv "$place/noop-held/cache" "$cache"
     cp -a "$place/noop-held/edited" "$src/$edited"
     find "$place/noop-held" -delete
+    ledger=
     counted noop-check check --counts packages/cli
 }
 
@@ -641,6 +650,9 @@ measure() {
         # those a laid check leaves would answer every run after it in the same measurement — a run is
         # the same whichever part, or which run before it, the measurement holds
         if [ "$store" = laid ]; then laid; else unlaid; fi
+        # every workload but the laid one keeps a ledger, and its counted run carries it
+        ledger=
+        [ "$how" != counted ] || [ "$in_part" = laid ] || ledger=1
         # shellcheck disable=SC2086
         $how "$lname" $command
         [ "$how" = ledgered ] || [ "$census" = none ] || resolved "$name"
@@ -657,7 +669,7 @@ measure() {
     done
 }
 # the ledger's markdown names the program it measured and the snapshot it measured over
-case " $part " in *" all "* | *" ledger-"* | *" matrix-"*) ;; *) false ;; esac &&
+case " $part " in *" all "* | *" ledger-"* | *" matrix-"* | *" cold-a "* | *" cold-b "* | *" warm "*) ;; *) false ;; esac &&
     printf '### The pass ledger — %s\n\nprogram `%s`, over the snapshot `%s`%s\n\n' "$part" \
         "$(git rev-parse --short=8 HEAD)" "$(printf '%.8s' "$snapshot")" "${COST_EDITS:+, edits $COST_EDITS}" > "$out/ledger.md"
 # A KEYED PART RUNS ALONE: a run holding `rows` is judged by its rows alone, so a census part beside
@@ -678,10 +690,7 @@ for p in $part; do
         reads) reads_rows ;;
         agree) agreed ;;
         proofs) proofs_rows ;;
-        all)
-            measure counted all
-            measure ledgered all
-            ;;
+        all) measure counted all ;;
         cheap) measure counted cheap ;;
         *) measure counted "$p" ;;
     esac
