@@ -1,7 +1,7 @@
 // Separate stores over one directory stand in for separate processes. What matters is what a later
 // process finds: answers that stand aren't run, and damage to the directory costs work, never a
 // wrong answer.
-use @std.io.{exists, list_dir, make_dirs, read_bytes, remove, write_bytes}
+use @std.io.{admitted_while, exists, list_dir, make_dirs, read_bytes, remove, write_bytes}
 use @std.time.{stamp}
 use answer_parts.{AnswerParts, NamedValue, answer_parts}
 use answer_record.{question, words_of}
@@ -9,7 +9,7 @@ use disk_store.{DiskStore, PACK_SEAL, disk_store_at}
 use answer_record.{ContentHash}
 use frontier.{FrontierLearned, HeldEntry, reached_at_rest}
 use query_engine.{QueryDefinition, QueryEngine, query_engine}
-use worked_ahead.{WorkAhead, asked_across_while, engine_worked_ahead}
+use worked_ahead.{WorkAhead, Worked, asked_across_while, engine_worked_ahead}
 use saved_query.{ListedQuery, definitions_of, input, parted_query, query, query_definition}
 
 once fn disk_world() -> Cell<Map<string, string>> {
@@ -57,6 +57,14 @@ fn edited_world(path: string, text: string) -> int {
 }
 
 fn numbered(count: int) -> List<string> { ["text ${i}" for i in 0..count] }
+
+/// The store at `directory` and an engine over it, `work` worked ahead inside a compile's scope.
+fn worked_on(directory: string, work: WorkAhead<string, string>) -> Worked {
+    admitted_while(
+        directory,
+        (a) -> engine_worked_ahead<string, string>(directory, a, definitions_listed(), work),
+    )
+}
 
 fn work_on(items: List<string>, process_count: int) -> WorkAhead<string, string> {
     WorkAhead {
@@ -642,52 +650,26 @@ spec "disk_store — answers outlive the process" {
     given "too few unknown items to be worth a fork" {
         then "nothing is worked ahead, and the store is empty" {
             let directory = fresh_directory("few")
-            let store = engine_worked_ahead<string, string>(
-                directory,
-                definitions_listed(),
-                work_on(["a"], 8),
-            )
-                .store
-                .own
+            let store = worked_on(directory, work_on(["a"], 8)).store.own
             store.packs.get().is_empty()
         }
     }
     given "no items" {
         then "nothing is worked ahead" {
             let directory = fresh_directory("no-items")
-            engine_worked_ahead<string, string>(directory, definitions_listed(), work_on([], 8))
-                .store
-                .own
-                .packs
-                .get()
-                .is_empty()
+            worked_on(directory, work_on([], 8)).store.own.packs.get().is_empty()
         }
     }
     given "one process asked for" {
         then "nothing forks" {
             let directory = fresh_directory("one")
-            engine_worked_ahead<string, string>(
-                directory,
-                definitions_listed(),
-                work_on(numbered(64), 1),
-            )
-                .store
-                .own
-                .packs
-                .get()
-                .is_empty()
+            worked_on(directory, work_on(numbered(64), 1)).store.own.packs.get().is_empty()
         }
     }
     given "many unknown items" {
         then "a process finds every answer without running anything, in one pack" {
             let directory = fresh_directory("ahead")
-            let store = engine_worked_ahead<string, string>(
-                directory,
-                definitions_listed(),
-                work_on(numbered(64), 4),
-            )
-                .store
-                .own
+            let store = worked_on(directory, work_on(numbered(64), 4)).store.own
             let engine = engine_over(store)
             numbered(64).all((text) -> disk_echo(engine, text) == text) &&
                 engine.computed_count() == 0 &&
@@ -695,13 +677,7 @@ spec "disk_store — answers outlive the process" {
         }
         then "more processes than items still answers them all" {
             let directory = fresh_directory("wide")
-            let store = engine_worked_ahead<string, string>(
-                directory,
-                definitions_listed(),
-                work_on(numbered(16), 32),
-            )
-                .store
-                .own
+            let store = worked_on(directory, work_on(numbered(16), 32)).store.own
             let engine = engine_over(store)
             numbered(16).all((text) -> disk_echo(engine, text) == text) &&
                 engine.computed_count() == 0
@@ -710,11 +686,7 @@ spec "disk_store — answers outlive the process" {
     given "an input no process had read, edited once the cores of a wave within a build are forked" {
         then "the core that read it is refused, and the asking process answers from the edit" {
             let directory = fresh_directory("within")
-            let worked = engine_worked_ahead<string, string>(
-                directory,
-                definitions_listed(),
-                work_on([], 1),
-            )
+            let worked = worked_on(directory, work_on([], 1))
             let paths = ["w${i}.av" for i in 0..32]
             for path in paths { disk_world().put(path, "before") }
             let forked = asked_across_while<string, int>(
@@ -737,11 +709,7 @@ spec "disk_store — answers outlive the process" {
     given "a process that traps at its first turn" {
         then "the item it held is answered by the asking process, and every answer comes out right" {
             let directory = fresh_directory("trapped")
-            let store = engine_worked_ahead<string, string>(
-                directory,
-                definitions_listed(),
-                work_on(numbered(64), 4) with { ask: echo_or_trap },
-            )
+            let store = worked_on(directory, work_on(numbered(64), 4) with { ask: echo_or_trap })
                 .store
                 .own
             let engine = engine_over(store)
@@ -752,21 +720,9 @@ spec "disk_store — answers outlive the process" {
     given "a second run over what was worked ahead" {
         then "nothing forks and nothing runs" {
             let directory = fresh_directory("again")
-            let _ = engine_worked_ahead<string, string>(
-                directory,
-                definitions_listed(),
-                work_on(numbered(32), 4),
-            )
-                .store
-                .own
+            let _ = worked_on(directory, work_on(numbered(32), 4)).store.own
             let before = pack_files(directory).join(",")
-            let store = engine_worked_ahead<string, string>(
-                directory,
-                definitions_listed(),
-                work_on(numbered(32), 4),
-            )
-                .store
-                .own
+            let store = worked_on(directory, work_on(numbered(32), 4)).store.own
             let engine = engine_over(store)
             numbered(32).all((text) -> disk_echo(engine, text) == text) &&
                 engine.computed_count() == 0 &&
