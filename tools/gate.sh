@@ -55,7 +55,8 @@ DOORS_B="std-ui std-http"
 
 every_slice() {
     cat <<'EOF'
-build      make try; make avra twice, the second cold, the two binaries one; cli build cold+warm
+build      make try; make avra twice, the second cold, the two binaries one; the cli's stores the build filled, for the next builder
+build-cli  the cli built cold, then warm over the store the cold build left
 idioms-avrac  check --baseline tools/idioms.baseline on std-avrac, as tools/gate_changed.sh checks a lane's
 idioms-cli    the same on cli
 store-fuzz the store fuzzer's model self-test, then seeds 1-8 of 12 edits each over build/avra: warm == cold byte for byte, the store clean (`cache check`), the walk held, a fresh copy over the same machine store as the tree, nothing worked where nothing moved, and every regression patch still lays on the tree
@@ -740,7 +741,6 @@ slice_build() {
         cold cli
         row avra-b env AVRA_STD_ANSWERS=0 make avra && { cmp -s build/avra "$out/avra-a"; judged fixed-point $?; }
     fi
-    cli_built
 }
 
 # THE NEXT GATE'S GENERATION 1 STARTS WARM: this gate's compiler of generation 2 is what landing makes
@@ -1567,6 +1567,7 @@ if compiler; then
             row census-pack tar -czf "build/gate/census-$sha8.tar.gz" build/avra.census build/.avra.census-built-from
             ;;
         build) slice_build ;;
+        build-cli) cli_built ;;
         idioms-avrac) idioms_on std-avrac ;;
         idioms-cli) idioms_on cli ;;
         fmt) fmt_on "${1:-}" ;;
