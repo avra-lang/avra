@@ -409,6 +409,100 @@ extern const char avra_rt_held_avra_fn_declared __asm__(AVRA_RT_LABEL(avra_fn_de
 extern const char avra_rt_held_avra_exec_self __asm__(AVRA_RT_LABEL(avra_exec_self));
 extern const char avra_rt_held_avra_spawn_status __asm__(AVRA_RT_LABEL(avra_spawn_status));
 extern const char avra_rt_held_avra_spawn_in __asm__(AVRA_RT_LABEL(avra_spawn_in));
+extern const char avra_rt_held_avra_debug __asm__(AVRA_RT_LABEL(avra_debug));
+extern const char avra_rt_held_avra_errno_again __asm__(AVRA_RT_LABEL(avra_errno_again));
+extern const char avra_rt_held_avra_errno_invalid __asm__(AVRA_RT_LABEL(avra_errno_invalid));
+extern const char avra_rt_held_avra_errno_timed_out __asm__(AVRA_RT_LABEL(avra_errno_timed_out));
+extern const char avra_rt_held_avra_float_add __asm__(AVRA_RT_LABEL(avra_float_add));
+extern const char avra_rt_held_avra_float_sub __asm__(AVRA_RT_LABEL(avra_float_sub));
+extern const char avra_rt_held_avra_float_mul __asm__(AVRA_RT_LABEL(avra_float_mul));
+extern const char avra_rt_held_avra_float_div __asm__(AVRA_RT_LABEL(avra_float_div));
+extern const char avra_rt_held_avra_float_eq __asm__(AVRA_RT_LABEL(avra_float_eq));
+extern const char avra_rt_held_avra_float_ne __asm__(AVRA_RT_LABEL(avra_float_ne));
+extern const char avra_rt_held_avra_float_lt __asm__(AVRA_RT_LABEL(avra_float_lt));
+extern const char avra_rt_held_avra_float_le __asm__(AVRA_RT_LABEL(avra_float_le));
+extern const char avra_rt_held_avra_float_gt __asm__(AVRA_RT_LABEL(avra_float_gt));
+extern const char avra_rt_held_avra_float_ge __asm__(AVRA_RT_LABEL(avra_float_ge));
+extern const char avra_rt_held_avra_float_bits __asm__(AVRA_RT_LABEL(avra_float_bits));
+extern const char avra_rt_held_avra_float_fits __asm__(AVRA_RT_LABEL(avra_float_fits));
+extern const char avra_rt_held_avra_str_parsed_float __asm__(AVRA_RT_LABEL(avra_str_parsed_float));
+extern const char avra_rt_held_avra_str_parses_float __asm__(AVRA_RT_LABEL(avra_str_parses_float));
+extern const char avra_rt_held_avra_main_cancelled_words __asm__(AVRA_RT_LABEL(avra_main_cancelled_words));
+extern const char avra_rt_held_avra_ptr_at __asm__(AVRA_RT_LABEL(avra_ptr_at));
+extern const char avra_rt_held_avra_mem_live __asm__(AVRA_RT_LABEL(avra_mem_live));
+extern const char avra_rt_held_avra_host_is_dir __asm__(AVRA_RT_LABEL(avra_host_is_dir));
+extern const char avra_rt_held_avra_selfhost_file_exists __asm__(AVRA_RT_LABEL(avra_selfhost_file_exists));
+extern const char avra_rt_held_avra_self_dir __asm__(AVRA_RT_LABEL(avra_self_dir));
+extern const char avra_rt_held_avra_self_path __asm__(AVRA_RT_LABEL(avra_self_path));
+extern const char avra_rt_held_avra_selfhost_argc __asm__(AVRA_RT_LABEL(avra_selfhost_argc));
+extern const char avra_rt_held_avra_selfhost_get_arg_cstr __asm__(AVRA_RT_LABEL(avra_selfhost_get_arg_cstr));
+extern const char avra_rt_held_avra_process_exit __asm__(AVRA_RT_LABEL(avra_process_exit));
+extern const char avra_rt_held_avra_case_clock_virtual __asm__(AVRA_RT_LABEL(avra_case_clock_virtual));
+extern const char avra_rt_held_avra_sched_guest_waits __asm__(AVRA_RT_LABEL(avra_sched_guest_waits));
+extern const char avra_rt_held_avra_sched_pick_links __asm__(AVRA_RT_LABEL(avra_sched_pick_links));
+extern const char avra_rt_held_avra_sched_run_begins __asm__(AVRA_RT_LABEL(avra_sched_run_begins));
+extern const char avra_rt_held_avra_sched_run_ends __asm__(AVRA_RT_LABEL(avra_sched_run_ends));
+extern const char avra_rt_held_avra_sched_runs_wanted __asm__(AVRA_RT_LABEL(avra_sched_runs_wanted));
+extern const char avra_rt_held_avra_sched_schedule_at __asm__(AVRA_RT_LABEL(avra_sched_schedule_at));
+extern const char avra_rt_held_avra_sched_timers __asm__(AVRA_RT_LABEL(avra_sched_timers));
+extern const char avra_rt_held_avra_vgate_claim __asm__(AVRA_RT_LABEL(avra_vgate_claim));
+extern const char avra_rt_held_avra_vgate_ended __asm__(AVRA_RT_LABEL(avra_vgate_ended));
+extern const char avra_rt_held_avra_vgate_open __asm__(AVRA_RT_LABEL(avra_vgate_open));
+extern const char avra_rt_held_avra_vtask_asked __asm__(AVRA_RT_LABEL(avra_vtask_asked));
+extern const char avra_rt_held_avra_vtask_asker __asm__(AVRA_RT_LABEL(avra_vtask_asker));
+extern const char avra_rt_held_avra_vtask_cancel __asm__(AVRA_RT_LABEL(avra_vtask_cancel));
+extern const char avra_rt_held_avra_vtask_claim __asm__(AVRA_RT_LABEL(avra_vtask_claim));
+extern const char avra_rt_held_avra_vtask_cut __asm__(AVRA_RT_LABEL(avra_vtask_cut));
+extern const char avra_rt_held_avra_vtask_end __asm__(AVRA_RT_LABEL(avra_vtask_end));
+extern const char avra_rt_held_avra_vtask_enter __asm__(AVRA_RT_LABEL(avra_vtask_enter));
+extern const char avra_rt_held_avra_vtask_free __asm__(AVRA_RT_LABEL(avra_vtask_free));
+extern const char avra_rt_held_avra_vtask_inherits __asm__(AVRA_RT_LABEL(avra_vtask_inherits));
+extern const char avra_rt_held_avra_vtask_interrupted __asm__(AVRA_RT_LABEL(avra_vtask_interrupted));
+extern const char avra_rt_held_avra_vtask_join __asm__(AVRA_RT_LABEL(avra_vtask_join));
+extern const char avra_rt_held_avra_vtask_joins __asm__(AVRA_RT_LABEL(avra_vtask_joins));
+extern const char avra_rt_held_avra_vtask_new_at __asm__(AVRA_RT_LABEL(avra_vtask_new_at));
+extern const char avra_rt_held_avra_vtask_next __asm__(AVRA_RT_LABEL(avra_vtask_next));
+extern const char avra_rt_held_avra_vtask_park __asm__(AVRA_RT_LABEL(avra_vtask_park));
+extern const char avra_rt_held_avra_vtask_park_fd __asm__(AVRA_RT_LABEL(avra_vtask_park_fd));
+extern const char avra_rt_held_avra_vtask_passed __asm__(AVRA_RT_LABEL(avra_vtask_passed));
+extern const char avra_rt_held_avra_vtask_ready __asm__(AVRA_RT_LABEL(avra_vtask_ready));
+extern const char avra_rt_held_avra_vtask_rest __asm__(AVRA_RT_LABEL(avra_vtask_rest));
+extern const char avra_rt_held_avra_vtask_settle __asm__(AVRA_RT_LABEL(avra_vtask_settle));
+extern const char avra_rt_held_avra_vtask_shield_enter __asm__(AVRA_RT_LABEL(avra_vtask_shield_enter));
+extern const char avra_rt_held_avra_vtask_shield_leave __asm__(AVRA_RT_LABEL(avra_vtask_shield_leave));
+extern const char avra_rt_held_avra_vtask_shielded __asm__(AVRA_RT_LABEL(avra_vtask_shielded));
+extern const char avra_rt_held_avra_vtask_sited __asm__(AVRA_RT_LABEL(avra_vtask_sited));
+extern const char avra_rt_held_avra_vtask_sleep __asm__(AVRA_RT_LABEL(avra_vtask_sleep));
+extern const char avra_rt_held_avra_vtask_tick_cold __asm__(AVRA_RT_LABEL(avra_vtask_tick_cold));
+extern const char avra_rt_held_avra_vtask_timed_out __asm__(AVRA_RT_LABEL(avra_vtask_timed_out));
+extern const char avra_rt_held_avra_vtask_unwinding __asm__(AVRA_RT_LABEL(avra_vtask_unwinding));
+extern const char avra_rt_held_avra_vtask_wait_fd __asm__(AVRA_RT_LABEL(avra_vtask_wait_fd));
+extern const char avra_rt_held_avra_vtask_wait_gate __asm__(AVRA_RT_LABEL(avra_vtask_wait_gate));
+extern const char avra_rt_held_avra_vtask_wait_sig __asm__(AVRA_RT_LABEL(avra_vtask_wait_sig));
+extern const char avra_rt_held_avra_vtask_wait_until __asm__(AVRA_RT_LABEL(avra_vtask_wait_until));
+extern const char avra_rt_held_avra_vtask_within __asm__(AVRA_RT_LABEL(avra_vtask_within));
+extern const char avra_rt_held_avra_vtask_within_end __asm__(AVRA_RT_LABEL(avra_vtask_within_end));
+extern const char avra_rt_held_avra_vtask_yield_met __asm__(AVRA_RT_LABEL(avra_vtask_yield_met));
+extern const char avra_rt_held_avra_vtask_sleep_host __asm__(AVRA_RT_LABEL(avra_vtask_sleep_host));
+extern const char avra_rt_held_avra_cores_claimed __asm__(AVRA_RT_LABEL(avra_cores_claimed));
+extern const char avra_rt_held_avra_cores_finished __asm__(AVRA_RT_LABEL(avra_cores_finished));
+extern const char avra_rt_held_avra_cores_heir __asm__(AVRA_RT_LABEL(avra_cores_heir));
+extern const char avra_rt_held_avra_cores_heir_gone __asm__(AVRA_RT_LABEL(avra_cores_heir_gone));
+extern const char avra_rt_held_avra_cores_killed __asm__(AVRA_RT_LABEL(avra_cores_killed));
+extern const char avra_rt_held_avra_cores_stderr_to __asm__(AVRA_RT_LABEL(avra_cores_stderr_to));
+extern const char avra_rt_held_avra_shared_apart_view __asm__(AVRA_RT_LABEL(avra_shared_apart_view));
+extern const char avra_rt_held_avra_shared_awaited __asm__(AVRA_RT_LABEL(avra_shared_awaited));
+extern const char avra_rt_held_avra_shared_claimed __asm__(AVRA_RT_LABEL(avra_shared_claimed));
+extern const char avra_rt_held_avra_shared_end __asm__(AVRA_RT_LABEL(avra_shared_end));
+extern const char avra_rt_held_avra_shared_ended __asm__(AVRA_RT_LABEL(avra_shared_ended));
+extern const char avra_rt_held_avra_shared_kept __asm__(AVRA_RT_LABEL(avra_shared_kept));
+extern const char avra_rt_held_avra_shared_let_go __asm__(AVRA_RT_LABEL(avra_shared_let_go));
+extern const char avra_rt_held_avra_shared_logged __asm__(AVRA_RT_LABEL(avra_shared_logged));
+extern const char avra_rt_held_avra_shared_logged_end __asm__(AVRA_RT_LABEL(avra_shared_logged_end));
+extern const char avra_rt_held_avra_shared_logged_start __asm__(AVRA_RT_LABEL(avra_shared_logged_start));
+extern const char avra_rt_held_avra_shared_made __asm__(AVRA_RT_LABEL(avra_shared_made));
+extern const char avra_rt_held_avra_shared_start __asm__(AVRA_RT_LABEL(avra_shared_start));
+extern const char avra_rt_held_avra_shared_view __asm__(AVRA_RT_LABEL(avra_shared_view));
 __attribute__((used)) static const void* const avra_rt_held[] = {
     &avra_rt_held_avra_qtrace,
     &avra_rt_held_avra_census_quiet,
@@ -757,6 +851,100 @@ __attribute__((used)) static const void* const avra_rt_held[] = {
     &avra_rt_held_avra_exec_self,
     &avra_rt_held_avra_spawn_status,
     &avra_rt_held_avra_spawn_in,
+    &avra_rt_held_avra_debug,
+    &avra_rt_held_avra_errno_again,
+    &avra_rt_held_avra_errno_invalid,
+    &avra_rt_held_avra_errno_timed_out,
+    &avra_rt_held_avra_float_add,
+    &avra_rt_held_avra_float_sub,
+    &avra_rt_held_avra_float_mul,
+    &avra_rt_held_avra_float_div,
+    &avra_rt_held_avra_float_eq,
+    &avra_rt_held_avra_float_ne,
+    &avra_rt_held_avra_float_lt,
+    &avra_rt_held_avra_float_le,
+    &avra_rt_held_avra_float_gt,
+    &avra_rt_held_avra_float_ge,
+    &avra_rt_held_avra_float_bits,
+    &avra_rt_held_avra_float_fits,
+    &avra_rt_held_avra_str_parsed_float,
+    &avra_rt_held_avra_str_parses_float,
+    &avra_rt_held_avra_main_cancelled_words,
+    &avra_rt_held_avra_ptr_at,
+    &avra_rt_held_avra_mem_live,
+    &avra_rt_held_avra_host_is_dir,
+    &avra_rt_held_avra_selfhost_file_exists,
+    &avra_rt_held_avra_self_dir,
+    &avra_rt_held_avra_self_path,
+    &avra_rt_held_avra_selfhost_argc,
+    &avra_rt_held_avra_selfhost_get_arg_cstr,
+    &avra_rt_held_avra_process_exit,
+    &avra_rt_held_avra_case_clock_virtual,
+    &avra_rt_held_avra_sched_guest_waits,
+    &avra_rt_held_avra_sched_pick_links,
+    &avra_rt_held_avra_sched_run_begins,
+    &avra_rt_held_avra_sched_run_ends,
+    &avra_rt_held_avra_sched_runs_wanted,
+    &avra_rt_held_avra_sched_schedule_at,
+    &avra_rt_held_avra_sched_timers,
+    &avra_rt_held_avra_vgate_claim,
+    &avra_rt_held_avra_vgate_ended,
+    &avra_rt_held_avra_vgate_open,
+    &avra_rt_held_avra_vtask_asked,
+    &avra_rt_held_avra_vtask_asker,
+    &avra_rt_held_avra_vtask_cancel,
+    &avra_rt_held_avra_vtask_claim,
+    &avra_rt_held_avra_vtask_cut,
+    &avra_rt_held_avra_vtask_end,
+    &avra_rt_held_avra_vtask_enter,
+    &avra_rt_held_avra_vtask_free,
+    &avra_rt_held_avra_vtask_inherits,
+    &avra_rt_held_avra_vtask_interrupted,
+    &avra_rt_held_avra_vtask_join,
+    &avra_rt_held_avra_vtask_joins,
+    &avra_rt_held_avra_vtask_new_at,
+    &avra_rt_held_avra_vtask_next,
+    &avra_rt_held_avra_vtask_park,
+    &avra_rt_held_avra_vtask_park_fd,
+    &avra_rt_held_avra_vtask_passed,
+    &avra_rt_held_avra_vtask_ready,
+    &avra_rt_held_avra_vtask_rest,
+    &avra_rt_held_avra_vtask_settle,
+    &avra_rt_held_avra_vtask_shield_enter,
+    &avra_rt_held_avra_vtask_shield_leave,
+    &avra_rt_held_avra_vtask_shielded,
+    &avra_rt_held_avra_vtask_sited,
+    &avra_rt_held_avra_vtask_sleep,
+    &avra_rt_held_avra_vtask_tick_cold,
+    &avra_rt_held_avra_vtask_timed_out,
+    &avra_rt_held_avra_vtask_unwinding,
+    &avra_rt_held_avra_vtask_wait_fd,
+    &avra_rt_held_avra_vtask_wait_gate,
+    &avra_rt_held_avra_vtask_wait_sig,
+    &avra_rt_held_avra_vtask_wait_until,
+    &avra_rt_held_avra_vtask_within,
+    &avra_rt_held_avra_vtask_within_end,
+    &avra_rt_held_avra_vtask_yield_met,
+    &avra_rt_held_avra_vtask_sleep_host,
+    &avra_rt_held_avra_cores_claimed,
+    &avra_rt_held_avra_cores_finished,
+    &avra_rt_held_avra_cores_heir,
+    &avra_rt_held_avra_cores_heir_gone,
+    &avra_rt_held_avra_cores_killed,
+    &avra_rt_held_avra_cores_stderr_to,
+    &avra_rt_held_avra_shared_apart_view,
+    &avra_rt_held_avra_shared_awaited,
+    &avra_rt_held_avra_shared_claimed,
+    &avra_rt_held_avra_shared_end,
+    &avra_rt_held_avra_shared_ended,
+    &avra_rt_held_avra_shared_kept,
+    &avra_rt_held_avra_shared_let_go,
+    &avra_rt_held_avra_shared_logged,
+    &avra_rt_held_avra_shared_logged_end,
+    &avra_rt_held_avra_shared_logged_start,
+    &avra_rt_held_avra_shared_made,
+    &avra_rt_held_avra_shared_start,
+    &avra_rt_held_avra_shared_view,
 };
 #else
 _Static_assert(__builtin_types_compatible_p(__typeof__(avra_qtrace(AVRA_RT_PTR)), void),
@@ -1453,6 +1641,194 @@ _Static_assert(__builtin_types_compatible_p(__typeof__(avra_spawn_status(AVRA_RT
     "avra_spawn_status: its row answers i64, so its C body answers int64_t");
 _Static_assert(__builtin_types_compatible_p(__typeof__(avra_spawn_in(AVRA_RT_PTR, AVRA_RT_PTR, AVRA_RT_PTR)), int64_t),
     "avra_spawn_in: its row answers i64, so its C body answers int64_t");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_debug(AVRA_RT_PTR)), void),
+    "avra_debug: its row answers void, so its C body answers void");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_errno_again()), int64_t),
+    "avra_errno_again: its row answers i64, so its C body answers int64_t");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_errno_invalid()), int64_t),
+    "avra_errno_invalid: its row answers i64, so its C body answers int64_t");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_errno_timed_out()), int64_t),
+    "avra_errno_timed_out: its row answers i64, so its C body answers int64_t");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_float_add(AVRA_RT_I64, AVRA_RT_I64)), int64_t),
+    "avra_float_add: its row answers i64, so its C body answers int64_t");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_float_sub(AVRA_RT_I64, AVRA_RT_I64)), int64_t),
+    "avra_float_sub: its row answers i64, so its C body answers int64_t");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_float_mul(AVRA_RT_I64, AVRA_RT_I64)), int64_t),
+    "avra_float_mul: its row answers i64, so its C body answers int64_t");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_float_div(AVRA_RT_I64, AVRA_RT_I64)), int64_t),
+    "avra_float_div: its row answers i64, so its C body answers int64_t");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_float_eq(AVRA_RT_I64, AVRA_RT_I64)), int64_t),
+    "avra_float_eq: its row answers i64, so its C body answers int64_t");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_float_ne(AVRA_RT_I64, AVRA_RT_I64)), int64_t),
+    "avra_float_ne: its row answers i64, so its C body answers int64_t");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_float_lt(AVRA_RT_I64, AVRA_RT_I64)), int64_t),
+    "avra_float_lt: its row answers i64, so its C body answers int64_t");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_float_le(AVRA_RT_I64, AVRA_RT_I64)), int64_t),
+    "avra_float_le: its row answers i64, so its C body answers int64_t");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_float_gt(AVRA_RT_I64, AVRA_RT_I64)), int64_t),
+    "avra_float_gt: its row answers i64, so its C body answers int64_t");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_float_ge(AVRA_RT_I64, AVRA_RT_I64)), int64_t),
+    "avra_float_ge: its row answers i64, so its C body answers int64_t");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_float_bits(AVRA_RT_PTR)), int64_t),
+    "avra_float_bits: its row answers i64, so its C body answers int64_t");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_float_fits(AVRA_RT_PTR)), int64_t),
+    "avra_float_fits: its row answers i64, so its C body answers int64_t");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_str_parsed_float(AVRA_RT_PTR)), double),
+    "avra_str_parsed_float: its row answers f64, so its C body answers double");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_str_parses_float(AVRA_RT_PTR)), int64_t),
+    "avra_str_parses_float: its row answers i64, so its C body answers int64_t");
+_Static_assert(__builtin_classify_type(avra_main_cancelled_words(AVRA_RT_I64)) == AVRA_RT_POINTER,
+    "avra_main_cancelled_words: its row answers ptr, so its C body answers a pointer");
+_Static_assert(__builtin_classify_type(avra_ptr_at(AVRA_RT_I64)) == AVRA_RT_POINTER,
+    "avra_ptr_at: its row answers ptr, so its C body answers a pointer");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_mem_live()), int64_t),
+    "avra_mem_live: its row answers i64, so its C body answers int64_t");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_host_is_dir(AVRA_RT_PTR)), int64_t),
+    "avra_host_is_dir: its row answers i64, so its C body answers int64_t");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_selfhost_file_exists(AVRA_RT_PTR)), int64_t),
+    "avra_selfhost_file_exists: its row answers i64, so its C body answers int64_t");
+_Static_assert(__builtin_classify_type(avra_self_dir()) == AVRA_RT_POINTER,
+    "avra_self_dir: its row answers ptr, so its C body answers a pointer");
+_Static_assert(__builtin_classify_type(avra_self_path()) == AVRA_RT_POINTER,
+    "avra_self_path: its row answers ptr, so its C body answers a pointer");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_selfhost_argc()), int64_t),
+    "avra_selfhost_argc: its row answers i64, so its C body answers int64_t");
+_Static_assert(__builtin_classify_type(avra_selfhost_get_arg_cstr(AVRA_RT_I64)) == AVRA_RT_POINTER,
+    "avra_selfhost_get_arg_cstr: its row answers ptr, so its C body answers a pointer");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_process_exit(AVRA_RT_I64)), void),
+    "avra_process_exit: its row answers void, so its C body answers void");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_case_clock_virtual()), int64_t),
+    "avra_case_clock_virtual: its row answers i64, so its C body answers int64_t");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_sched_guest_waits()), void),
+    "avra_sched_guest_waits: its row answers void, so its C body answers void");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_sched_pick_links()), int64_t),
+    "avra_sched_pick_links: its row answers i64, so its C body answers int64_t");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_sched_run_begins()), void),
+    "avra_sched_run_begins: its row answers void, so its C body answers void");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_sched_run_ends()), void),
+    "avra_sched_run_ends: its row answers void, so its C body answers void");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_sched_runs_wanted()), int64_t),
+    "avra_sched_runs_wanted: its row answers i64, so its C body answers int64_t");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_sched_schedule_at(AVRA_RT_I64)), int64_t),
+    "avra_sched_schedule_at: its row answers i64, so its C body answers int64_t");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_sched_timers()), int64_t),
+    "avra_sched_timers: its row answers i64, so its C body answers int64_t");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_vgate_claim(AVRA_RT_I64, AVRA_RT_PTR)), int64_t),
+    "avra_vgate_claim: its row answers i64, so its C body answers int64_t");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_vgate_ended(AVRA_RT_PTR, AVRA_RT_I64)), void),
+    "avra_vgate_ended: its row answers void, so its C body answers void");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_vgate_open(AVRA_RT_PTR)), void),
+    "avra_vgate_open: its row answers void, so its C body answers void");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_vtask_asked(AVRA_RT_I64)), int64_t),
+    "avra_vtask_asked: its row answers i64, so its C body answers int64_t");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_vtask_asker(AVRA_RT_I64)), int64_t),
+    "avra_vtask_asker: its row answers i64, so its C body answers int64_t");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_vtask_cancel(AVRA_RT_I64, AVRA_RT_I64)), void),
+    "avra_vtask_cancel: its row answers void, so its C body answers void");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_vtask_claim(AVRA_RT_I64)), int64_t),
+    "avra_vtask_claim: its row answers i64, so its C body answers int64_t");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_vtask_cut(AVRA_RT_I64)), int64_t),
+    "avra_vtask_cut: its row answers i64, so its C body answers int64_t");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_vtask_end(AVRA_RT_I64)), void),
+    "avra_vtask_end: its row answers void, so its C body answers void");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_vtask_enter(AVRA_RT_I64, AVRA_RT_PTR)), int64_t),
+    "avra_vtask_enter: its row answers i64, so its C body answers int64_t");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_vtask_free(AVRA_RT_I64)), void),
+    "avra_vtask_free: its row answers void, so its C body answers void");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_vtask_inherits(AVRA_RT_I64, AVRA_RT_I64)), void),
+    "avra_vtask_inherits: its row answers void, so its C body answers void");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_vtask_interrupted(AVRA_RT_I64)), int64_t),
+    "avra_vtask_interrupted: its row answers i64, so its C body answers int64_t");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_vtask_join(AVRA_RT_I64, AVRA_RT_PTR)), int64_t),
+    "avra_vtask_join: its row answers i64, so its C body answers int64_t");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_vtask_joins(AVRA_RT_I64, AVRA_RT_I64)), void),
+    "avra_vtask_joins: its row answers void, so its C body answers void");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_vtask_new_at(AVRA_RT_I64, AVRA_RT_I64)), int64_t),
+    "avra_vtask_new_at: its row answers i64, so its C body answers int64_t");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_vtask_next()), int64_t),
+    "avra_vtask_next: its row answers i64, so its C body answers int64_t");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_vtask_park(AVRA_RT_I64)), int64_t),
+    "avra_vtask_park: its row answers i64, so its C body answers int64_t");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_vtask_park_fd(AVRA_RT_I64, AVRA_RT_I64, AVRA_RT_I64, AVRA_RT_I64)), int64_t),
+    "avra_vtask_park_fd: its row answers i64, so its C body answers int64_t");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_vtask_passed(AVRA_RT_I64, AVRA_RT_I64)), void),
+    "avra_vtask_passed: its row answers void, so its C body answers void");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_vtask_ready(AVRA_RT_I64)), void),
+    "avra_vtask_ready: its row answers void, so its C body answers void");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_vtask_rest(AVRA_RT_I64)), int64_t),
+    "avra_vtask_rest: its row answers i64, so its C body answers int64_t");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_vtask_settle(AVRA_RT_I64, AVRA_RT_PTR)), int64_t),
+    "avra_vtask_settle: its row answers i64, so its C body answers int64_t");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_vtask_shield_enter(AVRA_RT_I64)), void),
+    "avra_vtask_shield_enter: its row answers void, so its C body answers void");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_vtask_shield_leave(AVRA_RT_I64)), void),
+    "avra_vtask_shield_leave: its row answers void, so its C body answers void");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_vtask_shielded(AVRA_RT_I64)), int64_t),
+    "avra_vtask_shielded: its row answers i64, so its C body answers int64_t");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_vtask_sited(AVRA_RT_I64, AVRA_RT_PTR)), void),
+    "avra_vtask_sited: its row answers void, so its C body answers void");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_vtask_sleep(AVRA_RT_I64, AVRA_RT_I64)), void),
+    "avra_vtask_sleep: its row answers void, so its C body answers void");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_vtask_tick_cold(AVRA_RT_I64)), int64_t),
+    "avra_vtask_tick_cold: its row answers i64, so its C body answers int64_t");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_vtask_timed_out(AVRA_RT_I64)), int64_t),
+    "avra_vtask_timed_out: its row answers i64, so its C body answers int64_t");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_vtask_unwinding(AVRA_RT_I64)), int64_t),
+    "avra_vtask_unwinding: its row answers i64, so its C body answers int64_t");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_vtask_wait_fd(AVRA_RT_I64, AVRA_RT_I64, AVRA_RT_I64, AVRA_RT_I64, AVRA_RT_I64)), void),
+    "avra_vtask_wait_fd: its row answers void, so its C body answers void");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_vtask_wait_gate(AVRA_RT_I64, AVRA_RT_PTR, AVRA_RT_I64, AVRA_RT_I64)), void),
+    "avra_vtask_wait_gate: its row answers void, so its C body answers void");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_vtask_wait_sig(AVRA_RT_I64, AVRA_RT_I64, AVRA_RT_I64, AVRA_RT_I64)), void),
+    "avra_vtask_wait_sig: its row answers void, so its C body answers void");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_vtask_wait_until(AVRA_RT_I64, AVRA_RT_I64, AVRA_RT_I64, AVRA_RT_I64)), void),
+    "avra_vtask_wait_until: its row answers void, so its C body answers void");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_vtask_within(AVRA_RT_I64, AVRA_RT_I64)), int64_t),
+    "avra_vtask_within: its row answers i64, so its C body answers int64_t");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_vtask_within_end(AVRA_RT_I64, AVRA_RT_I64)), int64_t),
+    "avra_vtask_within_end: its row answers i64, so its C body answers int64_t");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_vtask_yield_met(AVRA_RT_I64)), void),
+    "avra_vtask_yield_met: its row answers void, so its C body answers void");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_vtask_sleep_host(AVRA_RT_I64, AVRA_RT_I64)), void),
+    "avra_vtask_sleep_host: its row answers void, so its C body answers void");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_cores_claimed(AVRA_RT_I64)), int64_t),
+    "avra_cores_claimed: its row answers i64, so its C body answers int64_t");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_cores_finished(AVRA_RT_I64)), int64_t),
+    "avra_cores_finished: its row answers i64, so its C body answers int64_t");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_cores_heir(AVRA_RT_I64)), int64_t),
+    "avra_cores_heir: its row answers i64, so its C body answers int64_t");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_cores_heir_gone()), int64_t),
+    "avra_cores_heir_gone: its row answers i64, so its C body answers int64_t");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_cores_killed(AVRA_RT_I64, AVRA_RT_I64)), int64_t),
+    "avra_cores_killed: its row answers i64, so its C body answers int64_t");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_cores_stderr_to(AVRA_RT_PTR)), int64_t),
+    "avra_cores_stderr_to: its row answers i64, so its C body answers int64_t");
+_Static_assert(__builtin_classify_type(avra_shared_apart_view(AVRA_RT_PTR)) == AVRA_RT_POINTER,
+    "avra_shared_apart_view: its row answers ptr, so its C body answers a pointer");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_shared_awaited(AVRA_RT_PTR, AVRA_RT_I64, AVRA_RT_I64, AVRA_RT_I64)), int64_t),
+    "avra_shared_awaited: its row answers i64, so its C body answers int64_t");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_shared_claimed(AVRA_RT_PTR, AVRA_RT_I64, AVRA_RT_I64)), int64_t),
+    "avra_shared_claimed: its row answers i64, so its C body answers int64_t");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_shared_end(AVRA_RT_PTR, AVRA_RT_I64, AVRA_RT_I64, AVRA_RT_I64)), int64_t),
+    "avra_shared_end: its row answers i64, so its C body answers int64_t");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_shared_ended(AVRA_RT_PTR)), void),
+    "avra_shared_ended: its row answers void, so its C body answers void");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_shared_kept(AVRA_RT_PTR, AVRA_RT_I64, AVRA_RT_I64, AVRA_RT_I64, AVRA_RT_PTR, AVRA_RT_I64)), int64_t),
+    "avra_shared_kept: its row answers i64, so its C body answers int64_t");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_shared_let_go(AVRA_RT_PTR, AVRA_RT_I64, AVRA_RT_I64)), int64_t),
+    "avra_shared_let_go: its row answers i64, so its C body answers int64_t");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_shared_logged(AVRA_RT_PTR, AVRA_RT_I64)), int64_t),
+    "avra_shared_logged: its row answers i64, so its C body answers int64_t");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_shared_logged_end(AVRA_RT_PTR, AVRA_RT_I64, AVRA_RT_I64)), int64_t),
+    "avra_shared_logged_end: its row answers i64, so its C body answers int64_t");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_shared_logged_start(AVRA_RT_PTR, AVRA_RT_I64, AVRA_RT_I64)), int64_t),
+    "avra_shared_logged_start: its row answers i64, so its C body answers int64_t");
+_Static_assert(__builtin_classify_type(avra_shared_made(AVRA_RT_I64, AVRA_RT_I64)) == AVRA_RT_POINTER,
+    "avra_shared_made: its row answers ptr, so its C body answers a pointer");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_shared_start(AVRA_RT_PTR, AVRA_RT_I64, AVRA_RT_I64, AVRA_RT_I64)), int64_t),
+    "avra_shared_start: its row answers i64, so its C body answers int64_t");
+_Static_assert(__builtin_classify_type(avra_shared_view(AVRA_RT_PTR)) == AVRA_RT_POINTER,
+    "avra_shared_view: its row answers ptr, so its C body answers a pointer");
 _Static_assert(MARK_OWNED == 1,
     "MARK_OWNED: the compiler reads a cell's mark as bit 1, so runtime/avra_box.h gives it that bit");
 _Static_assert(MARK_ABSENT == 2,

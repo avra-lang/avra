@@ -36,7 +36,7 @@ reach_cap=${WASM_ROUTES_REACH_CAP:-8192}
 bytes_of() { # fixture
     pkg="$work/$1"
     cp -R "$here/wasm-routes/$1" "$pkg"
-    w=$(sh "$here/capped.sh" --last "$avra" build --target "$target" "$pkg" 2>/dev/null) || w=""
+    w=$(sh "$here/capped.sh" --last "$avra" build --release --target "$target" "$pkg" 2>/dev/null) || w=""
     [ -f "$w" ] || { echo ""; return; }
     stat -c%s "$w" 2>/dev/null || stat -f%z "$w"
 }

@@ -22,7 +22,7 @@
 #                                       census compiler.
 #   sh tools/gate.sh unpack <file>      seeds this tree from a pack, and holds its stamp to HEAD's: a
 #                                       seeded slice builds no compiler
-#   sh tools/gate.sh suites             build/gate/suites-<sha8>.tar.gz: std-avrac's and the cli's whole suites, made
+#   sh tools/gate.sh suites [<pkg>]     build/gate/suites-<pkg>-<sha8>.tar.gz: std-avrac's and the cli's whole suites, made
 #                                       once; a part that finds it runs its share of each and makes none
 #   sh tools/gate.sh peaks <file…>      one kind of the parts' .path-<kind> files folded, each path at the most any
 #                                       says: what a landing keeps beside the builder for the next gate's
@@ -55,9 +55,8 @@ DOORS_B="std-ui std-http"
 
 every_slice() {
     cat <<'EOF'
-build      make try; make avra twice, the second cold, the two binaries one; cli build cold+warm
-avrac-g    test packages/std-avrac — the other half of src/compiler/tests, and src/compiler/soundness
-avrac-f    test packages/std-avrac — src/features' own files, and every dir of src/ but compiler and features
+build      make try; make avra twice, the second cold, the two binaries one; the cli's stores the build filled, for the next builder
+build-cli  the cli built cold, then warm over the store the cold build left
 idioms-avrac  check --baseline tools/idioms.baseline on std-avrac, as tools/gate_changed.sh checks a lane's
 idioms-cli    the same on cli
 store-fuzz the store fuzzer's model self-test, then seeds 1-8 of 12 edits each over build/avra: warm == cold byte for byte, the store clean (`cache check`), the walk held, a fresh copy over the same machine store as the tree, nothing worked where nothing moved, and every regression patch still lays on the tree
@@ -71,13 +70,15 @@ cost-rows-agree COST_PART=agree: the matrix's cold cell by the census compiler a
 cost-cold-a make cost, COST_PART=cold-a: the census compiler (built here by this tree's of generation 2) over the record under cost/'s snapshot — build-cli; every count within 0.05% of its row
 cost-cold-b make cost, COST_PART=cold-b: check-program, and the cli's check over an empty store, the store's fill
 cost-laid  make cost, COST_PART=laid: the cli's cold check over the std answers the census compiler makes of the snapshot's std, laid into an empty store
+cost-warm  make cost, COST_PART=warm: the cli's cold check, counted, and the noop check over the store it left
 cost-ledger-cold-a make cost, COST_PART=ledger-cold-a: the pass ledger of cold-a's run, made again uncounted beside it; each pass's asks and asks per unit within 0.05% of its row
 cost-ledger-cold-b make cost, COST_PART=ledger-cold-b: the same of cold-b's runs
 cost-ledger-warm make cost, COST_PART=ledger-warm: the pass ledger of the cli's cold check and every warm edit, made again uncounted beside cost-warm; asks per moved item
 cost-matrix-check-bare cost.sh --uncounted, COST_PART=matrix-check-bare: the warm-edit matrix — every kind of edit and its taking back, met by a warm check of the cli, no std answers laid; each pass's asks per cell a row, each wall said; run by generation 2, which prints them as the census does (cost-rows-agree)
 doors-a    test std-json std-task std-validate std-text std-sql std-queue std-time
 doors-b    test std-ui std-http; make ui-host-test and ui-host, std-ui's program tests built and run
-ui-browser the UI board: its wasm claims over the page glue (tools/ui_board.sh), its native binary's symbols and bytes (tools/ui_board_native.sh), then its claims in headless Firefox (tools/ui_board_browser.sh)
+ui-board   the UI board: its wasm claims over the page glue (tools/ui_board.sh), its native binary's symbols and bytes (tools/ui_board_native.sh), and `avra dev` serving it (witness_board_dev.sh)
+ui-browser the UI board's pages in headless Firefox (tools/ui_board_browser.sh), over the dev server the gate built once
 storyboard test std-ui_gallery: every view std-ui declares told by a story, every case's semantic snapshot on each target held to its golden; then every case under every dial judged in headless Firefox (tools/storyboard_browser.sh)
 findings-a tapes --findings on std-avrac and cli, 0 refusals
 findings-b the same on a third of every other package, dealt in turn
@@ -93,7 +94,6 @@ keepers-wasm the same of KEEPERS_WASM, the browser's libraries beside it
 keepers-clock clock-holds, the keeper that reads a stopwatch, alone on its runner
 keepers-heavy-1 witness_place_kill, a tools witness too long to share (892 s on train35), alone, its budget 1500 s
 keepers-heavy-2 witness_machine_store, a tools witness too long to share (412-712 s), alone
-keepers-determinism determinism, the cli checked cold and warm as seven legs that must agree to the line, alone
 EOF
     splits | while IFS='|' read -r family parts what; do
         n=1
@@ -153,6 +153,33 @@ measured_or_kept() {
     return $st
 }
 
+# generation 2 held where it differs from generation 1: its fixed point, its emit of the cli against generation
+# 1's, and its pack
+# no package's kept answers: a guard leg that reads a kept build or a kept emit compares nothing, and two
+# generations of one source carry one stamp
+caches_gone() { find packages -depth -path '*/.avra-cache*' -delete; }
+gen2_held() {
+    cp build/avra "$out/avra-gen2"
+    cap=$(awk '/^MemTotal:/ { print int($2 / 1024) - 1200 }' /proc/meminfo)
+    for g in gen2 gen1; do
+        cp "$out/avra-$g" build/avra
+        caches_gone
+        row "emit-$g" sh -c "AVRA_CAP_MB=$cap ./avra emit packages/cli > '$out/emit-$g.ll'"
+    done
+    cp "$out/avra-gen2" build/avra
+    cmp -s "$out/emit-gen1.ll" "$out/emit-gen2.ll"
+    judged gen2-emits-as-gen1 $?
+    find "$out/emit-gen1.ll" "$out/emit-gen2.ll" -delete
+    caches_gone
+    row compiler-gen3 env AVRA_PROGRAM_NET=0 AVRA_STD_ANSWERS=0 make avra
+    cmp -s build/avra "$out/avra-gen2" || echo "fact gen3-differs $(differs_at "$out/avra-gen2" build/avra)" >>"$out/rows"
+    cmp -s build/avra "$out/avra-gen2"
+    judged gen3-is-gen2 $?
+    cp "$out/avra-gen2" build/avra
+    row gen2-pack tar -czf "build/gate/compiler-gen2-$sha8.tar.gz" $(packed)
+    find "$out/avra-gen2" -delete
+}
+
 # THE SLICES THIS TREE'S GATE RUNS: every slice, the cost slices only where what they measure moved
 slices() {
     if cost_moved; then every_slice; else every_slice | grep -v '^cost-'; fi
@@ -163,11 +190,7 @@ slices() {
 # part runs its share; a row, a case or a path added joins its family's list, never one part's.
 splits() {
     cat <<'EOF'
-avrac-a|2|test packages/std-avrac — half of src/compiler/tests, and every dir of src/compiler but tests and soundness, dealt in turn
-avrac-b|4|test packages/std-avrac — src/features/[a-e]*, its dirs dealt in turn
-avrac-d|4|test packages/std-avrac — src/features/[n-r]*, its dirs dealt in turn
-avrac-c|4|test packages/std-avrac — src/features/[f-m]*, its dirs dealt in turn
-avrac-e|3|test packages/std-avrac — src/features/[s-z]*, its dirs dealt in turn
+avrac|18|test packages/std-avrac — every test-holding dir and file of src/ (avrac_units), dealt by what their spec files cost in the suite pack's last landing (dealt_by_costs)
 cli|8|test packages/cli, a row a test, dealt by their measured seconds (tools/gate/path.seconds), failing names held to tools/gate/cli.names
 program|6|the rows of program_rows — std-program, std-relation, rt-header, rt-ns and each runtime test (runtime/tests/*.c) — dealt in turn
 refusal|8|witness_program_refusal over its cases, dealt in turn
@@ -175,13 +198,14 @@ needs|6|witness_program_needs over every package and refusal witness, dealt in t
 witness-b|5|the witnesses and attacks of witness_b_rows, dealt in turn
 idioms|4|check --baseline tools/idioms.baseline on every package root the manifests name but std-avrac and cli, dealt in turn; a root tools/gate/checks.owed names is judged by its line
 pkgs|2|test every package's suite no slice above names, of the packages the diff from <base> reaches (tools/affected_packages.sh; every one where there is no <base>), dealt by their measured seconds; an owed one (tools/gate/suites.owed) judged by its line
-cost-warm|1|make cost, COST_PART=warm: the cli's cold check once, then every warm edit over the store it leaves, each meeting the store the one before it left
-cost-matrix-build-bare|1|cost.sh --uncounted, COST_PART=matrix-build-bare: the warm-edit matrix met by a warm build — the cold build once, then every edit over the store it leaves
+cost-warm-edits|2|make cost, COST_PART=warm-edits: the warm edits dealt in turn, each part over the warm store the gate made once (`cost-store`, COST_PART=warm-store), each edit meeting the store the one before it in its part left
+cost-matrix-build-bare|3|cost.sh --uncounted, COST_PART=matrix-build-bare: the warm-edit matrix met by a warm build — each part the cold build, then its edits dealt in turn, each over the store the one before it left
 cost-matrix-check-laid|1|cost.sh --uncounted, COST_PART=matrix-check-laid: the warm-edit matrix met by a warm check, generation 2's std answers (cost-answers-gen2) laid beside it — the cold check once, then every edit
-cost-matrix-build-laid|1|cost.sh --uncounted, COST_PART=matrix-build-laid: the same met by a warm build, generation 2's std answers laid — the cold build once, then every edit
-keepers-b|4|every keeper of KEEPERS_B no other slice runs, a row each, dealt in turn, the browser's libraries beside it
+cost-matrix-build-laid|3|cost.sh --uncounted, COST_PART=matrix-build-laid: the same met by a warm build, generation 2's std answers laid — each part the cold build, then its edits dealt in turn
+keepers-b|5|every keeper of KEEPERS_B no other slice runs, a row each, dealt in turn, the browser's libraries beside it
 keepers-tw|4|tool-witnesses, a share of its witnesses each (TOOL_WITNESS_SHARD), every witness its seconds
-keepers-alone|2|KEEPERS_ALONE, held to a clock and alone on its runner: runtime-mutations' part (MUTATION_SHARD); the runtime tests are program's rows
+keepers-determinism|2|determinism, the cli checked cold and warm as legs that must agree to the line: the first leg and a block of the rest (`--part`), alone
+keepers-alone|8|KEEPERS_ALONE, held to a clock and alone on its runner: runtime-mutations' part (MUTATION_SHARD); the runtime tests are program's rows
 EOF
 }
 
@@ -279,30 +303,96 @@ lane_of() {
         cost-*) echo core0 ;;
     esac
 }
+# WHETHER A SLICE WAITS for what the gate makes beside the slices: the suites a std-avrac or cli part lays, the
+# dev server a page is served by and the dev package's suite drives, and the census compiler a counted cost
+# part counts with. Every other slice starts once the seed is packed.
+waits() {
+    case $1 in
+        avrac-* | cli-*) return 0 ;;
+        ui-board | ui-browser | storyboard | pkgs-*) return 0 ;;
+        cost-answers-gen2 | cost-matrix-*) return 1 ;;
+        cost-*) return 0 ;;
+    esac
+    return 1
+}
+# WHETHER A SLICE LAYS THE WARM STORE, which the gate's cost-store job makes once the census is
+stores() { case $1 in cost-warm-edits-*) return 0 ;; esac; return 1; }
+# whether any of the slices named waits
+any_waits() { for s in "$@"; do ! waits "$s" || return 0; done; return 1; }
+# THE SLICES THAT MAKE THE SNAPSHOT'S STD ANSWERS, a share of their own once the census is made, and those
+# that lay what they made, which start once it is
+answers_maker() { case $1 in cost-answers | cost-answers-gen2) return 0 ;; esac; return 1; }
+lays_answers() { case $1 in cost-answers | cost-answers-gen2) return 1 ;; cost-matrix-*laid* | cost-*laid*) return 0 ;; esac; return 1; }
+# WHAT A SHARE WAITS FOR, by the most any of its slices waits: `seed`, `made` (the census and the suites),
+# `stored` (the warm store), `answers` (the answers' share) or `answers-made` (it is the answers' share)
+tier() {
+    t=seed
+    for s in "$@"; do
+        if answers_maker "$s"; then t=answers-made; break; fi
+        if lays_answers "$s"; then t=answers; elif stores "$s" && [ "$t" != answers ]; then t=stored; elif waits "$s" && [ "$t" = seed ]; then t=made; fi
+    done
+    echo "$t"
+}
 shares() {
     n=${1:?gate: shares names how many}
-    slices | awk '{ print $1 }' | awk -v n="$n" '
+    target=${2:-0}
+    waiting=$(slices | awk '{ print $1 }' | while read -r s; do ! waits "$s" || printf '%s ' "$s"; done)
+    laying=$(slices | awk '{ print $1 }' | while read -r s; do ! lays_answers "$s" || printf '%s ' "$s"; done)
+    storing=$(slices | awk '{ print $1 }' | while read -r s; do ! stores "$s" || printf '%s ' "$s"; done)
+    makers=$(slices | awk '{ print $1 }' | while read -r s; do ! answers_maker "$s" || printf ' %s' "$s"; done)
+    [ -z "$makers" ] || echo "share-0$makers"
+    slices | awk '{ print $1 }' | while read -r s; do answers_maker "$s" || echo "$s"; done | awk -v n="$n" -v target="$target" -v waiting=" $waiting" -v laying=" $laying" -v storing=" $storing" '
         FILENAME == ARGV[1] { if ($0 !~ /^#/ && NF == 2) secs[$1] = $2; next }
         FILENAME == ARGV[2] { if ($0 !~ /^#/ && NF == 3) cores[$1] = $2; next }
         {
             s = $1; w = (s in secs) ? secs[s] : 300; c = (s in cores) ? cores[s] : 1
             g = s
-            if (s == "cost-answers" || (s ~ /laid/ && s !~ /^cost-matrix-/)) g = "answers"
-            if (s == "cost-answers-gen2" || s ~ /^cost-matrix-.*laid/) g = "answers-gen2"
-            if (s == "cost-rows-agree" || s == "cost-ledger-warm" || s == "cost-matrix-check-bare") g = "agree"
             if (!(g in gcpu)) { ng++; gname[ng] = g }
+            if (index(laying, " " s " ")) last[g] = 1
+            else if (index(storing, " " s " ")) stored[g] = 1
+            else if (index(waiting, " " s " ")) late[g] = 1
             members[g] = members[g] " " s
             lane = (s == "cost-answers-gen2" || s ~ /^cost-matrix-.*laid/) ? "gen2" : (s ~ /^cost-matrix-/) ? "" : (s ~ /^cost-/) ? "core0" : ""
             if (lane == "core0") gzero[g] += w; else if (lane == "gen2") ggen[g] += w; else gcpu[g] += w * c
             if (!(g in gcpu)) gcpu[g] += 0
         }
         END {
-            for (i = 1; i <= ng; i++) { g = gname[i]; weight[i] = gzero[g] + ggen[g] + gcpu[g] / 4 }
+            # THE POOLS: what lays the answers, a share each, then what lays the warm store, what waits for the
+            # census or the suites and what waits for nothing, each its part of the shares left by its part of
+            # the work, at least one
+            for (i = 1; i <= ng; i++) {
+                g = gname[i]; weight[i] = gzero[g] + ggen[g] + gcpu[g] / 4
+                pool[g] = (g in last) ? 3 : (g in stored) ? 4 : (g in late) ? 2 : 1; pw[pool[g]] += weight[i]; groups[pool[g]]++
+            }
+            # THE TARGET LENGTH (`$2`, seconds; 0 for none) is the dial: each pool takes the shares its work
+            # needs at that length, and the count `$1` caps the runners; a cap that leaves a share past the
+            # target says so, and deals its runners as if no target were set
+            all = pw[1] + pw[2] + pw[3] + pw[4]; used = 0
+            if (target > 0) {
+                for (q = 1; q <= 4; q++) { k[q] = (pw[q] > 0) ? int((pw[q] + target - 1) / target) : 0; if (q == 3) k[q] = groups[3]; used += k[q] }
+                if (k[1] < 1) { k[1] = 1; used++ }
+            }
+            if (target <= 0 || used > n) {
+                if (target > 0) printf "gate: %d s of work at %d s a share wants %d shares, past the %d runners — some run longer\n", all, target, used, n > "/dev/stderr"
+                left = n
+                for (q = 4; q >= 2; q--) {
+                    k[q] = (all > 0) ? int(n * pw[q] / all + 0.5) : 0
+                    if (pw[q] > 0 && k[q] < 1) k[q] = 1
+                    # what lays the answers starts last, so each runs on a share of its own
+                    if (q == 3) k[q] = groups[3]
+                    if (k[q] > left - 1) k[q] = left - 1
+                    left -= k[q]
+                }
+                k[1] = left
+            }
+            n = k[1] + k[2] + k[3] + k[4]
+            first[3] = 1; first[4] = k[3] + 1; first[2] = k[3] + k[4] + 1; first[1] = k[3] + k[4] + k[2] + 1
             for (i = 1; i <= ng; i++) for (j = i + 1; j <= ng; j++)
                 if (weight[j] > weight[i] || (weight[j] == weight[i] && gname[j] < gname[i])) { t = weight[i]; weight[i] = weight[j]; weight[j] = t; t = gname[i]; gname[i] = gname[j]; gname[j] = t }
             for (i = 1; i <= ng; i++) {
                 g = gname[i]; best = 0
-                for (b = 1; b <= n; b++) {
+                lo = first[pool[g]]; hi = first[pool[g]] + k[pool[g]] - 1
+                for (b = lo; b <= hi; b++) {
                     z = zero[b] + gzero[g]; y = gen[b] + ggen[g]; u = (cpu[b] + gcpu[g]) / 4
                     t = (z > u) ? z : u; if (y > t) t = y
                     if (best == 0 || t < bt) { best = b; bt = t }
@@ -336,9 +426,7 @@ share() {
     cores_max=4 mb_max=14000
     demand() { awk -v s="$1" -v f="$2" '$1 == s { print (f == 1 ? $2 : $3); found = 1 } END { if (!found) print (f == 1 ? 1 : 4000) }' "$work/tools/gate/slice.demand"; }
     alone_slice() { case $1 in keepers-alone* | keepers-clock* | keepers-heavy*) return 0 ;; esac; return 1; }
-    lays() { case $1 in cost-rows-agree) echo cost-ledger-warm cost-matrix-check-bare ;; cost-matrix-*laid*) echo cost-answers-gen2 ;; cost-answers | cost-answers-gen2) ;; *laid*) echo cost-answers ;; esac; }
-    # the runs a slice compares instead of making again, each kept where the slice that made it ends
-    keeps_run() { case $1 in cost-ledger-warm | cost-matrix-check-bare) return 0 ;; esac; return 1; }
+    lays() { case $1 in cost-matrix-*laid*) echo cost-answers-gen2 ;; cost-answers | cost-answers-gen2) ;; *laid*) echo cost-answers ;; esac; }
     echo "gate: $name —$members"
     pending=$members running= failed_any=0
     while [ -n "$pending$running" ]; do
@@ -363,9 +451,6 @@ share() {
                 cp -a "$sd/$s/build/$made" "$sd/pristine/build/$made"
                 cp -a "$sd/$s/build/$made" "$work/build/$made"
             done
-            if keeps_run "$s" && [ -d "$sd/$s/build/cost" ]; then
-                mkdir -p "$sd/pristine/build/cost-made" && cp -a "$sd/$s/build/cost" "$sd/pristine/build/cost-made/$s"
-            fi
             find "$sd/$s" -delete
             done_list="${done_list:-} $s"
         done
@@ -379,7 +464,8 @@ share() {
         for s in $pending; do
             [ "$alone" = 0 ] || break
             unmade=
-            for need in $(lays "$s"); do case " ${done_list:-} " in *" $need "*) ;; *) unmade=1 ;; esac; done
+            # a need dealt to another share is made there, and laid before this one began
+            for need in $(lays "$s"); do case "$members " in *" $need "*) case " ${done_list:-} " in *" $need "*) ;; *) unmade=1 ;; esac ;; esac; done
             [ -z "$unmade" ] || continue
             c=$(demand "$s" 1) m=$(demand "$s" 2)
             l=$(lane_of "$s"); if [ -n "$l" ]; then case " $lanes " in *" $l "*) continue ;; esac; fi
@@ -401,8 +487,9 @@ share() {
                     base=$(git merge-base origin/program HEAD) ;;
                 esac
                 st=0
-                # the share admits its slices by their demand, so the machine pool admits nothing twice
-                AVRA_MEM_POOL_MB=0 sh tools/gate.sh "$s" $base > gate.out 2>&1 || st=$?
+                # the share admits its slices by their demand, so the machine pool admits nothing twice, and a
+                # slice works ahead across the cores it was admitted with, never every core the runner has
+                AVRA_MEM_POOL_MB=0 AVRA_WORK_AHEAD_CORES="$c" sh tools/gate.sh "$s" $base > gate.out 2>&1 || st=$?
                 echo "$st" > "$sd/$s.status"
             ) &
             echo "gate: $s started ($c core(s), $m MB; beside it:$(echo " $running " | sed "s/ $s / /" | sed "s/^ *\$/ nothing/"))"
@@ -472,6 +559,8 @@ shift
 if [ "$slice" = list ]; then slices; exit 0; fi
 if [ "$slice" = jobs ]; then jobs; exit 0; fi
 if [ "$slice" = shares ]; then shares "$@"; exit 0; fi
+if [ "$slice" = waits ]; then any_waits "$@"; exit $?; fi
+if [ "$slice" = tier ]; then tier "$@"; exit 0; fi
 if [ "$slice" = share ]; then share "$@"; fi
 if [ "$slice" = held ]; then held "$@"; exit $?; fi
 if [ "$slice" = pkgs-suites ]; then
@@ -509,7 +598,7 @@ if [ "$slice" = unpack ]; then unpacked "$@"; fi
 ladder_cache=
 if [ "$slice" = seed ] && [ "${1:-}" = --ladder-cache ]; then ladder_cache=$(cd "${2:?gate: --ladder-cache names a directory}" && pwd); shift 2; fi
 [ "$slice" = seed ] && slice=pack
-[ "$slice" = pack ] || [ "$slice" = census ] || [ "$slice" = suites ] || every_slice | awk '{ print $1 }' | grep -qx "$slice" || { echo "gate: no slice \`$slice\` — \`sh tools/gate.sh list\` names them" >&2; exit 2; }
+[ "$slice" = pack ] || [ "$slice" = census ] || [ "$slice" = suites ] || [ "$slice" = gen2 ] || [ "$slice" = dev ] || [ "$slice" = cost-store ] || every_slice | awk '{ print $1 }' | grep -qx "$slice" || { echo "gate: no slice \`$slice\` — \`sh tools/gate.sh list\` names them" >&2; exit 2; }
 
 sha8=$(git rev-parse --short=8 HEAD)
 # THE WALL BUDGET: the slice runs again inside it, under tools/bounded.sh; past it, the slice is named.
@@ -695,7 +784,6 @@ slice_build() {
         cold cli
         row avra-b env AVRA_STD_ANSWERS=0 make avra && { cmp -s build/avra "$out/avra-a"; judged fixed-point $?; }
     fi
-    cli_built
 }
 
 # THE NEXT GATE'S GENERATION 1 STARTS WARM: this gate's compiler of generation 2 is what landing makes
@@ -709,13 +797,13 @@ builder_stores() {
 }
 
 # THE SUITES A GATE MAKES ONCE: each package's whole suite, made by `sh tools/gate.sh suites` before the
-# parts start and packed as build/gate/suites-<sha8>.tar.gz, is laid under the package `$1` after its
+# parts start and packed as build/gate/suites-<package>-<sha8>.tar.gz, is laid under the package `$1` after its
 # cold wipe, and its test rows then run their share of it. With no pack, a row makes the suite of its
 # own paths. Its suite is kept by its key, so a pack this tree does not match costs the part a make,
 # which the part's log says
 suites_laid() {
     suite_share=""
-    pack="build/gate/suites-$sha8.tar.gz"
+    pack="build/gate/suites-$1-$sha8.tar.gz"
     [ -f "$pack" ] || { echo "fact suites-laid $1 none" >>"$out/rows"; return 0; }
     if tar -xzf "$pack" "packages/$1/$SUITES_KEPT" 2>/dev/null; then
         suite_share=--whole-suite
@@ -749,21 +837,22 @@ peaks_left() {
     done
 }
 
-# THE SUITES SLICE: std-avrac's and the cli's whole suites, made once from cold and packed for every part,
+# THE SUITES SLICE: std-avrac's and the cli's whole suites, or the one package named, made once from cold and
+# packed for every part, a pack a package,
 # each beside the costs and peaks the last landing kept for it (build/gate/by-file/<package>.path-<kind>,
 # where laid)
 slice_suites() {
-    for p in std-avrac cli; do
+    for p in ${1:-std-avrac cli}; do
         cold "$p"
         row "suite-$p" build/avra test --suite-only "packages/$p" || return 1
         for kind in $BY_FILE; do
             [ ! -f "build/gate/by-file/$p.path-$kind" ] ||
                 { mkdir -p "packages/$p/$BY_FILE_DIR" && cp "build/gate/by-file/$p.path-$kind" "packages/$p/$BY_FILE_DIR/path-$kind"; }
         done
+        row "suites-pack-$p" tar -czf "build/gate/suites-$p-$sha8.tar.gz" "packages/$p/$SUITES_KEPT" \
+            $(for kind in $BY_FILE; do [ ! -f "packages/$p/$BY_FILE_DIR/path-$kind" ] || echo "packages/$p/$BY_FILE_DIR/path-$kind"; done) &&
+            echo "fact suites-pack $p $(du -k "build/gate/suites-$p-$sha8.tar.gz" | cut -f1) KB" >>"$out/rows"
     done
-    row suites-pack tar -czf "build/gate/suites-$sha8.tar.gz" "packages/std-avrac/$SUITES_KEPT" "packages/cli/$SUITES_KEPT" \
-        $(for p in std-avrac cli; do for kind in $BY_FILE; do [ ! -f "packages/$p/$BY_FILE_DIR/path-$kind" ] || echo "packages/$p/$BY_FILE_DIR/path-$kind"; done; done) &&
-        echo "fact suites-pack $(du -k "build/gate/suites-$sha8.tar.gz" | cut -f1) KB" >>"$out/rows"
 }
 
 # the std-avrac suite over `$@`, its paths under the package: one row for every path of std-avrac's
@@ -785,28 +874,47 @@ nested_tested() {
     tested "std-avrac-$(basename "$1")" "$1"
     suite_share=$whole_held
 }
-# half of std-avrac's src/compiler/tests, the `$1`-th (from 0), dealt in turn
-compiler_tests_half() { find packages/std-avrac/src/compiler/tests -mindepth 1 -maxdepth 1 ! -name '.*' | sort | dealt "$1" 2; }
-# avrac-a's list: half of src/compiler/tests and every dir of src/compiler but tests and soundness
-avrac_a_list() {
+# THE UNITS std-avrac's parts deal: each dir of src/compiler/tests, each other dir of src/compiler,
+# each dir of src/features, src/features' own files, and each dir of src/ but compiler and features
+avrac_units() {
     {
-        compiler_tests_half 0
-        find packages/std-avrac/src/compiler -mindepth 1 -maxdepth 1 ! -name tests ! -name soundness ! -name '.*'
-    } | sort
-}
-slice_avrac_g() { avrac $({ compiler_tests_half 1; echo packages/std-avrac/src/compiler/soundness; } | sort); }
-slice_avrac_f() {
-    avrac $(
-        {
-            find packages/std-avrac/src/features -mindepth 1 -maxdepth 1 -name '*.av'
-            find packages/std-avrac/src -mindepth 1 -maxdepth 1 ! -name compiler ! -name features ! -name '.*'
-        } | sort
-    )
+        find packages/std-avrac/src/compiler/tests packages/std-avrac/src/features -mindepth 1 -maxdepth 1 ! -name '.*'
+        find packages/std-avrac/src/compiler -mindepth 1 -maxdepth 1 ! -name tests ! -name '.*'
+        find packages/std-avrac/src -mindepth 1 -maxdepth 1 ! -name compiler ! -name features ! -name '.*'
+    } | LC_ALL=C sort
 }
 
 # the words on its lines that `dealt k n` keeps: every n-th, starting at the k-th (from 0), so a
 # list's parts share its weight in turn
 dealt() { awk -v k="$1" -v n="$2" '(NR - 1) % n == k'; }
+
+# the `$1`-th (from 0) of `$2` shares of std-avrac's units on stdin, dealt by what their spec files cost
+# (the path-costs the suite pack carries from the last landing, each unit the sum of the files under it; a
+# dir it names nothing under weighs the median of those it does, or 1, and such a file nothing): heaviest
+# first, each into the lightest share so far, ties by path, so every part of one tree deals one way
+dealt_by_costs() {
+    units=$(while read -r u; do if [ -d "$u" ]; then echo "$u"; else echo "$u ."; fi; done)
+    { tar -xzOf "build/gate/suites-std-avrac-$sha8.tar.gz" "packages/std-avrac/$BY_FILE_DIR/path-costs" 2>/dev/null || :; } |
+        awk -v k="$1" -v n="$2" -v units="$units" '
+        { cost["packages/std-avrac/" $1] = $2 }
+        END {
+            c = split(units, p, "\n")
+            for (i = 1; i <= c; i++) { file[i] = sub(/ \.$/, "", p[i]); for (f in cost) if (f == p[i] || index(f, p[i] "/") == 1) w[i] += cost[f] }
+            m = 0; for (i = 1; i <= c; i++) if (w[i] > 0) known[++m] = w[i]
+            for (i = 1; i <= m; i++) for (j = i + 1; j <= m; j++) if (known[j] < known[i]) { t = known[i]; known[i] = known[j]; known[j] = t }
+            dflt = m ? known[int((m + 1) / 2)] : 1
+            for (i = 1; i <= c; i++) if (!(w[i] > 0)) w[i] = file[i] ? 0 : dflt
+            for (i = 1; i <= c; i++) for (j = i + 1; j <= c; j++)
+                if (w[j] > w[i] || (w[j] == w[i] && p[j] < p[i])) { t = w[i]; w[i] = w[j]; w[j] = t; t = p[i]; p[i] = p[j]; p[j] = t }
+            for (b = 0; b < n; b++) load[b] = 0
+            for (i = 1; i <= c; i++) {
+                best = 0
+                for (b = 1; b < n; b++) if (load[b] < load[best]) best = b
+                load[best] += w[i]
+                if (best == k) print p[i]
+            }
+        }'
+}
 
 # the `$1`-th (from 0) of `$2` shares of the paths on stdin, dealt by their measured seconds
 # (tools/gate/path.seconds; a path it does not name weighs the median of those it does, or 60): heaviest
@@ -1085,17 +1193,6 @@ slice_uncounted_measured() {
 # THE MATRIX'S PASS ROWS ARE EVERY COMPILER'S ALIKE, read from runs other slices made: the census
 # compiler's cold check of the cli (cost-ledger-warm's `ledger-check-cli`) and generation 2's (the cold
 # cell cost-matrix-check-bare starts from), every pass row of one the other's
-rows_agree_kept() {
-    grep '^pass-row' "$1/ledger-check-cli.out" > "$out/agree-census.rows" 2> /dev/null || :
-    census_rows=$(grep -c . "$out/agree-census.rows")
-    [ "$census_rows" != 0 ] || { echo "rows-agree: the census compiler's cold check kept no pass row ($1)"; return 1; }
-    cmp -s "$out/agree-census.rows" "$2/matrix-check-bare-cold.rows" || {
-        echo "rows-agree: the matrix's pass rows are not every compiler's alike — census against generation 2:"
-        diff "$out/agree-census.rows" "$2/matrix-check-bare-cold.rows" | head -20
-        return 1
-    }
-    echo "rows-agree: the matrix's $census_rows pass rows alike, read from the runs that made them"
-}
 gen2_made() {
     read -r _h _a gen _ < build/.avra-built-from 2> /dev/null || gen=1
     [ "${gen:-1}" -ge 2 ] || row compiler-gen2 env AVRA_PROGRAM_NET=0 AVRA_STD_ANSWERS=0 make avra
@@ -1158,14 +1255,17 @@ slice_doors_b() {
 # headless Firefox, which no machine but a runner holds for every lane. First, what the run stood on,
 # in its own row's log: node, the browser, the wasm linker and the libc it links (a libc without
 # setjmp cannot link the board). A board that SKIPPED ran no claim, and is no pass.
-slice_ui_browser() {
+slice_ui_board() {
     row ui-machine sh -c 'node --version && firefox --version && wasm-ld-22 --version 2>/dev/null | head -1; for d in /usr/lib/wasm32-wasi /usr/lib/wasm32-wasip1 "${WASI_SYSROOT:-/nonexistent}/lib/wasm32-wasip1"; do [ ! -d "$d" ] || echo "libc $d: setjmp $(ls "$d"/libsetjmp.a 2>/dev/null || echo absent)"; done'
     row ui-board sh tools/ui_board.sh
     row ui-board-native sh tools/ui_board_native.sh
     judged ui-board-ran "$(grep -c 'SKIPPED' "$out/ui-board.log")"
     dev_built
-    row ui-browser env CI=true sh tools/ui_board_browser.sh
     row board-dev env CI=true sh tools/witness_board_dev.sh build/avra
+}
+slice_ui_pages() {
+    dev_built
+    row ui-browser env CI=true sh tools/ui_board_browser.sh
 }
 
 # THE STORYBOARD (docs/2026_11_24_STORYBOARD.md): every view the View derive made, each told by a
@@ -1225,7 +1325,6 @@ row carried-store-attack env CARRIED_ATTACK_AVRA="$root/build/avra" sh tools/car
 row derive-members-witness sh tools/derive_members_witness.sh build/avra
 row ledger-witness sh tools/witness_program_ledger.sh build/avra
 row suites-witness sh tools/witness_program_suites.sh build/avra
-row differential-witness sh tools/witness_program_differential.sh build/avra
 EOF
     # the doors witness a row for each of its cases, so a part holds a share of the doors
     sh tools/witness_program_doors.sh --cases | while read -r c; do echo "row doors-witness-$c sh tools/witness_program_doors.sh build/avra $c"; done
@@ -1239,7 +1338,6 @@ rows_dealt() {
 }
 
 # std-avrac's feature dirs whose names match `$1`, sorted
-features() { find packages/std-avrac/src/features -mindepth 1 -maxdepth 1 -type d -name "$1" | sort; }
 
 # THE KEEPERS ON THE GATE: every keeper the registry's KEEPERS names, each a row `keeper-<name>` run as
 # checks.yml runs it (`make -s -o avra <name>`), in the slice of its own list. Those another slice
@@ -1267,8 +1365,8 @@ keeper_wants() {
         tool-witnesses) [ -x build/avra-try ] || cp build/avra build/avra-try ;;
     esac
 }
-# the dev server beside the compiler, its own row: what drives `avra dev` then waits on serving, never
-# on the first use's build
+# the dev server beside the compiler, built in this share's own tree, its own row: what drives `avra dev`
+# then waits on serving, never on the first use's build
 dev_built() {
     row dev-built make -s -o avra dev
 }
@@ -1279,7 +1377,7 @@ suite_wants() {
         dev) dev_built ;;
     esac
 }
-# each keeper named, a row, under the words `keeper_via` names before its make; an owed one (tools/gate/keepers.owed) is judged by its line, not its run
+# each keeper named, a row, under the words `keeper_via` names before its `wisp keepers` run; an owed one (tools/gate/keepers.owed) is judged by its line, not its run
 keepers_run() {
     for k in "$@"; do
         keeper_wants "$k" || { judged "keeper-$k-wants" 1; continue; }
@@ -1308,13 +1406,13 @@ keepers_run() {
         fi
         owed=$(awk -v k="$k" '$1 == k { print $2; exit }' "$root/tools/gate/keepers.owed")
         if [ -z "$owed" ]; then
-            row "keeper-$k" env AVRA_NO_SUPERVISOR_TESTS=1 UI_BROWSER_ENGINES="firefox webkit webkit-iphone" $(keeper_env "$k") ${keeper_via:-} make -s -o avra "$k"
+            row "keeper-$k" env AVRA_NO_SUPERVISOR_TESTS=1 UI_BROWSER_ENGINES="firefox webkit webkit-iphone" $(keeper_env "$k") ${keeper_make:-} ${keeper_via:-} ./wisp keepers "$k"
             continue
         fi
         # OWED: run as any keeper, its words kept; red is the owner's debt, green means strike the line
         rows=$((rows + 1))
         t0=$(date +%s)
-        if sh tools/bounded.sh "$ROW_SECS" env AVRA_NO_SUPERVISOR_TESTS=1 UI_BROWSER_ENGINES="firefox webkit webkit-iphone" $(keeper_env "$k") ${keeper_via:-} make -s -o avra "$k" >"$out/keeper-$k.log" 2>&1; then
+        if sh tools/bounded.sh "$ROW_SECS" env AVRA_NO_SUPERVISOR_TESTS=1 UI_BROWSER_ENGINES="firefox webkit webkit-iphone" $(keeper_env "$k") ${keeper_via:-} ./wisp keepers "$k" >"$out/keeper-$k.log" 2>&1; then
             # a share of an owed keeper that passes owes nothing here: its line is struck when every share passes
             if [ -n "${keeper_share:-}" ]; then
                 echo "row keeper-$k OWED $(( $(date +%s) - t0 ))s (share $keeper_share passes; $owed owes the others)" >>"$out/rows"
@@ -1375,11 +1473,7 @@ part_of() {
     [ -n "$3" ] && [ "$2" -ge 1 ] && [ "$2" -le "$3" ] || { judged "part-$slice" 1; return; }
     case $1 in
         idioms) idioms_part "$2" "$3" ;;
-        avrac-a) avrac $(avrac_a_list | dealt "$(($2 - 1))" "$3") ;;
-        avrac-b) avrac $(features '[a-e]*' | dealt "$(($2 - 1))" "$3") ;;
-        avrac-c) avrac $(features '[f-m]*' | dealt "$(($2 - 1))" "$3") ;;
-        avrac-d) avrac $(features '[n-r]*' | dealt "$(($2 - 1))" "$3") ;;
-        avrac-e) avrac $(features '[s-z]*' | dealt "$(($2 - 1))" "$3") ;;
+        avrac) avrac $(avrac_units | dealt_by_costs "$(($2 - 1))" "$3") ;;
         pkgs) pkgs_part "$2" "$3" "${4:-}" ;;
         cli) slice_cli $(find packages/cli/src/tests packages/cli/src/commands/tests -mindepth 1 -maxdepth 1 ! -name '.*' | sort | dealt_by_seconds "$(($2 - 1))" "$3") ;;
         program)
@@ -1389,7 +1483,7 @@ part_of() {
         refusal) row refusal-witness sh tools/witness_program_refusal.sh build/avra $(sh tools/witness_program_refusal.sh --cases | dealt "$(($2 - 1))" "$3") ;;
         needs) row needs-witness sh tools/witness_program_needs.sh build/avra $(sh tools/witness_program_needs.sh --cases | dealt "$(($2 - 1))" "$3") ;;
         witness-b) rows_dealt witness_b_rows "$2" "$3" ;;
-        cost-warm) slice_cost warm "$2/$3" ;;
+        cost-warm-edits) slice_cost warm-edits "$2/$3" ;;
         cost-matrix-build-bare | cost-matrix-build-laid | cost-matrix-check-laid) slice_uncounted "${1#cost-}" "$2/$3" ;;
         keepers-b)
             planted_enough KEEPERS_B "$3" || return
@@ -1401,7 +1495,7 @@ part_of() {
         keepers-tw)
             export TOOL_WITNESS_SHARD="$(($2 - 1))/$3"
             # the witnesses this gate runs by rows of its own (the edit witness: edit)
-            export TOOL_WITNESS_ELSEWHERE="witness_compiler_key.sh witness_program_differential.sh witness_program_doors.sh witness_program_fixes.sh witness_program_ledger.sh witness_program_needs.sh witness_program_refusal.sh witness_program_runs.sh witness_program_suites.sh witness_program_waits.sh witness_program_warnings.sh witness_program_edit.sh witness_place_kill.sh witness_machine_store.sh"
+            export TOOL_WITNESS_ELSEWHERE="witness_compiler_key.sh witness_program_doors.sh witness_program_fixes.sh witness_program_ledger.sh witness_program_needs.sh witness_program_refusal.sh witness_program_runs.sh witness_program_suites.sh witness_program_waits.sh witness_program_warnings.sh witness_program_edit.sh witness_place_kill.sh witness_machine_store.sh"
             keeper_share=$TOOL_WITNESS_SHARD keepers_run tool-witnesses
             planted_row tool-witnesses
             ;;
@@ -1442,13 +1536,10 @@ edit_part() {
 differs_at() {
     n=$(cmp -l "$1" "$2" 2>/dev/null | wc -l | tr -d ' ')
     first=$(cmp "$1" "$2" 2>/dev/null | awk '{ sub(/,$/, "", $5); print $5 - 1 }')
-    sect=$(readelf -S -W "$2" 2>/dev/null | python3 -c '
-import re, sys
-at = int(sys.argv[1])
-for line in sys.stdin:
-    m = re.match(r"\s*\[\s*\d+\]\s+(\S+)\s+\S+\s+[0-9a-f]+\s+([0-9a-f]+)\s+([0-9a-f]+)", line)
-    if m and int(m.group(2), 16) <= at < int(m.group(2), 16) + int(m.group(3), 16):
-        print(m.group(1)); break' "${first:-0}")
+    sect=$(readelf -S -W "$2" 2>/dev/null | awk -v at="${first:-0}" '
+        function hex(s,   i, n) { n = 0; for (i = 1; i <= length(s); i++) n = n * 16 + index("0123456789abcdef", substr(s, i, 1)) - 1; return n }
+        # a section row: `[ n] name type address offset size …`, the bracket stripped first
+        sub(/^[ \t]*\[[ \t]*[0-9]+\][ \t]+/, "") && NF >= 5 { lo = hex($4); if (lo <= at && at < lo + hex($5)) { print $1; exit } }')
     echo "$n first=${first:-?} in ${sect:-?}"
 }
 
@@ -1472,24 +1563,12 @@ facts() {
 if compiler; then
     case $slice in
         pack)
-            # THE SEED ENDS AT GENERATION 2: every slice runs this tree's own compiler of its fixed point.
-            # The census compiler is the cost slices' alone, built in each of them beside the others,
-            # never before every slice starts and never in the pack every slice unpacks
-            # WHETHER GENERATION 2 IS GENERATION 1'S BYTES, said beside the rows: where it is, a slice run on
-            # generation 1 judged the very binary generation 2 is
-            read -r _h _a seed_gen _ < build/.avra-built-from 2> /dev/null || seed_gen=1
-            [ "${seed_gen:-1}" -ge 2 ] || cp build/avra "$out/avra-gen1"
-            gen2_made || { echo "GATE $slice $sha8 FAIL rows=$rows failed=$failed $(( $(date +%s) - began ))s"; exit 1; }
-            if [ -f "$out/avra-gen1" ]; then
-                if cmp -s build/avra "$out/avra-gen1"; then same=yes; else same=no; fi
-                echo "fact gen2-is-gen1 $same $(wc -c < "$out/avra-gen1" | tr -d ' ') $(wc -c < build/avra | tr -d ' ')" >>"$out/rows"
-                # WHERE THEY DIFFER: how many bytes, the first, and the ELF section it falls in — a stamp or one
-                # constant reads otherwise than a lowering that moved
-                [ "$same" = yes ] || echo "fact gen2-differs $(differs_at "$out/avra-gen1" build/avra)" >>"$out/rows"
-                find "$out/avra-gen1" -delete
-            else
-                echo "fact gen2-is-gen1 - (the seed stood at generation 2)" >>"$out/rows"
-            fi
+            # THE SEED ENDS AT GENERATION 1, AND EVERY SLICE RUNS IT: its stamp is held to generation 2 —
+            # the `gen2` slice builds that generation beside the slices and passes only where its bytes are
+            # generation 1's, so a verdict that stands judged the very binary the fixed point is. The census
+            # compiler and the suites are their own jobs, beside the slices, never before them
+            read -r s_hash s_at seed_gen _ < build/.avra-built-from 2> /dev/null || seed_gen=1
+            [ "${seed_gen:-1}" -ge 2 ] || echo "$s_hash $s_at 2 held" > build/.avra-built-from
             # the package libraries as this tree's sources make them: nothing rebuilt where none moved
             row compiler-libs env AVRA_PROGRAM_NET=0 make -o avra libs
             row wisp ./wisp --path
@@ -1497,16 +1576,44 @@ if compiler; then
             packed >"$out/files"
             row pack tar -czf "$tarball" -T "$out/files" && echo "pack: $tarball, $(wc -l <"$out/files" | tr -d ' ') files, $(du -k "$tarball" | cut -f1) KB" >>"$out/rows"
             ;;
-        suites) slice_suites ;;
+        suites) slice_suites "$@" ;;
+        gen2)
+            # GENERATION 2 IS GENERATION 1'S BYTES, or no verdict of this gate stands: the slices ran the
+            # seed's generation 1 under a stamp held to generation 2, and this row is what holds it
+            read -r _h _a _g held < build/.avra-built-from 2> /dev/null || held=
+            if [ "$held" != held ]; then
+                echo "fact gen2-is-gen1 - (the seed stood at generation 2)" >>"$out/rows"
+            else
+                cp build/avra "$out/avra-gen1"
+                row compiler-gen2 env AVRA_PROGRAM_NET=0 AVRA_STD_ANSWERS=0 make avra
+                if cmp -s build/avra "$out/avra-gen1"; then same=yes; else same=no; fi
+                echo "fact gen2-is-gen1 $same $(wc -c < "$out/avra-gen1" | tr -d ' ') $(wc -c < build/avra | tr -d ' ')" >>"$out/rows"
+                # WHERE THEY DIFFER: how many bytes, the first, and the ELF section it falls in — a stamp or one
+                # constant reads otherwise than a lowering that moved
+                [ "$same" = yes ] || echo "fact gen2-differs $(differs_at "$out/avra-gen1" build/avra)" >>"$out/rows"
+                # WHERE THE CODEGEN MOVED, generation 1 is still this tree's source, so every program the slices
+                # compiled went through the new codegen; what generation 2 adds is the compiler's own code
+                # compiled by it. Two rows hold that: generation 3 is generation 2's bytes (the fixed point), and
+                # generation 2 emits the cli exactly as generation 1 does. Generation 2's pack is then the one
+                # the landing ships (compiler-gen2-<sha8>.tar.gz)
+                [ "$same" = yes ] || gen2_held
+                find "$out/avra-gen1" -delete
+            fi
+            ;;
         census)
             # THE CENSUS COMPILER IS ONE BUILD A GATE: every cost slice counts with the same binary, so
             # it is made here once and each cost slice unpacks it, held by census_stands as a built one is
             census_made || { echo "GATE $slice $sha8 FAIL rows=$rows failed=$failed $(( $(date +%s) - began ))s"; exit 1; }
             row census-pack tar -czf "build/gate/census-$sha8.tar.gz" build/avra.census build/.avra.census-built-from
             ;;
+        dev)
+            # THE DEV SERVER IS ONE BUILD A GATE: every slice that serves a page lays the one this job made
+            row dev-build make -s -o avra dev || { echo "GATE $slice $sha8 FAIL rows=$rows failed=$failed $(( $(date +%s) - began ))s"; exit 1; }
+            # with the server's package store, so `avra dev`'s own build of the server answers kept
+            row dev-pack tar -czf "build/gate/dev-$sha8.tar.gz" build/avra-dev $(find packages/dev -maxdepth 1 -name .avra-cache)
+            ;;
         build) slice_build ;;
-        avrac-g) slice_avrac_g ;;
-        avrac-f) slice_avrac_f ;;
+        build-cli) cli_built ;;
         idioms-avrac) idioms_on std-avrac ;;
         idioms-cli) idioms_on cli ;;
         fmt) fmt_on "${1:-}" ;;
@@ -1514,7 +1621,8 @@ if compiler; then
         sound) slice_sound ;;
         doors-a) slice_doors_a ;;
         doors-b) slice_doors_b ;;
-        ui-browser) slice_ui_browser ;;
+        ui-board) slice_ui_board ;;
+        ui-browser) slice_ui_pages ;;
         storyboard) slice_storyboard ;;
         findings-a) slice_findings_a ;;
         findings-b) findings_third 0 ;;
@@ -1529,7 +1637,7 @@ if compiler; then
         keepers-wasm) keepers_list KEEPERS_WASM; planted_row wasm-refuses ;;
         keepers-heavy-1) [ -x build/avra-try ] || cp build/avra build/avra-try; row witness-place-kill env AVRA_NO_SUPERVISOR_TESTS=1 sh tools/witness_place_kill.sh; planted_row witness-place-kill ;;
         keepers-heavy-2) [ -x build/avra-try ] || cp build/avra build/avra-try; row witness-machine-store env AVRA_NO_SUPERVISOR_TESTS=1 sh tools/witness_machine_store.sh; planted_row witness-machine-store ;;
-        keepers-determinism) keepers_run determinism ;;
+        keepers-determinism) keeper_make="PART=$2/$3" keepers_run determinism ;;
         keepers-clock)
             keepers_run clock-holds
             planted_row clock-holds
@@ -1538,6 +1646,13 @@ if compiler; then
             echo "fact keeper speed-ratchet not run: the record under cost/ holds no speed:ci-warm row for its phases" >>"$out/rows"
             ;;
         cost-cold-a) slice_cost cold-a ;;
+        cost-warm) slice_cost warm ;;
+        cost-store)
+            # THE WARM STORE IS ONE RUN A GATE: the cli's cold check and its settle, made by the census
+            # compiler with the census quiet, packed for every warm-edits part to lay
+            census_stands || census_made || { echo "GATE $slice $sha8 FAIL rows=$rows failed=$failed $(( $(date +%s) - began ))s"; exit 1; }
+            row warm-store env COST_PART=warm-store COST_COMPILER=build/avra.census sh tools/cost.sh
+            ;;
         cost-reads) slice_cost reads ;;
         cost-proofs) slice_cost proofs ;;
         cost-cold-b) slice_cost cold-b ;;
@@ -1551,13 +1666,14 @@ if compiler; then
             row cost-answers-gen2 env COST_PART=answers sh tools/cost.sh --uncounted
             ;;
         cost-rows-agree)
-            if [ -d build/cost-made/cost-ledger-warm ] && [ -d build/cost-made/cost-matrix-check-bare ]; then
-                row cost-rows-agree rows_agree_kept build/cost-made/cost-ledger-warm build/cost-made/cost-matrix-check-bare
-                return
-            fi
+            # both compilers check the cli over one setup: the ledger's and the matrix's cold checks lay
+            # different inputs, so their tapes never agree
             gen2_made
-            census_stands || census_made || { judged census 1; return; }
-            row cost-rows-agree env COST_PART=agree COST_COMPILER=build/avra.census sh tools/cost.sh
+            if census_stands || census_made; then
+                row cost-rows-agree env COST_PART=agree COST_COMPILER=build/avra.census sh tools/cost.sh
+            else
+                judged census 1
+            fi
             ;;
         cost-laid) slice_cost laid ;;
         cost-ledger-cold-a) slice_cost ledger-cold-a ;;

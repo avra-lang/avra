@@ -20,8 +20,7 @@
 //! loop turns on the program's first task and the server answers on
 //! another.
 use @avra.cli.commands.{
-    build_reads,
-    data_reads,
+    Reads,
     disk_host,
     entry_written,
     found,
@@ -30,6 +29,7 @@ use @avra.cli.commands.{
     is_a_dir,
     no_such_file,
     own_binary,
+    package_reads,
     refused_by_host,
     rooted,
     status_of_exit,
@@ -48,7 +48,6 @@ use @std.http.server.{server}
 use @std.http.files.{Files, directory}
 use @std.http.assets.{Hosted, asset_answer}
 use @std.avrac.core.{distinct, some_list}
-use @std.http_compress.{precoded}
 use @std.hash.{blake3_hex}
 use @std.assets.{Picture, Blob, picture_of, blob_of}
 use @std.ui.realize.html.writer.{fetched_tags}
@@ -293,31 +292,27 @@ type Watched = { path: string, mark: Mark }
 // ── a page ──────────────────────────────────────────────────────
 
 /// What a page is served: the module as last built — named by its content
-/// and coded once — the number of the build that made it (0 until one
+/// — the number of the build that made it (0 until one
 /// succeeds), what the build said if it failed since, and the files the
 /// module bundles, served where its pages ask for them.
 type Standing = { module: Hosted, number: int, failure: string, assets: List<Hosted> = [] }
 
 /// The module built from `octets`, as a page fetches it: under a name that
 /// is its content's, so a browser keeps it for ever and a rebuild that
-/// changed it is a new name, coded once now and never per request.
+/// changed it is a new name. A dev server answers this machine, so nothing
+/// it serves is coded.
 fn module_hosted(octets: Bytes) -> Hosted {
-    precoded(
-        Hosted {
-            name: "app.${blake3_hex(octets).substring(0, 32)}.wasm",
-            media: "application/wasm",
-            octets: octets,
-        },
-    )
+    Hosted {
+        name: "app.${blake3_hex(octets).substring(0, 32)}.wasm",
+        media: "application/wasm",
+        octets: octets,
+    }
 }
 
 /// THE FILES A MODULE BUNDLES, as its page asks for them: each file the
 /// build of `root` read as data, under the name the compiler gave it (its
 /// content's, as `@std/assets` names it) beneath `/assets/`.
-fn bundled_hosted(root: string) -> List<Hosted> {
-    let paths = match data_reads(root) { .Ok(read) -> read, .Err(_) -> [] }
-    [precoded(h) for path in paths for h in some_list(bundled_at(path))]
-}
+fn bundled_hosted(data: List<string>) -> List<Hosted> { [h for path in data for h in some_list(bundled_at(path))] }
 
 /// The file at `path` as an asset: a picture by the size and kind its
 /// header states, anything else a blob.
@@ -399,13 +394,14 @@ export fn page_of(root: string, tools: Toolchain, compiler: Tool, glue: string) 
 }
 
 impl Page {
-    /// Every file the build reads, each as it stands now.
-    fn looked() -> List<Watched> {
-        match build_reads(self.root) {
-            .Ok(read) -> [Watched { path: p, mark: mark_of(p) } for p in read],
+    /// What a build of the package reads now, by what each file is to it; nothing, its refusal said,
+    /// where the package could not be read.
+    fn reads() -> Reads {
+        match package_reads(self.root) {
+            .Ok(read) -> read,
             .Err(why) -> {
                 eprintln("avra: ${why}")
-                []
+                Reads { sources: [], data: [], manifests: [] }
             },
         }
     }
@@ -413,28 +409,32 @@ impl Page {
     /// Whether no build has been asked for yet.
     fn unbuilt() -> bool { self.watched.get().is_empty() }
 
+    /// Each file the last build read, as it stands now.
+    fn looked() -> List<Watched> { [w with { mark: mark_of(w.path) } for w in self.watched.get()] }
+
     /// Whether what stands now is what was last built from.
     fn still(now: List<Watched>) -> bool {
-        let was = self.watched.get()
         !self.unbuilt() &&
-            was.length == now.length &&
-            [j for j, w in now if was[j].path != w.path || !unmoved(w.path, was[j].mark, w.mark)]
-                .is_empty()
+            [j for j, w in now if !unmoved(w.path, self.watched.get()[j].mark, w.mark)].is_empty()
     }
 
-    /// ONE TURN OF THE LOOP: the build's inputs looked at, and the page
-    /// built again when one moved; answers whether it built. What is
-    /// remembered is what the build STARTED from, so a save made while it
-    /// ran is seen by the next turn; a file the build newly reached is
-    /// marked as it stands after.
+    /// ONE TURN OF THE LOOP: the files the last build read looked at, and the page built again when
+    /// one moved; answers whether it built. What is remembered is what the build STARTED from, so a
+    /// save made while it ran is seen by the next turn; a file the build newly reached is marked as
+    /// it stands after. The package is read once a build, after it: a file reaches the build only
+    /// through a file it already read, and that file moved.
     export fn turn() -> bool {
         let served = self.backend?.turn() ?? false
         let now = self.looked()
         if self.still(now) { return served }
-        self.build()
+        // LICENSED input.clock: this turn's build duration is timing, never an input of what is built
+        let began = now_ms()
+        let module = self.built()
+        let read = self.reads()
+        self.stood(module, read.data, began)
         mut at: Map<string, Mark> = {}
         for w in now { at.set(w.path, w.mark) }
-        self.watched.set([w with { mark: at.get(w.path) ?? w.mark } for w in self.looked()])
+        self.watched.set([Watched { path: p, mark: at.get(p) ?? mark_of(p) } for p in read.every()])
         true
     }
 
@@ -461,9 +461,11 @@ impl Page {
         self.backend?.stopped()
     }
 
-    /// The watch as the select's arm: the host says when a file moved.
+    /// The watch as the select's arm: the host says when a file moved. It is aimed at what the
+    /// first build read BEFORE the first look, so a save between that look and the aim is heard.
     fn watching(w: Watch, stop: Task<bool>) {
         let saves = w.changes()
+        let _ = w.only(self.aimed())
         self.tending(w)
         mut dirty = false
         mut running = true
@@ -485,11 +487,14 @@ impl Page {
         w.close()
     }
 
-    /// The build's inputs aimed at and the page built when one moved.
+    /// The page built when one of the build's inputs moved, and the watch aimed at what it read.
     fn tending(w: Watch) {
         let _ = self.turn()
-        let _ = w.only([f.path for f in self.watched.get()].concat(self.backend?.paths() ?? []))
+        let _ = w.only(self.aimed())
     }
+
+    /// What the watch is aimed at: every file the last build read, and the backend's.
+    fn aimed() -> List<string> { [f.path for f in self.watched.get()].concat(self.backend?.paths() ?? []) }
 
     /// `--interval`'s clock, opted into: a turn every `pause`, and a stop
     /// when the signal arrives.
@@ -525,14 +530,12 @@ impl Page {
         }
     }
 
-    /// The page built, and the standing moved to what came of it: another
-    /// module under the next number, the same module still, or the last
+    /// The standing moved to what the build begun at `began` answered, `built`, bundling the files
+    /// it read as `data`: another module under the next number, the same module still, or the last
     /// good one beside what the build said.
-    fn build() {
-        // LICENSED input.clock: this turn's build duration is timing, never an input of what is built
-        let began = now_ms()
+    fn stood(built: Result<Bytes, string>, data: List<string>, began: int) {
         let was = self.standing.get()
-        let now = match self.built() {
+        let now = match built {
             .Ok(module) -> if module == was.module.octets {
                 was with { failure: "" }
             } else {
@@ -540,7 +543,7 @@ impl Page {
                     module: module_hosted(module),
                     number: was.number + 1,
                     failure: "",
-                    assets: bundled_hosted(self.root),
+                    assets: bundled_hosted(data),
                 }
             },
             .Err(report) -> was with { failure: report },
@@ -697,18 +700,16 @@ fn dev_document(glue: string, module: string) -> string {
 /// THE GLUE A PAGE FETCHES, read from what is served: each file the dev
 /// document names as a script or imports, and each file those import in
 /// turn — never a list kept by hand, and read again each build. Each is
-/// coded once, served under its own name, asked again each time and
-/// validated by its content.
+/// served plain under its own name, asked again each time and validated
+/// by its content.
 fn glue_hosted(glue: string) -> List<Hosted> {
-    [precoded(
-        Hosted {
-            name: name,
-            media: "text/javascript",
-            octets: octets,
-            kept: false,
-            tag: blake3_hex(octets).substring(0, 32),
-        },
-    ) for name in reached(glue, dev_document(glue, "")) for octets in some_list(glue_octets(glue, name))]
+    [Hosted {
+        name: name,
+        media: "text/javascript",
+        octets: octets,
+        kept: false,
+        tag: blake3_hex(octets).substring(0, 32),
+    } for name in reached(glue, dev_document(glue, "")) for octets in some_list(glue_octets(glue, name))]
 }
 
 /// The octets of the glue file `name`, absent when the glue has none.
@@ -741,21 +742,19 @@ fn asked_by(source: string) -> List<string> {
 /// Whether the text before a quoted `./name` asks for it.
 fn asks(before: string) -> bool { ["import(", "from ", "src="].any((word) -> before.ends_with(word)) }
 
-/// A document as dev answers it: coded, and asked again each time — a
+/// A document as dev answers it: plain, and asked again each time — a
 /// browser that holds it as it stands is answered 304.
 fn document_answer(q: Request<Unrouted>, html: string) -> Response {
     let octets = html.bytes()
     asset_answer(
         q,
-        precoded(
-            Hosted {
-                name: "",
-                media: "text/html; charset=utf-8",
-                octets: octets,
-                kept: false,
-                tag: blake3_hex(octets).substring(0, 32),
-            },
-        ),
+        Hosted {
+            name: "",
+            media: "text/html; charset=utf-8",
+            octets: octets,
+            kept: false,
+            tag: blake3_hex(octets).substring(0, 32),
+        },
     )
 }
 

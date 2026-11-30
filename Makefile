@@ -89,7 +89,7 @@ vpath %.c $(sort $(dir $(TREE_C)))
 # it: it fails on a symbol that does exist in the tree, in a file
 # nothing ever compiled. Make expands a rule's prerequisites as it
 # READS them, so a clash refuses every target, `clean` included —
-# nothing but renaming a file fixes it anyway. tools/stems.sh drives
+# nothing but renaming a file fixes it anyway. `wisp stems` drives
 # these lines with synthetic sources; there is no second copy.
 #
 # AND THE COMPARISON FOLDS CASE, because `build/` is a DIRECTORY and
@@ -155,7 +155,7 @@ PACKAGE_OBJS := $(TREE_STEM_LAW)$(shell sh tools/manifest_objects.sh)
 # vendored amalgamation takes its author's whole flag set, which its
 # own suite asks the LIBRARY to confirm.
 CFLAGS_avra_tick := -Iruntime
-CFLAGS_llvm_wrapper := -I$(LLVM_PREFIX)/include
+CFLAGS_llvm_wrapper := -I$(LLVM_PREFIX)/include '-DAVRA_LLVM_PREFIX="$(LLVM_PREFIX)"'
 CFLAGS_ffi := -Iruntime
 CFLAGS_std_io := -Iruntime
 CFLAGS_sqlite3 = $(SQLITE_FLAGS)
@@ -169,18 +169,11 @@ CFLAGS_sqlite_sentinel := -Ipackages/std-sqlite/vendor
 # that only signs links no handshake. The two config headers in src/c
 # are the whole mechanism list; @std/tls's own C reads mbedTLS's
 # structs, so it compiles under the same words.
-MBEDTLS_DIR := packages/std-tls/vendor/mbedtls
+# The include and defines rows are the manifest's, read as a header read reads them.
+TLS_MANIFEST := packages/std-tls/avra.toml
 MBEDTLS_OBJS := $(patsubst packages/std-tls/vendor/%.c,build/%.o,$(wildcard packages/std-tls/vendor/mbedtls_*.c))
-MBEDTLS_FLAGS := -I$(MBEDTLS_DIR)/include -I$(MBEDTLS_DIR)/tf-psa-crypto/include \
-  -I$(MBEDTLS_DIR)/tf-psa-crypto/drivers/builtin/include -I$(MBEDTLS_DIR)/library \
-  -I$(MBEDTLS_DIR)/tf-psa-crypto/core -I$(MBEDTLS_DIR)/tf-psa-crypto/dispatch \
-  -I$(MBEDTLS_DIR)/tf-psa-crypto/drivers/builtin/src -I$(MBEDTLS_DIR)/tf-psa-crypto/extras \
-  -I$(MBEDTLS_DIR)/tf-psa-crypto/platform -I$(MBEDTLS_DIR)/tf-psa-crypto/utilities \
-  -I$(MBEDTLS_DIR)/tf-psa-crypto/drivers/everest/include \
-  -I$(MBEDTLS_DIR)/tf-psa-crypto/drivers/everest/include/tf-psa-crypto/private/everest \
-  -I$(MBEDTLS_DIR)/tf-psa-crypto/drivers/everest/include/tf-psa-crypto/private/everest/kremlib \
-  -Ipackages/std-tls/src/c '-DTF_PSA_CRYPTO_CONFIG_FILE="std_tls_crypto_config.h"' \
-  '-DMBEDTLS_CONFIG_FILE="std_tls_ssl_config.h"'
+MBEDTLS_FLAGS := $(addprefix -Ipackages/std-tls/,$(shell sh tools/manifest_objects.sh --rows include $(TLS_MANIFEST))) \
+  $(foreach d,$(shell sh tools/manifest_objects.sh --rows defines $(TLS_MANIFEST)),'-D$(d)')
 TLS_OBJS := $(patsubst packages/std-tls/src/c/%.c,build/%.o,$(wildcard packages/std-tls/src/c/*.c)) $(MBEDTLS_OBJS)
 $(foreach o,$(TLS_OBJS),$(eval CFLAGS_$(basename $(notdir $(o))) := $(MBEDTLS_FLAGS)))
 
@@ -272,8 +265,10 @@ build/avra_hot.bc: runtime/avra_hot.c runtime/avra_hot.h runtime/avra_box.h
 	@mkdir -p build
 	@if [ -x $(LLVM_PREFIX)/bin/clang ]; then $(LLVM_PREFIX)/bin/clang -c -emit-llvm -O2 -fPIC -fexceptions -Iruntime -o $@ runtime/avra_hot.c; else rm -f $@; touch $@; fi
 
+# THE BITCODE AS A C ARRAY the wrapper includes, every byte in decimal ({0} for an empty file, whose
+# length says 0). Plain POSIX `od` and `awk`: this runs while the compiler is being built, before it exists.
 build/avra_hot.inc: build/avra_hot.bc
-	@python3 -c "import sys; d=open(sys.argv[1],'rb').read(); print('static const unsigned char avra_hot_bc[] = {' + (','.join(str(b) for b in d) or '0') + '};'); print('static const unsigned long avra_hot_bc_len = %d;' % len(d))" $< > $@
+	@od -An -v -tu1 $< | awk 'BEGIN { printf "static const unsigned char avra_hot_bc[] = {" } { for (i = 1; i <= NF; i++) printf "%s%s", (n++ ? "," : ""), $$i } END { if (!n) printf "0"; print "};"; printf "static const unsigned long avra_hot_bc_len = %d;\n", n }' > $@
 
 build/llvm_wrapper.o: build/avra_hot.inc
 
@@ -449,7 +444,7 @@ wasm-archive:
 # `$(shell)` runs on every make, `try` included.
 SUITES = $(shell ./wisp suites 2>/dev/null)
 
-.PHONY: determinism ui-board-native compiler-key pool-check ready dev-server dev cost cost-accept cost-snapshot trap-marks llvm-libs libs-self-test db-corpus try edit-loop footprint footprint-accept tick-object no-threads flow-gate flow-gate-accept ui-host ui-host-test ui-fuzz exact-patches ui-board ui-browser ui-browser-skip host-events layout-oracle wasm-host-check wasm-tasks-mutations h2spec objects census census-types sizes traps compile-slots runtime-tests hash-door cache-attacks cache-attacks-b cache-attacks-b1 cache-attacks-b2 store-attacks code-hash-attacks test tested clean seed-check gate externs idioms fuzz-http soak-http dogfooding-rules rule-examples idioms-accept bench bench-collections bench-build fuzz scaffold-check vocab stems runtime-mutations sweep seed recover bootstrap rt-header rt-ns parser witnesses libs libscope layers pre-commit-hook inputs inputs-accept store-fuzz-regressions read-cost \
+.PHONY: determinism ui-board-native compiler-key pool-check ready fetch fetch-witness dev-server dev cost cost-accept cost-snapshot trap-marks llvm-libs libs-self-test db-corpus try footprint footprint-accept tick-object no-threads flow-gate flow-gate-accept ui-host ui-host-test ui-fuzz exact-patches ui-board ui-browser ui-browser-skip host-events layout-oracle wasm-host-check wasm-tasks-mutations h2spec objects census census-types sizes traps compile-slots runtime-tests hash-door cache-attacks cache-attacks-b cache-attacks-b1 cache-attacks-b2 store-attacks code-hash-attacks test tested clean seed-check gate externs idioms fuzz-http soak-http dogfooding-rules rule-examples idioms-accept bench bench-collections bench-build fuzz scaffold-check vocab stems runtime-mutations sweep seed recover bootstrap rt-header rt-ns parser witnesses libs libscope layers pre-commit-hook inputs inputs-accept store-fuzz-regressions read-cost \
         check run ir emit build-native native-check avra suites install sprite sprite-check codecs-static keepers voices voices-accept defects tool-witnesses ci-invariants wasm-runtime wasm-packages wasm-check wasm-seam wasm-archive wasm-refuses wasm-cache wasm-size wasm-body wasm-size-guard wasm-size-accept wasm-routes-size speed-ratchet speed-accept wall-ratchet wall-accept warm-edit warm-accept work-accept
 # THE COMPILER, BUILT BY ITSELF: the binary in build/ compiles the
 # tree into the next one. `./avra` prefers it and bootstraps a cold
@@ -546,6 +541,47 @@ ready: $(PACKAGE_OBJS)
 	else \
 	    echo "ready: no WASI libc for $(WASM_CC) — a page build needs one (README.md); native programs are ready"; \
 	fi
+
+# THE FAST TWIN OF `make bootstrap`: the compiler the `gate-builder` release built from this tree's own
+# compiler source, laid down by the verified unpack (tools/gate.sh), then `make ready`. Linux takes the pack
+# named by the tree's compiler key, macOS the release's one Mac pack, and `unpack` refuses either where its
+# stamp is another source's. Then the release's newest compiler is laid down as the builder, and the tree's
+# compiler built from it (`make compiler`), loudly.
+GATE_BUILDER_URL := https://github.com/avra-lang/avra/releases/download/gate-builder
+fetch:
+	@mkdir -p build/fetch
+	@key=$$(sh tools/compiler_paths.sh --key . | cut -c1-16); \
+	if [ "$$(uname -s)" = Darwin ]; then asset=compiler-macos.tar.gz; else asset=compiler-$$key.tar.gz; fi; \
+	pack=build/fetch/$$asset; \
+	if curl -fsSL --retry 2 -m 600 -o "$$pack" "$(GATE_BUILDER_URL)/$$asset" && sh tools/gate.sh unpack "$$pack"; then \
+	    echo "fetch: build/avra is the gate-builder release's $$asset — this tree's compiler source ($$key)"; \
+	else \
+	    if [ "$$(uname -s)" != Darwin ]; then \
+	        asset=compiler.tar.gz; pack=build/fetch/$$asset; \
+	        curl -fsSL --retry 2 -m 600 -o "$$pack" "$(GATE_BUILDER_URL)/$$asset" || { echo "fetch: $(GATE_BUILDER_URL)/$$asset did not download — \`make bootstrap\` builds from source"; exit 1; }; \
+	    fi; \
+	    echo "fetch: ********************************************************************************"; \
+	    echo "fetch: NO PUBLISHED COMPILER FOR THIS TREE'S SOURCE ($$key) — the release's newest, $$asset,"; \
+	    echo "fetch: is laid down as the builder, and this tree's compiler is BUILT FROM IT (\`make compiler\`)"; \
+	    echo "fetch: ********************************************************************************"; \
+	    tar -xzf "$$pack" build/avra build/.avra-built-from || { echo "fetch: $$asset holds no build/avra"; exit 1; }; \
+	    $(MAKE) -s compiler || exit 1; \
+	fi
+	@find build/fetch -delete
+	@$(MAKE) -s ready
+
+# `make fetch`'s proof: a fresh clone of HEAD fetches, then builds a hello program and runs it.
+fetch-witness:
+	@[ ! -d build/fetch-witness ] || find build/fetch-witness -delete
+	@mkdir -p build/fetch-witness/hello/src
+	@git clone -q --depth 1 file://$(CURDIR) build/fetch-witness/tree
+	@$(MAKE) -s -C build/fetch-witness/tree fetch
+	@printf '[package]\nname = "hello"\nversion = "0.1.0"\n' > build/fetch-witness/hello/avra.toml
+	@printf 'println("hello from a fetched compiler")\n' > build/fetch-witness/hello/src/main.av
+	@bin=$$(cd build/fetch-witness/tree && ./avra build $(CURDIR)/build/fetch-witness/hello | tail -1) && \
+	  [ "$$("$$bin")" = "hello from a fetched compiler" ] || { echo "fetch-witness: the fetched tree did not build and run hello"; exit 1; }
+	@find build/fetch-witness -delete
+	@echo "fetch-witness: a fresh clone fetched its compiler and built hello"
 
 # A REFUSAL MUST SPEAK: the build's own words went to /dev/null, so a compiler
 # that refused its own source reported only "make: *** Error 2" and the next
@@ -649,10 +685,6 @@ try: $(COMPILER_OBJS)
 	@rm -f packages/cli/src/main packages/cli/src/main.av.ll
 	@echo "try: build/avra-try — ./avra-try runs it"
 
-# THE WARM EDIT LOOP, measured: a one-edit check and build of the cli, and `make try` on a leaf and a core edit.
-edit-loop:
-	@sh benchmarks/db/edit_loop.sh
-
 # THE INSTALL: the binary under bin/, and what it finds from its own
 # directory — the runtime's object and every std package — under
 # lib/avra/. A program anywhere then says `use @std.io` with no
@@ -729,7 +761,7 @@ SHA_SRC_avra_runtime := runtime/avra_runtime.c runtime/avra_box.h runtime/avra_r
 SHA_SRC_avra_hot := runtime/avra_hot.c runtime/avra_hot.h runtime/avra_box.h
 SHA_SRC_avra_fiber := runtime/avra_fiber.c runtime/avra_box.h runtime/avra_fiber.h runtime/avra_runtime.h
 SHA_SRC_avra_tick := runtime/host/avra_tick.c runtime/avra_fiber.h
-SHA_SRC_llvm_wrapper := backend/llvm_wrapper.c runtime/avra_box.h runtime/avra_hot.c runtime/avra_hot.h
+SHA_SRC_llvm_wrapper := backend/llvm_wrapper.c backend/llvm_wrapper.h runtime/avra_box.h runtime/avra_hot.c runtime/avra_hot.h
 SHA_SRC_ffi := packages/std-avrac/src/c/ffi.c runtime/avra_rt.h
 
 # EVERY STAMP IN ONE PROCESS, SETTLED WHILE MAKE READS THIS FILE:
@@ -800,7 +832,7 @@ compile-slots: $(COMPILER_OBJS) $(PACKAGE_OBJS)
 # THE STATIC LLVM LINK'S LIBRARY LIST holds to `llvm-config --link-static`: a lagging
 # list is an undefined symbol at the link, far from its cause.
 llvm-libs:
-	@python3 tools/llvm_link.py --check
+	@./wisp libs llvm-check
 
 # THE EDIT CORPUS: one scripted edit at a time, the warm answers held to a cold copy's.
 db-corpus: $(COMPILER_OBJS) $(PACKAGE_OBJS)
@@ -853,7 +885,7 @@ cache-attacks-b2: $(COMPILER_OBJS) $(PACKAGE_OBJS)
 # alike, and every count, pass row and read list alike between legs that fork alike; the forked
 # legs' deal reversed and each leg under a hash seed of its own.
 determinism: $(COMPILER_OBJS) $(PACKAGE_OBJS)
-	@./wisp determinism --plant reverse-deal,hash-seed
+	@./wisp determinism --plant reverse-deal,hash-seed $(if $(PART),--part $(PART))
 
 # A CODE HASH IS STALE WHEN ITS CODE MOVES, AND ONLY THEN: each case edits what a query
 # reaches and must recompute it, edits what it never reaches and must read it back. It
@@ -876,7 +908,7 @@ census:
 # with synthetic sources, both the clashes it must refuse and the
 # distinct sets it must accept.
 stems: $(COMPILER_OBJS) $(PACKAGE_OBJS)
-	@sh tools/stems.sh
+	@./wisp stems
 
 clean:
 	@mkdir -p build
@@ -940,7 +972,7 @@ build-native: $(COMPILER_OBJS)
 # THE PACKAGE LIBRARIES the evaluator opens, one per package that
 # owns native code and is not already inside `build/avra`.
 # `avra explain --libs` says what each is made of and `wisp libs` builds
-# them (packages/wisp/src/commands/libs.av) — `tools/stems.sh` consumes
+# them (packages/wisp/src/commands/libs.av) — `wisp stems` consumes
 # that answer rather than re-deriving it; the manifests it reads beside it
 # are the DECLARATION the answer is held to. The roster needs the compiler built first and says so.
 # THE LIBRARY SCOPE, KEPT — a package's library is reached by its
@@ -989,9 +1021,9 @@ rule-examples:
 layers:
 	@python3 tools/layers.py
 
-# THE LLVM LINK'S TWIN (tools/llvm_link.py); the library roster's own cases are wisp's suite.
+# THE LLVM LINK'S TWIN (`wisp libs llvm-twin`); the library roster's own cases are wisp's suite.
 libs-self-test:
-	@python3 tools/llvm_link.py --twin
+	@./wisp libs llvm-twin
 
 # THE PRE-COMMIT HOOK REFUSES WITHOUT A COMPILER: its fixtures (tools/hooks_pre_commit_check.sh).
 pre-commit-hook:
@@ -1205,11 +1237,11 @@ fingerprints:
 	@python3 tools/avsrc.py >/dev/null
 	@python3 tools/fingerprints.py
 
-# THE FOOTPRINT: a program that spawns nothing links no scheduler (tools/footprint.py), and the
+# THE FOOTPRINT: a program that spawns nothing links no scheduler (`wisp footprint`), and the
 # smallest programs' bytes are ledger rows, exact within their toolchain (tools/footprint_bytes.sh).
 footprint: $(RUNTIME_LIB) $(UNINSTRUMENTED_LIB)
-	@python3 tools/footprint.py --self-test
-	@python3 tools/footprint.py
+	@./wisp footprint --self-test
+	@./wisp footprint
 	@sh tools/footprint_bytes.sh
 
 # Re-accept this toolchain's sizes deliberately.
@@ -1236,10 +1268,10 @@ flow-gate-accept:
 # `no-threads` holds the scheduler's own `runtime/*.c` free of threads
 # and thread-locals (D7).
 tick-object: $(RUNTIME_LIB)
-	@python3 tools/tick.py object --self-test
+	@./wisp tick object --self-test
 
 no-threads:
-	@python3 tools/tick.py threads --self-test
+	@./wisp tick threads --self-test
 
 # THE KEEPERS, ONE REGISTRY (packages/wisp/src/commands/keepers.av): every
 # keeper is a row naming the CI leg that runs it and whether a pull request's
@@ -1430,23 +1462,9 @@ trap-marks:
 # through `sqlite3_compileoption_used`, so the document, this rule and
 # the object cannot drift without a red test. `vendor/FLAGS.md` carries
 # the REASON for each; this carries the flag.
-SQLITE_FLAGS := \
-  -DSQLITE_ENABLE_COLUMN_METADATA=1 -DSQLITE_ENABLE_PREUPDATE_HOOK=1 \
-  -DSQLITE_ENABLE_SESSION=1 -DSQLITE_ENABLE_SNAPSHOT=1 \
-  -DSQLITE_ENABLE_NORMALIZE=1 -DSQLITE_ENABLE_STMT_SCANSTATUS=1 \
-  -DSQLITE_ENABLE_UNLOCK_NOTIFY=1 -DSQLITE_ENABLE_FTS5=1 \
-  -DSQLITE_ENABLE_RTREE=1 -DSQLITE_ENABLE_GEOPOLY=1 \
-  -DSQLITE_ENABLE_MATH_FUNCTIONS=1 -DSQLITE_ENABLE_DBSTAT_VTAB=1 \
-  -DSQLITE_ENABLE_DBPAGE_VTAB=1 -DSQLITE_ENABLE_BYTECODE_VTAB=1 \
-  -DSQLITE_ENABLE_STAT4=1 -DSQLITE_ENABLE_EXPLAIN_COMMENTS=1 \
-  -DSQLITE_ENABLE_OFFSET_SQL_FUNC=1 -DSQLITE_DQS=0 \
-  -DSQLITE_ENABLE_API_ARMOR=1 -DSQLITE_LIKE_DOESNT_MATCH_BLOBS=1 \
-  -DSQLITE_STRICT_SUBTYPE=1 -DSQLITE_DEFAULT_FOREIGN_KEYS=1 \
-  -DSQLITE_THREADSAFE=1 -DSQLITE_MAX_EXPR_DEPTH=1000 \
-  -DSQLITE_DEFAULT_MEMSTATUS=0 \
-  -DSQLITE_DEFAULT_MMAP_SIZE=268435456 -DSQLITE_MAX_MMAP_SIZE=1099511627776 \
-  -DSQLITE_DEFAULT_CACHE_SIZE=-8000 -DSQLITE_DEFAULT_WORKER_THREADS=0 \
-  -DNDEBUG=1
+# THE SQLITE COMPILE FLAGS are the manifest's `[link] defines` row, which the compiler reads its
+# header under too: one list, read by both (packages/std-sqlite/vendor/FLAGS.md says why each is on).
+SQLITE_FLAGS := $(addprefix -D,$(shell sh tools/manifest_objects.sh --rows defines packages/std-sqlite/avra.toml))
 
 
 # THE WIDTH WITNESS: the Avra reader and a C reader of the same object agree
@@ -1547,9 +1565,9 @@ REACH := hello limits plain unreached tls sign
 # not a keeper — a report: what each reach program carries
 sizes:
 	@AVRA_PROGRAM_MODE=release build/avra build benchmarks/http/request/src/main.av >/dev/null
-	@python3 tools/symsize.py build/avra $(BEFORE)
+	@./wisp symsize build/avra $(BEFORE)
 	@echo
-	@python3 tools/symsize.py benchmarks/http/request/src/main $(REQUEST_BEFORE)
+	@./wisp symsize benchmarks/http/request/src/main $(REQUEST_BEFORE)
 	@echo
 	@echo '| reach probe | bytes |'
 	@echo '|---|---:|'

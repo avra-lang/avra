@@ -34,14 +34,14 @@ never a trap the language raises — carries its decision where the call is:
     avra_trap("..."); // LICENSED traps.process_limit: <why>
 
 (`traps.process_limit`: memory, a ceiling; `traps.defect`: the runtime's own
-layout found corrupt.) A marker on a line with no sink is refused, so one
+layout found corrupt; `traps.ended`: the program asked its process to end.) A marker on a line with no sink is refused, so one
 cannot outlive the call it excuses.
 """
 import re, sys, glob, os
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SINKS = re.compile(r"^(avra_trap\w*|abort|exit|_exit)$")
-LICENSE = re.compile(r"LICENSED\s+traps\.(process_limit|defect)\b")
+LICENSE = re.compile(r"LICENSED\s+traps\.(process_limit|defect|ended)\b")
 KEYWORDS = {"if", "while", "for", "switch", "return", "sizeof", "defined", "__builtin_expect",
             "__builtin_unreachable", "__builtin_offsetof", "_Static_assert", "typeof", "__typeof__"}
 # Callees that run no Avra code and raise no language trap: the C library, the
@@ -58,15 +58,15 @@ KEYWORDS = {"if", "while", "for", "switch", "return", "sizeof", "defined", "__bu
 # of a process's record: it runs no Avra code and holds no lock of ours. A callee
 # not here and not defined in the runtime is a call out, which may trap.
 SAFE = set("""
-__atomic_add_fetch __atomic_compare_exchange_n __atomic_load_n __atomic_store_n __builtin_bswap64 __builtin_add_overflow __builtin_ctzll __builtin_memcpy
+__atomic_add_fetch __atomic_compare_exchange_n __atomic_fetch_add __atomic_load_n __atomic_store_n __builtin_bswap64 __builtin_add_overflow __builtin_ctzll __builtin_memcpy
 __builtin_mul_overflow __builtin_return_address __builtin_sub_overflow _dyld_get_image_header _dyld_image_count
 _dyld_get_image_vmaddr_slide atoi atoll calloc clock_gettime close closedir confstr dirfd
-dl_iterate_phdr epoll_wait fclose fcntl fflush flock fopen fork fprintf fputc fputs fread free fseek
-fstat fstatat ftell ftruncate fwrite getenv geteuid getpid getsectiondata isfinite kevent kill longjmp
+dl_iterate_phdr dup2 epoll_wait fclose fcntl fflush flock fopen fork fprintf fputc fputs fread free fseek
+fstat fstatat ftell stat ftruncate fwrite getenv geteuid getpid getsectiondata isfinite kevent kill longjmp
 madvise mallinfo2 malloc malloc_size malloc_trim malloc_usable_size malloc_zone_pressure_relief
 malloc_zone_statistics memchr memcmp memcpy memmem memmove memset mkdir mmap munmap nanosleep open
-opendir pipe pread proc_pidinfo pwrite qsort raise read readdir realloc sched_getaffinity sched_yield setjmp snprintf strchr
-strcmp strerror strlen strtod strtoll sysconf sysctlbyname utimes va_arg va_end va_start waitpid
+opendir pipe pread proc_pidinfo pwrite qsort raise read readdir realloc sched_getaffinity sched_yield setjmp setsid snprintf strchr
+strcmp strerror strlen strtod strtoll sysconf sysctlbyname usleep utimes va_arg va_end va_start waitpid
 write
 AVRA_CALLER CENSUS COUNTED CPU_COUNT IS_IMMORTAL KIND_IMMORTAL KIND_SHAPE MB S_ISDIR S_ISLNK S_ISREG
 WEXITSTATUS WIFEXITED WIFSIGNALED WTERMSIG volatile

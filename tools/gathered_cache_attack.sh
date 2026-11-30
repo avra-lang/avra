@@ -1,6 +1,5 @@
 #!/bin/sh
-# A GATHERED ENUM'S DEPENDENCIES, ATTACKED — the same shape as
-# tools/type_named_cache_attack.sh: one package built through the SAME
+# A GATHERED ENUM'S DEPENDENCIES, ATTACKED: one package built through the SAME
 # `.avra-cache` across separate `avra` invocations. `Shape` is declared
 # in one module and its members stand in another; its signature reads
 # what the members WRITE. Editing a member's field type must move the
@@ -55,11 +54,7 @@ export fn width(s: Shape) -> int {
 
 fn wide(n: int) -> int { n }
 AV
-ed() { python3 - "$@" <<'PY' || fail "a fixture edit found nothing to edit: $1 <- $2"
-import sys
-p,old,new=sys.argv[1:4]; t=open(p).read(); assert old in t,(p,old); open(p,'w').write(t.replace(old,new,1))
-PY
-}
+ed() { sh "$T/wisp" edit -- "$@" || fail "a fixture edit found nothing to edit: $1 <- $2"; }
 ran() { (cd ${1:-$R} && "$T/build/avra" run . 2>&1 | grep -v '^watch:' | tail -1); }
 
 steps=$((steps+1)); cold=$(ran)

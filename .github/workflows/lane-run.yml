@@ -121,14 +121,15 @@ jobs:
           FULL: ${{ steps.order.outputs.full }}
         run: |
           # GitHub's compare answers a merge-base and how far past main it stands; a question it can't answer
-          # is said, and the tree takes its compiler as before
+          # is said, and the tree takes its compiler as before; the answer is read by the image's jq, since no
+          # compiler stands yet
           asked() {
             curl -fsS --retry 3 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
-              "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/compare/$1" | python3 -c "import json, sys; print(json.load(sys.stdin)$2)"
+              "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/compare/$1" | jq -er "$2"
           }
           head=$(git rev-parse HEAD)
-          base=$(asked "program...$head" '["merge_base_commit"]["sha"]') || { echo "lane-run: GitHub did not answer this tree's merge-base with program — its compiler as before"; exit 0; }
-          ahead=$(asked "main...$base" '["ahead_by"]') || { echo "lane-run: GitHub did not answer how far $base stands past main — its compiler as before"; exit 0; }
+          base=$(asked "program...$head" .merge_base_commit.sha) || { echo "lane-run: GitHub did not answer this tree's merge-base with program — its compiler as before"; exit 0; }
+          ahead=$(asked "main...$base" .ahead_by) || { echo "lane-run: GitHub did not answer how far $base stands past main — its compiler as before"; exit 0; }
           if [ "$ahead" -gt 0 ] 2>/dev/null; then :; else echo "lane-run: a tree of main's (its merge-base with program, $base, is main's) — its compiler as before"; exit 0; fi
           echo "lane-run: a tree of program's (merge-base $base, $ahead commit(s) past main) — program's compiler"
           echo "program=1" >> "$GITHUB_OUTPUT"
@@ -229,14 +230,4 @@ jobs:
           PREFIX: lane-${{ steps.order.outputs.lane }}-avrac-
           KEEP: -${{ github.run_id }}
         run: |
-          python3 - <<'PY'
-          import json, os, urllib.request
-          api = f"{os.environ['GITHUB_API_URL']}/repos/{os.environ['GITHUB_REPOSITORY']}/actions/caches"
-          head = {"Authorization": f"Bearer {os.environ['GH_TOKEN']}", "Accept": "application/vnd.github+json"}
-          ask = lambda url, method="GET": urllib.request.urlopen(urllib.request.Request(url, headers=head, method=method))
-          caches = json.load(ask(f"{api}?key={os.environ['PREFIX']}&per_page=100"))["actions_caches"]
-          for c in caches:
-              if c["key"].startswith(os.environ["PREFIX"]) and not c["key"].endswith(os.environ["KEEP"]):
-                  ask(f"{api}/{c['id']}", "DELETE")
-                  print(f"dropped {c['key']}")
-          PY
+          ./wisp --compiler build/avra ci drop-caches --api "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY" --prefix "$PREFIX" --keep "$KEEP"

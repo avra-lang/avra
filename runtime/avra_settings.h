@@ -112,8 +112,6 @@ void avra_trap(const char* msg) __attribute__((noreturn));
 #define AVRA_SET_RC_REASONS "AVRA_RC_REASONS"
 // debug.avrac.type_memo_check: a switch, off when unset
 #define AVRA_SET_TYPE_MEMO_CHECK "AVRA_TYPE_MEMO_CHECK"
-// debug.avrac.db_graph: a switch, off when unset
-#define AVRA_SET_DB_GRAPH "AVRA_DB_GRAPH"
 // debug.avrac.db_fast: a switch, off when unset
 #define AVRA_SET_DB_FAST "AVRA_DB_FAST"
 // debug.avrac.db_verify: text, else unset
@@ -242,7 +240,6 @@ static inline int avra_set_held_items_off(void) { return avra_setting_switch(AVR
 static inline int avra_set_sound_check(void) { return avra_setting_switch(AVRA_SET_SOUND_CHECK, 0); }
 static inline int avra_set_rc_reasons(void) { return avra_setting_switch(AVRA_SET_RC_REASONS, 0); }
 static inline int avra_set_type_memo_check(void) { return avra_setting_switch(AVRA_SET_TYPE_MEMO_CHECK, 0); }
-static inline int avra_set_db_graph(void) { return avra_setting_switch(AVRA_SET_DB_GRAPH, 0); }
 static inline int avra_set_db_fast(void) { return avra_setting_switch(AVRA_SET_DB_FAST, 0); }
 static inline int avra_set_query_times(void) { return avra_setting_switch(AVRA_SET_QUERY_TIMES, 0); }
 static inline int avra_set_soundness(void) { return avra_setting_switch(AVRA_SET_SOUNDNESS, 0); }
