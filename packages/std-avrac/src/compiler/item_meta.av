@@ -5,7 +5,6 @@
 use core.{
     module_path,
     literal_of,
-    template_home,
     FieldSeat,
     Annotation,
     Expr,
@@ -266,7 +265,7 @@ fn declared_meta(engine: QueryEngine, d: DeclaredName) -> MetaType? {
                 field_cell(engine, signed, p),
                 docs[i],
                 member_traits(engine, d, item, s),
-            ) for i, p in parts.fields], spreads: [spelled(x.of) for x in parts.spreads], body: body_meta(engine, d.file, item, s) }
+            ) for i, p in parts.fields], spreads: [spelled(x.of) for x in parts.spreads], body: body_meta(d.file, item, s) }
         },
         .Enum -> {
             let parts? = item.store.enum_parts(s) else { return null }
@@ -712,13 +711,13 @@ const BY_VALUE: List<string> = ["int", "float", "bool", "string"]
 
 /// A component's body as the statements it writes: its quote, a template of `file` at its offset;
 /// absent for a declaration that writes none.
-fn body_meta(engine: QueryEngine, file: SourceFileAddress, item: ReadItem, s: StmtId) -> MetaStmts? {
+fn body_meta(file: SourceFileAddress, item: ReadItem, s: StmtId) -> MetaStmts? {
     let store = item.store
     let q? = store.component_body(s) else { return null }
     let held? = store.expr_span(q) else { return null }
-    let at = span_in_file(engine, file, item, held)
+    let at = template_at(file, item, held)
     let body? = store.expr(q).body_of() else { return null }
-    MetaStmts { node: MetaNode.Template(template_home(file), at.lo, body.parts, []) }
+    MetaStmts { node: MetaNode.Template(at.home, at.lo, body.parts, []) }
 }
 
 /// A field's default as the code that writes it: the source the declaration wrote, a template of
@@ -730,11 +729,9 @@ fn written_default(engine: QueryEngine, file: SourceFileAddress, item: ReadItem,
     if store.foreign_of(e) != null { return null }
     let held? = store.expr_span(e) else { return null }
     if store.quote_at(held.lo) != null { return null }
-    let at = span_in_file(engine, file, item, held)
-    let text? = source_text(engine, file) else { return null }
-    MetaCode {
-        node: MetaNode.Template(template_home(file), at.lo, [text.substring(at.lo, at.hi)], []),
-    }
+    let at = template_at(file, item, held)
+    let text? = written_text(engine, file, item, held) else { return null }
+    MetaCode { node: MetaNode.Template(at.home, at.lo, [text], []) }
 }
 
 /// A variant as a `Variant`: its name, its payloads' spellings, and its payloads as fields.
@@ -944,13 +941,10 @@ fn call_written(
     at: Span?,
 ) -> MetaCode? {
     let held? = at else { return null }
-    let written = span_in_file(engine, file, item, held)
-    let args = written_args(
-        source_text(engine, file)?.substring(written.lo, written.hi) ?? "",
-        name,
-    )
+    let written = template_at(file, item, held)
+    let args = written_args(written_text(engine, file, item, held) ?? "", name)
     let tail = if args.is_empty() { ")" } else { ", ${args})" }
-    MetaCode { node: MetaNode.Template(template_home(file), written.lo, ["${name}(", tail], []) }
+    MetaCode { node: MetaNode.Template(written.home, written.lo, ["${name}(", tail], []) }
 }
 
 /// What the parentheses of the annotation `@name(…)` that `text` opens with hold; empty where it
