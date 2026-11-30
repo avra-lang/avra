@@ -3851,13 +3851,10 @@ left is ceremony and one silent hole.
   Today: `parse.expected: expected (` at the `+`.
   `Callsite:` `@std/config`'s `load`, which instead takes the sources from
   a `static fn` its derive writes per type.
-- **A2 — two `@composes` traits visible in one file compose neither, and
-  nothing says so.**
-  `Example:` a file importing `@std/config`'s `Configured` and a second
-  composer, declaring `component App { … file "app.toml" }`.
-  Today: only `type.method: App has no method sourced` at the use; the
-  two-composers voice in features/components/check.av does not fire.
-  `Callsite:` a config component in a file that also imports `@std/ui`.
+- **A2 — PAID.** Two `@composes` traits that each claim one component's body
+  are `type.component_body` ("one trait says what a component's body is, and
+  here `Configured` and `View` both do"), held by `component_composed_once`
+  in compiler/item_component_bodies.av.
 - **A3 — a composer that also derives `Decode`.**
   `Example: component App { port: int = 8080  file "app.toml" }` with no
   `@derive(Decode)` written beside it.
@@ -3867,11 +3864,9 @@ left is ceremony and one silent hole.
   `Example: env_names().filter(it.starts_with("SHOP__"))`.
   Today: no verb lists the environment.
   `Callsite:` the env source's strict refusal of a variable no field names.
-- **A5 — an upper-case text verb in `@std/text`.**
-  `Example: "db".upper() == "DB"`.
-  Today: none; `@std/config` keeps a private ASCII `shouted`.
-  `Callsite:` the env source's variable names, and `wisp tree settings`'s
-  variant names (`packages/wisp/src/settings/projected.av`'s `titled`).
+- **A5 — PAID.** `@std/text` answers `ascii_upper(string)`, `ascii_uppered(Bytes)`
+  and `ascii_raised(int)` beside the lower-case three; `@std/config`'s private
+  `shouted` and the raise inside wisp's `titled` read them.
 - **A6 — an imported component's static call.**
   `Example: use conf.{Outer}` then `let fs = Outer.fields()` or
   `match Outer.load() { … }`.
