@@ -59,7 +59,6 @@ build      make try; make avra twice, the second cold, the two binaries one; the
 build-cli  the cli built cold, then warm over the store the cold build left
 idioms-avrac  check --baseline tools/idioms.baseline on std-avrac, as tools/gate_changed.sh checks a lane's
 idioms-cli    the same on cli
-store-fuzz the store fuzzer's model self-test, then seeds 1-8 of 12 edits each over build/avra: warm == cold byte for byte, the store clean (`cache check`), the walk held, a fresh copy over the same machine store as the tree, nothing worked where nothing moved, and every regression patch still lays on the tree
 fmt        fmt --check on every .av the diff from <base> changes (`avra fmt --check --base`, the hook's own check); <base> is the program landed last, never a batch's own base
 sound      AVRA_SOUND_CHECK=1 check packages/cli, the memory pass's proof run over the program, 0 defects; AVRA_VERIFY_LLVM=1 build packages/cli, every emitted fn verified
 cost-proofs make cost, COST_PART=proofs: what one literal of the cli edited and built warm proves, as keyed rows (proofs)
@@ -71,7 +70,6 @@ cost-laid  make cost, COST_PART=laid: the cli's cold check over the std answers 
 cost-warm  make cost, COST_PART=warm: the cli's cold check, counted, and the noop check over the store it left
 cost-matrix-check-bare cost.sh --uncounted, COST_PART=matrix-check-bare: the warm-edit matrix — every kind of edit and its taking back, met by a warm check of the cli, no std answers laid; each pass's asks per cell a row, each wall said; run by generation 2, which prints them as the census does (cost-rows-agree)
 doors-a    test std-json std-task std-validate std-text std-sql std-queue std-time; graph: its suite, its build, the native smoke over the built binary, the unrelated consumer
-doors-b    test std-ui std-http; make ui-host-test and ui-host, std-ui's program tests built and run
 ui-board   the UI board: its wasm claims over the page glue (tools/ui_board.sh), its native binary's symbols and bytes (tools/ui_board_native.sh), and `avra dev` serving it (witness_board_dev.sh)
 ui-browser the UI board's pages in headless Firefox (tools/ui_board_browser.sh), over the dev server the gate built once
 storyboard test std-ui_gallery: every view std-ui declares told by a story, every case's semantic snapshot on each target held to its golden; then every case under every dial judged in headless Firefox (tools/storyboard_browser.sh)
@@ -84,7 +82,6 @@ warnings-b witness_program_warnings — the cases under tools/program-warnings/,
 warnings-c witness_program_warnings — the cli edited, built warm on the program layer
 edit       witness_program_edit whole — the packages of their own, the fixture's numbered edits, its rename and its modes — the frontier walk checked
 keepers-a1 every keeper of KEEPERS_A1 no other slice runs, a row each
-keepers-a2 the same of KEEPERS_A2
 keepers-wasm the same of KEEPERS_WASM, the browser's libraries beside it
 keepers-clock clock-holds, the keeper that reads a stopwatch, alone on its runner
 keepers-heavy-1 witness_place_kill, a tools witness too long to share (892 s on train35), alone, its budget 1500 s
@@ -202,6 +199,9 @@ cost-matrix-check-laid|1|cost.sh --uncounted, COST_PART=matrix-check-laid: the w
 cost-matrix-build-laid|3|cost.sh --uncounted, COST_PART=matrix-build-laid: the same met by a warm build, generation 2's std answers laid — each part the cold build, then its edits dealt in turn
 keepers-b|7|every keeper of KEEPERS_B no other slice runs, a row each, a planted one first in each part and the rest dealt by their measured seconds (tools/gate/keeper.seconds), the browser's libraries beside it
 keepers-tw|7|tool-witnesses, its witnesses dealt by their measured seconds (tools/gate/path.seconds), every witness its seconds
+store-fuzz|3|the store fuzzer over build/avra, its seeds 1-8 of 12 edits dealt in ranges (warm == cold, the store clean, the walk held, nothing worked where nothing moved); the model self-test and the regression patches in the first
+doors-b|2|test std-ui (with make ui-host-test and ui-host) and std-http, a door a part
+keepers-a2|2|the keepers of KEEPERS_A2, dealt in turn; the planted traps keeper in the first
 keepers-determinism|5|determinism, the cli checked cold and warm as legs that must agree to the line: the first leg and a block of the rest (`--part`), alone
 keepers-alone|8|KEEPERS_ALONE, held to a clock and alone on its runner: runtime-mutations' part (MUTATION_SHARD); the runtime tests are program's rows
 EOF
@@ -1546,11 +1546,6 @@ fmt_on() {
 # replays it. Each store bug it exists for is found by it with its fix taken back
 # (`make store-fuzz-regressions`, a compiler built a bug, too long for a slice) — and every such
 # patch still lays on the tree, or the regression it holds examines nothing.
-slice_store_fuzz() {
-    row store-fuzz-model build/avra test packages/wisp/src/store_fuzz/tests/model_test.av
-    row store-fuzz ./wisp store_fuzz --compiler build/avra --seeds 1-8 --steps 12
-    row store-fuzz-laid sh tools/store_fuzz_regressions.sh --laid
-}
 
 slice_sound() {
     row sound-check-run env AVRA_SOUND_CHECK=1 build/avra check packages/cli
@@ -1651,11 +1646,6 @@ pkgs_part() {
             echo "row test-$p OWED $(( $(date +%s) - t0 ))s ($owner: $(awk -v p="$p" '$1 == p { $1 = ""; $2 = ""; sub(/^  /, ""); print; exit }' "$root/tools/gate/suites.owed"))" >>"$out/rows"
         fi
     done
-}
-slice_doors_b() {
-    doors $DOORS_B
-    row ui-host-test make -s -o avra ui-host-test
-    row ui-host make -s -o avra ui-host
 }
 
 # THE UI BOARD WHERE A BROWSER RUNS: its wasm claims over the real page glue, then its claims in
@@ -1944,6 +1934,24 @@ part_of() {
             [ "$2" != 1 ] || planted_row runtime-mutations
             ;;
         keepers-determinism) keeper_make="PART=$2/$3" keepers_run determinism ;;
+        store-fuzz)
+            per=$(( (8 + $3 - 1) / $3 )) lo=$(( ($2 - 1) * per + 1 )) hi=$(( $2 * per ))
+            [ "$hi" -le 8 ] || hi=8
+            [ "$2" != 1 ] || row store-fuzz-model build/avra test packages/wisp/src/store_fuzz/tests/model_test.av
+            [ "$lo" -gt "$hi" ] || row store-fuzz ./wisp store_fuzz --compiler build/avra --seeds "$lo-$hi" --steps 12
+            [ "$2" != 1 ] || row store-fuzz-laid sh tools/store_fuzz_regressions.sh --laid
+            ;;
+        doors-b)
+            set -- "$1" "$2" "$3" $DOORS_B
+            door=$(eval echo "\${$(( $2 + 3 ))}")
+            doors "$door"
+            [ "$door" != std-ui ] || { row ui-host-test make -s -o avra ui-host-test; row ui-host make -s -o avra ui-host; }
+            ;;
+        keepers-a2)
+            names=$(keepers_of KEEPERS_A2 | dealt "$(($2 - 1))" "$3")
+            [ -z "$names" ] || keepers_run $names
+            [ "$2" != 1 ] || planted_row traps
+            ;;
         # a family `splits` names with no arm here would run nothing and pass
         *) judged "part-$slice" 1 ;;
     esac
@@ -2052,10 +2060,8 @@ if compiler; then
         idioms-avrac) idioms_on std-avrac ;;
         idioms-cli) idioms_on cli ;;
         fmt) fmt_on "${1:-}" ;;
-        store-fuzz) slice_store_fuzz ;;
         sound) slice_sound ;;
         doors-a) slice_doors_a ;;
-        doors-b) slice_doors_b ;;
         ui-board) slice_ui_board ;;
         ui-browser) slice_ui_pages ;;
         storyboard) slice_storyboard ;;
@@ -2068,7 +2074,6 @@ if compiler; then
         warnings-c) warnings_part edit ;;
         edit) edit_part "" ;;
         keepers-a1) keepers_list KEEPERS_A1; planted_row fmt-lossless ;;
-        keepers-a2) keepers_list KEEPERS_A2; planted_row traps ;;
         keepers-wasm) keepers_list KEEPERS_WASM; planted_row wasm-refuses ;;
         keepers-heavy-1) [ -x build/avra-try ] || cp build/avra build/avra-try; row witness-place-kill env AVRA_NO_SUPERVISOR_TESTS=1 sh tools/witness_place_kill.sh; planted_row witness-place-kill ;;
         keepers-heavy-2) [ -x build/avra-try ] || cp build/avra build/avra-try; row witness-machine-store env AVRA_NO_SUPERVISOR_TESTS=1 sh tools/witness_machine_store.sh; planted_row witness-machine-store ;;
