@@ -163,19 +163,13 @@ export fn program_reached(engine: QueryEngine, file: SourceFileAddress) -> Progr
     let checks = if walked.scheduled { TaskChecks.Scheduled } else { TaskChecks.Tested }
     let kept = walked.entry_kept
     let root = entry.placed_keeping(kept)
-    let walk = Walked {
-        met: [Met { called: u.called, facts: unit_facts_lying(engine, u.called)!, kept: u.kept } for u in walked.units],
-        externs: walked.externs,
-        unlowered: walked.unlowered,
-    }
-    let wrappers = distinct_wrappers(
-        root.wrappers.concat(flatten([m.facts.wrappers() for m in walk.met])),
-    )
-    let rows = flatten([some_list(declared_row(engine, c)) for c in walk.externs])
-    let named = [placed_names(engine, m.called, m.kept) for m in walk.met]
+    let parts = parts_read(engine, walked.units)
+    let wrappers = distinct_wrappers(root.wrappers.concat(flatten([p.wrappers for p in parts])))
+    let rows = flatten([some_list(declared_row(engine, c)) for c in walked.externs])
+    let named = [p.names for p in parts]
     let root_named = lowered_names(root)
     let wrapped = [wrapper_body(w) for w in wrappers]
-    let bodies = flatten([m.facts.declared() for m in walk.met])
+    let bodies = flatten([p.declared for p in parts])
         .concat([lifted_seen(l) for l in root.lifts])
         .concat(
             [BodySeen { name: w.name, seats: w.seats, answer: w.answer ?? Layout.Void } for w in wrapped],
@@ -185,8 +179,8 @@ export fn program_reached(engine: QueryEngine, file: SourceFileAddress) -> Progr
         bodies,
         rows,
     )
-    let shapes = called_shapes(callers_of(engine, root, walk, named, wrapped, opens), opens)
-    let unlowered = walk.unlowered
+    let shapes = called_shapes(callers_of(engine, root, walked.units, named, wrapped, opens), opens)
+    let unlowered = walked.unlowered
     let stand_ins = [stand_in_of(o, shapes.get(o) ?? no_call(), why_map(unlowered)) for o in opens if code_hash_target(o) == null]
     let hashed = [HashCall { target: code_hash_target(o)!, answer: (shapes.get(o) ?? no_call()).answer } for o in opens if code_hash_target(o) != null]
     let declared = bodies
@@ -196,12 +190,12 @@ export fn program_reached(engine: QueryEngine, file: SourceFileAddress) -> Progr
         )
     let seen = program_seen(declared, rows)
     let units = [ReachedUnit {
-        called: m.called,
-        kept: m.kept,
+        called: u.called,
+        kept: u.kept,
         sees: seen.sees(named[i]),
-        size: m.facts.size(),
-        closers: m.facts.closers(),
-    } for i, m in walk.met]
+        size: parts[i].size,
+        closers: parts[i].closers,
+    } for i, u in walked.units]
     let filed = unit_filing(units)
     ProgramReach
         .Program(
@@ -215,16 +209,111 @@ export fn program_reached(engine: QueryEngine, file: SourceFileAddress) -> Progr
                 entry_kept: kept,
                 entry_sees: seen.sees(root_named),
                 scheduled: checks.ticks(),
-                externs: walk.externs,
+                externs: walked.externs,
                 unlowered: unlowered,
                 wrappers: wrappers,
                 stand_ins: stand_ins,
                 hashed: hashed,
                 declared: declared,
-                declared_counts: [m.facts.declared().length for m in walk.met],
+                declared_counts: [p.declared.length for p in parts],
                 closers: closers_of(units),
             },
         )
+}
+
+/// WHAT A PROGRAM'S REACH READS OF ONE MET BODY: the names its placed code names, how a module
+/// declares it and its lambdas, the fns it holds as values, how many instructions it holds and the
+/// closers it names.
+@derive(Saved)
+export type PartUnit = {
+    names: List<string>,
+    declared: List<BodySeen>,
+    wrappers: List<FnWrapper>,
+    size: int,
+    closers: List<string>,
+}
+
+/// A PART OF A PROGRAM'S REACH: what the reach reads of each body one of emit's buckets is home to,
+/// in the walk's order. Asked by the bodies' calls and the tests each keeps, so an edit that moves no
+/// body of the bucket leaves the part standing, and the cores that place a bucket's bodies answer it.
+@derive(Saved)
+export type ReachPart = { units: List<PartUnit> }
+
+/// The part of the bodies `called` runs, each keeping the tests `kept` names; absent where one of
+/// them gives no facts, as a body an edit took away does when a store asks the part again.
+@query("lower")
+fn reach_part(engine: QueryEngine, called: List<CalledFn>, kept: List<TestsKept>) -> ReachPart? {
+    let facts = [unit_facts_lying(engine, c) for c in called]
+    if facts.any(it == null) { return null }
+    ReachPart { units: [part_unit(f!, placed_names(engine, called[i], kept[i])) for i, f in facts] }
+}
+
+/// A met body as the reach reads it: its facts where they lie and the names its placed code names.
+fn part_unit(facts: FactsAt, names: List<string>) -> PartUnit {
+    PartUnit {
+        names: names,
+        declared: facts.declared(),
+        wrappers: facts.wrappers(),
+        size: facts.size(),
+        closers: facts.closers(),
+    }
+}
+
+/// The bodies of a part, as the walk met them: each one's call and the tests it keeps.
+export type PartAsked = { called: List<CalledFn>, kept: List<TestsKept> }
+
+/// The walk's bodies `units` dealt into the parts of the buckets they're home to, each part in the
+/// walk's order, the parts in the order their first body was met.
+export fn parts_asked(units: List<WalkedUnit>) -> List<PartAsked> {
+    [PartAsked { called: [units[at].called for at in ats], kept: [units[at].kept for at in ats] } for ats in part_places(units)]
+}
+
+/// The places in `units` of each part's bodies, the parts in the order their first body was met.
+fn part_places(units: List<WalkedUnit>) -> List<List<int>> {
+    mut order: List<int> = []
+    mut places: Map<string, List<int>> = {}
+    for at, u in units {
+        let home = "${symbol_chunk(u.called.symbol)}"
+        if !places.has(home) { order.push(symbol_chunk(u.called.symbol)) }
+        places.set(home, (places.get(home) ?? []).concat([at]))
+    }
+    [places.get("${b}")! for b in order]
+}
+
+/// What the reach reads of each of `units`, in their order, read part by part.
+fn parts_read(engine: QueryEngine, units: List<WalkedUnit>) -> List<PartUnit> {
+    let read = [reach_part(engine, p.called, p.kept)!.units for p in parts_asked(units)]
+    mut part_at: Map<string, int> = {}
+    mut taken: Map<string, int> = {}
+    mut out: List<PartUnit> = []
+    for u in units {
+        let home = "${symbol_chunk(u.called.symbol)}"
+        if !part_at.has(home) { part_at.set(home, part_at.length) }
+        let j = taken.get(home) ?? 0
+        taken.set(home, j + 1)
+        // LICENSED loops.push_loop: each body's place in its part is counted as the walk's order is read
+        out.push(read[part_at.get(home)!][j])
+    }
+    out
+}
+
+/// Each part of `units` holding a body home to the bucket of one of `symbols` read again, as the
+/// reach's body reads it: what a fold reads of the parts its moved bodies stand in.
+fn parts_read_again(engine: QueryEngine, units: List<WalkedUnit>, symbols: List<string>) {
+    let homes = names_wanted(["${symbol_chunk(s)}" for s in symbols])
+    for p in parts_asked(units) {
+        if homes.has("${symbol_chunk(p.called[0].symbol)}") { let _ = reach_part(engine, p.called, p.kept) }
+    }
+}
+
+/// The part asked as `m` asks it, the place there of the body named `symbol`, and that body as the
+/// part read before `m` moved; absent where `m` asks no part, or the part held no body so named.
+fn part_unit_was(engine: QueryEngine, m: MovedRead, symbol: string) -> PartUnit? {
+    let called? = reach_part_called_in(m.question) else { return null }
+    let at = [c.symbol for c in called].index_of(symbol)
+    if at < 0 { return null }
+    let was? = reach_part_was(engine, m) else { return null }
+    was.units[at]
 }
 
 /// A BODY A PROGRAM'S WALK MET: the call it was met by, the tests it keeps, and what a fold of the
@@ -1221,7 +1310,8 @@ fn program_reached_again(
     if !moved.all((m) -> fold.read_folds(m)) { return null }
     let walked = names_wanted([u.called.symbol for u in walk.units])
     let touched = names_wanted(
-        [c!.symbol for m in moved for c in [unit_facts_c_in(m.question) ?? placed_names_c_in(m.question)] if c != null],
+        [c!.symbol for m in moved for c in [unit_facts_c_in(m.question) ?? placed_names_c_in(m.question)] if c != null]
+            .concat([c.symbol for m in moved for c in reach_part_called_in(m.question) ?? []]),
     )
     mut again: List<WalkedUnit> = []
     mut met: List<WalkedUnit> = []
@@ -1237,6 +1327,12 @@ fn program_reached_again(
             kept_text(held.kept) != kept_text(u.kept) { again.push(u) }
     }
     let gone = [at for at, u in shape.units if !walked.has(u.called.symbol)]
+    parts_read_again(
+        engine,
+        walk.units,
+        [u.called.symbol for u in again.concat(met)]
+            .concat([shape.units[at].called.symbol for at in gone]),
+    )
     let opens = fold.open_names()
     for at in gone {
         let u = shape.units[at]
@@ -1304,7 +1400,15 @@ impl ShapeFold {
     fn read_folds(m: MovedRead) -> bool {
         program_walked_file_in(m.question) != null ||
             unit_facts_c_in(m.question) != null ||
-            placed_names_c_in(m.question) != null
+            placed_names_c_in(m.question) != null ||
+            reach_part_called_in(m.question) != null
+    }
+
+    /// The body named `symbol` as a part that moved read it before it moved; absent where no part
+    /// holding it moved.
+    fn part_was(symbol: string) -> PartUnit? {
+        [p! for m in self.moved for p in [part_unit_was(self.engine, m, symbol)] if p != null]
+            .first()
     }
 
     /// The bodies each unit of the last shape declares, by its symbol.
@@ -1329,12 +1433,21 @@ impl ShapeFold {
         let facts_moved = self
             .moved
             .find((m) -> unit_facts_c_in(m.question)?.symbol == u.called.symbol)
-        let before? = (if facts_moved == null { unit_facts(self.engine, held.called) } else { unit_facts_was(self.engine, facts_moved!) }) else { return null }
-        if wrapped_text(before.wrappers) != wrapped_text(facts.wrappers) { return null }
+        let part = self.part_was(u.called.symbol)
+        let wrapped_before? = when {
+            facts_moved != null -> unit_facts_was(self.engine, facts_moved!)?.wrappers
+            part != null -> part!.wrappers
+            _ -> unit_facts(self.engine, held.called)?.wrappers
+        } else { return null }
+        if wrapped_text(wrapped_before) != wrapped_text(facts.wrappers) { return null }
         let names_moved = self
             .moved
             .find((m) -> placed_names_c_in(m.question)?.symbol == u.called.symbol)
-        let named_before? = (if names_moved == null { placed_names(self.engine, held.called, held.kept) } else { placed_names_was(self.engine, names_moved!) }) else { return null }
+        let named_before? = when {
+            names_moved != null -> placed_names_was(self.engine, names_moved!)
+            part != null -> part!.names
+            _ -> placed_names(self.engine, held.called, held.kept)
+        } else { return null }
         let named = placed_names(self.engine, u.called, u.kept)
         let opens = self.open_names()
         if named_before.any((n) -> opens.has(n)) || named.any((n) -> opens.has(n)) { return null }
@@ -1635,13 +1748,13 @@ fn opens_of(named: List<List<string>>, bodies: List<BodySeen>, rows: List<RtSig>
 fn callers_of(
     engine: QueryEngine,
     root: LoweredFn,
-    walk: Walked,
+    units: List<WalkedUnit>,
     named: List<List<string>>,
     wrapped: List<Body>,
     opens: List<string>,
 ) -> Lowered {
     let open = name_set(opens)
-    let calling = [m for i, m in walk.met if named[i].any((n) -> open.has(n))]
+    let calling = [m for i, m in units if named[i].any((n) -> open.has(n))]
     Lowered {
         fns: lifted_bodies(root, ENTRY)
             .concat(
