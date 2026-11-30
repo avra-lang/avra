@@ -304,26 +304,38 @@ built_parts() {
         { b = 1; for (i = 2; i <= n; i++) if (load[i] < load[b]) b = i; load[b] += $1; print b, $2, $3, $4 }'
 }
 # A PART OF THE BUILD (`build-<k>of<n>`): its units, each package checked cold once; a suite packed as the
-# suites makers pack one (`suite_packed`), and the program tests' objects this machine store took, one pack.
-# A unit that does not build is said and never fails the part: its slice builds it again and fails there
+# suites makers pack one, and the program tests' objects this machine store took, one pack. A unit that does
+# not build is said, with its last words, and never fails the part: what it would have made is absent, so its
+# slices build it themselves and fail there, and every other unit's making stands
 built_part() {
     k=$1
     built_parts | awk -v k="$k" '$1 == k { print $2, $3, $4 }' > "$out/units"
-    seen=" "
+    seen=" " made=0
     while read -r p mode path; do
         case "$seen" in *" $p "*) ;; *) cold "$p"; seen="$seen$p " ;; esac
-        t0=$(date +%s)
+        t0=$(date +%s) log="$out/$mode-$(echo "$path" | tr '/' '+').log" st=0
         case $mode in
-            suite) build/avra test --suite-only "packages/$p" > "$out/suite-$p.log" 2>&1 && suite_packed "$p" built-suites ;;
-            programs) build/avra test --programs-only "$path" > "$out/programs-$(echo "$path" | tr '/' '+').log" 2>&1 ;;
+            suite) build/avra test --suite-only "packages/$p" > "$log" 2>&1 || st=$? ;;
+            programs) build/avra test --programs-only "$path" > "$log" 2>&1 || st=$? ;;
         esac
-        echo "fact built $mode $path $? $(( $(date +%s) - t0 ))s" >> "$out/rows"
+        if [ "$mode" = suite ] && [ "$st" = 0 ]; then
+            if [ -d "packages/$p/$SUITES_KEPT" ]; then
+                suite_packed "$p" built-suites && made=$((made + 1)) || st=packing
+            else
+                st="kept no suite"
+            fi
+        fi
+        echo "fact built $mode $path $st $(( $(date +%s) - t0 ))s" >> "$out/rows"
+        if [ "$st" != 0 ]; then
+            echo "gate: built $mode $path did not build ($st), its last words:"
+            tail -15 "$log" | sed 's/^/gate:   /'
+        fi
     done < "$out/units"
     if [ -d "$AVRA_CACHE_DIR/objects" ]; then
-        row built-objects tar -czf "build/gate/built-objects-$k-$sha8.tar.gz" -C "$AVRA_CACHE_DIR" objects
-    else
-        row built-objects true
+        tar -czf "build/gate/built-objects-$k-$sha8.tar.gz" -C "$AVRA_CACHE_DIR" objects && made=$((made + 1))
     fi
+    echo "fact built part $k packs $made" >> "$out/rows"
+    judged built-made "$([ "$made" -gt 0 ] && echo 0 || echo 1)"
 }
 
 # THE STD ANSWERS' PARTS AS ONE, at `$1`: every part's packs and kept files, the verdicts each made of its own
@@ -492,7 +504,13 @@ awaited() {
             *) have=$(printf '%s\n' "$all" | grep -cx "$1") ;;
         esac
         [ "$have" -lt "$2" ] || { echo "wait: $1 made, after $(( $(date +%s) - from )) s"; return 0; }
-        ! printf '%s\n' "$all" | grep -q "^gate-never-$3-" || { echo "wait: $3 was never made — its maker said so"; return 1; }
+        # THE BUILD STANDS BY PARTS: a part never made leaves its units for their slices to build, and the rest stand
+        if [ "$3" = built ]; then
+            nevers=$(printf '%s\n' "$all" | grep -c "^gate-never-$3-")
+            [ $((have + nevers)) -lt "$2" ] || { echo "wait: $have of $2 parts made, $nevers never, after $(( $(date +%s) - from )) s"; [ "$have" -gt 0 ]; return; }
+        else
+            ! printf '%s\n' "$all" | grep -q "^gate-never-$3-" || { echo "wait: $3 was never made — its maker said so"; return 1; }
+        fi
         # `$4` names the job that makes it: once that job ends without it, it is never made
         if [ -n "${4:-}" ]; then
             state=$(asked "$api/jobs?per_page=100" | jq -r --arg j "$4" '[.jobs[] | select(.name == $j)][0].status // "none"') || state=
@@ -1279,7 +1297,7 @@ suite_packed() {
         [ ! -f "build/gate/by-file/$1.path-$kind" ] ||
             { mkdir -p "packages/$1/$BY_FILE_DIR" && cp "build/gate/by-file/$1.path-$kind" "packages/$1/$BY_FILE_DIR/path-$kind"; }
     done
-    row "suites-pack-$1" tar -czf "build/gate/$2-$1-$sha8.tar.gz" "packages/$1/$SUITES_KEPT" \
+    tar -czf "build/gate/$2-$1-$sha8.tar.gz" "packages/$1/$SUITES_KEPT" \
         $(for kind in $BY_FILE; do [ ! -f "packages/$1/$BY_FILE_DIR/path-$kind" ] || echo "packages/$1/$BY_FILE_DIR/path-$kind"; done) &&
         echo "fact suites-pack $1 $(du -k "build/gate/$2-$1-$sha8.tar.gz" | cut -f1) KB" >>"$out/rows"
 }
