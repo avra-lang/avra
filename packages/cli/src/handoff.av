@@ -3,12 +3,12 @@
 //! outside the compiler, so nothing it reaches is the compiler's source. A
 //! parent in front of a child stands between it and nobody: every signal this
 //! process is sent is sent on, and this process ends as the server did.
-use @std.io.{is_dir, is_file, renamed}
+use @std.io.{AppendFile, is_dir, is_file, opened_for_append, read_text, renamed, write_text}
 use @std.path.{dir_of, joined_path}
 use @std.process.{Child, Exit, Ready, cmd, inherited, tool}
 use @std.task.{Sig, Signals, signals}
-use @std.time.{secs}
-use commands.{at_the_terminal, own_binary, refused_by_host}
+use @std.time.{ms, secs, sleep}
+use commands.{at_the_terminal, own_binary, program_source_print, refused_by_host}
 
 /// The signals a person or a service manager sends a server.
 const relayed_sigs: List<Sig> = [.Hup, .Int, .Quit, .Term, .Usr1, .Usr2, .Winch]
@@ -47,9 +47,12 @@ export fn dev_handed(words: List<string>) -> Exit? {
 }
 
 /// The dev server beside the compiler's binary. Where the tree's `packages/dev` stands beside it, the
-/// server is that package's program, built as any program is — kept when nothing it reads moved — and
-/// said the first time it is made; elsewhere it is the one installed there. Null, its refusal said, where
-/// neither stands.
+/// server is that package's program, BUILT ONCE FOR ITS SOURCE: its print (`program_source_print` —
+/// the compiler and every file its build reads) stands beside it, and a server whose print is the
+/// source's is run as it stands, never built again. Where the print moved, one hand-off builds it under
+/// the server's lock while every other waits, and the program it made is moved into place by one
+/// rename, its print written after; elsewhere it is the one installed there. Null, its refusal said,
+/// where neither stands.
 fn server_stands(own: string) -> string? {
     let dir = dir_of(own)
     let server = joined_path(dir, "avra-dev")
@@ -61,9 +64,40 @@ fn server_stands(own: string) -> string? {
         eprintln(no_server_here(server))
         return null
     }
-    // LICENSED input.live_process: whether the dev server is yet built, read once at the hand-off
-    let fresh = !is_file(server)
-    if fresh { eprintln(server_building(source)) }
+    // LICENSED input.live_process: the server's print is what its build reads, read once at the hand-off
+    let print? = program_source_print(source) else {
+        eprintln(server_unbuilt(source, "its package could not be read"))
+        return null
+    }
+    let stamp = "${server}.source"
+    if stands_for(server, stamp, print) { return server }
+    // LICENSED input.live_process: the lock is the server's one builder, held for the build alone
+    let lock = match opened_for_append("${server}.lock") {
+        .Ok(l) -> l,
+        .Err(_) -> {
+            eprintln(server_unbuilt(source, "its lock could not be opened"))
+            return null
+        },
+    }
+    held_lock(lock)
+    let built = if stands_for(server, stamp, print) { server } else { built_server(own, source, server, stamp, print) }
+    let _ = lock.closed()
+    built
+}
+
+/// Whether the server at `server` stands for the source whose print is `print`: the print beside it.
+// LICENSED input.live_process: the server and its print, read at the hand-off
+fn stands_for(server: string, stamp: string, print: string) -> bool { is_file(server) && (read_text(stamp) catch "") == print }
+
+/// Waits until `lock` is the server's one builder: another hand-off building it holds it until done.
+fn held_lock(lock: AppendFile) {
+    while !(lock.locked() catch true) { sleep(ms(100)) }
+}
+
+/// The server built from `source` by this process's own compiler, moved into place at `server` by one
+/// rename and its print written after; null, its refusal said, where it did not build.
+fn built_server(own: string, source: string, server: string, stamp: string, print: string) -> string? {
+    eprintln(server_building(source))
     // LICENSED input.live_process: the compiler that builds the dev server is this process's own binary
     let compiler = match tool(own) {
         .Ok(c) -> c,
@@ -95,6 +129,7 @@ fn server_stands(own: string) -> string? {
         eprintln(server_unbuilt(source, "the program it made did not move beside the compiler"))
         return null
     }
+    let _ = write_text(stamp, print)
     server
 }
 
