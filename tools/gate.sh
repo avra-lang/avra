@@ -93,7 +93,6 @@ keepers-wasm the same of KEEPERS_WASM, the browser's libraries beside it
 keepers-clock clock-holds, the keeper that reads a stopwatch, alone on its runner
 keepers-heavy-1 witness_place_kill, a tools witness too long to share (892 s on train35), alone, its budget 1500 s
 keepers-heavy-2 witness_machine_store, a tools witness too long to share (412-712 s), alone
-keepers-determinism determinism, the cli checked cold and warm as seven legs that must agree to the line, alone
 EOF
     splits | while IFS='|' read -r family parts what; do
         n=1
@@ -181,6 +180,7 @@ cost-matrix-check-laid|1|cost.sh --uncounted, COST_PART=matrix-check-laid: the w
 cost-matrix-build-laid|1|cost.sh --uncounted, COST_PART=matrix-build-laid: the same met by a warm build, generation 2's std answers laid — the cold build once, then every edit
 keepers-b|4|every keeper of KEEPERS_B no other slice runs, a row each, dealt in turn, the browser's libraries beside it
 keepers-tw|4|tool-witnesses, a share of its witnesses each (TOOL_WITNESS_SHARD), every witness its seconds
+keepers-determinism|2|determinism, the cli checked cold and warm as legs that must agree to the line: the first leg and a block of the rest (`--part`), alone
 keepers-alone|3|KEEPERS_ALONE, held to a clock and alone on its runner: runtime-mutations' part (MUTATION_SHARD); the runtime tests are program's rows
 EOF
 }
@@ -1329,7 +1329,7 @@ keepers_run() {
         fi
         owed=$(awk -v k="$k" '$1 == k { print $2; exit }' "$root/tools/gate/keepers.owed")
         if [ -z "$owed" ]; then
-            row "keeper-$k" env AVRA_NO_SUPERVISOR_TESTS=1 UI_BROWSER_ENGINES="firefox webkit webkit-iphone" $(keeper_env "$k") ${keeper_via:-} make -s -o avra "$k"
+            row "keeper-$k" env AVRA_NO_SUPERVISOR_TESTS=1 UI_BROWSER_ENGINES="firefox webkit webkit-iphone" $(keeper_env "$k") ${keeper_via:-} make -s -o avra "$k" ${keeper_make:-}
             continue
         fi
         # OWED: run as any keeper, its words kept; red is the owner's debt, green means strike the line
@@ -1556,7 +1556,7 @@ if compiler; then
         keepers-wasm) keepers_list KEEPERS_WASM; planted_row wasm-refuses ;;
         keepers-heavy-1) [ -x build/avra-try ] || cp build/avra build/avra-try; row witness-place-kill env AVRA_NO_SUPERVISOR_TESTS=1 sh tools/witness_place_kill.sh; planted_row witness-place-kill ;;
         keepers-heavy-2) [ -x build/avra-try ] || cp build/avra build/avra-try; row witness-machine-store env AVRA_NO_SUPERVISOR_TESTS=1 sh tools/witness_machine_store.sh; planted_row witness-machine-store ;;
-        keepers-determinism) keepers_run determinism ;;
+        keepers-determinism) keeper_make="PART=$2/$3" keepers_run determinism ;;
         keepers-clock)
             keepers_run clock-holds
             planted_row clock-holds

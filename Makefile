@@ -853,7 +853,7 @@ cache-attacks-b2: $(COMPILER_OBJS) $(PACKAGE_OBJS)
 # alike, and every count, pass row and read list alike between legs that fork alike; the forked
 # legs' deal reversed and each leg under a hash seed of its own.
 determinism: $(COMPILER_OBJS) $(PACKAGE_OBJS)
-	@./wisp determinism --plant reverse-deal,hash-seed
+	@./wisp determinism --plant reverse-deal,hash-seed $(if $(PART),--part $(PART))
 
 # A CODE HASH IS STALE WHEN ITS CODE MOVES, AND ONLY THEN: each case edits what a query
 # reaches and must recompute it, edits what it never reaches and must read it back. It
