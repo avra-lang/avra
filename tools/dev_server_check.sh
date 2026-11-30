@@ -134,4 +134,22 @@ for attempt in 1 2 3 4 5; do
 done
 [ "$got" = "written" ] && say "a written port wins over PORT: :$written answered, PORT=1 ignored" || fail "a server writing port $written answered '$got'"
 
+# A SERVER STANDS WHEREVER ITS TREE IS MOVED: its print names each file it was built from by its path
+# from the server's package and by its text, and the hand-off that builds it writes that print. So a
+# server laid into a copy of the tree at another path is served by `avra dev` there, never built again.
+"$avra" dev --built-only > "$work/built.out" 2>&1 || fail "avra dev --built-only did not stand the server: $(tail -3 "$work/built.out")"
+mkdir -p "$work/moved/build" "$work/plain"
+tar -C "$tree" --exclude=.avra-cache --exclude='packages/*/build' -cf - packages | tar -C "$work/moved" -xf -
+cp "$tree/build/avra" "$tree/build/avra-dev" "$tree/build/avra-dev.source" "$work/moved/build/"
+printf '<h1>moved</h1>\n' > "$work/plain/index.html"
+"$work/moved/build/avra" dev --port 0 "$work/plain" > "$work/moved.out" 2> "$work/moved.err" &
+moved=$!
+scratch_also 'kill "$moved" 2>/dev/null || true'
+left=150
+until grep -q '^dev: .* at http' "$work/moved.out" 2>/dev/null || [ "$left" = 0 ] || ! kill -0 "$moved" 2>/dev/null; do left=$((left - 1)); sleep 0.2; done
+kill "$moved" 2>/dev/null || true
+if grep -q "building the dev server" "$work/moved.err"; then fail "the server laid into a moved tree was built again: $(head -1 "$work/moved.err")"
+elif grep -q '^dev: .* at http' "$work/moved.out"; then say "a server laid into a copy of the tree at another path serves there unbuilt"
+else fail "the moved tree's avra dev never served: $(tail -3 "$work/moved.err")"; fi
+
 verdict "every claim holds"
