@@ -17,6 +17,7 @@ use core.{
     keyed_anywhere,
     headed_type,
     spelled,
+    gathered_under,
 }
 use compiler.laws.{Found, law}
 use diagnostics.{Voice}
@@ -142,6 +143,23 @@ type AppliedScope = {
     keyed: List<string> = [],
 }
 
+/// A type written in a statement and the scope its names are read in.
+type ScopedType = { scope: AppliedScope, t: TypeRef }
+
+impl ScopedType {
+    /// This type read where it lands: a type spliced into a template's code reads its names in the
+    /// file that holds it, never the template's.
+    fn unspliced() -> ScopedType {
+        if self.t.spliced && self.scope.writer != null {
+            return ScopedType {
+                scope: self.scope with { writer: null },
+                t: self.t with { spliced: false },
+            }
+        }
+        self
+    }
+}
+
 /// A map's key as a seat reads it, and where its names are read.
 type KeySeen = { scope: AppliedScope, key: TypeRef }
 
@@ -154,9 +172,12 @@ impl AppliedScope {
 
     /// The type `t` and each it holds, where applied to what it doesn't take, outermost first.
     fn misapplied(t: TypeRef) -> List<List<string>> {
-        if t.spliced && self.writer != null { return (self with { writer: null }).misapplied(t with { spliced: false }) }
-        let own = if t.arrow { [] } else { self.own_misapplied(t) }
-        own.concat(flatten([self.misapplied(a) for a in t.type_args().concat(t.alternatives)]))
+        let walked: List<ScopedType> = gathered_under(
+            ScopedType { scope: self, t: t }.unspliced(),
+            (s: ScopedType) -> [ScopedType { scope: s.scope, t: a }.unspliced() for a in s.t.written_inside()],
+            (s: ScopedType) -> s,
+        )
+        flatten([if s.t.arrow { [] } else { s.scope.own_misapplied(s.t) } for s in walked])
     }
 
     /// The type `t` itself applied to what it doesn't take; nothing for a name that names no type
