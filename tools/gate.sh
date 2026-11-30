@@ -1097,6 +1097,9 @@ find "$out" -mindepth 1 -delete
 # already says
 ulimit -c 0
 export AVRA_CACHE_DIR="$out/machine"
+# A SLICE IS ALREADY ITS RUNNER'S ACCOUNTED WORK: the share admits it by its cores and memory, so the watchdog's
+# machine-wide lock is held for it, and a watched command inside it runs at once beside its siblings
+export AVRA_WATCH_HELD=1
 # a slice copies, counts and empties stores between builds, so each build saves its own before it
 # answers; the build slice's timing rows alone leave the save to an heir, as a user's build does
 export AVRA_STORE_KEPT_HERE=1
