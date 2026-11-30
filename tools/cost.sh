@@ -187,7 +187,7 @@ git archive "$snapshot" | tar -x -C "$src"
 cp "$compiler" "$src/build/avra"
 # THE AGREEMENT'S OTHER COMPILER: this tree's own of generation 2, beside the census one
 [ ! -x build/avra ] || [ -n "$uncounted" ] || cp build/avra "$src/build/avra.gen2"
-find build -maxdepth 1 -type f \( -name '*.o' -o -name '*.a' -o -name '*.so' -o -name 'avra_hot.bc' -o -name 'avra_hot.inc' \) \
+find build -maxdepth 1 -type f \( -name '*.o' -o -name '*.a' -o -name '*.so' -o -name 'avra_hot.bc' -o -name 'avra_hot.inc' -o -name 'avra_hot_census.bc' -o -name 'avra_hot_census.inc' \) \
     -exec cp {} "$src/build/" \;
 printf '%s\n' "$snapshot" > "$out/snapshot"
 cache=$place/cache
