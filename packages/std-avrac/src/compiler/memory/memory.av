@@ -454,8 +454,13 @@ fn memory_ins(
                         slot,
                         false,
                     ) {
-                    noted("retain: a load that outlives its cell", 1)
-                    out.push(Ins.Retain(dst))
+                    if life.empties(slot, dst, at) {
+                        noted("moved: out of a cell read for the last time", 1)
+                        out.push(cell_forget(slot))
+                    } else {
+                        noted("retain: a load that outlives its cell", 1)
+                        out.push(Ins.Retain(dst))
+                    }
                     manages(layouts, open_scopes, i)
                 }
             },
@@ -1036,6 +1041,14 @@ fn level_span(ins: List<Ins>, from: int, to: int) -> bool {
         }
     }
     depth == 0
+}
+
+/// Whether `i` reaches a cell only as a cell: a load, a store or a row's.
+fn cell_step(i: Ins) -> bool {
+    match i {
+        .Load(_, _) or .Store(_, _) or .CallRt(_, _, _) or .CallRtVoid(_, _) -> true,
+        rest -> false,
+    }
 }
 
 /// Whether `i` reads `r`.
@@ -1821,6 +1834,21 @@ impl Lives {
             if touches(self.ins[k], slot) { return false }
         }
         level_span(self.ins, d, at)
+    }
+
+    /// Whether the load of `slot` into `dst` at `at` may take the cell's reference: the cell's last
+    /// touch, at the cell's own nesting, every touch before it a load, a store or a row's, and no
+    /// other load of it read past it.
+    fn empties(slot: Reg, dst: Reg, at: int) -> bool {
+        level_span(self.ins, self.defs[slot.index], at) &&
+            !self.touched_after(slot, at) &&
+            [i for i in self.ins.slice(0, at) if reads_reg(i, slot)].all(cell_step(it)) &&
+            !self.borrowed_past(slot, dst, at)
+    }
+
+    /// Whether an instruction after `at` reads `slot`.
+    fn touched_after(slot: Reg, at: int) -> bool {
+        (at + 1..self.ins.length).any(reads_reg(self.ins[it], slot))
     }
 
     /// Whether, after `at`, the cell is next touched by a store into it,
