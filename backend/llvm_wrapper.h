@@ -44,6 +44,7 @@ int64_t avra_llvm_emit_modes(void);
 void avra_llvm_build_census_box(LLVMBuilderRef b, LLVMModuleRef m, const char* label);
 void avra_llvm_build_census_row(LLVMBuilderRef b, LLVMModuleRef m, const char* label);
 LLVMValueRef avra_llvm_get_named_function(LLVMModuleRef m, const char* name);
+int64_t avra_llvm_has_named_function(LLVMModuleRef m, const char* name);
 LLVMValueRef avra_llvm_get_param(LLVMValueRef f, int index);
 LLVMTypeRef avra_llvm_fn_type_of(LLVMValueRef fn_val);
 LLVMTypeRef avra_llvm_return_type_of(LLVMValueRef fn_val);
