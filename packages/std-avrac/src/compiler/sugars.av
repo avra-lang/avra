@@ -52,12 +52,20 @@ use @std.relation.engine.{list_cell, map_cell}
 /// written in.
 export type Scratch = { store: SyntaxArena, body: ExprId }
 
-/// Where a template was written, as a splice finds it: the parse of the quote the file a home names
-/// holds at an offset, its own nodes; absent where that file is out of sight.
-export alias WrittenAt = fn(string, int) -> Scratch?
+/// Where a template was written, as a splice finds it: the quote the file its home names holds at
+/// an offset, parsed with its own nodes; a file the program does not read; or a home this splice
+/// reaches no file of, whose template is its own parts.
+export enum Written {
+    Quote(scratch: Scratch)
+    Unread
+    Unseen
+}
+
+/// Where each template a splice copies was written, by its home and offset.
+export alias WrittenAt = fn(string, int) -> Written
 
 /// A splice that reaches no file a template was written in.
-fn nothing_written() -> WrittenAt { (_home: string, _at: int) -> null }
+fn nothing_written() -> WrittenAt { (_home: string, _at: int) -> Written.Unseen }
 
 once fn kept() -> Cell<Map<string, Scratch>> { map_cell() }
 
@@ -362,7 +370,7 @@ fn scratch(lang: Language, source: string) -> Scratch? {
 
 /// Declarations a generator's directives made, spliced into a store of their own: the statements,
 /// and the words for each fill the splice couldn't place.
-export type SplicedDecls = { store: SyntaxArena, stmts: List<StmtId>, refused: List<string>, unplaced: List<string> = [] }
+export type SplicedDecls = { store: SyntaxArena, stmts: List<StmtId>, refused: List<string>, unplaced: List<string> = [], unread: List<string> = [] }
 
 /// Each node of `sources` spliced as declarations into one store: every template copied from the
 /// nodes `written` finds where it was written, else from its runs, and its nodes marked with the
@@ -388,6 +396,7 @@ export fn generated_spliced(sources: List<Node>, here: string?, written: Written
         stmts: stmts,
         refused: sp.refused.get(),
         unplaced: sp.unplaced.get(),
+        unread: sp.unread.get(),
     }
 }
 
@@ -417,6 +426,9 @@ type Splice = {
     /// The words for each fill no seat could hold, among `refused`: the template's own refusal,
     /// where the rest are this compiler's reading.
     unplaced: Cell<List<string>>,
+    /// The words for each template whose home names a file the program does not read, among
+    /// `refused`: the generator's own mistake, said where it ran.
+    unread: Cell<List<string>> = list_cell(),
     spliced: Cell<Map<string, bool>>,
     binders: Cell<List<PatId>>,
     /// Where each template copied was written, parsed.
@@ -450,7 +462,15 @@ impl Splice {
     /// A template written in `file` at `at`, copied as `seat` takes it; a body of nothing but holes
     /// is its fills in that seat.
     fn copied(file: string, at: int, parts: List<string>, fills: List<Node>, seat: HoleKind) -> TemplateCopy {
-        let written = (self.written)(file, at)
+        let written = match (self.written)(file, at) {
+            .Quote(s) -> s,
+            .Unseen -> null,
+            .Unread -> {
+                self.refused.push(template_unread(file, at))
+                self.unread.push(template_unread(file, at))
+                return TemplateCopy { stmts: [] }
+            },
+        }
         if bare_template(self.lang, written, parts) { return self.bare(fills, seat) }
         let sp = self
         let copy? = template_copied(
@@ -720,3 +740,5 @@ fn renamed_reads(
 }
 
 fn unreadable_template(file: string, at: int) -> string { "the template at ${file}:${at} isn't a quote this compiler reads" }
+
+fn template_unread(file: string, at: int) -> string { "the template at offset ${at} of `${file}` names a file this program does not read" }
