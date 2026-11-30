@@ -266,11 +266,19 @@ jobs() {
 # slice weighs its measured seconds (tools/gate/slice.seconds; 300 where unnamed) times its cores
 # (tools/gate/slice.demand; 1 where unnamed). What one slice makes and another lays stays in one share:
 # cost-answers with every slice that lays its answers, cost-answers-gen2 with the matrix's laid parts. A
-# counted cost part counts on core 0 (tools/cost.sh, `taskset -c 0`), so a share's counted parts run one
-# after another and are dealt by their seconds on that one core; every other slice by its cpu-s across
-# the share's cores. Each group goes, heaviest first, to the share it finishes soonest in. One a line:
-# `share-<k>`, then its slices.
-counted_part() { case $1 in cost-matrix-* | cost-answers | cost-answers-gen2) return 1 ;; cost-*) return 0 ;; esac; return 1; }
+# slice of a LANE holds a measuring directory one run at a time (tools/cost.sh): `core0`, a counted part
+# or the answers it lays, at /tmp/avra-cost and on core 0 (`taskset -c 0`); `gen2`, generation 2's
+# answers and the matrix parts that lay them, at /tmp/avra-cost-gen2. A share's lane runs one slice
+# after another, dealt by its seconds; every other slice, a bare matrix part among them, by its cpu-s
+# across the share's cores. Each group goes, heaviest first, to the share it finishes soonest in. One a
+# line: `share-<k>`, then its slices.
+lane_of() {
+    case $1 in
+        cost-answers-gen2 | cost-matrix-*laid*) echo gen2 ;;
+        cost-matrix-*) ;;
+        cost-*) echo core0 ;;
+    esac
+}
 shares() {
     n=${1:?gate: shares names how many}
     slices | awk '{ print $1 }' | awk -v n="$n" '
@@ -283,22 +291,22 @@ shares() {
             if (s == "cost-answers-gen2" || s ~ /^cost-matrix-.*laid/) g = "answers-gen2"
             if (!(g in gcpu)) { ng++; gname[ng] = g }
             members[g] = members[g] " " s
-            counted = (s ~ /^cost-/ && s !~ /^cost-matrix-/ && s != "cost-answers" && s != "cost-answers-gen2")
-            if (counted) gzero[g] += w; else gcpu[g] += w * c
+            lane = (s == "cost-answers-gen2" || s ~ /^cost-matrix-.*laid/) ? "gen2" : (s ~ /^cost-matrix-/) ? "" : (s ~ /^cost-/) ? "core0" : ""
+            if (lane == "core0") gzero[g] += w; else if (lane == "gen2") ggen[g] += w; else gcpu[g] += w * c
             if (!(g in gcpu)) gcpu[g] += 0
         }
         END {
-            for (i = 1; i <= ng; i++) { g = gname[i]; weight[i] = gzero[g] + gcpu[g] / 4 }
+            for (i = 1; i <= ng; i++) { g = gname[i]; weight[i] = gzero[g] + ggen[g] + gcpu[g] / 4 }
             for (i = 1; i <= ng; i++) for (j = i + 1; j <= ng; j++)
                 if (weight[j] > weight[i] || (weight[j] == weight[i] && gname[j] < gname[i])) { t = weight[i]; weight[i] = weight[j]; weight[j] = t; t = gname[i]; gname[i] = gname[j]; gname[j] = t }
             for (i = 1; i <= ng; i++) {
                 g = gname[i]; best = 0
                 for (b = 1; b <= n; b++) {
-                    z = zero[b] + gzero[g]; u = (cpu[b] + gcpu[g]) / 4
-                    t = (z > u) ? z : u
+                    z = zero[b] + gzero[g]; y = gen[b] + ggen[g]; u = (cpu[b] + gcpu[g]) / 4
+                    t = (z > u) ? z : u; if (y > t) t = y
                     if (best == 0 || t < bt) { best = b; bt = t }
                 }
-                zero[best] += gzero[g]; cpu[best] += gcpu[g]; held[best] = held[best] members[g]
+                zero[best] += gzero[g]; gen[best] += ggen[g]; cpu[best] += gcpu[g]; held[best] = held[best] members[g]
             }
             for (b = 1; b <= n; b++) print "share-" b held[b]
         }' "$root/tools/gate/slice.seconds" "$root/tools/gate/slice.demand" -
@@ -309,9 +317,9 @@ shares() {
 # side on this runner, each in a copy of the
 # tree as it stands — the pack unpacked and every artifact laid — so each still runs alone in a tree of its
 # own. A slice starts once its cores and its anonymous peak (tools/gate/slice.demand) fit beside the running
-# ones in the runner's (GATE_SHARE_CORES 4, GATE_SHARE_MB 14000 — the kernel's own count, less a margin),
-# once what it lays is made (cost-answers' answers, cost-answers-gen2's), and alone on core 0 where it is a
-# counted cost part; a slice that must stand alone (keepers-alone, -clock, -heavy) starts with nothing
+# ones in the runner's (4 cores, 14000 MB — the kernel's own count of a runner's 16 GB, less a margin),
+# once what it lays is made (cost-answers' answers, cost-answers-gen2's), and alone in its lane where it has one
+# (`lane_of`: a measuring directory one run holds at a time); a slice that must stand alone (keepers-alone, -clock, -heavy) starts with nothing
 # beside it and has nothing started beside it. Each slice's words are said when it ends, whole, and what it
 # keeps is kept into gate-kept/ as a job of one slice keeps it (`kept_slice`). Exit 0 where every slice
 # passed.
@@ -324,7 +332,7 @@ share() {
     find "$sd" -mindepth 1 -delete 2> /dev/null || :
     mkdir -p "$sd" gate-kept/verdict gate-kept/failed
     cp -a . "$sd/pristine"
-    cores_max=${GATE_SHARE_CORES:-4} mb_max=${GATE_SHARE_MB:-14000}
+    cores_max=4 mb_max=14000
     demand() { awk -v s="$1" -v f="$2" '$1 == s { print (f == 1 ? $2 : $3); found = 1 } END { if (!found) print (f == 1 ? 1 : 4000) }' "$work/tools/gate/slice.demand"; }
     alone_slice() { case $1 in keepers-alone* | keepers-clock* | keepers-heavy*) return 0 ;; esac; return 1; }
     lays() { case $1 in cost-matrix-*laid*) echo cost-answers-gen2 ;; cost-answers | cost-answers-gen2) ;; *laid*) echo cost-answers ;; esac; }
@@ -356,10 +364,10 @@ share() {
             done_list="${done_list:-} $s"
         done
         # what can start: the first pending slice, in dealt order, whose room and whose makings stand
-        used_c=0 used_m=0 zero=0 alone=0
+        used_c=0 used_m=0 lanes= alone=0
         for s in $running; do
             used_c=$((used_c + $(demand "$s" 1))); used_m=$((used_m + $(demand "$s" 2)))
-            ! counted_part "$s" || zero=1
+            l=$(lane_of "$s"); [ -z "$l" ] || lanes="$lanes $l"
             ! alone_slice "$s" || alone=1
         done
         for s in $pending; do
@@ -367,14 +375,14 @@ share() {
             need=$(lays "$s")
             if [ -n "$need" ]; then case " ${done_list:-} " in *" $need "*) ;; *) continue ;; esac; fi
             c=$(demand "$s" 1) m=$(demand "$s" 2)
-            ! counted_part "$s" || [ "$zero" = 0 ] || continue
+            l=$(lane_of "$s"); if [ -n "$l" ]; then case " $lanes " in *" $l "*) continue ;; esac; fi
             if alone_slice "$s"; then [ -z "$running" ] || continue; fi
             # nothing running takes any slice, however large, so every slice runs
             if [ -n "$running" ] && { [ $((used_c + c)) -gt "$cores_max" ] || [ $((used_m + m)) -gt "$mb_max" ]; }; then continue; fi
             pending=$(echo " $pending " | sed "s/ $s / /" | tr -s ' '); pending=${pending# }; pending=${pending% }
             running="$running $s"; running=${running# }
             used_c=$((used_c + c)); used_m=$((used_m + m))
-            ! counted_part "$s" || zero=1
+            l=$(lane_of "$s"); [ -z "$l" ] || lanes="$lanes $l"
             ! alone_slice "$s" || alone=1
             cp -a "$sd/pristine" "$sd/$s"
             (
