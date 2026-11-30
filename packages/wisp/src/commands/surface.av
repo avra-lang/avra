@@ -382,16 +382,30 @@ fn section_of(path: string, workload: string) -> CostPlaced { CostPlaced { path:
 // THE RECORD'S FAULTS
 
 /// What the record cannot hold, each said: a file under a family it does not know, a line of a file
-/// that reads as no measure, and a row of `rows` whose kind no family holds. A reader that keeps
-/// going past one loses that row's kind and what it is held to, so every reader refuses on any.
-export fn record_faults(files: List<CostFile>, rows: Map<string, int>) -> List<string> {
+/// that reads as no measure, a row of `rows` whose kind no family holds, and a file recorded over
+/// another snapshot than the one `pinned` names. A reader that keeps going past one loses that row's
+/// kind and what it is held to, so every reader refuses on any.
+export fn record_faults(files: List<CostFile>, rows: Map<string, int>, pinned: string = "") -> List<string> {
     let families = [unknown_family_said(f.path) for f in files if row_workload(f.path, "", CostKind.Count) == null]
     let lines = [unread_said(f.path, l) for f in files for l in f.unread]
     let kinds = [unknown_kind_said(k) for k, _n in rows if placed(k.split(" ").first() ?? "") == null]
     let laws = invariant_rows(files)
     let moved = [invariant_moved_said(k, laws.get(k)!, n) for k, n in rows if laws.has(k) && laws.get(k) != n]
-    families.concat(lines).concat(kinds).concat(moved)
+    let apart = [snapshot_apart_said(f.path, recorded_over(f)!, pinned) for f in files if !pinned.is_empty() && recorded_over(f) != null && recorded_over(f) != pinned]
+    families.concat(lines).concat(kinds).concat(moved).concat(apart)
 }
+
+/// THE RECORD STANDS OVER ONE SNAPSHOT: each file a value moved in names the snapshot it was measured
+/// over on its `# snapshot:` line, and a file over another than the record's pin is a fault — a row
+/// measured over one tree is never judged against a run over another. A file older than the line
+/// names none.
+export fn recorded_over(f: CostFile) -> string? {
+    let line? = f.header.find(it.starts_with(SNAPSHOT_LINE)) else { return null }
+    line.substring(SNAPSHOT_LINE.length, line.length).trim()
+}
+
+/// The header line a file's snapshot stands on.
+const SNAPSHOT_LINE: string = "# snapshot: "
 
 /// Every invariant the record holds, by its row, with the value no change may move.
 export fn invariant_rows(files: List<CostFile>) -> Map<string, int> {
@@ -488,12 +502,13 @@ export fn record_accepted(
     rows: Map<string, int>,
     cause: string,
     struck: List<string> = [],
+    snapshot: string = "",
 ) -> List<CostFile> {
     let held = surface_rows(files)
     let fresh = [k for k in sorted_by([k for k, _n in rows], text_before) if !held.has(k)]
     let grown = [g for g in migrated("", rows.filter((e) -> fresh.contains(e.key)), [], [])]
     let paths = distinct_counters([f.path for f in files].concat([g.path for g in grown]))
-    [accepted_file(p, files.find(it.path == p), grown.find(it.path == p), rows, cause, struck) for p in paths]
+    [accepted_file(p, files.find(it.path == p), grown.find(it.path == p), rows, cause, struck, snapshot) for p in paths]
 }
 
 fn accepted_file(
@@ -503,6 +518,7 @@ fn accepted_file(
     rows: Map<string, int>,
     cause: string,
     struck: List<string>,
+    snapshot: string,
 ) -> CostFile {
     let before = was ?? CostFile { path: path, header: [], sections: [] }
     let kept = [section(
@@ -516,12 +532,19 @@ fn accepted_file(
             surface_rows([before]),
             surface_rows([CostFile { path: path, header: [], sections: laid }]),
         )
-    let header = if moved { [h for h in before.header if !h.starts_with("# accepted:")].concat(["# accepted: ${cause}"]) } else { before.header }
+    let header = if moved { accepted_header(before.header, cause, snapshot) } else { before.header }
     CostFile {
         path: path,
         header: if header.is_empty() { [header_for(path)] } else { header },
         sections: joined_in,
     }
+}
+
+/// A moved file's header: its cause on its `# accepted:` line and, where the accept names one, the
+/// snapshot its values stand over on its `# snapshot:` line, each replacing what it held.
+fn accepted_header(was: List<string>, cause: string, snapshot: string) -> List<string> {
+    let kept = [h for h in was if !h.starts_with("# accepted:") && !(h.starts_with(SNAPSHOT_LINE) && !snapshot.is_empty())]
+    kept.concat(["# accepted: ${cause}"]).concat(if snapshot.is_empty() { [] } else { ["${SNAPSHOT_LINE}${snapshot}"] })
 }
 
 /// `laid`'s sections with `grown`'s measures joined in, a new workload's section appended.
@@ -537,6 +560,10 @@ export fn same_rows(a: Map<string, int>, b: Map<string, int>) -> bool { a.length
 // VOICES
 
 fn unknown_family_said(path: string) -> string { "cost: cost/${path} stands under no family the record holds — census, ledger, matrix, speed, warm, wall, footprint, grows, gate, proofs, reads or work" }
+
+fn snapshot_apart_said(path: string, over: string, pinned: string) -> string {
+    "cost: cost/${path} was recorded over snapshot ${over}, and the record is pinned at ${pinned} — every workload stands over one snapshot, so this file's rows are measured again over ${pinned} before any is judged"
+}
 
 fn unread_said(path: string, line: string) -> string { "cost: cost/${path} holds `${line}`, which reads as no measure — `<count|told|share|clock|invariant> <counter> <value>`" }
 
