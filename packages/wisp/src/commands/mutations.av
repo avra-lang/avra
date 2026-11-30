@@ -7,7 +7,8 @@
 //!     MUTATION_SHARD=<k>/<n> wisp mutations ...   # only the breaks numbered k mod n
 //!
 //! The objects are the runtime's, the scheduler's own left out. Each break builds and runs apart,
-//! `--workers` at once; a test that outlives BOUND is a kill, since a hang is a failure too.
+//! dealt across `--workers` lanes that each try theirs in turn; a test that outlives BOUND is a
+//! kill, since a hang is a failure too, and it holds its own lane only.
 use @std.cli.{CliResult, Runnable, arg, command, option}
 use @std.io.{read_text, write_text, make_dirs, env_or}
 use @std.process.{Command, Exit, ProcessError, cmd, inherited, tool}
@@ -99,7 +100,8 @@ fn judged(b: Rig, asked: int) -> int {
     eprintln(
         "runtime-mutations: ${workers} workers over ${mine.length} of ${all.length} breaks (part ${part + 1} of ${parts})",
     )
-    let results = flatten_tried([waves(b, all, chunk) for chunk in chunks(mine, workers)])
+    let ts = [spawn lane(b, all, ats) for ats in dealt_lanes(mine, workers)]
+    let results = rejoined([t.await for t in ts], mine.length)
     for t in results { println("  ${t.name}: ${said(t.verdict)}") }
     let killed = results.filter(it.verdict is .Killed).length
     let bound = results.filter(outlived(it.verdict)).length
@@ -113,18 +115,19 @@ fn judged(b: Rig, asked: int) -> int {
     if alive > 0 || rotten > 0 { 1 } else { 0 }
 }
 
-/// One wave: up to the worker count of breaks tried at once, answered in order.
-fn waves(b: Rig, all: List<Break>, chunk: List<int>) -> List<Tried> {
-    let ts = [spawn tried(b, i, all[i]) for i in chunk]
-    [t.await for t in ts]
+/// One worker's breaks, tried one after another: a break that runs to the bound holds this lane alone.
+fn lane(b: Rig, all: List<Break>, ats: List<int>) -> List<Tried> {
+    [tried(b, i, all[i]) for i in ats]
 }
 
-fn chunks(xs: List<int>, n: int) -> List<List<int>> {
-    [xs.drop(at).take(n) for at in 0..xs.length if at % n == 0]
+/// The breaks dealt round the lanes: the `j`th to lane `j` mod the count.
+fn dealt_lanes(mine: List<int>, workers: int) -> List<List<int>> {
+    [[mine[j] for j in 0..mine.length if j % workers == w] for w in 0..workers]
 }
 
-fn flatten_tried(xss: List<List<Tried>>) -> List<Tried> {
-    xss.fold([], (acc, xs) -> acc.concat(xs))
+/// The lanes' answers back in dealt order.
+fn rejoined<T>(lanes: List<List<T>>, n: int) -> List<T> {
+    [lanes[j % lanes.length][j / lanes.length] for j in 0..n]
 }
 
 fn outlived(v: Verdict) -> bool {
@@ -153,18 +156,14 @@ fn shard() -> Shard {
 fn benched(out: string, flag_words: string, objects: List<string>) -> Result<Rig, string> {
     let flags = [w for w in flag_words.split(" ") if w != ""]
     let _ = make_dirs(out) catch { return .Err("cannot make ${out}") }
-    for test in TESTS {
-        built(
-            ["-c", "-O2"]
-                .concat(flags)
-                .concat(["-o", "${out}/${test}.o", "runtime/tests/${test}.c"]),
-        )?
-    }
-    built(
+    let tests = [spawn built(["-c", "-O2"].concat(flags).concat(["-o", "${out}/${test}.o", "runtime/tests/${test}.c"])) for test in TESTS]
+    let fiber = spawn built(
         ["-c", "-O2"]
             .concat(flags)
             .concat(["-Iruntime", "-o", "${out}/${OUT_FIBER}.o", "runtime/${OUT_FIBER}.c"]),
-    )?
+    )
+    for t in tests { t.await? }
+    fiber.await?
     let fiber_o = "${out}/${OUT_FIBER}.o"
     let sources = {
         "Fiber": source_of("runtime/avra_fiber.c")?,

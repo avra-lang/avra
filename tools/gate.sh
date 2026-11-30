@@ -1667,7 +1667,8 @@ part_of() {
             export TOOL_WITNESS_SHARD=0/1
             export TOOL_WITNESS_ELSEWHERE="$elsewhere $(echo $others)"
             keeper_share="$(($2 - 1))/$3" keepers_run tool-witnesses
-            planted_row tool-witnesses
+            # the plant proves the keeper, one program in every part: the first part plants it
+            [ "$2" != 1 ] || planted_row tool-witnesses
             ;;
         keepers-alone)
             names=$(keepers_of KEEPERS_ALONE)
@@ -1682,7 +1683,8 @@ part_of() {
             [ -n "$names" ] || return 0
             export MUTATION_SHARD="$(($2 - 1))/$3"
             keeper_share=$MUTATION_SHARD keeper_via="sh tools/memcap.sh 6000" keepers_run $names
-            planted_row runtime-mutations
+            # the plant proves the keeper, one program in every part: the first part plants it
+            [ "$2" != 1 ] || planted_row runtime-mutations
             ;;
     esac
 }
