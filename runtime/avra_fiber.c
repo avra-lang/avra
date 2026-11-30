@@ -1884,7 +1884,12 @@ static Stack wide_stack(void) {
 }
 
 static void fiber_bound(Fiber* f) {
-    if (f->wide) { fiber_framed(f, wide_stack(), g_wide_bytes); return; }
+    if (f->wide) {
+        // the wide stack is made before its size is read: the first ask sets both
+        Stack w = wide_stack();
+        fiber_framed(f, w, g_wide_bytes);
+        return;
+    }
     Stack s = stack_take();
     f->base = s.base;
     fiber_framed(f, s, g_stack_bytes);
