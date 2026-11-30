@@ -3,7 +3,7 @@
 # pool refuses in its own words; a run inside it finishes; a run that finds the pool held waits for
 # it and then finishes; a run past its peak holds only what it still uses, for the child it waits on
 # and for any other run; a run whose compile ended holds none of it; a compile's peak holds the
-# tools it waited for, sampled as they ran. Each case gets a pool of its
+# tools it waited for, sampled as they ran; a hold keeps its megabytes for the command it runs. Each case gets a pool of its
 # own, so no real run's slots are touched.
 . "$(dirname "$0")/lib/scratch.sh"
 set -u
@@ -75,5 +75,19 @@ out=$(AVRA_MEM_POOL_DIR="$pools/tools" AVRA_MEM_POOL_MB=4096 ADMITTED=probe CHIL
 kept=$(cat "$pools/tools/peaks/"* 2>/dev/null | head -1)
 case "$out" in *"child 0:"*) if [ "${kept:-0}" -ge 209715200 ]; then said "a compile's peak holds the tool tree it waited for: $((kept / 1048576)) MiB"; else said "FAIL: a compile's peak missed the tool it waited for: ${kept:-none} bytes"; failed=1; fi;; *) said "FAIL: the tool run: $out"; failed=1;; esac
 
-[ "$failed" = 0 ] && said "7 cases held" && exit 0
+# A hold takes its megabytes for the command it runs: in a pool of four slots a hold of 700 MiB takes
+# three, the command inside the grant runs asking the pool nothing, and a run needing three slots
+# waits for the hold to end.
+mkdir "$pools/hold"
+AVRA_MEM_POOL_DIR="$pools/hold" AVRA_MEM_POOL_MB=1024 POOL_MB=1 HOLD_MS=3000 ./avra pool --hold 700 --cores 2 -- "$PWD/$probe" >"$pools/hold.out" 2>&1 &
+holder=$!
+n=0
+until grep -q "allocated" "$pools/hold.out" || [ "$n" -ge 50 ]; do sleep 0.1; n=$((n + 1)); done
+other=$(AVRA_MEM_POOL_DIR="$pools/hold" AVRA_MEM_POOL_MB=1024 POOL_MB=700 "$probe" 2>&1)
+alive=0; kill -0 "$holder" 2>/dev/null && alive=1
+wait "$holder"
+case "$alive:$other" in 0:*"done 700 MiB"*) said "a run finding the pool held by a hold waits for it to end";; *) said "FAIL: a run finished beside a hold of its slots (hold alive: $alive): $other"; failed=1;; esac
+grep -q "slot held:2" "$pools/hold.out" && grep -q "done 1 MiB" "$pools/hold.out" || { said "FAIL: the command under the hold: $(cat "$pools/hold.out")"; failed=1; }
+
+[ "$failed" = 0 ] && said "8 cases held" && exit 0
 exit 1
