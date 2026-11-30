@@ -8,6 +8,24 @@ derives the rest. The spec's Part 0 principles frame every decision;
 above all P6: when a trade-off feels forced, the model is wrong, not
 the requirements.
 
+## Getting started
+
+Two ways to a working tree, each one command:
+
+```
+make bootstrap   # from source: the committed seed builds the compiler, then `make ready`
+make fetch       # prebuilt: the gate-builder release's compiler for this source, then `make ready`
+```
+
+`make ready` builds every package's C object and, where the C compiler
+has a WASI libc, the wasm runtime, so `./avra build` and `./avra dev`
+work as soon as either finishes. `make fetch` takes the compiler the
+release built from this tree's own compiler source; where none is
+published it says so loudly and builds this tree's compiler from the
+release's newest one. A wasm build also wants `wasm-opt` (binaryen):
+`--release` shrinks its module with it, and a page that runs tasks gets
+its asyncified fallback from it.
+
 ## Today
 
 A program parses through the feature-merged grammar, resolves,
