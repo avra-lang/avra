@@ -22,21 +22,22 @@ use @std.meta.{derive}
 use saved_derive.{Saved}
 use saved_layout.{SavedList, SavedSource, saved_root_record}
 use sorted.{sorted_by}
-use @std.text.{from_codepoint, text_before}
+use @std.text.{from_codepoint}
 
 /// The name of the directory a package's store stands in, beside its sources.
 export const STORE_DIR: string = ".avra-cache"
 
 /// THE STAMP A READ IS HELD BY: a file's `stamp`; a directory's names, less the store's own
-/// directory, digested. A directory answers only by what it names, so its names hold it exactly, at
-/// any age, and a store made or written beside the sources moves nothing a read is held by.
+/// directory, digested in the order it lists them. A directory answers only by what it names, so its
+/// names hold it exactly, at any age, and a store made or written beside the sources moves nothing a
+/// read is held by. A listing whose order alone moved wears another stamp, which costs a read and
+/// never an answer.
 export fn worn(path: string) -> int? {
     // LICENSED input.stamp: a stamp decides whether an input is read again, never what it answers
     if !is_dir(path) { return stamp(path) }
     // LICENSED input.stamp: a stamp decides whether an input is read again, never what it answers
     let names? = match list_dir(path) { .Ok(n) -> n, .Err(_) -> null } else { return null }
-    let kept = sorted_by([n for n in names if n != STORE_DIR], text_before)
-    content_hash(kept.join(from_codepoint(0)).bytes()).high_word
+    content_hash([n for n in names if n != STORE_DIR].join(from_codepoint(0)).bytes()).high_word
 }
 
 /// An input's answer held by the stamp of the one path it read: its question, its answer, the path,
@@ -136,6 +137,8 @@ fn base_at(path: string) -> StampsBase {
 /// decoded, and its path named (`path_of`), only when its question is asked, so a process that asks
 /// a few of its inputs decodes a few, whatever the store keeps.
 export type KeptStamps = {
+    /// The head of the base the stamps were read from; empty where none was.
+    head: string,
     source: SavedSource,
     highs: SavedList,
     lows: SavedList,
@@ -164,6 +167,14 @@ impl KeptStamps {
     /// How many stamps are kept.
     fn length() -> int { self.count }
 
+    /// The question of the base's stamp at `at`, read as its two words.
+    fn base_question(at: int) -> ContentHash {
+        ContentHash {
+            high_word: self.highs.number_at(self.source, at),
+            low_word: self.lows.number_at(self.source, at),
+        }
+    }
+
     /// The base's stamp of `question`, where the delta neither changed nor took it.
     fn based(question: ContentHash) -> InputStamp? {
         if self.gone.get(question) != null { return null }
@@ -178,14 +189,7 @@ impl KeptStamps {
         let placed? = self.placed.get() else {
             let made: HashKeyedTable<int> = hash_keyed_table()
             for at in 0..self.highs.length {
-                made
-                    .put(
-                        ContentHash {
-                            high_word: self.highs.number_at(self.source, at),
-                            low_word: self.lows.number_at(self.source, at),
-                        },
-                        at,
-                    )
+                made.put(self.base_question(at), at)
             }
             self.placed.set(made)
             return made.get(question)
@@ -205,7 +209,7 @@ export fn kept_stamps_at(path: string, path_of: fn(string) -> string) -> KeptSta
     let taken = over?.gone ?? []
     for q in taken { gone.put(q, true) }
     for s in over?.changed ?? [] { changed.put(s.question, s) }
-    laid_over(sealed.body, changed, gone, taken, path_of)
+    laid_over(sealed.head, sealed.body, changed, gone, taken, path_of)
 }
 
 /// The delta beside the base at `path` that stands over the base whose head is `head`; absent where
@@ -220,11 +224,12 @@ fn delta_over(path: string, head: string) -> StampsDelta? {
 export fn kept_stamps_of(stamps: List<InputStamp>) -> KeptStamps {
     let changed: HashKeyedTable<InputStamp> = hash_keyed_table()
     let gone: HashKeyedTable<bool> = hash_keyed_table()
-    laid_over(stamps_laid(stamps).saved_bytes(), changed, gone, [], (p) -> p)
+    laid_over("", stamps_laid(stamps).saved_bytes(), changed, gone, [], (p) -> p)
 }
 
 /// The base whose body is `body`, read where it lies, with `changed` and `gone` laid over it.
 fn laid_over(
+    head: string,
     body: Bytes,
     changed: HashKeyedTable<InputStamp>,
     gone: HashKeyedTable<bool>,
@@ -236,6 +241,7 @@ fn laid_over(
     let asked: HashKeyedTable<InputStamp> = hash_keyed_table()
     let placed: Cell<HashKeyedTable<int>?> = Cell.new(null)
     let kept = KeptStamps {
+        head: head,
         source: source,
         highs: InputStamps.question_highs_in_place(source, root),
         lows: InputStamps.question_lows_in_place(source, root),
@@ -272,19 +278,39 @@ export fn stamps_read(path: string) -> List<InputStamp> {
 /// a new base, whole, the delta gone. Each file is written whole or not at all; a store that can't
 /// write keeps none.
 export fn stamps_written(path: string, stamps: List<InputStamp>) {
-    let base = base_at(path)
-    let held: HashKeyedTable<InputStamp> = hash_keyed_table()
-    for s in base.stamps { held.put(s.question, s) }
+    stamps_written_over(path, kept_stamps_at(path, (p) -> p), stamps, (s) -> s)
+}
+
+/// `stamps` kept at `path` over `kept`, the stamps read there: a delta over its base holding each
+/// stamp the delta held that still stands, each stamp `kept` doesn't hold as it is now, and each of
+/// the base's questions no stamp answers now, when those change few of the base's stamps; else a new
+/// base, whole, the delta gone. A stamp is named as the file keeps it by `stored`, and only one this
+/// write changes is: what `kept` already holds is never decoded again.
+export fn stamps_written_over(
+    path: string,
+    kept: KeptStamps,
+    stamps: List<InputStamp>,
+    stored: fn(InputStamp) -> InputStamp,
+) {
     let now: HashKeyedTable<bool> = hash_keyed_table()
     for s in stamps { now.put(s.question, true) }
-    let changed = stamps.filter((s) -> !(held.get(s.question)?.same_as(s) ?? false))
-    let gone = [s.question for s in base.stamps if now.get(s.question) == null]
-    if !base.head.is_empty() &&
-        (changed.length + gone.length) * STAMPS_DELTA_SHARE <= base.stamps.length {
-        let delta = StampsDelta { base_head: base.head, changed: changed, gone: gone }.saved_bytes()
-        return sealed_written(delta_path(path), delta)
+    let fresh = stamps.filter((s) -> !(kept.get(s.question)?.same_as(s) ?? false))
+    let renewed: HashKeyedTable<bool> = hash_keyed_table()
+    for s in fresh { renewed.put(s.question, true) }
+    let carried = kept
+        .changed
+        .values()
+        .filter((c) -> now.get(c.question) != null && renewed.get(c.question) == null)
+    let changed = carried.concat([stored(s) for s in fresh])
+    let gone = [q for at in 0..kept.highs.length for q in [kept.base_question(at)] if now.get(q) == null]
+    if !kept.head.is_empty() &&
+        (changed.length + gone.length) * STAMPS_DELTA_SHARE <= kept.highs.length {
+        return sealed_written(
+            delta_path(path),
+            StampsDelta { base_head: kept.head, changed: changed, gone: gone }.saved_bytes(),
+        )
     }
-    sealed_written(path, stamps_laid(stamps).saved_bytes())
+    sealed_written(path, stamps_laid([stored(s) for s in stamps]).saved_bytes())
     let _ = remove(delta_path(path))
 }
 
