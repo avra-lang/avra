@@ -59,6 +59,16 @@ wave's keys. Those are new questions, asked once, as today's per-body questions 
 Warm (cse_01F8zAGbwfE5X4Bhnysoo7f1) compares the frontier's re-asks on the edit matrix before and
 after; the slice is READY only where they don't grow.
 
+## The churn to measure
+
+An edit that changes one body's CALLS moves which calls fall in which wave for every file reached
+below it. Those files get new `(file, calls)` keys: every per-body answer under them hits, but each
+step is a new question, asked and kept. It is bounded by files × depth below the edit, and the
+per-body scheme has none of it. Warm's matrix counts NEW questions beside re-asks on edit-signature
+and on an edit-body that adds a call. If the churn shows, a file's step is keyed by the calls into
+it over the WHOLE walk so far rather than the wave, or a later wave's step reuses an earlier one's
+answers by call.
+
 ## What it costs
 
 - No body is stepped or lowered that the walk did not reach: a step query steps only the calls it
