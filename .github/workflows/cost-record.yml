@@ -1,0 +1,117 @@
+# THE COST RECORD FOLLOWS PROGRAM: on every landing, the landed compiler's census is run once over the
+# landed tree itself (cost/SNAPSHOT advanced to it), every counted part recorded and judged clean
+# against the record it wrote, and the commit `cost: snapshot advanced to <sha>` pushed as
+# accept/snapshot-<sha8> for the landing to take. A gate then judges its compiler over the source it was
+# cut from, so a row moves only when the compiler does. A program commit that moved nothing but the
+# record itself records nothing.
+name: cost-record
+
+on:
+  push:
+    branches: [program]
+
+concurrency:
+  group: cost-record
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+  packages: read
+  actions: read
+
+env:
+  LLVM_PREFIX: /usr/lib/llvm-22
+  AVRA_MEM_CEILING_MB: "12000"
+
+jobs:
+  record:
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/avra-lang/avra-ci:llvm22
+      credentials: { username: "${{ github.actor }}", password: "${{ secrets.GITHUB_TOKEN }}" }
+      options: --cap-add=SYS_PTRACE
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - name: safe directory
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      # A LANDING OF THE RECORD ALONE records nothing again: only cost/ and the candidates moved since the snapshot
+      - name: moved
+        id: moved
+        run: |
+          snap=$(cat cost/SNAPSHOT)
+          if git cat-file -e "$snap^{commit}" 2> /dev/null && git diff --quiet "$snap" HEAD -- . ':(exclude)cost' ':(exclude)tools/cost.candidates'; then
+            echo "record: nothing but the record moved since snapshot $(printf '%.8s' "$snap") — nothing to record"
+          else
+            echo "record=1" >> "$GITHUB_OUTPUT"
+          fi
+      # THE LANDED COMPILER, as the landing published it under this tree's compiler key
+      - if: steps.moved.outputs.record == '1'
+        name: the landed compiler
+        run: |
+          key=$(sh tools/compiler_paths.sh --key . | cut -c1-16)
+          curl -fsSL --retry 3 -o compiler.tar.gz "https://github.com/avra-lang/avra/releases/download/gate-builder/compiler-$key.tar.gz" ||
+            { echo "::error::record: the gate-builder release holds no compiler-$key.tar.gz — the landing publishes this tree's compiler first"; exit 1; }
+          sh tools/gate.sh unpack compiler.tar.gz
+          rm -f compiler.tar.gz
+      # THE SNAPSHOT ADVANCED: tagged on origin first, so every gate's clone can fetch it for good
+      - if: steps.moved.outputs.record == '1'
+        name: the snapshot
+        run: |
+          sha=$(git rev-parse HEAD)
+          git push -q origin "$sha:refs/tags/cost-snapshot-$(printf '%.8s' "$sha")" || git ls-remote --exit-code origin "refs/tags/cost-snapshot-$(printf '%.8s' "$sha")"
+          echo "$sha" > cost/SNAPSHOT
+          echo "record: snapshot advanced to $(printf '%.8s' "$sha")"
+      - if: steps.moved.outputs.record == '1'
+        name: census, answers and warm store
+        timeout-minutes: 40
+        run: |
+          sh tools/gate.sh census || { find build/gate/census -type f -exec sh -c 'echo "== $1"; tail -60 "$1"' _ {} \; ; exit 1; }
+          tar -xzf build/gate/census-*.tar.gz
+          sh tools/gate.sh cost-answers || { find build/gate/cost-answers -type f -exec sh -c 'echo "== $1"; tail -60 "$1"' _ {} \; ; exit 1; }
+          sh tools/gate.sh cost-store || { find build/gate/cost-store -type f -exec sh -c 'echo "== $1"; tail -60 "$1"' _ {} \; ; exit 1; }
+      # EVERY COST SLICE, on this runner's four places, each laying what the steps above made
+      - if: steps.moved.outputs.record == '1'
+        name: the record leg
+        timeout-minutes: 120
+        run: |
+          mkdir -p build/gate/in/census build/gate/in/store build/gate/in/cost-answers
+          cp build/gate/census-*.tar.gz build/gate/in/census/ && touch build/gate/in/census.done
+          cp build/cost-store.tar.gz build/gate/in/store/ && touch build/gate/in/store.done
+          tar -czf build/gate/in/cost-answers/cost-answers.tar.gz -C build cost-answers && touch build/gate/in/cost-answers.done
+          touch build/gate/in/.all
+          sh tools/gate.sh share record $(sh tools/gate.sh cost-slices) || echo "record: a cost slice moved or failed — each run is recorded below, and the judge holds the record"
+      # EACH COUNTED RUN RECORDED IN TURN, then every one judged clean against the record it wrote
+      - if: steps.moved.outputs.record == '1'
+        name: the record
+        run: |
+          sha=$(cat cost/SNAPSHOT); short=$(printf '%.8s' "$sha")
+          cause="snapshot advanced to $short — every count re-recorded over the landed tree by its own census"
+          ls gate-kept/costrun/*.tar.gz > /dev/null 2>&1 || { echo "::error::record: no cost slice kept its run"; exit 1; }
+          for t in gate-kept/costrun/*.tar.gz; do
+            d="record-runs/$(basename "$t" .tar.gz)"
+            mkdir -p "$d" && tar -xzf "$t" -C "$d"
+            ls "$d/cost" | grep -qE '^rows$|\.out$|^edit-.*\.census$' || continue
+            touch "$d.counted"
+            ./wisp cost accept "$d/cost" "$cause" > "$d.said" 2>&1 || { echo "::error::record: $(basename "$d") did not record — $(tail -1 "$d.said")"; exit 1; }
+          done
+          for d in record-runs/*/; do
+            [ -e "${d%/}.counted" ] || continue
+            ./wisp cost judge "${d}cost" > "${d%/}.judged" 2>&1 || { echo "::error::record: $(basename "$d") does not judge clean against the record it wrote — $(tail -1 "${d%/}.judged")"; exit 1; }
+          done
+          git config user.name "avra gate"
+          git config user.email "gate@users.noreply.github.com"
+          git add -- cost tools/cost.candidates
+          git commit -q -m "cost: snapshot advanced to $short" -m "Written by cost-record run $GITHUB_RUN_ID over $short; every counted part recorded by the landed compiler's census over the landed tree, and each judges clean against it."
+          git push -q origin "HEAD:refs/heads/accept/snapshot-$short"
+          echo "record: $(git rev-parse --short=8 HEAD) pushed as accept/snapshot-$short — the landing takes it"
+          { echo "#### cost record"; echo "\`accept/snapshot-$short\` $(git rev-parse --short=8 HEAD): $cause"; } >> "$GITHUB_STEP_SUMMARY"
+          (cd gate-kept/costrun && tar -czf ../../cost-runs.tar.gz cost-*.tar.gz)
+      # THE RUNS THE RECORD STANDS ON, for the landing to publish beside the builder as cost-runs.tar.gz
+      - if: always() && hashFiles('cost-runs.tar.gz') != ''
+        uses: actions/upload-artifact@v4
+        with: { name: cost-record-runs, path: cost-runs.tar.gz, retention-days: 7 }
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: cost-record-verdicts, path: gate-kept/verdict/, retention-days: 7, if-no-files-found: ignore }

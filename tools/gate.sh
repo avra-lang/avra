@@ -850,6 +850,8 @@ if [ "$slice" = std-answers ]; then
     exit 0
 fi
 if [ "$slice" = list ]; then slices; exit 0; fi
+# EVERY COST SLICE but the snapshot answers' maker, whatever moved: what a snapshot's record is measured by
+if [ "$slice" = cost-slices ]; then every_slice | awk '$1 ~ /^cost-/ && $1 != "cost-answers" { print $1 }'; exit 0; fi
 if [ "$slice" = jobs ]; then jobs; exit 0; fi
 if [ "$slice" = shares ]; then shares "$@"; exit 0; fi
 if [ "$slice" = with-makers ]; then with_makers "${1:-}"; exit 0; fi
