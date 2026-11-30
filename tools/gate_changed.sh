@@ -14,11 +14,12 @@
 # tree that changed some since its trunk FAILS: a base that answers nothing is not a clean tree.
 #
 # With the tree's OWN compiler (${AVRA:-build/avra}; `tools/work run` builds
-# it from the branch on the lane's Sprite), it runs:
-#   - the keepers (`make keepers`, the keeper registry — the wasm target's
-#     proof among them)
+# it from the branch on the lane's Sprite), it runs, cheapest first, so a
+# bounded run answers the quick checks before the long ones:
 #   - `fmt --check` on the changed `.av` — the pre-commit hook's own check
 #   - `check <pkg> --baseline tools/idioms.baseline` on each affected package
+#   - the keepers (`make keepers`, the keeper registry — the wasm target's
+#     proof among them)
 # `--no-keepers` is for a caller that already ran them (the gate's own
 # keepers jobs).
 set -eu
@@ -106,13 +107,13 @@ if [ -z "$files" ] && [ -z "$packages" ]; then
     echo "gate_changed: nothing changed — no .av, no affected package"
     exit 0
 fi
-if [ "$keepers" = 1 ]; then
-    make -s -o avra keepers || { echo "gate_changed: a keeper refused" >&2; exit 1; }
-fi
 [ -z "$files" ] || "$avra" fmt --check $files
 for p in $packages; do
     [ -d "packages/$p/src" ] || continue
     "$avra" check "packages/$p" --baseline tools/idioms.baseline \
         || { echo "gate_changed: idioms refused packages/$p" >&2; exit 1; }
 done
+if [ "$keepers" = 1 ]; then
+    make -s -o avra keepers || { echo "gate_changed: a keeper refused" >&2; exit 1; }
+fi
 echo "gate_changed: clean — changed .av and affected idioms hold"
