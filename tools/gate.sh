@@ -1505,10 +1505,17 @@ keeper_wants() {
         tool-witnesses) [ -x build/avra-try ] || cp build/avra build/avra-try ;;
     esac
 }
-# the dev server beside the compiler, built in this share's own tree, its own row: what drives `avra dev`
-# then waits on serving, never on the first use's build
+# the dev server beside the compiler, its own row: what drives `avra dev` then waits on serving, never
+# on the first use's build. The gate's dev job built it once; laid here with the print it was built
+# from, the hand-off finds it standing and builds again only where that print moved, which the fact says
 dev_built() {
-    row dev-built make -s -o avra dev
+    laid="build/gate/dev-$sha8.tar.gz"
+    [ ! -f "$laid" ] || tar -xzf "$laid" || laid=
+    touch "$out/dev-asked"
+    row dev-built make -s -o avra dev || return 1
+    if [ ! -f "$laid" ]; then echo "fact dev-built here: no dev server laid" >>"$out/rows"
+    elif [ build/avra-dev -nt "$out/dev-asked" ]; then echo "fact dev-built here: the laid server's print moved" >>"$out/rows"
+    else echo "fact dev-built laid: the gate's dev job built it" >>"$out/rows"; fi
 }
 # what a package's suite wants built before it: the dev server's tests run `avra dev`, which is the
 # dev server's own binary beside the compiler
@@ -1772,8 +1779,9 @@ if compiler; then
         dev)
             # THE DEV SERVER IS ONE BUILD A GATE: every slice that serves a page lays the one this job made
             row dev-build make -s -o avra dev || { echo "GATE $slice $sha8 FAIL rows=$rows failed=$failed $(( $(date +%s) - began ))s"; exit 1; }
-            # with the server's package store, so `avra dev`'s own build of the server answers kept
-            row dev-pack tar -czf "build/gate/dev-$sha8.tar.gz" build/avra-dev $(find packages/dev -maxdepth 1 -name .avra-cache)
+            # with the print it was built from, which a share's hand-off holds it to, and the server's package
+            # store, so a share whose print moved builds it from answers kept
+            row dev-pack tar -czf "build/gate/dev-$sha8.tar.gz" build/avra-dev $(find build -maxdepth 1 -name avra-dev.source) $(find packages/dev -maxdepth 1 -name .avra-cache)
             ;;
         build) slice_build ;;
         build-cli) cli_built ;;
