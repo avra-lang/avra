@@ -1,8 +1,8 @@
 //! `avra db diff <file> --database <path>` — the program's whole schema, as
 //! its own `const shapes: List<Shape>`, against the shapes a database has
 //! recorded. The program's declarations are built with a generated entry as
-//! its only one, laid beside the file in its module: a program runs its
-//! entry's statements alone, so nothing the program does runs. The entry prints the migration plan and
+//! its only one, laid beside the file in its module, or over it where the file is
+//! the program: a program runs its entry's statements alone, so nothing the program does runs. The entry prints the migration plan and
 //! exits 1 when it is not empty, so a pipeline can gate on it. The compiler
 //! itself carries no database library.
 use @std.cli.{CliResult, Runnable, command, arg, option}
@@ -35,17 +35,22 @@ impl Runnable for DbCmd {
 }
 
 /// THE PROGRAM BUILT ON THE PROGRAM LAYER WITH THE DIFF AS ITS ONLY ENTRY, AND RUN. Two things are
-/// laid over the disk, and nothing is written beside the program's sources: the entry, a file of
-/// the command's own beside `file` in `file`'s module — so it reads the module's `shapes` as any
-/// file of it does — and each source of the package that runs statements at its top level, as its
-/// declarations alone (`declaring_text`), so nothing the program does runs and no file but the
-/// entry runs anything. The binary is kept in the package's cache. Its exit is the diff's.
+/// laid over the disk, and nothing is written beside the program's sources: the entry, and each
+/// source of the package that runs statements at its top level, as its declarations alone
+/// (`declaring_text`), so nothing the program does runs and no file but the entry runs anything.
+/// The entry reads the module's `shapes` as any file of it does: a file of the command's own beside
+/// `file` in `file`'s module, or, `file` being the package's program — whose names only the program
+/// reads — `file` itself, its declarations and then the diff. The binary is kept in the package's
+/// cache. Its exit is the diff's.
 fn diffed(file: string, database: string, timed: bool) -> int {
     let aimed = match program_aimed(file) { .Ok(a) -> a, .Err(code) -> { return code } }
     let base = aimed.disk
-    let entry = joined_path(dir_of(aimed.bin), DIFF_ENTRY)
+    let program = entry_written(base.root) == aimed.bin
+    let entry = if program { aimed.bin } else { joined_path(dir_of(aimed.bin), DIFF_ENTRY) }
+    let at = base.on_disk(base.name, entry)
     mut over = declaring_sources(base)
-    over.set(base.on_disk(base.name, entry), [DIFF_USES, diff_entry(database)].join("\n") + "\n")
+    let declared = if program { [over.get(at) ?? text_at(at) ?? ""] } else { [] }
+    over.set(at, [DIFF_USES].concat(declared).concat([diff_entry(database)]).join("\n") + "\n")
     let disk = base with { over: over }
     disk.entered()
     let kept = joined_path(disk.root, ".avra-cache/db-diff")
