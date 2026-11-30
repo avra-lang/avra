@@ -16,10 +16,14 @@
 //! `<question high>:<question low> <answer high>:<answer low>`: four numbers, so no word can move
 //! between them.
 use answer_record.{ContentHash, content_hash, place_keyed_by, sorted_by_hash}
-use @std.io.{drafted, read_bytes, word_hex}
+use @std.io.{drafted, identity}
 use @std.meta.{derive}
 use saved_derive.{Saved}
-use saved_layout.{SavedList, SavedSource, saved_root_record}
+use saved_layout.{SavedList, SavedSource, sealed_end, sealed_root_record}
+
+extern fn avra_mmap_open(path: string) -> ptr?
+extern fn avra_mmap_len(mapping: ptr) -> int
+extern fn avra_mmap_close(mapping: ptr)
 
 /// Every vouched pair's key, sorted by hash: their high words, and beside them their low words.
 @derive(Saved)
@@ -46,18 +50,9 @@ impl VouchTable {
     fn length() -> int { self.highs.length }
 }
 
-/// What a vouch file starts with: its name and version, then its body's hash, then a newline. A file
-/// of another version, or one whose body isn't the one its head names, vouches for nothing.
-const VOUCH_SEAL: string = "avravouch01"
-
-/// The length of a vouch file's head: the seal, a space, two words of sixteen hex digits, a newline.
-const VOUCH_HEAD_LENGTH: int = 45
-
-/// The head a vouch file whose body is `body` starts with.
-fn vouch_head(body: Bytes) -> string {
-    let h = content_hash(body)
-    "${VOUCH_SEAL} ${word_hex(h.high_word)}${word_hex(h.low_word)}\n"
-}
+/// What a vouch file ends with, after its keys' root: its name and version. A file that lost its tail,
+/// or one of another version, vouches for nothing.
+const VOUCH_SEAL: string = "avravouch02"
 
 /// The keys `keys` written at `path` as a vouch, whole or not at all: how many it holds, or -1 where
 /// it couldn't be written.
@@ -69,7 +64,7 @@ export fn vouch_written(path: string, keys: List<ContentHash>) -> int {
     }
         .saved_bytes()
     let draft? = match drafted(path) { .Ok(d) -> d, .Err(_) -> null } else { return -1 }
-    if (draft.write(vouch_head(body).bytes().concat(body)) catch -1) < 0 {
+    if (draft.write(body.concat(VOUCH_SEAL.bytes())) catch -1) < 0 {
         draft.dropped()
         return -1
     }
@@ -80,19 +75,44 @@ export fn vouch_written(path: string, keys: List<ContentHash>) -> int {
     sorted.length
 }
 
-/// The vouch at `path`, absent where there's none or its body isn't the one its head names.
+/// The vouch at `path`, mapped where it lies, absent where it isn't a whole one. A vouch is published
+/// whole and never written in place, so loading it reads its tail alone, and a lookup the pages it
+/// reaches; a process maps each once while the path wears the identity it wore when mapped.
 export fn vouch_at(path: string) -> VouchTable? {
     // LICENSED input.store_io: the toolchain's own vouch, never an input of what is answered
-    let octets = read_bytes(path) catch "".bytes()
-    if octets.length < VOUCH_HEAD_LENGTH { return null }
-    let body = octets.slice(VOUCH_HEAD_LENGTH, octets.length)
-    if octets.slice(0, VOUCH_HEAD_LENGTH).text() ?? "" != vouch_head(body) { return null }
-    let source = SavedSource.InMemory(body)
-    let root = saved_root_record(source, body.length)
-    let highs = VouchedKeys.highs_in_place(source, root)
-    let lows = VouchedKeys.lows_in_place(source, root)
+    let now = identity(path)
+    let held = vouches_mapped().get().get(path)
+    if held != null && now != null && held!.identity == now! { return held!.vouch }
+    // LICENSED input.store_io: the toolchain's own vouch, never an input of what is answered
+    let mapping? = avra_mmap_open(path) else { return null }
+    let source = SavedSource.Mapped(mapping)
+    let length = avra_mmap_len(mapping)
+    let vouch? = vouch_in(source, length) else {
+        // LICENSED input.store_io: the toolchain's own vouch, never an input of what is answered
+        avra_mmap_close(mapping)
+        return null
+    }
+    if now != null { vouches_mapped().put(path, MappedVouch { identity: now!, vouch: vouch }) }
+    vouch
+}
+
+/// The vouch `length` octets of `source` hold, sealed: absent unless its keys lie whole within them.
+fn vouch_in(source: SavedSource, length: int) -> VouchTable? {
+    let root? = sealed_root_record(source, length, VOUCH_SEAL) else { return null }
+    let end = sealed_end(length, VOUCH_SEAL)
+    let highs? = VouchedKeys.highs_within(source, root, end) else { return null }
+    let lows? = VouchedKeys.lows_within(source, root, end) else { return null }
     if highs.length != lows.length { return null }
     VouchTable { source: source, highs: highs, lows: lows }
+}
+
+/// A vouch this process mapped, and the identity its path wore then.
+type MappedVouch = { identity: int, vouch: VouchTable }
+
+/// Every vouch this process mapped, by its path.
+once fn vouches_mapped() -> Cell<Map<string, MappedVouch>> {
+    let mapped: Cell<Map<string, MappedVouch>> = Cell.new({})
+    mapped
 }
 
 /// A vouch in force: its keys, and each std package whose verdict holds.
