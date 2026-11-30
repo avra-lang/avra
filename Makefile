@@ -1391,7 +1391,7 @@ voices-accept:
 # clang's AST of the tree's C and held to `avra rt` and `avra externs`. A
 # prototype is the compiler's: every extern is held to its package's headers.
 externs:
-	@./wisp externs --clang $(LLVM_PREFIX)/bin/clang
+	@./wisp $(if $(wildcard build/avra),--compiler build/avra) externs --clang $(LLVM_PREFIX)/bin/clang
 
 # THE TRAPS COLUMN'S KEEPER: a row marked `traps: false` reaches no trap the
 # language raises (tools/traps.py).
