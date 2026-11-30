@@ -37,18 +37,25 @@ if [ "${1:-}" = --one ]; then
     avra=$2; p=$3; out=$4; job="$5/$(basename "$3")"
     mkdir -p "$job/verdict"
     # THE WAVE'S HEAVIEST JOB WORKS AHEAD: it outlasts the rest, and works alone once they're done, so it
-    # takes the cores its memory admits beside them; every other job works on one
-    [ "$(cat "$5/heaviest" 2> /dev/null)" != "$p" ] || unset AVRA_WORK_AHEAD_OFF
+    # takes the cores its memory admits beside them, and works out its answers beside its verdict — the
+    # check keeps what it shares in a machine store of its own, never in `out`, so what the answers lay
+    # hangs on nothing the check does; every other job works on one core, a half at a time
+    heaviest=0
+    [ "$(cat "$5/heaviest" 2> /dev/null)" != "$p" ] || { heaviest=1; unset AVRA_WORK_AHEAD_OFF; }
+    # the answers: what a program over the package reads of it
+    answered() {
+        AVRA_CACHE_DIR="$job" AVRA_MACHINE_STORE_DIR="$out" AVRA_PROGRAM_NET=0 "$avra" cache dependents "$p" >/dev/null 2>"$job/answered" ||
+            { echo "std_answers: what a program reads of $(basename "$p") was not worked out:" >&2; cat "$job/answered" >&2; return 1; }
+    }
+    [ "$heaviest" = 0 ] || { answered & beside=$!; }
     # the verdict: the package's own check, its answers kept apart and let go
     if ! AVRA_CACHE_DIR="$job" AVRA_MACHINE_STORE_DIR="$job/judged" AVRA_VERDICT_DIR="$job/verdict" AVRA_PROGRAM_NET=0 "$avra" check "$p" >"$job/said" 2>&1; then
         { echo "std_answers: $(basename "$p") is refused by its own compiler:"; head -40 "$job/said"; } >&2
-        [ "${STD_ANSWERS_REFUSED:-fail}" = skip ] || exit 1
+        [ "${STD_ANSWERS_REFUSED:-fail}" = skip ] || { [ "$heaviest" = 0 ] || kill "$beside" 2> /dev/null; exit 1; }
         echo "std_answers: $(basename "$p") ships its answers and no verdict: a program judges its files" >&2
         find "$job/verdict" -mindepth 1 -delete
     fi
-    # the answers: what a program over the package reads of it
-    AVRA_CACHE_DIR="$job" AVRA_MACHINE_STORE_DIR="$out" AVRA_PROGRAM_NET=0 "$avra" cache dependents "$p" >/dev/null 2>"$job/said" ||
-        { echo "std_answers: what a program reads of $(basename "$p") was not worked out:" >&2; cat "$job/said" >&2; exit 1; }
+    if [ "$heaviest" = 1 ]; then wait "$beside" || exit 1; else answered || exit 1; fi
     find "$p" -name .avra-cache -type d -prune -exec find {} -delete \;
     # a witness's moment: the store compacted after the packages STD_ANSWERS_COMPACT_AFTER names
     case " ${STD_ANSWERS_COMPACT_AFTER:-} " in
