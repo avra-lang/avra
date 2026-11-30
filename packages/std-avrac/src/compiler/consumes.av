@@ -38,25 +38,34 @@ fn param_read(names: NameFacts, e: ExprId) -> int? {
 
 /// THE SEATS A BODY CONSUMES: of the `eligible` ones, each its body `root` in `store` keeps whole on
 /// every path to an answer, `seat_read` naming the seat a bare read at a node reads, absent for any
-/// other node and for a capture.
+/// other node and for a capture, and `reuses` whether a verb called on a seat reuses its box.
 export fn kept_seats(
     store: SyntaxArena,
     root: ExprId,
     eligible: List<bool>,
     seat_read: fn(ExprId) -> int?,
+    reuses: fn(int, string) -> bool,
 ) -> List<bool> {
     mut cx = Consumed {
         store: store,
         seat_read: seat_read,
+        reuses: reuses,
         eligible: eligible,
         returned: filled(eligible.length, true),
     }
     cx.scan(root)
 }
 
-/// What one body's survey reads and gathers: its file's parts, how a read names a seat, which seats
-/// are still candidates, and the seats every path that RETURNS has kept.
-type Consumed = { store: SyntaxArena, seat_read: fn(ExprId) -> int?, eligible: List<bool>, returned: List<bool> }
+/// What one body's survey reads and gathers: its file's parts, how a read names a seat, whether a
+/// verb on a seat reuses its box, which seats are still candidates, and the seats every path that
+/// RETURNS has kept.
+type Consumed = {
+    store: SyntaxArena,
+    seat_read: fn(ExprId) -> int?,
+    reuses: fn(int, string) -> bool,
+    eligible: List<bool>,
+    returned: List<bool>,
+}
 
 impl Consumed {
     /// The ELIGIBLE seats every path through the body keeps: at its end
@@ -120,6 +129,12 @@ impl Consumed {
         [k || seats.contains(i) for i, k in kept]
     }
 
+    /// Whether the method call `m` is a reusing verb on a seat.
+    fn reused(m: MethodParts) -> bool {
+        let seat? = self.seat_of(m.subject) else { return false }
+        (self.reuses)(seat, m.name)
+    }
+
     /// The seat a BARE occurrence names — null for anything else,
     /// including a capture (a lambda's copy) and a seat this survey
     /// already excluded.
@@ -128,9 +143,10 @@ impl Consumed {
         if i < self.eligible.length && self.eligible[i] { i } else { null }
     }
 
-    /// The values an expression KEEPS whole: a `with`'s or a method
-    /// call's bare subject (the same shape a reusing row's first seat
-    /// takes, memory.av's `handed_seat`), or a value stored into a
+    /// The values an expression KEEPS whole: a `with`'s bare subject, a
+    /// method call's where the verb is a row that reuses it (the shape
+    /// memory.av's `handed_seat` hands over — a declared method borrows
+    /// its receiver and keeps nothing), or a value stored into a
     /// fresh list or struct literal (the same shape a pushing row's
     /// owned twin takes, memory.av's `pushes_managed`). Either way the
     /// memory pass ALREADY owns what happens next once the seat is
@@ -139,7 +155,7 @@ impl Consumed {
         let w: WithParts? = self.store.with_parts(e)
         if w != null { return [w!.subject].concat(w!.values) }
         let mp: MethodParts? = self.store.method_parts(e)
-        if mp != null { return [mp!.subject] }
+        if mp != null { return if self.reused(mp!) { [mp!.subject] } else { [] } }
         self.store.struct_lit_parts(e)?.values ?? self.store.list_lit_values(e) ?? []
     }
 }

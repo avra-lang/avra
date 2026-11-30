@@ -5,6 +5,7 @@ use @std.program.saved_derive.{Saved}
 use @std.program.saved_query.{ListedQuery, definitions_of, query, query_definition, whole_query}
 use core.{
     scoped,
+    reusing_verb,
     decl_key,
     NodeNotes,
     node_notes,
@@ -339,7 +340,17 @@ fn signed_lowered(
     let eligible = [consumable(signed, name, p) && cx.laid_out(p.ty!).counted() for p in seated]
     let names = cx.names
     let places = seat_places(signature.params.length, settled)
-    let consumed = if eligible.any(it) { kept_seats(body.store, body.body, eligible, (e: ExprId) -> seat_read(names, places, e)) } else { [] }
+    let consumed = if eligible.any(it) {
+        kept_seats(
+            body.store,
+            body.body,
+            eligible,
+            (e: ExprId) -> seat_read(names, places, e),
+            (j: int, verb: string) -> seat_reuses(seated, j, verb),
+        )
+    } else {
+        []
+    }
     if cx.program.notes != null {
         unconsumed_noted(
             cx,
@@ -400,6 +411,12 @@ fn unconsumable(signed: SignedBody, name: string, p: SignedParam) -> ConsumeDecl
     }
 }
 
+/// Whether the verb `verb` called on seat `j` of `seated` reuses the seat's box.
+fn seat_reuses(seated: List<SignedParam>, j: int, verb: string) -> bool {
+    let ty? = seated[j].ty else { return false }
+    reusing_verb(ty, verb)
+}
+
 /// Each counted seat of `seated` the body `root` of `store` keeps whole on every path, which it would
 /// consume but for what `unconsumable` says, noted as declined at the body.
 fn unconsumed_noted(
@@ -413,7 +430,13 @@ fn unconsumed_noted(
 ) {
     let counted = [p.ty != null && cx.laid_out(p.ty!).counted() for p in seated]
     if !counted.any(it) { return }
-    let kept = kept_seats(store, root, counted, seat_of)
+    let kept = kept_seats(
+        store,
+        root,
+        counted,
+        seat_of,
+        (j: int, verb: string) -> seat_reuses(seated, j, verb),
+    )
     for j, p in seated {
         if j >= kept.length || !kept[j] { continue }
         let why? = unconsumable(signed, name, p) else { continue }
