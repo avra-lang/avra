@@ -84,7 +84,7 @@ static inline int32_t avra_kind(const Header* h) { return (int8_t)h->kind_word; 
 
 // WHAT A FORKED CHILD INHERITED IS FROZEN: the slab range its parent had cut when it forked.
 // A box there is counted beside it, in the child's own pages (avra_rc_of), so a count never
-// writes the parent's page, and it is never freed. A process that never forked has an empty range.
+// writes the parent's page. A process that never forked has an empty range.
 typedef struct { uintptr_t lo, len; } AvraFrozen;
 extern AvraFrozen avra_frozen_range;
 static inline int avra_frozen(const void* h) { return (uintptr_t)h - avra_frozen_range.lo < avra_frozen_range.len; }

@@ -993,7 +993,7 @@ static void mem_ceiling_measure(int64_t taking) {
 
 AvraFrozen avra_frozen_range = { 0, 0 };
 
-// A FROZEN BOX'S COUNT IS ITS HEADER'S AS IT FORKED PLUS WHAT THIS PROCESS ADDED: one byte per
+// A FROZEN BOX'S COUNT IS ITS HEADER'S PLUS WHAT THIS PROCESS ADDED SINCE: one byte per
 // sixteen of the slab range, in pages of the process's own, so a count moves without writing the
 // page the box stands on. A byte that would leave its range sticks at DELTA_STUCK, and a box whose
 // byte stuck is held by more than one for the rest of the process.
@@ -1252,6 +1252,7 @@ static void* slab_alloc(size_t bytes) {
             pg = g_slab_open[idx];
             continue;
         }
+        if (__builtin_expect(avra_frozen(b), 0)) *frozen_delta((Header*)b) = 0;
         pg->used++;
         return b;
     }
@@ -1271,7 +1272,6 @@ static void slab_page_changed(SlabPage* pg) {
 }
 
 static void slab_free(void* b) {
-    if (avra_frozen(b)) return;
     SlabPage* pg = slab_page_of(b);
     *(void**)b = pg->free;
     pg->free = b;
@@ -1282,8 +1282,8 @@ static void slab_free(void* b) {
 // A block's size as its allocator gave it.
 static size_t slab_block(const void* b) { return slab_page_of(b)->size; }
 
-// A forked child: every page its parent had cut is frozen, and the child cuts its own past them, so
-// no box it makes lands among the ones it inherited.
+// A forked child: every page its parent had cut is frozen. Its blocks are handed out and given back
+// as anywhere, and a block handed out there starts its count afresh.
 static void slab_frozen(void) {
     if (g_slab_base == NULL) return;
     if (g_frozen_delta == NULL) {
@@ -1293,10 +1293,6 @@ static void slab_frozen(void) {
     }
     avra_frozen_range.lo = (uintptr_t)g_slab_base;
     avra_frozen_range.len = (uintptr_t)(g_slab_top - g_slab_base);
-    for (size_t i = 0; i < SLAB_SIZES; i++) g_slab_open[i] = NULL;
-    g_slab_pool = NULL;
-    g_slab_pooled = 0;
-    g_slab_bare = NULL;
 }
 #else
 static inline void slab_frozen(void) {}
