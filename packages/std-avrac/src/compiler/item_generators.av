@@ -689,7 +689,7 @@ fn member_sites(engine: QueryEngine, d: DeclaredName, annotated: List<GeneratorS
     GeneratorSite,
 > {
     if d.kind != ItemKind.Record { return [] }
-    let derivable = [t for g in package_gatherings(engine, d.file.package_name).each if g.members.any(it.is(d)) for t in g.derived]
+    let derivable = [t for g in gatherings_seen(engine, d.file) if g.members.any(it.is(d)) for t in g.derived]
     if derivable.is_empty() { return [] }
     let written = written_traits(engine, d.file, d.name)
     let traits = [t for j, t in derivable if derivable.find_index(it == t) == j]
@@ -733,11 +733,34 @@ type DerivedGathering = { members: List<DeclaredName>, derived: List<TraitAt>, r
 @derive(Saved)
 type DerivedGatherings = { each: List<DerivedGathering>, owed: Map<string, List<OwedImpl>> = {} }
 
-/// The gatherings a package's written `collect enum`s make, each read where it's written, read once a
-/// package: the derives a member takes, and the impls the member law asks of each item.
+/// The gatherings the written `collect enum`s of a package's library make, each read where it's
+/// written, read once a package: the derives a member takes, and the impls the member law asks of
+/// each item. Its tests' are `package_tests_gatherings`, which no other package reads.
 @cut_query("generate")
-export fn package_gatherings(engine: QueryEngine, package: string) -> DerivedGatherings {
-    let enums = [d for p in package_listed_sources(engine, package).paths for d in file_declares(engine, source_file(package, p)).names if d.kind == ItemKind.CollectEnum]
+export fn package_gatherings(engine: QueryEngine, package: string) -> DerivedGatherings { gatherings_over(engine, package, library_sources(engine, package)) }
+
+/// The gatherings the written `collect enum`s of a package's tests make, as `package_gatherings`
+/// reads its library's.
+@cut_query("generate")
+export fn package_tests_gatherings(engine: QueryEngine, package: string) -> DerivedGatherings { gatherings_over(engine, package, tests_sources(engine, package)) }
+
+/// The gatherings `file` stands under: its package's library's, and its tests' where it stands in them.
+fn gatherings_seen(engine: QueryEngine, file: SourceFileAddress) -> List<DerivedGathering> {
+    let library = package_gatherings(engine, file.package_name).each
+    if declared_in_tests(file) { library.concat(package_tests_gatherings(engine, file.package_name).each) } else { library }
+}
+
+/// The impls a member `file` declares owes the gatherings it stands under, or absent where it owes none.
+fn owed_of(engine: QueryEngine, file: SourceFileAddress) -> List<OwedImpl>? {
+    let library = if owes_impls(engine, file.package_name) { package_gatherings(engine, file.package_name).owed.get(file.path_in_package) ?? [] } else { [] }
+    let tests = if declared_in_tests(file) { package_tests_gatherings(engine, file.package_name).owed.get(file.path_in_package) ?? [] } else { [] }
+    let owed = library.concat(tests)
+    if owed.is_empty() { null } else { owed }
+}
+
+/// The gatherings the written `collect enum`s of `sources` in `package` make.
+fn gatherings_over(engine: QueryEngine, package: string, sources: List<string>) -> DerivedGatherings {
+    let enums = [d for p in sources for d in file_declares(engine, source_file(package, p)).names if d.kind == ItemKind.CollectEnum]
     mut owed: Map<string, List<OwedImpl>> = {}
     for e in enums {
         for t in gathered_traits(engine, e.file, e.name, true) {
