@@ -4,17 +4,21 @@
 # then stands fewer by it than that cold check did, since the frontier the cold check kept holds what
 # stood by the vouch; and after a cold check as the warm-edit matrix runs one, a std file edited and
 # then put back each recheck no more with the vouch than where it was set aside from the cold check
-# on, and the check finds the same. The
+# on, and the check finds the same. A TWIN of the compiler (`<twin>`: its queries' code laid out as
+# this one's, built otherwise — the census compiler is one) stands records by the answers this one
+# laid, and a compiler whose queries moved (`<other>`) stands none by them. The
 # answers are laid beside the compiler first where they aren't (std_answers.sh, keyed, so laid ones
 # stand; its scratch beside them, since it links into them), and taken away after where none stood
 # before.
-#   sh tools/witness_program_vouch.sh [<avra>]
+#   sh tools/witness_program_vouch.sh [<avra> [<twin> [<other>]]]
 . "$(dirname "$0")/lib/scratch.sh"
 set -u
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
 avra=${1:-build/avra}
-[ -x "$avra" ] || { echo "witness_program_vouch: no compiler at $avra"; exit 1; }
+twin=${2:-}
+other=${3:-}
+for c in "$avra" $twin $other; do [ -x "$c" ] || { echo "witness_program_vouch: no compiler at $c"; exit 1; }; done
 laid_before=$([ -e build/answers ] && echo yes || echo no)
 unlay() { [ "$laid_before" = yes ] || rm -rf build/answers; }
 scratch_also unlay
@@ -29,12 +33,13 @@ put_back() { cp "$work/kept.av" "$edited"; cp "$work/kept_added.av" "$added"; }
 scratch_also put_back
 # a check of the cli from an empty package store over a machine store a first such check filled, so
 # the main process stands what it reuses (a first check's work-ahead processes stand theirs, uncounted):
-# its findings to `$1.out`, how many records stood by the vouch on stdout
+# its findings to `$1.out`, how many records stood by the vouch on stdout; by `$2`, else `$avra`
 checked() {
+    by=${2:-$avra}
     mkdir -p "$work/$1.machine"
     for pass in first counted; do
         [ ! -d packages/cli/.avra-cache ] || mv packages/cli/.avra-cache "$work/$1.$pass.store"
-        AVRA_PROGRAM_NET=0 AVRA_MACHINE_STORE_DIR="$work/$1.machine" "$avra" check --counts packages/cli > "$work/$1.out" 2> "$work/$1.err"
+        AVRA_PROGRAM_NET=0 AVRA_MACHINE_STORE_DIR="$work/$1.machine" "$by" check --counts packages/cli > "$work/$1.out" 2> "$work/$1.err"
     done
     sed -n 's/^vouch: \([0-9][0-9]*\) records stood by the vouch.*/\1/p' "$work/$1.err" | tail -1
 }
@@ -52,6 +57,14 @@ check() { # <got> <want> <claim>
 }
 held=$(checked held)
 check "$([ "${held:-0}" -gt 0 ] && echo stood || echo none)" stood "an unchanged tree stands records by the vouch (${held:-0}; none where build/answers holds another compiler's answers — \`make avra\` lays this one's)"
+if [ -n "$twin" ]; then
+    twinned=$(checked twin "$twin")
+    check "$([ "${twinned:-0}" -gt 0 ] && echo stood || echo none)" stood "a twin of the compiler stands records by the answers it laid (${twinned:-0})"
+fi
+if [ -n "$other" ]; then
+    moved=$(checked other "$other")
+    check "${moved:-0}" 0 "a compiler whose queries moved stands none by them"
+fi
 # a check of the cli as the warm-edit matrix runs one (tools/cost.sh's `cell`): one core, the machine
 # store under `$1`'s cache, the package's store beside it; its rechecks, summed over its passes, on stdout
 cell() { # <name> <findings>
