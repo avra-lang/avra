@@ -1238,7 +1238,7 @@ slice_doors_a() {
 # Its suite, its binary, the native smoke driving that binary over the CLI and HTTP, and the unrelated
 # library consumer against its expected line.
 graph_rows() {
-    tested test-graph graph
+    row test-graph env AVRA_SUITE_ALL=1 build/avra test graph
     row graph-build build/avra build graph || return
     row graph-smoke-build build/avra build graph/tests/smoke || return
     row graph-smoke graph/tests/smoke/src/main graph/src/main
