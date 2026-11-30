@@ -1,0 +1,154 @@
+//! `wisp vendored_fixture [--write]` — the std-avrac witness fixtures vendor std packages from their
+//! own sources.
+//!
+//! `packages/std-avrac/src/testing/std_sources.av` is GENERATED from the packages on disk: every
+//! package in the closure of `VENDORED_ROOTS`, each src file embedded and each package's dependencies
+//! listed. A package's closure is its `[dependencies]` std rows plus the `use @std.X` lines of its own
+//! sources, followed recursively.
+//!
+//! `--write` regenerates the file; the default run refuses a file that is not what the packages say,
+//! so a source added or an import changed is seen here, not in a witness. Exit 0 clean or written, 1
+//! refused.
+use @std.cli.{CliResult, Runnable, command, flag}
+use @std.io.{exists, is_dir, read_text, write_text}
+use @std.text.{chars}
+
+/// The generated file.
+const VENDORED: string = "packages/std-avrac/src/testing/std_sources.av"
+
+/// The packages whose closure the fixtures vendor.
+const VENDORED_ROOTS: List<string> = ["time", "task", "db"]
+
+type VendoredFixtureCmd = {}
+
+impl Runnable for VendoredFixtureCmd {
+    fn run(args: CliResult) -> int {
+        let names = vendored_names()
+        let text = vendored_text(names)
+        if args.has_flag("write") {
+            if write_text(VENDORED, text) is .Err {
+                println("vendored_fixture: ${VENDORED} could not be written")
+                return 1
+            }
+            println("vendored_fixture: wrote ${VENDORED}")
+            return 0
+        }
+        if (read_text(VENDORED) catch "") != text {
+            println(
+                "vendored_fixture: REFUSED — std_sources.av is not what the packages say; run `./wisp vendored_fixture --write`",
+            )
+            return 1
+        }
+        println("vendored_fixture: clean — ${names.length} package(s) generated from disk")
+        0
+    }
+}
+
+export command vendored_fixture {
+    description: "The std-avrac witness fixtures vendor each std package whole: std_sources.av is what the packages on disk say"
+    flag write { description: "regenerate the file instead of holding it to the packages" }
+    run: VendoredFixtureCmd {}
+}
+
+// ── the packages ──
+
+fn package_root(name: string) -> string { "packages/std-${name}" }
+
+/// A package's own source files, relative to its `src/`, tests left out, in path order.
+fn vendored_sources(name: string) -> List<string> {
+    let src = "${package_root(name)}/src/"
+    sorted_texts(
+        [f.substring(src.length, f.length) for f in files_under("${package_root(name)}/src") if f.ends_with(".av") && !"/${f.substring(src.length, f.length)}".contains("/tests/")],
+    )
+}
+
+/// A package's std dependencies: its manifest's `"@std/x" =` rows and its sources' `use @std.x`
+/// lines, itself and names with no package left out, in name order.
+export fn package_deps(name: string) -> List<string> {
+    let manifest = "${package_root(name)}/avra.toml"
+    let rows = if exists(manifest) { manifest_rows(read_text(manifest) catch "") } else { [] }
+    let uses = [u for rel in vendored_sources(name) for u in std_uses(read_text("${package_root(name)}/src/${rel}") catch "")]
+    sorted_distinct([d for d in rows.concat(uses) if d != name && is_dir(package_root(d))])
+}
+
+/// The `"@std/<name>" =` rows a manifest's lines start.
+export fn manifest_rows(text: string) -> List<string> { [n for line in text.split("\n") for n in row_name(line)] }
+
+fn row_name(line: string) -> List<string> {
+    if !line.starts_with("\"@std/") { return [] }
+    let end = name_end(line, 6, true)
+    if end == 6 || !line.substring(end, line.length).starts_with("\"") { return [] }
+    let after = spaces_past(line, end + 1)
+    if after < line.length && line.char_code(after) == 61 { [line.substring(6, end)] } else { [] }
+}
+
+/// The `use @std.<name>` lines a source starts.
+export fn std_uses(text: string) -> List<string> {
+    [line.substring(9, name_end(line, 9, false)) for line in text.split("\n") if line.starts_with("use @std.") && name_end(line, 9, false) > 9]
+}
+
+/// Every package the roots reach, in name order.
+fn vendored_names() -> List<string> { sorted_distinct(VENDORED_ROOTS.fold([], (seen, r) -> closure_from(r, seen))) }
+
+fn closure_from(name: string, seen: List<string>) -> List<string> {
+    if seen.contains(name) { return seen }
+    package_deps(name).fold(seen.concat([name]), (s, d) -> closure_from(d, s))
+}
+
+// ── the text ──
+
+/// The name of the const that embeds a package's source: every character that is not a word one is
+/// `_`.
+export fn const_of(pkg: string, rel: string) -> string {
+    "src_${pkg}_${[if kept_in_name(c) { c } else { "_" } for c in chars(rel)].join("")}"
+}
+
+/// The generated file for the packages named.
+fn vendored_text(names: List<string>) -> string {
+    let consts = [embed_line(pkg, rel) for pkg in names for rel in vendored_sources(pkg)]
+    let pkgs = names.map(package_block(it))
+    vendored_head() +
+        consts.join("\n") +
+        "\n\nexport fn std_sources() -> List<StdPkg> {\n    [\n" +
+        pkgs.join("\n") +
+        "\n    ]\n}\n"
+}
+
+fn vendored_head() -> string {
+    "// GENERATED by `wisp vendored_fixture` from the std packages on disk. Do not edit:\n// run `./wisp vendored_fixture --write`.\n\nuse @std.meta.{embed}\n\nexport type StdFile = { name: string, text: string }\n\nexport type StdPkg = { name: string, files: List<StdFile>, deps: List<string> = [] }\n\n"
+}
+
+fn embed_line(pkg: string, rel: string) -> string {
+    "// LICENSED input.compile_embed: the package's own source, read when the compiler is built\nconst ${const_of(pkg, rel)}: string = embed(\"@std/${pkg}/src/${rel}\")"
+}
+
+fn package_block(pkg: string) -> string {
+    let entries = vendored_sources(pkg)
+        .map("StdFile { name: \"${it}\", text: ${const_of(pkg, it)} }")
+    let deps = package_deps(pkg).map("\"${it}\"").join(", ")
+    let files = if entries.length == 1 {
+        "files: [${entries[0]}],"
+    } else {
+        "files: [\n${entries.map("                ${it},\n").join("")}            ],"
+    }
+    "        StdPkg {\n            name: \"${pkg}\",\n            deps: [${deps}],\n            ${files}\n        },"
+}
+
+// ── text ──
+
+/// Where a name's characters end: word characters, and `-` where a row's name allows it.
+fn name_end(s: string, from: int, dashed: bool) -> int {
+    mut i = from
+    while i < s.length && (name_code(s.char_code(i)) || dashed && s.char_code(i) == 45) { i = i + 1 }
+    i
+}
+
+fn spaces_past(s: string, from: int) -> int {
+    mut i = from
+    while i < s.length && (s.char_code(i) == 32 || s.char_code(i) >= 9 && s.char_code(i) <= 13) { i = i + 1 }
+    i
+}
+
+fn name_code(c: int) -> bool { c >= 65 && c <= 90 || c >= 97 && c <= 122 || c >= 48 && c <= 57 || c == 95 || c >= 128 }
+
+fn kept_in_name(c: string) -> bool { c.length > 0 && name_code(c.char_code(0)) }
