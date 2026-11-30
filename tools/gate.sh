@@ -55,7 +55,6 @@ DOORS_B="std-ui std-http"
 
 every_slice() {
     cat <<'EOF'
-build      make try; make avra twice, the second cold, the two binaries one; the cli's stores the build filled, for the next builder
 build-cli  the cli built cold, then warm over the store the cold build left
 idioms-avrac  check --baseline tools/idioms.baseline on std-avrac, as tools/gate_changed.sh checks a lane's
 idioms-cli    the same on cli
@@ -2030,6 +2029,8 @@ if compiler; then
             else
                 cp build/avra "$out/avra-gen1"
                 row compiler-gen2 env AVRA_PROGRAM_NET=0 AVRA_STD_ANSWERS=0 make avra
+                # THE STORES THAT BUILD FILLED, the cli's and the machine's, for the next builder to lay
+                builder_stores
                 if cmp -s build/avra "$out/avra-gen1"; then same=yes; else same=no; fi
                 echo "fact gen2-is-gen1 $same $(wc -c < "$out/avra-gen1" | tr -d ' ') $(wc -c < build/avra | tr -d ' ')" >>"$out/rows"
                 # WHERE THEY DIFFER: how many bytes, the first, and the ELF section it falls in — a stamp or one
