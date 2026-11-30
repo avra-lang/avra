@@ -29,8 +29,9 @@ AVRA_MEM_POOL_DIR="$pools/shared" AVRA_MEM_POOL_MB=1024 POOL_MB=700 HOLD_MS=3000
 first=$!
 sleep 1
 second=$(AVRA_MEM_POOL_DIR="$pools/shared" AVRA_MEM_POOL_MB=1024 POOL_MB=400 "$probe" 2>&1)
+held=0; kill -0 "$first" 2>/dev/null && held=1
 wait "$first"
-case "$second" in *"waiting for memory"*"done 400 MiB"*) said "a run finding the pool held waits, then finishes";; *) said "FAIL: a run finding the pool held: $second"; failed=1;; esac
+case "$held:$second" in 0:*"done 400 MiB"*) said "a run finding the pool held waits, then finishes";; *) said "FAIL: a run finding the pool held finished beside its holder (holder alive: $held): $second"; failed=1;; esac
 grep -q "done 700 MiB" "$pools/first.out" || { said "FAIL: the run holding the pool: $(cat "$pools/first.out")"; failed=1; }
 
 # A run past its peak holds what it uses: a 700 MiB buffer made and dropped, in a pool of four slots.
