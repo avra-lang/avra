@@ -46,7 +46,8 @@ KEYWORDS = {"if", "while", "for", "switch", "return", "sizeof", "defined", "__bu
             "__builtin_unreachable", "__builtin_offsetof", "_Static_assert", "typeof", "__typeof__"}
 # Callees that run no Avra code and raise no language trap: the C library, the
 # compiler's builtins, the runtime's own macros, the two C function-pointer
-# params (`text`, `source`) that only ever name C fns, and the core's hooks the
+# params (`text`, `source`) that only ever name C fns, the closer table's `call`, which only
+# ever names a thunk handing a handle's raw word to its resource's C closer, and the core's hooks the
 # scheduler names (`avra_unwind_running`, `avra_shield_entered`, `avra_shield_left`),
 # which only ever name its own bookkeeping. `WORDS` is the runtime's macro that places a message in a
 # section of its own, and answers the literal. The memory pool's table (`AvraPool`: `allowed`,
@@ -67,7 +68,7 @@ strcmp strerror strlen strtod strtoll sysconf sysctlbyname utimes va_arg va_end 
 write
 AVRA_CALLER CENSUS CPU_COUNT IS_IMMORTAL KIND_IMMORTAL KIND_SHAPE MB S_ISDIR S_ISLNK S_ISREG
 WEXITSTATUS WIFEXITED WIFSIGNALED WTERMSIG volatile
-text source avra_unwind_running avra_shield_entered avra_shield_left
+text source call avra_unwind_running avra_shield_entered avra_shield_left
 WORDS allowed let_go spare_at held free_bytes forked refused
 """.split())
 
