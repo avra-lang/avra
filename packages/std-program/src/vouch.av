@@ -8,10 +8,13 @@
 //! holds no vouch, and every record stands read by read again. A record made over other bytes (by
 //! another tree, before an edit) stands by the vouch only where its answer is the vouched one, which
 //! is the answer the standing bytes give; any other is read by read.
+//! AN ANSWER STOOD BY THE VOUCH READS THE VERDICT, never its own reads, which nothing here asked: kept so,
+//! a frontier holds it and every answer over it, and whatever breaks the verdict reaches all of them.
 //! A KEY IS 128 BITS, the first sixteen octets of BLAKE3 over the pair's four words written as
 //! `<question high>:<question low> <answer high>:<answer low>`: four numbers, so no word can move
 //! between them.
 use answer_record.{ContentHash, content_hash, place_keyed_by, sorted_by_hash}
+use hash_keyed_table.{HashKeyedTable, hash_keyed_table}
 use @std.io.{drafted, read_bytes, word_hex}
 use @std.meta.{derive}
 use saved_derive.{Saved}
@@ -91,14 +94,40 @@ export fn vouch_at(path: string) -> VouchTable? {
     VouchTable { source: source, highs: highs, lows: lows }
 }
 
+/// A vouch in force: its keys; the question whose answer says the verdict holds — what an answer
+/// standing by it reads in place of its own reads, so whatever breaks the verdict reaches the answer;
+/// and every question that answer rests on, none of which stands by the vouch, so no answer the
+/// verdict reads reads the verdict.
+type HeldVouch = { keys: VouchTable, verdict: ContentHash, rests_on: HashKeyedTable<bool> }
+
 /// The vouch this process stands answers by: none until a verdict is found to hold.
-once fn vouch_held() -> Cell<VouchTable?> {
-    let held: Cell<VouchTable?> = Cell.new(null)
+once fn vouch_held() -> Cell<HeldVouch?> {
+    let held: Cell<HeldVouch?> = Cell.new(null)
     held
 }
 
-/// This process stands answers by `vouch` from here on, or, where it is none, by their reads alone.
-export fn vouch_from(vouch: VouchTable?) { vouch_held().set(vouch) }
+/// This process stands answers by `vouch` from here on, each read as reading `verdict`, the question
+/// whose answer says the verdict holds, but for the questions `rests_on` names, which that answer
+/// rests on; where `vouch` is none, by their reads alone.
+export fn vouch_from(vouch: VouchTable?, verdict: ContentHash, rests_on: List<ContentHash>) {
+    let keys? = vouch else {
+        vouch_let_go()
+        return
+    }
+    let resting: HashKeyedTable<bool> = hash_keyed_table()
+    for q in rests_on { resting.put(q, true) }
+    vouch_held().set(HeldVouch { keys: keys, verdict: verdict, rests_on: resting })
+}
 
-/// Whether the vouch this process holds vouches for the pair (`question`, `answer`); never without one.
-export fn vouched(question: ContentHash, answer: ContentHash) -> bool { vouch_held().get()?.holds(question, answer) ?? false }
+/// This process stands answers by their reads alone from here on.
+export fn vouch_let_go() { vouch_held().set(null) }
+
+/// Whether the vouch this process holds vouches for the pair (`question`, `answer`); never without one,
+/// and never for a question the verdict rests on.
+export fn vouched(question: ContentHash, answer: ContentHash) -> bool {
+    let held? = vouch_held().get() else { return false }
+    held.rests_on.get(question) == null && held.keys.holds(question, answer)
+}
+
+/// The question an answer standing by the vouch reads: absent without one.
+export fn vouched_by() -> ContentHash? { vouch_held().get()?.verdict }
