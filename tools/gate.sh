@@ -305,11 +305,12 @@ tier() {
 }
 shares() {
     n=${1:?gate: shares names how many}
+    target=${2:-0}
     waiting=$(slices | awk '{ print $1 }' | while read -r s; do ! waits "$s" || printf '%s ' "$s"; done)
     laying=$(slices | awk '{ print $1 }' | while read -r s; do ! lays_answers "$s" || printf '%s ' "$s"; done)
     makers=$(slices | awk '{ print $1 }' | while read -r s; do ! answers_maker "$s" || printf ' %s' "$s"; done)
     [ -z "$makers" ] || echo "share-0$makers"
-    slices | awk '{ print $1 }' | while read -r s; do answers_maker "$s" || echo "$s"; done | awk -v n="$n" -v waiting=" $waiting" -v laying=" $laying" '
+    slices | awk '{ print $1 }' | while read -r s; do answers_maker "$s" || echo "$s"; done | awk -v n="$n" -v target="$target" -v waiting=" $waiting" -v laying=" $laying" '
         FILENAME == ARGV[1] { if ($0 !~ /^#/ && NF == 2) secs[$1] = $2; next }
         FILENAME == ARGV[2] { if ($0 !~ /^#/ && NF == 3) cores[$1] = $2; next }
         {
@@ -331,16 +332,28 @@ shares() {
                 g = gname[i]; weight[i] = gzero[g] + ggen[g] + gcpu[g] / 4
                 pool[g] = (g in last) ? 3 : (g in late) ? 2 : 1; pw[pool[g]] += weight[i]; groups[pool[g]]++
             }
-            all = pw[1] + pw[2] + pw[3]; left = n
-            for (q = 3; q >= 2; q--) {
-                k[q] = (all > 0) ? int(n * pw[q] / all + 0.5) : 0
-                if (pw[q] > 0 && k[q] < 1) k[q] = 1
-                # what lays the answers starts last, so each runs on a share of its own
-                if (q == 3) k[q] = groups[3]
-                if (k[q] > left - 1) k[q] = left - 1
-                left -= k[q]
+            # THE TARGET LENGTH (`$2`, seconds; 0 for none) is the dial: each pool takes the shares its work
+            # needs at that length, and the count `$1` caps the runners; a cap that leaves a share past the
+            # target says so, and deals its runners as if no target were set
+            all = pw[1] + pw[2] + pw[3]; used = 0
+            if (target > 0) {
+                for (q = 1; q <= 3; q++) { k[q] = (pw[q] > 0) ? int((pw[q] + target - 1) / target) : 0; if (q == 3) k[q] = groups[3]; used += k[q] }
+                if (k[1] < 1) { k[1] = 1; used++ }
             }
-            k[1] = left
+            if (target <= 0 || used > n) {
+                if (target > 0) printf "gate: %d s of work at %d s a share wants %d shares, past the %d runners — some run longer\n", all, target, used, n > "/dev/stderr"
+                left = n
+                for (q = 3; q >= 2; q--) {
+                    k[q] = (all > 0) ? int(n * pw[q] / all + 0.5) : 0
+                    if (pw[q] > 0 && k[q] < 1) k[q] = 1
+                    # what lays the answers starts last, so each runs on a share of its own
+                    if (q == 3) k[q] = groups[3]
+                    if (k[q] > left - 1) k[q] = left - 1
+                    left -= k[q]
+                }
+                k[1] = left
+            }
+            n = k[1] + k[2] + k[3]
             first[3] = 1; first[2] = k[3] + 1; first[1] = k[3] + k[2] + 1
             for (i = 1; i <= ng; i++) for (j = i + 1; j <= ng; j++)
                 if (weight[j] > weight[i] || (weight[j] == weight[i] && gname[j] < gname[i])) { t = weight[i]; weight[i] = weight[j]; weight[j] = t; t = gname[i]; gname[i] = gname[j]; gname[j] = t }
