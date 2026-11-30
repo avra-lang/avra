@@ -34,7 +34,7 @@ AVRA_PROGRAM_NET=0 AVRA_FRAME_POINTERS=1 AVRA_CENSUS_TYPES=1 AVRA_PROGRAM_MODE=r
 [ ! -e "$out" ] || find "$out" -delete
 mv packages/cli/src/main "$out"
 # A C symbol wears a leading underscore on macOS and none on Linux.
-nm "$out" | grep -Eq '[ _]note_retain$' || { echo "census: $out carries no census — refusing to report"; exit 1; }
+nm "$out" | grep -Eq '[ _]note_retain_at$' || { echo "census: $out carries no census — refusing to report"; exit 1; }
 # WHAT BUILT IT, beside it: its builder's record (tools/work built-from), which tools/cost.sh holds a
 # census compiler built elsewhere — a gate's seed — to as it holds a builder
 builder_record="$(dirname "$builder")/.$(basename "$builder")-built-from"

@@ -2,8 +2,8 @@
 # BOXES A PROGRAM'S RUNTIME ROWS ANSWER, BY TYPE, ranked: the census's
 # `type:` table for any program, not only the compiler. The program is
 # built against a census runtime (-DAVRA_CENSUS), each owning row's
-# answer counted by its type (AVRA_CENSUS_TYPES=1), the hot leaves kept
-# as calls (AVRA_INLINE_RUNTIME=0), then run once.
+# answer counted by its type (AVRA_CENSUS_TYPES=1), the hot leaves inlined
+# counting, then run once.
 #   sh tools/census_types.sh benchmarks/http/request/src/main.av [args...]
 #
 # A FLAGGED BUILD NEVER FILLS THE SHIPPING STORE. The tree's stores
@@ -33,7 +33,7 @@ scratch_also restore
 make --no-print-directory CFLAGS_avra_runtime="$counted" CFLAGS_avra_hot="$counted" build/libavra_runtime.a > /dev/null
 rm -rf "$stores"
 [ -d .avra-cache ] && mv .avra-cache "$stores"
-AVRA_FRAME_POINTERS=1 AVRA_CENSUS_TYPES=1 AVRA_INLINE_RUNTIME=0 AVRA_PROGRAM_MODE=release,instruments=on build/avra build "$src" > build/census-types-build.out 2>&1 || {
+AVRA_FRAME_POINTERS=1 AVRA_CENSUS_TYPES=1 AVRA_PROGRAM_MODE=release,instruments=on build/avra build "$src" > build/census-types-build.out 2>&1 || {
     tail -20 build/census-types-build.out; echo "census-types: the program did not build"; exit 1; }
 rm -rf .avra-cache
 # the program's own output is not the census's; its counts arrive on stderr

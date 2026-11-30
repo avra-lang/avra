@@ -23,9 +23,15 @@
 #ifdef AVRA_CENSUS
 #define CENSUS(x) x
 extern int64_t g_rc_retains, g_rc_releases, g_rc_frees, g_list_gets, g_list_pushes;
-void note_retain(void* box, void* site);
-void note_release(void* box, void* site);
-void note_push(void* site);
+// A CENSUS THAT NAMES NO SITE PAYS NO CALL: each count's site is noted only where the site tables are
+// on (AVRA_CENSUS_SITES), asked inline. The noting fn reads its own return address for a NULL site.
+extern int g_sites_census;
+void note_retain_at(void* box, void* site);
+void note_release_at(void* box, void* site);
+void note_push_at(void* site);
+static inline void note_retain(void* box, void* site) { if (g_sites_census) note_retain_at(box, site); }
+static inline void note_release(void* box, void* site) { if (g_sites_census) note_release_at(box, site); }
+static inline void note_push(void* site) { if (g_sites_census) note_push_at(site); }
 // THE QUIET MARK: while it is open, and for the whole life of a box made under it, the census
 // counts nothing — an instrument's own work is never the work it measures.
 extern int64_t g_census_quiet_depth, g_census_quiet_boxes, g_quiet_far_n;
@@ -74,19 +80,25 @@ __attribute__((noinline)) static int64_t avra_quiet_far_find(const Header* h) {
     return -1;
 }
 
+// Whether the box at header `h` was made under the mark, while some quiet box lives: a slab box's
+// bit read in place, a box past the slabs probed in the far table while it holds one.
+__attribute__((always_inline)) static inline int avra_quiet_header(const Header* h) {
+    const char* at_h = (const char*)h;
+    if (at_h >= g_quiet_lo && at_h < g_quiet_hi) {
+        uint64_t at = (uint64_t)(at_h - g_quiet_lo) >> 4;
+        return (int)((g_quiet_bits[at >> 6] >> (at & 63)) & 1);
+    }
+    return g_quiet_far_n > 0 && avra_quiet_far_find(h) >= 0;
+}
+
 // Whether the census keeps quiet about `payload`: the mark is open, or the box was made under it. A
 // slab box's mark is a bit read here, every counted leaf reading it inline; only a box past the slabs
 // probes the far table, and only while that table holds one.
 __attribute__((always_inline)) static inline int avra_census_quieted(const void* payload) {
     if (g_census_quiet_depth > 0) return 1;
     if (g_census_quiet_boxes == 0) return 0;
-    const char* h = (const char*)avra_hdr((void*)payload);
-    if (h == 0) return 0;
-    if (h >= g_quiet_lo && h < g_quiet_hi) {
-        uint64_t at = (uint64_t)(h - g_quiet_lo) >> 4;
-        return (int)((g_quiet_bits[at >> 6] >> (at & 63)) & 1);
-    }
-    return g_quiet_far_n > 0 && avra_quiet_far_find((const Header*)h) >= 0;
+    const Header* h = avra_hdr((void*)payload);
+    return h != 0 && avra_quiet_header(h);
 }
 #endif
 
