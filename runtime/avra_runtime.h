@@ -166,6 +166,8 @@ int64_t avra_pool_child_sampled(int64_t pid);
 int64_t avra_pool_hold(int64_t bytes);
 // The cores the grant this process runs under gives it (`AVRA_COMPILE_SLOT=held:<n>`); 0 outside one.
 int64_t avra_pool_held_cores(void);
+// The peaks this machine measured, as demand rows on stdout: how many, or -1 with no pool.
+int64_t avra_pool_peaks_said(void);
 // The child `pid` waited for as `waitpid` waits, its tree sampled while it runs where the pool
 // measures it: the pid reaped, or -1.
 int64_t avra_child_waited(int64_t pid, int* status);
@@ -185,6 +187,7 @@ typedef struct {
     int64_t (*child_sampled)(int64_t pid);
     int64_t (*hold)(int64_t bytes);
     int64_t (*held_cores)(void);
+    int64_t (*peaks_said)(void);
     // The words of a refusal `allowed` answered (a negative code), one format over the MB in use.
     const char* (*refused)(int64_t code);
 } AvraPool;
