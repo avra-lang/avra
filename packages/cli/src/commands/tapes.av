@@ -2318,6 +2318,7 @@ fn ran_in(
     tally: RanTally,
     agreeing: string?,
     apart: LayeredStore? = null,
+    laid: bool = false,
 ) -> RanTally {
     let packaged = linking(engine, disk)
     let asking = Cell.new(engine)
@@ -2330,6 +2331,7 @@ fn ran_in(
             linked_libraries(asking.get(), disk, test_entry(disk, tests[i])),
             packaged,
             agreeing,
+            laid,
         )
         if r is .Trapped {
             asking
@@ -2436,14 +2438,31 @@ fn ran_test(
     libraries: List<LinkedPackage>,
     packaged: Linking,
     agreeing: string?,
+    laid: bool,
 ) -> TestRan {
     let path = p.path.substring(disk.root.length + 1, p.path.length)
+    let before = engine.worked_count()
     let case = ProgramCase { label: spell(p.path), expected: p.expected ?? "" }
     let kept = joined_path(disk.root, ".avra-cache/tapes-ran/${path.replace("/", "_")}")
     let keys = test_verdict_keys(engine, disk.file_at(path), p, case, packaged)
     let eval_held = if p.evaluated { test_verdict_held(disk, keys?.evaluated) } else { [] }
     let native_held = test_verdict_held(disk, keys?.native)
     if eval_held != null && native_held != null { return TestRan.Kept(eval_held!.concat(native_held!)) }
+    if laid {
+        return laid_ran(
+            engine,
+            disk,
+            path,
+            p,
+            case,
+            kept,
+            keys,
+            eval_held,
+            native_held,
+            packaged,
+            before,
+        )
+    }
     let proof = "${kept}.proof"
     let reads = agreement(engine, disk, p, agreeing)
     let agreed = p.evaluated && reads != null && text_at(proof) == reads && !trap_named(path)
@@ -2755,25 +2774,34 @@ export enum SuiteShape {
     Whole
     /// The package's whole suite, made and kept, nothing run.
     MadeOnly
-    /// Every program test built and its binary kept, and its evaluator leg run here with its verdict
-    /// kept: what a share that lays them runs the native leg of alone.
-    ProgramsMade
+    /// THE BUILD STAGE: the package's whole suite made and kept, every program test built and its
+    /// binary kept and its evaluator leg run with its verdict kept, and the package's artifact list
+    /// written (`laid_list`): what a laid run lays and runs alone.
+    Laying
+    /// The package's whole suite and its program tests as the build stage laid them, run over the
+    /// cases the run's paths write and compiling nothing: what isn't laid fails.
+    Laid
 }
 
 impl SuiteShape {
     /// Whether the suite is the package's whole one.
     fn whole() -> bool {
-        match self { .Scoped or .ProgramsMade -> false, .Whole or .MadeOnly -> true }
+        match self { .Scoped -> false, .Whole or .MadeOnly or .Laying or .Laid -> true }
     }
 
     /// Whether the run proves anything once its suite is made.
     fn runs() -> bool {
-        match self { .Scoped or .Whole -> true, .MadeOnly or .ProgramsMade -> false }
+        match self { .Scoped or .Whole or .Laid -> true, .MadeOnly or .Laying -> false }
     }
 
-    /// Whether the run makes the program tests' objects and nothing else.
-    fn programs_only() -> bool {
-        match self { .ProgramsMade -> true, .Scoped or .Whole or .MadeOnly -> false }
+    /// Whether the run is the build stage.
+    fn laying() -> bool {
+        match self { .Laying -> true, .Scoped or .Whole or .MadeOnly or .Laid -> false }
+    }
+
+    /// Whether the run compiles nothing, running only what the build stage laid.
+    fn laid() -> bool {
+        match self { .Laid -> true, .Scoped or .Whole or .MadeOnly or .Laying -> false }
     }
 }
 
@@ -2804,7 +2832,7 @@ fn tested_root(paths: List<string>) -> string {
 fn tested_within(a: Admitted, paths: List<string>, timed: bool, shape: SuiteShape) -> int {
     let root = tested_root(paths)
     let scope = if paths.length == 1 && rooted(paths[0]) == root { [] } else { [p for p in paths] }
-    let tests = if shape.runs() || shape.programs_only() { [t for t in program_tests(root, root, "") if in_scope(scope, t.path)] } else { [] }
+    let tests = if shape.runs() || shape.laying() { [t for t in program_tests(root, root, "") if in_scope(scope, t.path)] } else { [] }
     let roots = [r for r in suite_roots(root) if r == root || in_scope(scope, r) || scope.any(under_dir(it, r))]
     mut suites: List<SuiteRead> = []
     for r in roots {
@@ -2816,7 +2844,7 @@ fn tested_within(a: Admitted, paths: List<string>, timed: bool, shape: SuiteShap
             a,
             disk.name,
             avra_fact_definitions(),
-            ahead_count(),
+            if shape.laid() { 1 } else { ahead_count() },
             avrac_settings().debug.query_times,
             (e: QueryEngine) -> vouched_files(e, disk),
         )
@@ -2845,8 +2873,10 @@ fn tested_within(a: Admitted, paths: List<string>, timed: bool, shape: SuiteShap
             )
     }
     if shape.runs() && tests.is_empty() && !suites.any(it.claims) { return if scope.is_empty() { no_tests_here() } else { names_no_test(paths[0]) } }
-    let children = if shape.runs() { flatten([[t.child! for t in s.tests if t.child != null] for s in suites]) } else { [] }
-    if !children.is_empty() {
+    let children = flatten([[t.child! for t in s.tests if t.child != null] for s in suites])
+    if shape.laid() && !children.is_empty() { println(children_built_apart(children.length)) }
+    let proving = if shape.laid() { [] } else { children }
+    if !proving.is_empty() {
         for s in suites {
             s.disk.entered()
             let wrong = children_wrong(
@@ -2859,24 +2889,21 @@ fn tested_within(a: Admitted, paths: List<string>, timed: bool, shape: SuiteShap
                 return 1
             }
         }
-        println("${counted(children.length, "refusal")} proved")
+        println("${counted(proving.length, "refusal")} proved")
     }
     let spell = (path: string) -> relative_path(here(), joined_path(dir_of(path), stem_of(path)))
     mut handed: List<string> = []
     mut unbuilt_any = false
     for s in suites {
         let printing = s.tests.filter(it.expected != null)
-        if shape.programs_only() {
+        if shape.laying() {
             s.disk.entered()
             let unbuilt = programs_built(s.engine, s.disk, spell, printing)
             for u in unbuilt { eprintln(u) }
             println(
                 "laid: ${printing.length - unbuilt.length} of ${counted(printing.length, "program test")}, each binary built and its evaluator leg run",
             )
-            s.engine.frontier_kept()
-            let _ = s.store.saved()
             if !unbuilt.is_empty() { unbuilt_any = true }
-            continue
         }
         // a share that owns none of a whole suite's cases runs none of it
         let specs = if s.claims || !shape.runs() { s.specs } else { [] }
@@ -2892,6 +2919,7 @@ fn tested_within(a: Admitted, paths: List<string>, timed: bool, shape: SuiteShap
                 binary,
                 timed,
                 shape.whole() && shape.runs(),
+                shape.laid(),
             )
             if refused != null { return refused! }
         }
@@ -2912,8 +2940,13 @@ fn tested_within(a: Admitted, paths: List<string>, timed: bool, shape: SuiteShap
             RanTally {},
             compiler_identity(),
             apart: s.store,
+            laid: shape.laid(),
         )
         if !stands { eprintln(proofs_said(tally.owed, printing.length, tally.owed_ns / 1000000)) }
+        if shape.laid() && s.engine.worked_count() > 0 {
+            eprintln(compiled_while_laid(s.engine.worked_count(), worked_by_query(s.engine)))
+            return 1
+        }
         s.engine.frontier_kept()
         let _ = s.store.saved()
         if avrac_settings().debug.query_times {
@@ -2934,6 +2967,7 @@ fn tested_within(a: Admitted, paths: List<string>, timed: bool, shape: SuiteShap
         if write_bytes("${run}.after", after.encoded_in(indexed_scope())) is .Err { return record_unkept(run) }
         handed.push(run)
     }
+    if shape.laying() { println("laid list: ${laid_list(root, [s.disk.root for s in suites])}") }
     if unbuilt_any { return 1 }
     if handed.is_empty() { 0 } else { handed_off(handed) }
 }
@@ -3126,6 +3160,7 @@ fn suite_placed(
     binary: string,
     timed: bool,
     shared: bool,
+    laid: bool,
 ) -> int? {
     let packaged = linking(engine, disk)
     let kept = joined_path(
@@ -3135,6 +3170,10 @@ fn suite_placed(
     let _ = make_dirs(dir_of(binary))
     let run = run_placement(binary)
     let stood = exists_at(kept) && file_placed(kept, run)
+    if !stood && laid {
+        eprintln(suite_unlaid(kept))
+        return 1
+    }
     if !stood {
         let refused = suite_made(engine, disk, files, kept, run, packaged)
         if refused != null { return refused! }
@@ -3503,6 +3542,36 @@ fn record_unkept(run: string) -> int {
 /// A share of a package's whole suite that found none kept under the suite's key.
 fn whole_made_here() -> string { "avra: no whole suite was kept under its key — this share made it" }
 
+/// WHAT A LAID RUN OF THE PACKAGE AT `root` LAYS, written one path a line at `<root>/${LAID_LIST}`, its
+/// path answered: each of `roots`' store, builds and kept verdicts, and the one directory program
+/// tests keep their objects in beside the machine's store. Every path is absolute, the last outside
+/// the tree.
+fn laid_list(root: string, roots: List<string>) -> string {
+    let kept = flatten([[joined_path(r, ".avra-cache/${d}") for d in LAID_DIRS] for r in roots])
+        .concat(some_list(test_objects_dir()))
+    let at = joined_path(root, LAID_LIST)
+    let _ = text_published(at, [k for k in kept if exists_at(k)].map((k) -> "${k}\n").join(""))
+    at
+}
+
+/// The directories of a package's `.avra-cache` a laid run lays.
+const LAID_DIRS: List<string> = ["tapes", "tapes-build", "verdicts"]
+
+/// Where the build stage writes a package's artifact list, under its root.
+const LAID_LIST: string = ".avra-cache/laid.list"
+
+/// A laid run finding no suite kept under its key: the build stage lays it.
+fn suite_unlaid(kept: string) -> string { "avra: no whole suite is laid at ${kept} — a laid run builds nothing, so the build stage owes it" }
+
+/// A leg a laid run finds nothing laid for.
+fn not_laid(what: string) -> string { "not laid: ${what} — a laid run builds nothing, so the build stage owes it" }
+
+/// A laid run that worked answers out where it should have read them: how many, by query.
+fn compiled_while_laid(count: int, by_query: string) -> string { "a laid run compiles nothing, and this one worked out ${count} answers: ${by_query}" }
+
+/// The child tests a laid run leaves to the build stage, which proves them.
+fn children_built_apart(count: int) -> string { "${counted(count, "test")} run as a child, proved by the build stage, not laid here" }
+
 /// WHAT A SUITE BINARY IS MADE OF, as one key: this compiler, by its own binary's digest; the spec
 /// files it runs; the text of every file the package reads; whether the runtime's hot leaves are
 /// inlined; and every file its link reads, by digest. A suite whose key stands is the binary kept.
@@ -3780,6 +3849,78 @@ fn native_case_differs(
     }
 }
 
+/// Where the binary linked from `made` as `asked` links it is kept: named by its objects' keys, its
+/// link's words and the ways it is linked.
+fn binary_kept_at(asked: BinaryAsked, made: List<Made>) -> string {
+    let linking = [o.key for o in made]
+        .concat(asked.head)
+        .concat(asked.words)
+        .concat(asked.linked)
+        .concat(if asked.layered { [LAYERED] } else { [] })
+        .concat(if asked.fallback { [FALLBACK] } else { [] })
+        .concat(if asked.shrunk { [SHRUNK] } else { [] })
+    joined_path(asked.dir, "${digest_of(linking.join("\n"))}.bin")
+}
+
+/// The binary the program `asked` names as a build kept it, held for a run; absent where none is kept,
+/// which a run that compiles nothing doesn't make.
+fn binary_laid(engine: QueryEngine, asked: BinaryAsked) -> string? {
+    let k? = match objects_keyed(engine, asked) { .Ok(k) -> k, .Err(_) -> null } else { return null }
+    let kept = binary_kept_at(asked, k.made)
+    if exists_at(kept) && file_placed(kept, held_beside(kept)) { kept } else { null }
+}
+
+/// THE PROGRAM TEST AT `path` RUN AS THE BUILD STAGE LAID IT, compiling nothing: each leg's kept
+/// verdict where one stands, the native leg run from its kept binary where one is laid, and a leg
+/// not laid a failure, as is any answer the run worked out rather than read (`before` is the count of
+/// answers `engine` had worked out when the test began).
+fn laid_ran(
+    engine: QueryEngine,
+    disk: Disk,
+    path: string,
+    p: ProgramTest,
+    case: ProgramCase,
+    kept: string,
+    keys: VerdictKeys?,
+    eval_held: List<Ran>?,
+    native_held: List<Ran>?,
+    packaged: Linking,
+    before: int,
+) -> TestRan {
+    let evaluated = if p.evaluated { eval_held ?? [Ran { engine: "eval", differs: not_laid("its evaluator leg's verdict") }] } else { [] }
+    let native = native_held ?? [
+        Ran {
+            engine: "native",
+            differs: laid_native_differs(engine, disk, path, case, kept, packaged),
+        },
+    ]
+    if native_held == null { test_verdict_kept(disk, keys?.native, native) }
+    let compiled = engine.worked_count() - before
+    let worked = if compiled > 0 { [Ran { engine: "laid", differs: compiled_while_laid(compiled, worked_by_query(engine)) }] } else { [] }
+    TestRan
+        .Made(
+            false,
+            0,
+            false,
+            evaluated.concat(native).concat(worked),
+            leg_kept(p.evaluated && eval_held != null, native_held != null),
+        )
+}
+
+/// The program test at `path` run natively as `case` runs it from the binary the build stage kept
+/// for it: absent when it printed what it must, else what the runner said, or that none is laid.
+fn laid_native_differs(
+    engine: QueryEngine,
+    disk: Disk,
+    path: string,
+    case: ProgramCase,
+    kept: string,
+    packaged: Linking,
+) -> string? {
+    let bin? = binary_laid(engine, case_asked(disk, path, case, staged_beside(kept), packaged)) else { return not_laid("its binary") }
+    ran_through_hold(bin)
+}
+
 /// The binary kept at `kept` run as a program test runs, through the hold its build took on it
 /// (`held_beside`), which pins its bytes while the run reads them and is let go after, as a placing
 /// lets go of it.
@@ -3836,14 +3977,7 @@ fn bucket_kept(
     hashes: List<HashAnswer>,
     made: List<Made>,
 ) -> BuiltBinary {
-    let linking = [o.key for o in made]
-        .concat(asked.head)
-        .concat(asked.words)
-        .concat(asked.linked)
-        .concat(if asked.layered { [LAYERED] } else { [] })
-        .concat(if asked.fallback { [FALLBACK] } else { [] })
-        .concat(if asked.shrunk { [SHRUNK] } else { [] })
-    let kept = joined_path(asked.dir, "${digest_of(linking.join("\n"))}.bin")
+    let kept = binary_kept_at(asked, made)
     // the binary is staged and kept in the build's own directory, whichever directory keeps its objects
     let _ = make_dirs(asked.dir)
     if exists_at(kept) && file_placed(kept, held_beside(kept)) { return BuiltBinary.Linked(kept, shape.unlowered()) }
@@ -3892,8 +4026,15 @@ fn bucket_kept(
 /// whatever package asked for it.
 fn objects_at(asked: BinaryAsked) -> string {
     let own = joined_path(asked.dir, "obj")
-    if asked.case == null || !cli_settings().debug.machine_store { return own }
-    let store? = machine_store_dir() else { return own }
+    if asked.case == null { return own }
+    test_objects_dir() ?? own
+}
+
+/// The one directory every package's program tests keep their objects in, beside the machine's store;
+/// absent where no machine store stands.
+fn test_objects_dir() -> string? {
+    if !cli_settings().debug.machine_store { return null }
+    let store? = machine_store_dir() else { return null }
     joined_path(dir_of(store), "objects")
 }
 
