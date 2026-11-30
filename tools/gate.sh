@@ -175,7 +175,7 @@ cost-warm-edits|2|make cost, COST_PART=warm-edits: the warm edits dealt in turn,
 cost-matrix-build-bare|3|cost.sh --uncounted, COST_PART=matrix-build-bare: the warm-edit matrix met by a warm build — each part the cold build, then its edits dealt in turn, each over the store the one before it left
 cost-matrix-check-laid|1|cost.sh --uncounted, COST_PART=matrix-check-laid: the warm-edit matrix met by a warm check, generation 2's std answers (cost-answers-gen2) laid beside it — the cold check once, then every edit
 cost-matrix-build-laid|3|cost.sh --uncounted, COST_PART=matrix-build-laid: the same met by a warm build, generation 2's std answers laid — each part the cold build, then its edits dealt in turn
-keepers-b|4|every keeper of KEEPERS_B no other slice runs, a row each, dealt in turn, the browser's libraries beside it
+keepers-b|5|every keeper of KEEPERS_B no other slice runs, a row each, dealt in turn, the browser's libraries beside it
 keepers-tw|4|tool-witnesses, a share of its witnesses each (TOOL_WITNESS_SHARD), every witness its seconds
 keepers-determinism|2|determinism, the cli checked cold and warm as legs that must agree to the line: the first leg and a block of the rest (`--part`), alone
 keepers-alone|8|KEEPERS_ALONE, held to a clock and alone on its runner: runtime-mutations' part (MUTATION_SHARD); the runtime tests are program's rows
@@ -277,12 +277,12 @@ lane_of() {
     esac
 }
 # WHETHER A SLICE WAITS for what the gate makes beside the slices: the suites a std-avrac or cli part lays, the
-# dev server a page is served by, and the census compiler a counted cost part counts with. Every other slice
-# starts once the seed is packed.
+# dev server a page is served by and the dev package's suite drives, and the census compiler a counted cost
+# part counts with. Every other slice starts once the seed is packed.
 waits() {
     case $1 in
         avrac-* | cli-*) return 0 ;;
-        ui-board | ui-browser | storyboard) return 0 ;;
+        ui-board | ui-browser | storyboard | pkgs-*) return 0 ;;
         cost-answers-gen2 | cost-matrix-*) return 1 ;;
         cost-*) return 0 ;;
     esac
