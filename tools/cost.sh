@@ -556,8 +556,8 @@ matrix() {
 # measurement as the whole run's do, so a run that depends on another before it shows.
 part=${COST_PART:-all}
 for p in $part; do
-    case $p in all | answers | cheap | cold-a | cold-b | laid | warm | reads | proofs | agree | ledger-cold | ledger-cold-a | ledger-cold-b | ledger-warm | matrix-check-bare | matrix-check-laid | matrix-build-bare | matrix-build-laid) ;;
-        *) echo "cost: COST_PART names all, answers, cheap, cold-a, cold-b, laid, warm, reads, proofs, agree, ledger-cold, ledger-cold-a, ledger-cold-b, ledger-warm or a matrix-<check|build>-<laid|bare>, never $p"; exit 2 ;; esac
+    case $p in all | answers | cheap | cold-a | cold-b | laid | warm | warm-store | warm-edits | reads | proofs | agree | ledger-cold | ledger-cold-a | ledger-cold-b | ledger-warm | matrix-check-bare | matrix-check-laid | matrix-build-bare | matrix-build-laid) ;;
+        *) echo "cost: COST_PART names all, answers, cheap, cold-a, cold-b, laid, warm, warm-store, warm-edits, reads, proofs, agree, ledger-cold, ledger-cold-a, ledger-cold-b, ledger-warm or a matrix-<check|build>-<laid|bare>, never $p"; exit 2 ;; esac
     # AN UNCOUNTED RUN MEASURES WHAT PRINTS PASS ROWS ALONE: the matrix and the answers it lays
     [ -z "$uncounted" ] || case $p in answers | matrix-*) ;;
         *) echo "cost: --uncounted runs the matrix and its answers alone — $p is counted by the census compiler"; exit 2 ;; esac
@@ -572,6 +572,48 @@ cheap_holds() {
     [ "$1" = cheap ] || return 1
     case $2 in check-program) return 0 ;; esac
     return 1
+}
+
+# WHETHER THE WARM EDITS RUN IN THE CHECK'S OWN MEASUREMENT (`$1` how, `$2` part): a whole run's and the
+# ledger's do; the gate's `warm` part measures the cold check and its noop alone, and its edits are the
+# `warm-edits` parts', each over the store `warm-store` left (`warm_stored`)
+edits_inline() { [ "$1" = ledgered ] || [ "$2" = all ]; }
+
+# THE WARM STORE, made once and laid by every `warm-edits` part: the cli's cold check and the settle after
+# it, each run as `plain` runs one — the census quiet, which moves nothing a store holds — and every store
+# they left packed at $warm_store whole, at the absolute place every counted run measures in
+warm_store=$root/build/cost-store.tar.gz
+warm_stored() {
+    bare
+    unlaid
+    store=off
+    plain store-check - check --counts packages/cli
+    plain store-settle - tapes --findings packages/cli
+    (cd / && find "${src#/}" -path '*/.avra-cache' -type d -prune; echo "${cache#/}") > "$out/stores"
+    tar -czf "$warm_store" -C / -T "$out/stores" || { echo "cost: the warm store was not packed"; exit 1; }
+    find "$out/stores" "$out/store-check.out" "$out/store-check.stdout" "$out/store-settle.out" "$out/store-settle.stdout" -delete
+    echo "cost: the warm store $(du -k "$warm_store" | cut -f1) KB"
+}
+# THE WARM EDITS OVER THE LAID STORE: this part's share of the edits, each over the store the one before
+# it left, the first over the store `warm_stored` packed
+warm_edits_laid() {
+    [ -f "$warm_store" ] || { echo "cost: COST_PART=warm-edits lays the warm store, and none stands at $warm_store"; exit 1; }
+    bare
+    unlaid
+    store=off
+    tar -xzf "$warm_store" -C / || { echo "cost: the warm store did not lay"; exit 1; }
+    shared_edits | while IFS='|' read -r kind _ _; do echo "edit-$kind"; done >> "$out/workloads"
+    cp "$src/$edited" "$out/edited.orig"
+    last=$(shared_edits | tail -1 | cut -d'|' -f1)
+    shared_edits | while IFS='|' read -r kind text becomes; do
+        [ -z "$text" ] || edit_in_place "$src/$edited" "$kind" "$text" "$becomes"
+        warm "edit-$kind"
+        if [ -n "$text" ]; then
+            cp "$out/edited.orig" "$src/$edited"
+            [ "$kind" = "$last" ] || warm "back-$kind"
+        fi
+    done
+    find "$out" -maxdepth 1 -name 'back-*.out' -delete
 }
 
 # measure <how> <part>: each workload of the part, counted, or its ledger's run (the ledger of the laid
@@ -592,7 +634,7 @@ measure() {
         fi
         echo "$lname" >> "$out/workloads"
         [ "$name" != check-cli ] || [ "$how" = ledgered ] || echo noop-check >> "$out/workloads"
-        [ "$name" != check-cli ] || shared_edits | while IFS='|' read -r kind _ _; do
+        [ "$name" != check-cli ] || ! edits_inline "$how" "$2" || shared_edits | while IFS='|' read -r kind _ _; do
             if [ "$how" = ledgered ]; then echo "ledger-edit-$kind"; else echo "edit-$kind"; fi >> "$out/workloads"; done
         bare
         # THE LAID ANSWERS ARE THE LAID WORKLOAD'S ALONE: the compiler reads std answers beside it, so
@@ -609,7 +651,7 @@ measure() {
             counted laid-noop check --counts packages/cli
         fi
         [ "$name" != check-cli ] || [ "$how" = ledgered ] || noop_kept
-        [ "$name" != check-cli ] || warm_edits
+        [ "$name" != check-cli ] || ! edits_inline "$how" "$2" || warm_edits
         # the warm edits' runs name themselves (`counted`), so the workload is known by `lname` after them
         [ "$lname" != check-cli ] || noop_check
     done
@@ -631,6 +673,8 @@ for p in $part; do
         # THE ANSWERS ALONE, made once and kept (COST_ANSWERS_KEPT) for every run that lays them: no
         # workload, nothing counted
         answers) laid ;;
+        warm-store) warm_stored ;;
+        warm-edits) how=counted; warm_edits_laid ;;
         reads) reads_rows ;;
         agree) agreed ;;
         proofs) proofs_rows ;;
