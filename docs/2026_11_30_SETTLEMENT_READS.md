@@ -59,6 +59,20 @@ wave's keys. Those are new questions, asked once, as today's per-body questions 
 Warm (cse_01F8zAGbwfE5X4Bhnysoo7f1) compares the frontier's re-asks on the edit matrix before and
 after; the slice is READY only where they don't grow.
 
+## Parked
+
+Built and measured, then parked: what it buys back is the settled assembly's ~12 ms a process,
+and against program be80fcec (whose assembly also settles), in-tree compilers, store off:
+
+- cold `check packages/cli`: `queries_computed` 315,336 -> 317,161 (+0.58%), `query_reads`
+  2,104,040 -> 2,115,996 (+0.57%), peak and wall within noise;
+- cold `build packages/cli`: lower asks 120,329 -> 124,025 (+3.1%), typing asks 36,558 -> 37,960
+  (+3.8%), lower self time 32.5 s -> 35.8 s, wall 94.5 s -> 99.2 s.
+
+The rise is the step questions themselves, one per file per wave. Avra's assembly stays a `once fn`.
+The lever that would shrink them, one step per file across the whole walk, is filed as a ticket.
+The code stands on avra-lane-r3-parity-resolve-269b.
+
 ## As built
 
 - `walk_steps(file, calls)` (item_program.av) steps the program walk: `walked` takes its queue a wave
