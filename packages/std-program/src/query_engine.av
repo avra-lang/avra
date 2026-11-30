@@ -42,6 +42,7 @@ use answer_record.{
     QUESTION_SHAPE,
     question,
     hashes_in,
+    words_of,
 }
 
 /// The package named for a path no store places in one: no store shares it.
@@ -150,6 +151,10 @@ export trait AnswerStore {
     /// without a read of it being asked (vouch.av's law); never where no verdict holds.
     fn vouches(_question: ContentHash, _answer: ContentHash) -> bool { false }
 
+    /// The question a record that stands by the vouch reads in place of its own reads: the one whose
+    /// answer says the verdict holds. Absent where no verdict holds.
+    fn vouched_by() -> ContentHash? { null }
+
     /// `question` claimed by this process to work out, among processes working beside it: zero
     /// where it holds the claim, else the living process that does.
     fn claimed(_question: ContentHash) -> int { 0 }
@@ -245,6 +250,14 @@ fn settled_read_count(s: SettledAnswer) -> int {
     match s {
         .Learned(entry) -> entry.read_count(),
         .Standing(_, _, f, place) -> f.entry_at(place).read_count(),
+    }
+}
+
+/// The questions a settled answer read.
+fn settled_reads(s: SettledAnswer) -> List<ContentHash> {
+    match s {
+        .Learned(entry) -> entry.read_questions(),
+        .Standing(_, _, f, place) -> [f.question_at(r) for r in f.reads_at(place) ?? []],
     }
 }
 
@@ -508,14 +521,20 @@ impl QueryEngine {
 
     /// The answer of a kept record of `asked` that stands, absent when none does.
     fn standing_answer(asked: Question) -> ContentHash? {
-        let standing? = self
-            .store
-            .records_of(asked.known_as)
-            .find((record) -> self.vouched_stands(asked.known_as, record) || self.stands_now(record)) else { return null }
+        let records = self.store.records_of(asked.known_as)
+        let vouched = records.find((record) -> self.vouched_stands(asked.known_as, record))
+        let standing? = vouched ?? records.find((record) -> self.stands_now(record)) else { return null }
         self.store.adopted(asked, standing)
-        let reads = standing.read_question_words()
-        self.read_sets.put(asked.known_as, self.set_of_reads(reads))
-        self.learned(asked, standing.answer, reads)
+        self.read_sets.put(asked.known_as, self.set_of_reads(standing.read_question_words()))
+        self.learned(asked, standing.answer, self.kept_reads(standing, vouched != null))
+    }
+
+    /// The reads an answer standing on `record` is kept as reading: the verdict's question where it
+    /// stood by the vouch, none of its own reads asked; else its own.
+    fn kept_reads(record: KeptRecord, by_vouch: bool) -> List<int> {
+        if !by_vouch { return record.read_question_words() }
+        let verdict? = self.store.vouched_by() else { return record.read_question_words() }
+        words_of([verdict])
     }
 
     /// Whether the record of `question` stands by the vouch, none of its reads asked.
@@ -997,6 +1016,23 @@ impl QueryEngine {
 
     /// How many records stood by the vouch, none of their reads asked.
     fn vouched_count() -> int { self.vouched_stood.get() }
+
+    /// Every question the answer to `question` rests on as this process settled it, read at any depth,
+    /// itself among them.
+    fn rests_on(question: ContentHash) -> List<ContentHash> {
+        let seen: HashKeyedTable<bool> = hash_keyed_table()
+        mut pending = [question]
+        mut found: List<ContentHash> = []
+        while !pending.is_empty() {
+            let q = pending.pop()
+            if seen.get(q) != null { continue }
+            seen.put(q, true)
+            found.push(q)
+            let settled? = self.settled_held(q) else { continue }
+            for r in settled_reads(settled) { pending.push(r) }
+        }
+        found
+    }
 
     /// How many answers' read sets this process walked the frontier for.
     fn read_sets_walked_count() -> int { self.sets.walks() }
