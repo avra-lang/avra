@@ -10,6 +10,7 @@
 use core.{
     scoped,
     distinct,
+    distinct_ints,
     template_file,
     template_home,
     INFERRED,
@@ -27,10 +28,18 @@ use core.{
 }
 use @std.meta.{Diagnostic, Directive, derive}
 use @std.program.address.{SourceFileAddress}
+use @std.program.answer_parts.{AnswerParts, NamedValue, answer_parts}
 use @std.program.answer_record.{ContentHash}
 use @std.program.query_engine.{QueryDefinition, QueryEngine}
 use @std.program.saved_derive.{Saved}
-use @std.program.saved_query.{cut_query, definitions_of, ListedQuery, query, query_definition}
+use @std.program.saved_query.{
+    cut_parted_query,
+    cut_query,
+    definitions_of,
+    ListedQuery,
+    query,
+    query_definition,
+}
 use @std.program.source_facts.{PlacedTape, item_tape}
 use @std.program.syntax_tape.{SyntaxTape}
 
@@ -185,12 +194,75 @@ export fn file_validated(engine: QueryEngine, file: SourceFileAddress) -> Genera
     gathered_items([site_generated(engine, file, site) for site in validator_sites(engine, file)])
 }
 
+/// A file's generated output in parts: each item its generators made, by its rank among them; the
+/// problems they kept about each item, by the item; and how many they made with what they said
+/// instead — so a reader of one item's part stands when another item's output moves.
+@cut_parted_query("generate")
+fn generated_parts(engine: QueryEngine, file: SourceFileAddress) -> AnswerParts {
+    let made = file_generated(engine, file)
+    answer_parts(
+        [NamedValue { name: made_part(k), value: g.saved_bytes() } for k, g in made.items]
+            .concat(
+                [NamedValue {
+                    name: problems_part(ItemId(i)),
+                    value: ItemProblems { problems: [p for p in made.problems if p.item.of == i] }
+                        .saved_bytes(),
+                } for i in distinct_ints([p.item.of for p in made.problems])],
+            )
+            .concat(
+                [
+                    NamedValue {
+                        name: SHAPE_PART,
+                        value: GeneratedShape { made: made.items.length, said: made.said }.saved_bytes(),
+                    },
+                ],
+            ),
+    )
+}
+
+/// The part of `generated_parts` holding the item made `k`th.
+fn made_part(k: int) -> string { "g${k}" }
+
+/// The part of `generated_parts` holding the problems kept about the item `at`.
+fn problems_part(at: ItemId) -> string { "p${at.of}" }
+
+/// The part of `generated_parts` holding how many items were made and what was said instead.
+const SHAPE_PART: string = "shape"
+
+/// The problems a file's generators kept about one item.
+@derive(Saved)
+type ItemProblems = { problems: List<KeptProblem> }
+
+/// How many items a file's generators made, and what they said instead.
+@derive(Saved)
+type GeneratedShape = { made: int, said: List<string> }
+
+/// How many items `file`'s generators made, and what they said instead: a part read, which an item's
+/// output moving leaves standing.
+fn generated_shape(engine: QueryEngine, file: SourceFileAddress) -> GeneratedShape {
+    let part? = generated_parts_part_kept(engine, file, SHAPE_PART) else { return GeneratedShape { made: 0, said: [] } }
+    GeneratedShape.from_saved_held(part.value, part.hash)
+}
+
+/// How many items `file`'s generators made.
+export fn generated_count(engine: QueryEngine, file: SourceFileAddress) -> int { generated_shape(engine, file).made }
+
+/// What `file`'s generators said instead of making items.
+export fn generated_said(engine: QueryEngine, file: SourceFileAddress) -> List<string> { generated_shape(engine, file).said }
+
+/// Every problem a generator or a validating annotation kept about the item `at` of `file`: the
+/// generators' a part read, which another item's moving leaves standing.
+export fn item_problems(engine: QueryEngine, file: SourceFileAddress, at: ItemId) -> List<
+    KeptProblem,
+> {
+    let part = generated_parts_part_kept(engine, file, problems_part(at))
+    let made = if part == null { [] } else { ItemProblems.from_saved_held(part!.value, part!.hash).problems }
+    made.concat([p for p in file_validated(engine, file).problems if p.item == at])
+}
+
 /// Each validator the program the package `package` roots reads didn't run, for what the program
 /// layer doesn't cross yet: a gap of the layer's, never a pass.
 export fn package_unrun(engine: QueryEngine, package: string) -> List<KeptProblem> { [p for f in program_files(engine, package) for p in file_validated(engine, f).problems if p.unrun] }
-
-/// Every problem a generator or a validating annotation kept about a declaration of `file`.
-export fn file_problems(engine: QueryEngine, file: SourceFileAddress) -> List<KeptProblem> { file_generated(engine, file).problems.concat(file_validated(engine, file).problems) }
 
 /// What the generators the fn `file` writes as `name` wears make: what the written declaration
 /// names, never what generated items do.
@@ -239,8 +311,7 @@ fn quote_item(engine: QueryEngine, file: SourceFileAddress, at: int) -> List<Ite
 
 /// Every item of `file` by id: its written items, then its generated ones, each in order.
 export fn every_item_id(engine: QueryEngine, file: SourceFileAddress) -> List<ItemId> {
-    item_ids(engine, file)
-        .concat([generated_id(k) for k in 0..file_generated(engine, file).items.length])
+    item_ids(engine, file).concat([generated_id(k) for k in 0..generated_count(engine, file)])
 }
 
 /// The items of `file` the laws judge, by id: its written items, then every one its generators make
@@ -248,7 +319,7 @@ export fn every_item_id(engine: QueryEngine, file: SourceFileAddress) -> List<It
 export fn swept_item_ids(engine: QueryEngine, file: SourceFileAddress) -> List<ItemId> {
     item_ids(engine, file)
         .concat(
-            [generated_id(k) for k in 0..file_generated(engine, file).items.length if item_judged(engine, file, generated_id(k))],
+            [generated_id(k) for k in 0..generated_count(engine, file) if item_judged(engine, file, generated_id(k))],
         )
 }
 
@@ -576,9 +647,8 @@ fn kept_problem(d: Diagnostic) -> KeptProblem {
 /// name a place it no longer has, and is answered as a written place past the file's end is.
 export fn generated_at(engine: QueryEngine, file: SourceFileAddress, at: ItemId) -> GeneratedItem? {
     let k? = generated_rank(at) else { return null }
-    let items = file_generated(engine, file).items
-    if k >= items.length { return null }
-    items[k]
+    let part? = generated_parts_part_kept(engine, file, made_part(k)) else { return null }
+    GeneratedItem.from_saved_held(part.value, part.hash)
 }
 
 /// Where what the generated item `at` of `file` holds is said: the annotation on the written
