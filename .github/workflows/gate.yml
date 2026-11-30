@@ -449,6 +449,33 @@ jobs:
           retention-days: 3
           if-no-files-found: error
 
+  # THE STD ANSWERS, MADE ONCE A GATE by the pack's own compiler (tools/gate.sh std-answers): every std package
+  # checked cold — std's own laws asked of every std file — and the answers every share lays beside its slices'
+  # compiler, but the slices that stand cold and the cold sample's twin (tools/gate.sh `stands_cold`)
+  std-answers:
+    needs: [seed]
+    if: needs.seed.outputs.shares != '[]'
+    runs-on: ubuntu-latest
+    container: *gate-image
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 2 }
+      - name: safe directory
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - uses: actions/download-artifact@v4
+        with: { name: gate-pack, path: pack }
+      - name: unpack
+        run: sh tools/gate.sh unpack pack/compiler-${{ needs.seed.outputs.sha8 }}.tar.gz
+      - name: std answers
+        run: sh tools/gate.sh std-answers
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gate-std-answers
+          path: build/gate/std-answers-*.tar.gz
+          retention-days: 3
+          if-no-files-found: error
+
   suites:
     needs: [seed]
     if: needs.seed.outputs.reuse == ''
@@ -505,7 +532,7 @@ jobs:
   # the tool witnesses runs on avra-ci:llvm22-browser.
   share:
     name: ${{ matrix.share.name }}
-    needs: [seed]
+    needs: [seed, std-answers]
     if: needs.seed.outputs.shares != '[]'
     runs-on: ubuntu-latest
     container:
@@ -528,6 +555,9 @@ jobs:
         with: { name: gate-pack, path: pack }
       - name: unpack
         run: sh tools/gate.sh unpack pack/compiler-${{ needs.seed.outputs.sha8 }}.tar.gz
+      # THE STD ANSWERS the std-answers job made, laid by `share` into the tree every slice copies
+      - uses: actions/download-artifact@v4
+        with: { name: gate-std-answers, path: build/gate }
       # THE SUITES THE SEED MADE, laid where every slice's tree copy finds them (`suites_laid`): a part runs
       # its share of each package's whole suite and makes none
       - if: needs.suites.outputs.made == '1'
@@ -751,8 +781,8 @@ jobs:
   # THE SHARES THAT WAIT: the same steps over the shares a slice of which lays the suites or counts with the census
   share-late:
     name: ${{ matrix.share.name }}
-    needs: [seed, census, suites, dev]
-    if: ${{ !cancelled() && needs.seed.result == 'success' && needs.seed.outputs.late_shares != '[]' && (needs.census.result == 'success' || needs.census.result == 'skipped') && (needs.suites.result == 'success' || needs.suites.result == 'skipped') && (needs.dev.result == 'success' || needs.dev.result == 'skipped') }}
+    needs: [seed, census, suites, dev, std-answers]
+    if: ${{ !cancelled() && needs.seed.result == 'success' && needs['std-answers'].result == 'success' && needs.seed.outputs.late_shares != '[]' && (needs.census.result == 'success' || needs.census.result == 'skipped') && (needs.suites.result == 'success' || needs.suites.result == 'skipped') && (needs.dev.result == 'success' || needs.dev.result == 'skipped') }}
     runs-on: ubuntu-latest
     container:
       image: ${{ contains(fromJSON(needs.seed.outputs.browser_shares), matrix.share.name) && 'ghcr.io/avra-lang/avra-ci:llvm22-browser' || 'ghcr.io/avra-lang/avra-ci:llvm22' }}
@@ -768,8 +798,8 @@ jobs:
   # THE SHARES THAT LAY THE WARM STORE, once the cost-store job has made it
   share-stored:
     name: ${{ matrix.share.name }}
-    needs: [seed, census, cost-store]
-    if: ${{ !cancelled() && needs.seed.result == 'success' && needs.seed.outputs.stored_shares != '[]' && needs['cost-store'].result == 'success' }}
+    needs: [seed, census, cost-store, std-answers]
+    if: ${{ !cancelled() && needs.seed.result == 'success' && needs['std-answers'].result == 'success' && needs.seed.outputs.stored_shares != '[]' && needs['cost-store'].result == 'success' }}
     runs-on: ubuntu-latest
     container: *gate-image
     timeout-minutes: 90
@@ -782,8 +812,8 @@ jobs:
   # THE ANSWERS' SHARE: the slices that make the snapshot's std answers, once the census is made
   share-answers:
     name: ${{ matrix.share.name }}
-    needs: [seed, census]
-    if: ${{ !cancelled() && needs.seed.result == 'success' && needs.seed.outputs.answers_shares != '[]' && (needs.census.result == 'success' || needs.census.result == 'skipped') }}
+    needs: [seed, census, std-answers]
+    if: ${{ !cancelled() && needs.seed.result == 'success' && needs['std-answers'].result == 'success' && needs.seed.outputs.answers_shares != '[]' && (needs.census.result == 'success' || needs.census.result == 'skipped') }}
     runs-on: ubuntu-latest
     container: *gate-image
     timeout-minutes: 90
@@ -796,8 +826,8 @@ jobs:
   # THE SHARES THAT LAY THE ANSWERS, each slice on a share of its own, once the answers' share ended
   share-last:
     name: ${{ matrix.share.name }}
-    needs: [seed, census, suites, share-answers]
-    if: ${{ !cancelled() && needs.seed.result == 'success' && needs.seed.outputs.last_shares != '[]' && needs['share-answers'].result != 'cancelled' }}
+    needs: [seed, census, suites, share-answers, std-answers]
+    if: ${{ !cancelled() && needs.seed.result == 'success' && needs['std-answers'].result == 'success' && needs.seed.outputs.last_shares != '[]' && needs['share-answers'].result != 'cancelled' }}
     runs-on: ubuntu-latest
     container: *gate-image
     timeout-minutes: 90
@@ -808,7 +838,7 @@ jobs:
     steps: *share-steps
 
   verdict:
-    needs: [seed, gen2, census, dev, cost-store, suites, share, share-late, share-stored, share-answers, share-last]
+    needs: [seed, gen2, census, dev, cost-store, suites, std-answers, share, share-late, share-stored, share-answers, share-last]
     if: always()
     runs-on: ubuntu-latest
     # an accept is a commit the verdict pushes, so this job alone writes
