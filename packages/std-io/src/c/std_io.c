@@ -613,6 +613,15 @@ int64_t avra_io_compile_admitted(const char* where) {
 #endif
 }
 
+void avra_pool_rested(void);
+
+int64_t avra_io_compile_rested(void) {
+#if !defined(__wasm32__)
+    avra_pool_rested();
+#endif
+    return 0;
+}
+
 int64_t avra_io_compile_slot(void) {
 #if defined(__wasm32__)
     // WASI has no semaphores and no machine-wide compile slots; only the compiler's
