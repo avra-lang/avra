@@ -280,6 +280,8 @@ export type Checking = {
     seat_reads: Cell<List<SeatRead>>,
     /// Each `if` condition met, by its node's index: a payload `is` there binds.
     conditions: Cell<List<int>>,
+    /// Each value checked as settled, by its node's index: nothing beyond the value pins its type.
+    settled: Cell<List<int>>,
     /// Each name read, by its node's index, as `read` resolved it.
     names_read: Cell<List<NameRead?>>,
     /// Each binding made, in the order made.
@@ -1062,6 +1064,7 @@ export fn checking(store: SyntaxArena, program: CheckedProgram, answer: SignedTy
     let consting: Cell<List<int>> = Cell.new([])
     let seat_reads: Cell<List<SeatRead>> = Cell.new([])
     let conditions: Cell<List<int>> = Cell.new([])
+    let settled: Cell<List<int>> = Cell.new([])
     let unread_here: NameRead? = null
     let names_read: Cell<List<NameRead?>> = Cell.new([unread_here for _i in 0..store.exprs.count()])
     let names_bound: Cell<List<NameBound>> = Cell.new([])
@@ -1073,6 +1076,7 @@ export fn checking(store: SyntaxArena, program: CheckedProgram, answer: SignedTy
         consting: consting,
         seat_reads: seat_reads,
         conditions: conditions,
+        settled: settled,
         seats: seats,
         refused: refused,
         seated: seated,
@@ -1088,6 +1092,13 @@ export fn checking(store: SyntaxArena, program: CheckedProgram, answer: SignedTy
 }
 
 impl Checking {
+    /// `e` checked as a SETTLED value: no seat, join or sibling beyond it pins its type, so what it
+    /// leaves unpinned stays unpinned.
+    mut fn check_settled(e: ExprId) -> SignedType? {
+        self.settled.push(e.index)
+        self.check(e, Expected.Free)
+    }
+
     /// `e` checked against `expected`, its type kept.
     mut fn check(e: ExprId, expected: Expected) -> SignedType? {
         let outer = self.site
@@ -3832,23 +3843,25 @@ impl Checking {
         true
     }
 
-    /// The variant `variant` built at `e` leaving its enum's parameter `param` filled by nothing, its
+    /// The variant `variant` of `enum_type` built at `e` leaving its parameter `param` filled by nothing, its
     /// payloads written where `carried`: refused where nothing can pin it later — a want of another
-    /// type, a dropped value, or the whole value a statement binds.
+    /// type, a dropped value, the whole value a statement binds, or a value checked as settled.
     mut fn variant_left_unpinned(
         e: ExprId,
+        enum_type: SignedType,
         variant: string,
         param: string,
         carried: bool,
         expected: Expected,
     ) {
         if self.meanings { return }
-        let settled = match expected {
-            .Exactly(_) or .Dropped -> true,
-            .Free -> self.stands_alone(e),
+        let unpinnable = match expected {
+            .Exactly(ty) -> !ty.names_as(enum_type),
+            .Dropped -> true,
+            .Free -> self.stands_alone(e) || self.settled.get().contains(e.index),
             .Unknown or .Partly(_) -> false,
         }
-        if !settled { return }
+        if !unpinnable { return }
         let none = owned_type("void")
         self
             .refused
@@ -4465,7 +4478,8 @@ impl Checking {
         if !open.is_empty() {
             let param = if open[0] < declared.names.length { declared.names[open[0]] } else { "T${open[0] + 1}" }
             let enum_name = match enum_type.head { .Declared(_, n) or .Owned(n) -> n, rest -> name }
-            self.variant_left_unpinned(e, "${enum_name}.${name}", param, !args.is_empty(), expected)
+            self
+                .variant_left_unpinned(e, enum_type, "${enum_name}.${name}", param, !args.is_empty(), expected)
             return null
         }
         let keyed = CalleeNamed { name: owner, type_params: declared.names, keys: declared.keys }
