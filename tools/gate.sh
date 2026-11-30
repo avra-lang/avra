@@ -219,7 +219,7 @@ compiler_stands() {
 # what a built tree holds that a fresh one needs to stand as built: the compiler, its hot leaves, its
 # stamp, and every object, archive, library, content stamp and dependency list build/ keeps at its top
 packed() {
-    for f in build/avra build/avra_hot.bc build/avra_hot.inc build/.avra-built-from; do [ ! -f "$f" ] || echo "$f"; done
+    for f in build/avra build/avra_hot.bc build/avra_hot.inc build/avra_hot_census.bc build/avra_hot_census.inc build/.avra-built-from; do [ ! -f "$f" ] || echo "$f"; done
     # the tree's instruments, built once by this compiler: every keeper and the verdict's ledger read them
     find build/wisp -maxdepth 2 -type f -name wisp 2>/dev/null | sort
     find build -maxdepth 1 -type f \( -name '*.o' -o -name '*.a' -o -name '*.so' -o -name '*.sha' -o -name '*.d' \) | sort
