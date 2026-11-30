@@ -109,7 +109,7 @@ use @std.avrac.core.{
     sorted_texts,
 }
 use @std.avrac.compiler.lower.{Body, LinkedPackage, Lowered, Unit}
-use @std.avrac.compiler.memory.{rc_reasons_said}
+use @std.avrac.compiler.memory.{memory, rc_reasons_said}
 use @std.avrac.features.{DeclSig, Namespace, Wanted, budgets_of}
 use @std.avrac.compiler.backend.{
     wasm_missing,
@@ -1104,11 +1104,13 @@ export fn build_mode(spelled: string, target: string, release: bool) -> Result<B
 
 /// The digest of each file a link reads besides the program's own objects: the runtime archive
 /// `runtime`, then each object and archive `words` name, so a file rebuilt in place is another build.
-fn linked_digests(words: List<string>, runtime: string) -> List<string> {
-    [runtime]
-        .concat([w for w in words if w.ends_with(".o") || w.ends_with(".a")])
-        .map((path) -> "${path} ${digest_of_binary(path) ?? "-"}")
-}
+fn linked_digests(words: List<string>, runtime: string) -> List<string> { file_digests([runtime]).concat(package_digests(words)) }
+
+/// The objects and archives among a link's `words`, each with its digest.
+fn package_digests(words: List<string>) -> List<string> { file_digests([w for w in words if w.ends_with(".o") || w.ends_with(".a")]) }
+
+/// Each of `paths` with its file's digest, or `-` where it reads none.
+fn file_digests(paths: List<string>) -> List<string> { paths.map((path) -> "${path} ${digest_of_binary(path) ?? "-"}") }
 
 /// A program's build: the binary it links, kept (as `program_binary` answers it, its file in the
 /// build's directory), and each body a trap stood in for; or why the program isn't made, or isn't
@@ -2404,7 +2406,8 @@ enum TestRan {
     Trapped(said: string)
     Unmade(why: string, at: string)
     Refused
-    Made(owed: bool, owed_ns: int, agreed: bool, legs: List<Ran>)
+    /// Made and run: `kept` names the leg whose verdict was kept rather than run, where one was.
+    Made(owed: bool, owed_ns: int, agreed: bool, legs: List<Ran>, kept: string?)
     /// A verdict kept for the very program the test made, over the very inputs it reads.
     Kept(legs: List<Ran>)
 }
@@ -2423,9 +2426,10 @@ fn ran_test(
     let label = spell(p.path)
     let expected = p.expected ?? ""
     let kept = joined_path(disk.root, ".avra-cache/tapes-ran/${path.replace("/", "_")}")
-    let key = test_verdict_key(engine, disk.file_at(path), p, packaged)
-    let held = test_verdict_held(disk, key)
-    if held != null { return TestRan.Kept(held!) }
+    let keys = test_verdict_keys(engine, disk.file_at(path), p, packaged)
+    let eval_held = if p.evaluated { test_verdict_held(disk, keys?.evaluated) } else { [] }
+    let native_held = test_verdict_held(disk, keys?.native)
+    if eval_held != null && native_held != null { return TestRan.Kept(eval_held!.concat(native_held!)) }
     let got: Cell<MadeProgram?> = Cell.new(null)
     let trapped = guarded(
         () -> {
@@ -2445,66 +2449,86 @@ fn ran_test(
     let agreed = reads != null && text_at(proof) == reads
     // LICENSED input.clock: a timing reads the clock, never an input of what is built
     let began = now_ns()
-    let heard = if p.evaluated && !agreed {
-        [
-            Ran {
-                engine: "eval",
-                differs: evaluated_apart(
-                    lowered with { libraries: libraries },
-                    ProgramCall {
-                        symbol: ENTRY_SYMBOL,
-                        label: label,
-                        expected: expected,
-                        evaluated: true,
-                    },
-                    "${kept}.eval",
-                ),
-            },
-        ]
-    } else {
-        []
-    }
+    let heard = eval_held ?? if agreed { [] } else { [evaluated_leg(lowered with { libraries: libraries }, label, expected, kept)] }
     // LICENSED input.clock: a timing reads the clock, never an input of what is built
     let owed_ns = now_ns() - began
     agreement_kept(proof, reads, heard)
-    let native = Ran {
-        engine: "native",
-        differs: native_differs(heard_as_case(lowered, label, expected), kept, packaged),
-    }
-    let legs = heard.concat([native])
-    test_verdict_kept(disk, key, legs)
-    TestRan.Made(p.evaluated && !agreed, owed_ns, p.evaluated && agreed, legs)
+    if eval_held == null { test_verdict_kept(disk, keys?.evaluated, heard) }
+    let native = native_held ?? [
+        Ran {
+            engine: "native",
+            differs: native_differs(heard_as_case(lowered, label, expected), kept, packaged),
+        },
+    ]
+    if native_held == null { test_verdict_kept(disk, keys?.native, native) }
+    let ran_eval = p.evaluated && !agreed && eval_held == null
+    TestRan
+        .Made(
+            ran_eval,
+            owed_ns,
+            p.evaluated && agreed,
+            heard.concat(native),
+            leg_kept(p.evaluated && eval_held != null, native_held != null),
+        )
 }
 
-/// WHAT A PROGRAM TEST'S VERDICT IS KEPT BY, read before anything is lowered: the objects its
-/// program `entry` is built from as the build keys them (`keyed_objects` over the shape `program_reached`
-/// answers and the code hashes it calls), each bucket by the answers its bodies are made of; then the
-/// files a native link reads (the runtime archive and each package's C, which the evaluator's
-/// libraries are built from) and what the test expects. The objects are salted by the code that
-/// judges them, as the language hashes it (`code_hash`): the making of the program both legs run,
-/// the native leg's emit, link and run, and the evaluator. The compiler's own bytes are no part of it,
-/// so a compiler that makes the same program and judges it with the same code keeps the verdict.
-/// Absent where the program isn't reached, a code hash it calls is unanswered, or a judge's code has
-/// no hash.
-fn test_verdict_key(
+/// The evaluator's leg of the program test `label`, run over `lowered`: where it differs from `expected`.
+fn evaluated_leg(lowered: Lowered, label: string, expected: string, kept: string) -> Ran {
+    Ran {
+        engine: "eval",
+        differs: evaluated_apart(
+            lowered,
+            ProgramCall { symbol: ENTRY_SYMBOL, label: label, expected: expected, evaluated: true },
+            "${kept}.eval",
+        ),
+    }
+}
+
+/// Which leg's verdict was kept rather than run: the evaluator's where `eval` says, the native one's
+/// where `native` does.
+fn leg_kept(eval: bool, native: bool) -> string? {
+    if eval { "eval" } else if native { "native" } else { null }
+}
+
+/// What each leg of a program test's verdict is kept by.
+type VerdictKeys = { native: string, evaluated: string }
+
+/// WHAT EACH LEG OF A PROGRAM TEST'S VERDICT IS KEPT BY, read before anything is lowered: WHAT THE
+/// LEG RUNS. Both read the objects its program `entry` is built from as the build keys them
+/// (`keyed_objects` over the shape `program_reached` answers and the code hashes it calls), each
+/// bucket by the answers its bodies are made of, and what the test expects. The native leg's objects
+/// are salted by the making of the program and its emit, link and run, and it reads the files its
+/// link reads (the runtime archive and each package's C). The evaluator's are salted by the memory
+/// pass and the evaluator, so its program is the lowered program after the memory pass, and it reads
+/// each package's C its libraries are built from. A runtime row the evaluator calls is NAMED, never
+/// hashed, as every code hash reads one. Each code hash is the language's (`code_hash`), and the
+/// compiler's own bytes are no part of either key, so a compiler that runs the same program with the
+/// same code keeps the leg. Absent where the program isn't reached, a code hash it calls is
+/// unanswered, or a leg's code has no hash.
+fn test_verdict_keys(
     engine: QueryEngine,
     entry: SourceFileAddress,
     p: ProgramTest,
     packaged: Linking,
-) -> string? {
+) -> VerdictKeys? {
     let made? = code_hash(made_program) else { return null }
     let native? = code_hash(native_differs) else { return null }
     let evaluated? = code_hash(evaluated_apart) else { return null }
+    let laid? = code_hash(memory) else { return null }
     let shape? = match shape_reached(engine, entry) { .At(s) -> s, .Unmade(_why, _at) -> null } else { return null }
     let hashes = program_code_hashes(engine, entry).hashes
     if hashes.any(it.hash == null) { return null }
-    let objects = keyed_objects(engine, entry, shape, hashes, [made, native, evaluated], "")
-    digest_of(
-        [o.key for o in objects]
-            .concat([if p.evaluated { "both" } else { "native" }, p.expected ?? ""])
-            .concat(linked_digests(packaged.words, native_runtime(true)))
+    let expected = p.expected ?? ""
+    let keyed = (salt: List<string>, reads: List<string>) -> digest_of(
+        [o.key for o in keyed_objects(engine, entry, shape, hashes, salt, "")]
+            .concat([expected])
+            .concat(reads)
             .join("\n"),
     )
+    VerdictKeys {
+        native: keyed([made, native], linked_digests(packaged.words, native_runtime(true))),
+        evaluated: keyed([laid, evaluated], package_digests(packaged.words)),
+    }
 }
 
 /// A verdict kept: the legs that ran and agreed.
@@ -2528,11 +2552,11 @@ fn test_verdict_held(disk: Disk, key: string?) -> List<Ran>? {
     match KeptVerdict.decoded_in(indexed_scope(), octets) { .Ok(v) -> v.legs, .Err(_) -> null }
 }
 
-/// The verdict `legs` kept under `key` where every leg agreed with what the test expects; a leg that
-/// differs is run again by the next test run, whatever made it differ.
+/// The verdict `legs` kept under `key` where a leg ran and every one agreed with what the test
+/// expects; a leg that differs is run again by the next test run, whatever made it differ.
 fn test_verdict_kept(disk: Disk, key: string?, legs: List<Ran>) {
     let k? = key else { return }
-    if legs.any(it.differs != null) { return }
+    if legs.is_empty() || legs.any(it.differs != null) { return }
     let at = test_verdict_at(disk, k)
     let _ = make_dirs(dir_of(at))
     let staged = staged_beside(at)
@@ -2563,8 +2587,15 @@ fn ran_folded(tally: RanTally, label: string, r: TestRan, shown: bool) -> RanTal
                 "${label}: ${refused_why()}",
             )
         },
-        .Made(owed, owed_ns, agreed, legs) -> made_folded(tally, label, owed, owed_ns, agreed, legs),
-        .Kept(legs) -> made_folded(tally, "${label} (kept)", false, 0, legs.length > 1, legs),
+        .Made(owed, owed_ns, agreed, legs, kept) -> made_folded(
+            tally,
+            if kept == null { label } else { "${label} (${kept!} kept)" },
+            owed,
+            owed_ns,
+            agreed,
+            legs,
+        ),
+        .Kept(legs) -> made_folded(tally, "${label} (kept)", false, 0, false, legs),
     }
 }
 
@@ -2594,7 +2625,7 @@ fn made_folded(
         .concat(
             if differing.is_empty() {
                 [
-                    "${label}: ${if owed || agreed { "eval == native" } else { "native" }} == expected",
+                    "${label}: ${if agreed || legs.any(it.engine == "eval") { "eval == native" } else { "native" }} == expected",
                 ]
             } else {
                 []
