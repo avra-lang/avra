@@ -304,11 +304,11 @@ needs_of() {
         cost-*) echo census ;;
     esac
 }
-# THE MAKERS, dealt onto the shares on stdin (`share-<k> <slice>…` a line) and said the same way: each share
-# makes one part of the std answers, the heaviest part on the first share past the cost pool's, where any
-# slice lays them and no earlier run kept them (`$1` is that run, or empty); the suites a std-avrac or cli part
-# lays and the dev server, where a slice wants them, each on a share of its own from the last back. A maker
-# leads its share, so it starts with nothing ahead of it
+# THE MAKERS, dealt onto the shares on stdin (`share-<k> <slice>…` a line) and said the same way: the std
+# answers in parts, at most five, one leading each of the first shares, where any slice lays them and no
+# earlier run kept them (`$1` is that run, or empty); the suites a std-avrac or cli part lays and the dev
+# server, where a slice wants them, each leading a share of its own from the last back. A maker leads its
+# share, so it starts with nothing ahead of it
 with_makers() {
     kept=$1
     lines=$(cat)
@@ -317,15 +317,12 @@ with_makers() {
     slices_of=$(printf '%s\n' "$lines" | cut -d' ' -f2- | tr ' ' '\n')
     wants() { for s in $slices_of; do needs_of "$s"; done | grep -qx "$1"; }
     parts=0
-    [ -n "$kept" ] || ! wants answers || parts=$n
+    [ -n "$kept" ] || ! wants answers || parts=$((n < 5 ? n : 5))
     i=0
     printf '%s\n' "$lines" | while read -r name rest; do
         i=$((i + 1))
         lead=
-        if [ "$parts" -gt 0 ]; then
-            k=$((i - 1)); [ "$k" -gt 0 ] || k=$n
-            lead="std-answers-${k}of$n"
-        fi
+        [ "$i" -gt "$parts" ] || lead="std-answers-${i}of$parts"
         [ "$i" != "$n" ] || ! wants suites-std-avrac || lead="$lead make-suites-std-avrac"
         [ "$i" != $((n > 1 ? n - 1 : 1)) ] || ! wants suites-cli || lead="$lead make-suites-cli"
         [ "$i" != $((n > 2 ? n - 2 : 1)) ] || ! wants dev || lead="$lead make-dev"
@@ -375,10 +372,12 @@ jobs() {
 }
 
 
-# WHAT A SHARE'S JOB FETCHES AND UPLOADS for its slices `$@`, as `key=value` lines: `make_<input>=1` for what a
-# maker of it makes, `need_<input>=1` for what a slice of it waits for that another runner makes (the std
-# answers where the shares make them in parts, all of which the share joins: `parts=<n>`)
+# WHAT A SHARE'S JOB FETCHES AND UPLOADS for its slices `$2…`, the run's std answers made in `$1` parts (0 for
+# none), as `key=value` lines: `make_<input>=1` for what a maker of it makes, `need_<input>=1` for what a slice
+# of it waits for that another runner makes (the std answers' parts, all of which the share joins)
 holds_said() {
+    parts=$1; shift
+    [ "$parts" -eq 0 ] || echo "parts=$parts"
     needs=$(for s in "$@"; do needs_of "$s"; done | LC_ALL=C sort -u)
     makes=$(for s in "$@"; do made_by "$s"; done | LC_ALL=C sort -u)
     for x in answers suites-std-avrac suites-cli dev census store cost-answers; do
@@ -386,12 +385,12 @@ holds_said() {
         ! printf '%s\n' "$makes" | grep -qx "$x" || echo "make_$k=1"
         printf '%s\n' "$needs" | grep -qx "$x" || continue
         case $x in
-            answers) printf '%s\n' "$makes" | grep -qx answers || continue ;;
+            answers) [ "$parts" -gt 0 ] || continue ;;
             *) ! printf '%s\n' "$makes" | grep -qx "$x" || continue ;;
         esac
         echo "need_$k=1"
     done
-    for s in "$@"; do case $s in std-answers-*of*) echo "part=${s#std-answers-}" | sed 's/of[0-9]*$//'; echo "parts=${s#*of}" ;; esac; done
+    for s in "$@"; do case $s in std-answers-*of*) echo "part=${s#std-answers-}" | sed 's/of[0-9]*$//' ;; esac; done
 }
 # AN ARTIFACT OF THIS RUN, waited for by the API: `$1` its name, or with a trailing `*` the names it begins, `$2`
 # of them. 0 once they stand; 1 once the maker of the input `$3` said it never will (an artifact
@@ -602,7 +601,7 @@ share() {
         tar -xzf "$answers" -C "$sd/pristine/build"
         echo "gate: $name lays the std answers ($answers) beside its slices' compiler"
         laid=" answers "
-    elif printf '%s\n' $members | grep -q '^std-answers-[0-9]*of[0-9]*$'; then
+    elif [ -e "$in/answers.parts" ]; then
         answers=parts
         echo "gate: $name joins the std answers' parts as the shares make them"
     else
