@@ -6,7 +6,10 @@
 # then put back each recheck no more with the vouch than where it was set aside from the cold check
 # on, and the check finds the same. A TWIN of the compiler (`<twin>`: its queries' code laid out as
 # this one's, built otherwise — the census compiler is one) stands records by the answers this one
-# laid, and a compiler whose code, shapes or runtime moved (`<other>`) stands none by them. The
+# laid, and a compiler whose code, shapes or runtime moved (`<other>`) stands none by them. A std file
+# broken after the cold check is read again by the warm check over the store it kept, which finds the
+# break: an input an answer that stood by the vouch read is kept as an input, proved before anything
+# stands on it. The
 # answers are laid beside the compiler first where they aren't (std_answers.sh, keyed, so laid ones
 # stand; its scratch beside them, since it links into them), and taken away after where none stood
 # before.
@@ -87,6 +90,16 @@ std_line='    s + repeat(" ", width - cells(s))'
 grep -qxF "$std_line" "$edited" || { echo "witness_program_vouch: the std edit's line is gone from $edited"; exit 1; }
 after=$(warm_added held)
 check "$([ "${after:-${held:-0}}" -lt "${held:-0}" ] && echo fewer || echo more)" fewer "a fn added to a cli file stands fewer records by the vouch than the cold check did (${after:-?} against ${held:-0}): the frontier holds what stood by it"
+# the check of `$1` run again over the stores it left, a std file broken: how many times it names the
+# break (an input no process read, kept as any other answer, stands unproved and names it none)
+warm_broken() {
+    printf '\nfn vouch_witness_broken( {\n' >> "$edited"
+    AVRA_PROGRAM_NET=0 AVRA_MACHINE_STORE_DIR="$work/$1.machine" "$avra" check packages/cli > "$work/$1.broken.out" 2>&1
+    put_back
+    grep -c 'vouch_witness_broken' "$work/$1.broken.out"
+}
+broken=$(warm_broken held)
+check "$([ "${broken:-0}" -gt 0 ] && echo found || echo missed)" found "a std file broken after the cold check is found by the warm check over its store (${broken:-0} mention(s)): a vouched answer's inputs are proved"
 set -- $(std_and_back vouched)
 vouched_std=${1:-?} vouched_back=${2:-?}
 mkdir -p "$work/aside"
