@@ -7,7 +7,7 @@
 //! before the language grew able to say them; a sibling shape not
 //! yet landed is noted at its rule, not silently dropped
 //! (avra-8sb5.25.16).
-use core.{TypeRef, flatten, Known}
+use core.{TypeRef, flatten, Known, gathered}
 use features.{ArmBind, ArmInfo, Code, Syntax, Fix, Scan, FnHead, RuleType, fact_rule, rule, said}
 use @std.meta.{name}
 
@@ -1321,6 +1321,52 @@ fn repeated_projection_found(a: Syntax) -> Fix {
         )
 }
 
+/// A WALK BUILT FROM ITS OWN LISTS: a fn whose answer flattens its own calls over a node's kids —
+/// `flatten([walk(k) for k in kids(at)])`, either spelling of `flatten` — copies every value once
+/// per node above it, since each level's list is made of the lists below it. `gathered`
+/// (core/lists.av) fills one list as the walk goes. A BARE-HOLE ROOT over the fn, the recursion
+/// read structurally: the comprehension's element calls the fn the flatten stands in.
+///
+/// NO REWRITE: the walk's kids and what each node gives are the fn's own to name.
+@keeps("fn under(n: int) -> List<int> { [n] }")
+@keeps("fn spread(ns: List<int>) -> List<int> { flatten([other(n) for n in ns]) }")
+@says("the walk's kids and what a node gives are the fn's own to name")
+export fact_rule flattened_walk { quote { ${lit} } if flattens_itself(lit) -> flattened_walk_found(lit) }
+
+/// Whether `lit` is a fn whose body flattens a comprehension of its own calls.
+fn flattens_itself(lit: Code) -> bool {
+    let head? = lit.fn_head() else { return false }
+    !gathered(lit, (c: Code) -> c.kids(), (c: Code) -> self_flattened(c, head.name)).is_empty()
+}
+
+/// The comprehension `c` flattens when its element calls `name`; nothing for any other node.
+fn self_flattened(c: Code, name: string) -> Code? {
+    let comp? = flattened_list(c) else { return null }
+    let elem? = comp.comp_elem() else { return null }
+    if elem.callee_name() == name || elem.method_name() == name { comp } else { null }
+}
+
+/// The list a `flatten` flattens: `flatten(xs)`'s argument, `xs.flatten()`'s subject; nothing for
+/// any other node.
+fn flattened_list(c: Code) -> Code? {
+    if c.callee_name() == "flatten" { return c.call_args().first() }
+    if c.method_name() == "flatten" { return c.kids().first() }
+    null
+}
+
+fn flattened_walk_found(lit: Code) -> Fix {
+    let head = lit.fn_head()!
+    Fix
+        .Say(
+            said(
+                lit.loc(),
+                "`${head.name}` builds its list from its own lists under each kid — a walk's list is filled once, as the walk goes, never made of the lists below it",
+                "this walk",
+                "answer `gathered(root, kids, own)` (core/lists.av): `kids` names the nodes under one, `own` what one gives",
+            ),
+        )
+}
+
 /// A HOOK-FREE TABLE READ (features/bypass.av's `Bypassed`) called from
 /// outside its own bracket, or the method table's own CELL read past
 /// every wrapper's name. `sig_so_far` and `seat_written_so_far` answer a
@@ -1477,10 +1523,10 @@ const per_file_holders: List<Known> = [
     Known { package: "@std.avrac", name: "SyntaxArena" },
 ]
 
-fn nodes_under(c: Syntax) -> List<Syntax> { [c].concat(flatten([nodes_under(k) for k in c.kids()])) }
+fn nodes_under(c: Syntax) -> List<Syntax> { gathered(c, (k: Syntax) -> k.kids(), (k: Syntax) -> k) }
 
 /// Every node under `c`, each with what the compiler knows of it.
-fn code_under(c: Code) -> List<Code> { [c].concat(flatten([code_under(k) for k in c.kids()])) }
+fn code_under(c: Code) -> List<Code> { gathered(c, (k: Code) -> k.kids(), (k: Code) -> k) }
 
 fn per_file_holder(c: Code) -> bool {
     let t? = c.type() else { return false }
