@@ -23,8 +23,10 @@ which the cost gate refuses.
 
 ## The design: the walk asks in waves, one step query per file per wave
 
-1. **`walk_steps(file, calls)`**, a query in pass `lower`. `calls` are the distinct calls into
-   `file` that one wave of a walk met, sorted by symbol. For each call it answers the call's step:
+1. **`walk_steps(file, calls)`**, a PARTED query in pass `lower`, one answer part per call. `calls`
+   are the distinct calls into `file` that one wave of a walk met, folded to ONE value (a set by
+   symbol, never a wave index or a position) and carrying nothing of their callers. For each call it
+   answers the call's step:
    its `BodyAsked`, its `UnitFacts` (or why it has none), the question that lowers its body and
    that answer's hash, and the extern row it names, if any. Every per-body read the walk makes today
    is made inside this query, so it is this query's read, not the asker's.
@@ -33,10 +35,12 @@ which the cost gate refuses.
    yet seen. A wave groups its calls by file and asks `walk_steps` once per file. What the walk
    decides per call (seen, external, deferred, held as a value, missed) is unchanged; it reads the
    step from the wave's answer instead of asking per body.
-3. **Taking reads a body by the hash its step vouched for.** `taken_walk` and `made_late` read each
-   met body through `unrecorded_begun`/`recorded_again`. The body's answer hash is already part of
-   the `walk_steps` answer the asker recorded, so a body that changes moves that answer and the
-   asker re-asks. This is the face law the engine already holds for declarations.
+3. **Taking reads a body by the hash its own step part vouched for.** The asker reads each body's
+   PART of the `walk_steps` answer, a recorded part read, so the frontier holds the edge and `meets`
+   meets the asker only where that body's part moved. It then reads the body itself through
+   `unrecorded_begun`/`recorded_again`: the body's answer hash is in that part. This is the face law
+   the engine already holds for declarations, read per part, so an edit to one body never meets a
+   settlement that took only its file's other bodies.
 4. **What the asker reads**: the survey and root reads it makes today, plus Σ over waves of the
    files each wave touches. The walk's depth bounds the waves. A file whose calls span several waves
    is read once per wave, so the worst case is files × waves; the shape of a deep call tree reached
@@ -46,8 +50,10 @@ which the cost gate refuses.
 ## Warm cutoffs are no coarser
 
 An edit to one body moves that body's per-body answers. The one `walk_steps(file, calls)` question
-that asked them re-asks and reuses every other call's answer. The asker re-asks only where that
-answer's hash moved, which is exactly when today's per-body read would have moved. A step query's
+that asked them re-asks, reusing every other call's answer, and moves only that body's PART. The
+asker reads parts, so it is met only where the part it read moved, which is exactly when today's
+per-body read would have moved. The key holds no wave index and no caller, so an edit that adds or
+removes a call elsewhere re-keys only the waves whose own call sets it changes. A step query's
 calls are fixed by the wave that asked them, so an edit that changes a body's CALLS changes the next
 wave's keys. Those are new questions, asked once, as today's per-body questions for new callees are.
 Warm (cse_01F8zAGbwfE5X4Bhnysoo7f1) compares the frontier's re-asks on the edit matrix before and
