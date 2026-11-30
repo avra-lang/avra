@@ -71,10 +71,10 @@ Clean train after the gate push: ~56 min. With one red: 2–2.5 h. Lane READY to
 
 | Piece | State | Owner |
 |---|---|---|
-| Compiler keyed by source | done | — |
+| Compiler keyed by source | done; the seed's stamp is the key alone (landed 11-29), the key a plain listing of compiler source with tests/ out | — |
 | Cost-only reuse | done (777 s) | gate-speed |
-| Every slice keyed by its input closure, verdicts reused across runs and lanes | new: generalize cost-reuse | gate-speed |
+| Every slice keyed by its input closure, verdicts reused across runs and lanes | in progress. Landed: census counts keyed per workload (cost-keyed, `measure_key`/`kept_run`); refusal and needs witnesses on one machine store a run (shared-store). Gating in batch-2: a package's whole suite made once a gate, each share running its part, costs and peaks kept by spec file (compile-once). Next: one cold check feeding every cost family; one store laid by the seed for idioms, keepers-b and the matrix; a slice's verdict reused by (compiler key, input closure) | gate-speed |
 | Lane branch runs = affected slices on CI, results kept by key | new (`work run` today runs ad hoc) | gate-speed |
-| Verdict writes the accept | in progress | gate-speed |
+| Verdict writes the accept | done: the verdict pushes `accept/<gate branch>` where only cost moved and a `Cost:` cause names it (landed with six-jobs, 11-30) | gate-speed |
 | Train bot: assemble, gate, drop the red branch, land, publish | new (the lead does it by hand) | wisp |
 | Flakes .211, .112.22 | open | gate-speed |
