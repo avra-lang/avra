@@ -290,9 +290,15 @@ fn every_file_parsed(at: AheadAt, package: string, worked: Worked, seen: Map<str
     }
 }
 
-/// Every source file of each package a program rooted at `package` reaches.
+/// Every source file of each package a program rooted at `package` reaches: its own, tests among
+/// them, and every other's outside its tests, which nothing outside that package reads.
 fn reached_files(engine: QueryEngine, package: string) -> List<SourceFileAddress> {
-    [source_file(p, f) for p in package_reach(engine, package).packages for f in package_sources(engine, p, "src")]
+    [source_file(p, f) for p in package_reach(engine, package).packages for f in reached_sources(engine, package, p)]
+}
+
+/// The sources of `p` a program rooted at `package` reaches.
+fn reached_sources(engine: QueryEngine, package: string, p: string) -> List<string> {
+    if p == package { package_sources(engine, p, "src") } else { library_sources(engine, p) }
 }
 
 /// The package's own source files.
@@ -313,13 +319,29 @@ fn generators_run(engine: QueryEngine, file: SourceFileAddress) -> int { file_ge
 
 /// Every impl, written and generated, of each package a program rooted at `package` reaches, filed
 /// once: how many packages.
-fn impls_filed_for(engine: QueryEngine, package: string) -> int { package_reach(engine, package).packages.filter((p) -> impls_filed_in(engine, p)).length }
+fn impls_filed_for(engine: QueryEngine, package: string) -> int {
+    package_reach(engine, package)
+        .packages
+        .filter((p) -> impls_filed_in(engine, p, p == package))
+        .length
+}
 
-/// Every impl, written and generated, the package `package` holds, filed: whether it holds any.
-fn impls_filed_in(engine: QueryEngine, package: string) -> bool {
-    let written = package_impls(engine, package)
-    let generated = package_generated_impls(engine, package)
-    !written.parts.is_empty() || !generated.parts.is_empty()
+/// Every impl, written and generated, the package `package` holds, filed — its tests' too where
+/// `tests`: whether it holds any.
+fn impls_filed_in(engine: QueryEngine, package: string, tests: bool) -> bool {
+    let library = [package_impls(engine, package), package_generated_impls(engine, package)]
+    let held = if tests {
+        library
+            .concat(
+                [
+                    package_tests_impls(engine, package),
+                    package_tests_generated_impls(engine, package),
+                ],
+            )
+    } else {
+        library
+    }
+    held.any(!it.parts.is_empty())
 }
 
 /// `files`, the longest first, so processes taking turns share the work about evenly: a file's
