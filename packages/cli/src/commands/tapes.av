@@ -1237,15 +1237,6 @@ fn binary_made(engine: QueryEngine, asked: BinaryAsked) -> BuiltBinary {
     }
 }
 
-/// The objects the program `asked` names is built from, made and kept, nothing linked: absent when
-/// every one stands, else why the program wasn't made or its objects weren't.
-fn objects_built(engine: QueryEngine, asked: BinaryAsked) -> BuiltBinary? {
-    match objects_keyed(engine, asked) {
-        .Ok(k) -> objects_emitted(engine, asked, k.shape, k.hashes, k.made),
-        .Err(ended) -> ended,
-    }
-}
-
 /// What a program's build is made from: its shape, the code hashes it calls and each bucket's object
 /// keyed by the answers it's made of.
 type KeyedObjects = { shape: ShapeAt, hashes: List<HashAnswer>, made: List<Made> }
@@ -2764,8 +2755,8 @@ export enum SuiteShape {
     Whole
     /// The package's whole suite, made and kept, nothing run.
     MadeOnly
-    /// Every program test's native objects made and kept where its build keeps them, nothing linked
-    /// and nothing run: what a share that lays them links and runs alone.
+    /// Every program test built and its binary kept, and its evaluator leg run here with its verdict
+    /// kept: what a share that lays them runs the native leg of alone.
     ProgramsMade
 }
 
@@ -2880,7 +2871,7 @@ fn tested_within(a: Admitted, paths: List<string>, timed: bool, shape: SuiteShap
             let unbuilt = programs_built(s.engine, s.disk, spell, printing)
             for u in unbuilt { eprintln(u) }
             println(
-                "built: ${printing.length - unbuilt.length} of ${counted(printing.length, "program test")}, nothing run",
+                "laid: ${printing.length - unbuilt.length} of ${counted(printing.length, "program test")}, each binary built and its evaluator leg run",
             )
             s.engine.frontier_kept()
             let _ = s.store.saved()
@@ -3699,9 +3690,9 @@ type Ran = { engine: string, differs: string? }
 /// The symbol a made program's top level is known by.
 const ENTRY_SYMBOL: string = "main"
 
-/// WHY EACH OF THE PROGRAM TESTS `tests` WASN'T BUILT, each one's objects made as its suite's runner
-/// builds it and nothing linked or run, its objects kept where its build keeps them (`case_asked`) for a share
-/// that lays them to link and run alone. Each is said by its label as `spell` names it.
+/// WHY EACH OF THE PROGRAM TESTS `tests` ISN'T LAID FOR A SHARE, each built as its suite's runner builds
+/// it (`case_asked`) and its binary kept, and its evaluator leg run here with its verdict kept, so a share
+/// that lays them runs the native leg alone. Each is said by its label as `spell` names it.
 fn programs_built(
     engine: QueryEngine,
     disk: Disk,
@@ -3712,9 +3703,9 @@ fn programs_built(
     [said! for p in tests for said in [program_unbuilt(engine, disk, spell(p.path), p, packaged)] if said != null]
 }
 
-/// Why the objects of the program test `p` labelled `label` weren't made as its suite's runner
-/// builds them, nothing linked; absent where they were, or where the layer makes no program of it
-/// yet, since a program not made owes no object.
+/// Why the program test `p` labelled `label` isn't laid for a share: its evaluator leg's failure, or
+/// why its binary wasn't built; absent where it is, or where the layer makes no program of it yet,
+/// since a program not made owes nothing.
 fn program_unbuilt(
     engine: QueryEngine,
     disk: Disk,
@@ -3725,11 +3716,47 @@ fn program_unbuilt(
     let path = p.path.substring(disk.root.length + 1, p.path.length)
     let kept = joined_path(disk.root, ".avra-cache/tapes-ran/${path.replace("/", "_")}")
     let case = ProgramCase { label: label, expected: p.expected ?? "" }
-    let ended? = objects_built(engine, case_asked(disk, path, case, staged_beside(kept), packaged)) else { return null }
-    match ended {
-        .Linked(_, _) -> null,
+    let keys = test_verdict_keys(engine, disk.file_at(path), p, case, packaged)
+    let failed = if p.evaluated { eval_unkept(engine, disk, path, case, kept, keys?.evaluated) } else { null }
+    if failed != null { return failed }
+    match binary_made(engine, case_asked(disk, path, case, staged_beside(kept), packaged)) {
+        .Linked(bin, _) -> {
+            let _ = remove(held_beside(bin))
+            null
+        },
         .Unmade(_why, _at) -> null,
         .Unlinked(why) -> "unbuilt: ${label}: ${why}",
+    }
+}
+
+/// The evaluator leg of the program test at `path` run as `case` runs it, its verdict kept under
+/// `key`: absent where a verdict stands there already or the leg agreed, else what it said.
+fn eval_unkept(
+    engine: QueryEngine,
+    disk: Disk,
+    path: string,
+    case: ProgramCase,
+    kept: string,
+    key: string?,
+) -> string? {
+    if test_verdict_held(disk, key) != null { return null }
+    let libraries = linked_libraries(engine, disk, disk.file_at(path))
+    match evaluated_leg(engine, disk, path, true, case, libraries, kept) {
+        .Ok(leg) -> {
+            test_verdict_kept(disk, key, leg.heard)
+            let differs? = [r.differs! for r in leg.heard if r.differs != null].first() else { return null }
+            "fails: ${case.label} (eval): ${differs}"
+        },
+        .Err(ended) -> making_ended(case.label, ended),
+    }
+}
+
+/// What the making of the program test labelled `label` said where it ended the test: a trap is a
+/// failure, a program the layer doesn't make yet or a law refuses owes nothing here.
+fn making_ended(label: string, ended: TestRan) -> string? {
+    match ended {
+        .Trapped(said) -> "fails: ${label} (making): the compiler trapped making it: ${said}",
+        .Unmade(_, _) or .Refused or .Made(_, _, _, _, _) or .Kept(_) -> null,
     }
 }
 
