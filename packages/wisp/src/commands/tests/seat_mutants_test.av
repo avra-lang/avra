@@ -1,0 +1,80 @@
+use @std.process.{Exit}
+use commands.{
+    SEAT_UNNAMED,
+    SeatSite,
+    dealt,
+    failed_words,
+    let_bound,
+    mutated,
+    reads_its_package,
+    refused_within,
+    sites_window,
+    statement_last,
+}
+
+fn site(line: int, last: int) -> SeatSite { SeatSite { file: "a.av", line: line, last: last, name: "x" } }
+
+spec "seat_mutants — the sites, the mutant, and what counts as refused" {
+    given "a line" {
+        then "a plain `let` is a site named by its binding" { let_bound("    let total = a + b") == "total" }
+        then "a `let` that names its type is none" { let_bound("let x: int = 1") == null }
+        then "a `let` of `_` is none" { let_bound("let _ = f()") == null }
+        then "a `let` that binds a present value is none" { let_bound("let x? = f() else { return }") == null }
+        then "a line that is no `let` is none" { let_bound("x = 1") == null }
+    }
+    given "a statement" {
+        then "one on its own line ends there" { statement_last(["let x = 1", "let y = 2"], 0) == 1 }
+        then "one whose value runs on ends at its own closer" {
+            statement_last(
+                ["let x = match y {", "    .A -> 1,", "    .B -> 2,", "}", "let z = 1"],
+                0,
+            ) == 4
+        }
+        then "one at the end of a block ends before the block's closer" {
+            statement_last(["    let x = 1", "}", "x"], 0) == 1
+        }
+        then "blank lines inside it do not end it" { statement_last(["let x = [", "", "    1,", "]", "x"], 0) == 4 }
+        then "one at the file's end ends with it" { statement_last(["let x = 1"], 0) == 1 }
+    }
+    given "a mutant" {
+        then "its binding wears the witness type, declared after the program" {
+            mutated("let a = 1\nlet x = 2\nx", site(2, 2)) == "let a = 1\nlet x: SeatMismatchWitness = 2\nx\ntype SeatMismatchWitness = { seat_mismatch_witness: int }\n"
+        }
+    }
+    given "what a check said" {
+        then "an error inside the site's statement refuses it" {
+            refused_within(
+                ["error[type.match]: arms disagree\t ╭─[/p/a.av:3:5]"],
+                "/p/a.av",
+                site(1, 4),
+            )
+        }
+        then "an error past the statement does not" {
+            !refused_within(["error[type.interp]: no\t ╭─[/p/a.av:5:1]"], "/p/a.av", site(1, 4))
+        }
+        then "an error in another file does not" {
+            !refused_within(
+                ["error[type.binding]: no\t ╭─[/q/a.av:1:1]"],
+                "/p/a.av",
+                site(1, 4),
+            )
+        }
+        then "a failed check that named no error is no clean one" {
+            failed_words(Exit.Code(1), []).join("|") == SEAT_UNNAMED
+        }
+        then "a clean check says nothing" { failed_words(Exit.Clean, []).is_empty() }
+    }
+    given "a program's `use` lines" {
+        then "a `@std` package is no read of its own package" { !reads_its_package("use @std.io.{read_text}") }
+        then "a module of its package is" { reads_its_package("    use tests.support.{fixture}") }
+    }
+    given "the work" {
+        then "a share is every nth program, in order" { dealt(["a", "b", "c", "d", "e"], 1, 2).join("|") == "b|d" }
+        then "a window wraps around the sites from its start" {
+            sites_window([site(1, 1), site(2, 2), site(3, 3)], "", 2).map("${it.line}").join("|") == "1|2"
+        }
+        then "a window as wide as the sites is all of them" {
+            sites_window([site(1, 1), site(2, 2)], "abc", 2).length == 2
+        }
+    }
+}
