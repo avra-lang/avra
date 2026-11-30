@@ -440,17 +440,17 @@ share() {
     mkdir -p "$sd" gate-kept/verdict gate-kept/failed
     cp -a . "$sd/pristine"
     # THE STD ANSWERS, laid once into the tree every slice copies; a slice that stands cold has them taken out of its own
-    answers="build/gate/std-answers-$(git rev-parse --short=8 HEAD).tar.gz"
-    if [ -f "$answers" ]; then
+    answers=$(ls build/gate/std-answers-*.tar.gz 2> /dev/null | head -1)
+    if [ -n "$answers" ]; then
         rm -rf "$sd/pristine/build/answers"
         tar -xzf "$answers" -C "$sd/pristine/build"
         echo "gate: $name lays the std answers ($answers) beside its slices' compiler"
     else
-        echo "gate: $name holds no std answers ($answers): every slice stands cold"
+        echo "gate: $name holds no std answers (build/gate/std-answers-*.tar.gz): every slice stands cold"
     fi
     # the cold sample, where this share holds it: its twin runs beside it, cold
     sample=$(cold_sample)
-    case "$members " in *" $sample "*) [ ! -f "$answers" ] || members="$members $sample@cold" ;; esac
+    case "$members " in *" $sample "*) [ -z "$answers" ] || members="$members $sample@cold" ;; esac
     cores_max=4 mb_max=14000
     demand() { awk -v s="${1%@cold}" -v f="$2" '$1 == s { print (f == 1 ? $2 : $3); found = 1 } END { if (!found) print (f == 1 ? 1 : 4000) }' "$work/tools/gate/slice.demand"; }
     alone_slice() { case $1 in keepers-alone* | keepers-clock* | keepers-heavy*) return 0 ;; esac; return 1; }
@@ -606,6 +606,14 @@ pkgs_suites() {
 [ $# -ge 1 ] || { echo "gate: name a slice, or \`list\`" >&2; exit 2; }
 slice=$1
 shift
+# THE STD ANSWERS' KEY: what they are a function of — the pack compiler's bytes, their writer, and every std
+# package's sources (tests aside). An earlier run's answers of the same key are these answers, and gate.yml's
+# seed lays those in place of making them again
+if [ "$slice" = std-answers-key ]; then
+    [ -x build/avra ] || { echo "gate: std-answers-key wants build/avra" >&2; exit 1; }
+    { sha256sum build/avra | cut -d' ' -f1; git ls-files -s -- tools/std_answers.sh 'packages/std-*' ':(exclude,glob)packages/**/tests/**'; } | sha256sum | cut -c1-16
+    exit 0
+fi
 # THE STD ANSWERS, made once a gate (gate.yml's std-answers job) by the pack's own compiler: every std package
 # checked cold and its answers kept (tools/std_answers.sh, as `make avra` makes a checkout's), packed for every
 # share to lay beside its slices' compiler. A std package its compiler refuses fails it, so std's own laws are
