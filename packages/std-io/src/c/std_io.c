@@ -578,6 +578,23 @@ static int slot_join(const char* dir, long n, int* mine, char* mine_path, char* 
 }
 #endif
 
+/* ── The compile's admission ──────────────────────────────────────
+   The machine's memory pool held, once a process, for the compile its
+   command word and `where` name, before it starts, at the peak that compile
+   was measured at — LLVM's memory and every process it forks among it —
+   waiting in turn while the pool cannot give it; the bytes held, or 0 where
+   no pool stands. */
+int64_t avra_pool_admitted(const char* where);
+
+int64_t avra_io_compile_admitted(const char* where) {
+#if defined(__wasm32__)
+    (void)where;
+    return 0;
+#else
+    return avra_pool_admitted(where);
+#endif
+}
+
 int64_t avra_io_compile_slot(void) {
 #if defined(__wasm32__)
     // WASI has no semaphores and no machine-wide compile slots; only the compiler's
