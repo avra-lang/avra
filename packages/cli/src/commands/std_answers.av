@@ -22,10 +22,10 @@ use @std.avrac.compiler.{
     dependent_worked,
     program_files,
     spelled_file,
-    verdict_package,
+    package_vouched,
 }
 use @std.avrac.compiler.backend.{disk_free_at}
-use @std.avrac.core.{digest_of}
+use @std.avrac.core.{digest_of, distinct}
 use @std.io.{IoError, append_bytes, drafted, env, exists, link, make_dirs, read_bytes, remove}
 use @std.path.{joined_path}
 use @std.program.address.{SourceFileAddress, source_file}
@@ -33,7 +33,7 @@ use @std.program.disk_store.{packs_answering, vouch_keys_in}
 use @std.program.layered_store.{program_store_at}
 use @std.program.query_engine.{QueryEngine, query_engine}
 use @std.program.source_facts.{source_text, toolchain_verdict}
-use @std.program.vouch.{vouch_at, vouch_from, vouch_written}
+use @std.program.vouch.{vouch_at, vouch_from, vouch_let_go, vouch_written}
 
 /// What names a binary's mark in the machine's store: its std answers were laid in.
 const MARK: string = "std-answers-"
@@ -151,41 +151,25 @@ fn answers_unlaid(directory: string, e: IoError) -> string {
 fn verdict_at(dir: string, print: string) -> string { joined_path(dir, "verdict-${print}") }
 
 /// The std files of the program on `disk` the toolchain's verdict vouches for, each as `spelled_file`
-/// names it: every file it names of a package the program reads, where those packages stand on the
-/// toolchain's std, unpinned, with the text it judged, and the program reads no other file of them;
-/// else none. A package the program reads nothing of is never judged, so a small program reads none
-/// of the std it doesn't reach. Each package's lines are judged as one answer (`verdict_package`), so
-/// a run where no std file moved takes them as they stand.
+/// names it: every file it names of a package the program reads, where each of those packages holds
+/// its verdict (`package_vouched`: unpinned, its files standing with the text it judged, none the
+/// verdict doesn't name); else none. A package the program reads nothing of is never judged, so a
+/// small program reads none of the std it doesn't reach. The vouch holds each package the program
+/// reads whose verdict holds, whatever the others do, so a run where no std file moved takes them as
+/// they stand and an edit to one std package lets the vouch go for what read it alone.
 fn vouched_files(engine: QueryEngine, disk: Disk) -> List<string> {
-    vouch_from(null)
+    vouch_let_go()
     let shipped? = shipped_answers() else { return [] }
     let print? = own_print() else { return [] }
     let at = verdict_at(shipped, print)
-    let lines = [line for line in toolchain_verdict(engine, at).split("\n") if !line.is_empty()]
-    // the verdict is written a package at a time, so a line's package is read where its prefix changes
-    mut seen: Map<string, bool> = {}
-    mut prefix = "\t"
-    for line in lines {
-        if line.starts_with(prefix) { continue }
-        let package = line.split("\t")[0]
-        seen.set(package, true)
-        prefix = "${package}\t"
-    }
-    if seen.keys().any((p) -> !p.starts_with("@std/") || disk.deps.has(p)) { return [] }
-    let reached = program_files(engine, disk.name)
-    mut read: Map<string, bool> = {}
-    for f in reached { read.set(f.package_name, true) }
-    // a package the program reads no file of is vouched for by nothing it reads, so it is never judged
-    let packages = seen.keys().filter((p) -> read.has(p))
-    if packages.is_empty() || !packages.all((p) -> verdict_package(engine, at, p)) { return [] }
-    let files = [source_file(parts[0], parts[1]) for l in lines for parts in [l.split("\t")] if read.has(parts[0])]
-    mut named: Map<string, bool> = {}
-    for f in files { named.set("${f.package_name}\t${f.path_in_package}", true) }
-    let unjudged = reached
-        .any((f) -> seen.has(f.package_name) && !named.has("${f.package_name}\t${f.path_in_package}"))
-    if unjudged { return [] }
-    vouch_from(vouch_at(joined_path(shipped, vouch_name(print))))
-    [spelled_file(f) for f in files]
+    let pinned = [d for d in disk.deps.keys() if d.starts_with("@std/")]
+    let lines = [l.split("\t") for l in toolchain_verdict(engine, at).split("\n") if !l.is_empty()]
+    let read = distinct([f.package_name for f in program_files(engine, disk.name)])
+    let packages = [p for p in distinct([parts[0] for parts in lines]) if read.contains(p)]
+    let holding = [p for p in packages if package_vouched(engine, at, disk.name, pinned, p)]
+    vouch_from(vouch_at(joined_path(shipped, vouch_name(print))), holding)
+    if packages.is_empty() || holding.length != packages.length { return [] }
+    [spelled_file(source_file(parts[0], parts[1])) for parts in lines if packages.contains(parts[0])]
 }
 
 /// `avra cache vouch <dir>`: THE VOUCH BESIDE THE ANSWERS this binary made at `dir` — the key of every
