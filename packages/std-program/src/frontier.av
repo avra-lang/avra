@@ -230,6 +230,19 @@ impl LaidColumns {
         if places.all((place) -> place_below(place, extent)) { places } else { null }
     }
 
+    /// Whether every answer's reads lie within the run of reads and name places below `extent`: what
+    /// `reads_at` asks of each, asked of all at once — each run starts where the one before it does or
+    /// later, the last ends within the reads, and every read names a place below `extent`.
+    fn reads_lie_within(extent: int) -> bool {
+        let count = self.length()
+        (0..count)
+                .all(
+                    (index) -> self.reads_from(index) >= if index == 0 { 0 } else { self.reads_from(index - 1) },
+                ) &&
+            (count == 0 || self.reads_from(count - 1) <= self.reads.length) &&
+            places_below(self.source, self.reads, extent)
+    }
+
     /// The places that read the place at `index`, as the base turned its reads round.
     fn readers_at(index: int) -> List<int> {
         let from = self.reader_starts.number_at(self.source, index)
@@ -499,7 +512,7 @@ impl Frontier {
     }
 
     /// Whether the entry at `at` still stands: a stale one is never answered from here.
-    fn stands(at: int) -> bool { !self.entry_at(at).stale }
+    fn stands(at: int) -> bool { !self.stale_at(at) }
 
     /// THE PLACE OF EVERY INPUT THAT STANDS, in place order: the base's inputs as it lists them,
     /// less each the chain overlays, and each place the chain overlays that stands an input as it
@@ -693,8 +706,12 @@ impl Frontier {
         null
     }
 
-    /// Whether every entry's reads lie within it.
-    fn reads_hold() -> bool { (0..self.extent).all((at) -> self.reads_at(at) != null) }
+    /// Whether every entry's reads lie within it: each layer's, the base's and every delta's, read down
+    /// its columns. An entry a delta rewrote is held to it too, as it was when it was written.
+    fn reads_hold() -> bool {
+        self.base.columns.reads_lie_within(self.extent) &&
+            self.chain.all(it.columns.reads_lie_within(self.extent))
+    }
 
     /// The answer at `at` as a process keeps it, its reads questions; absent when its reads don't lie
     /// within the frontier.
@@ -815,10 +832,11 @@ fn overlay(f: Frontier, d: DeltaLayer, at: int) {
 
 /// The files of `files` the frontier they hold still reads: its newest base that reads and every
 /// delta that reads and descends from it, a fork's branches too. Empty when no base reads, or the
-/// frontier's reads don't lie within it.
-export fn files_kept(files: List<FrontierFile>) -> List<ContentHash> {
+/// frontier's reads don't lie within it — asked of every frontier but the base `written` alone, which
+/// the process asking laid.
+export fn files_kept(files: List<FrontierFile>, written: ContentHash?) -> List<ContentHash> {
     let f? = frontier_over(files) else { return [] }
-    if !f.reads_hold() { return [] }
+    if !wrote_alone(f, written) && !f.reads_hold() { return [] }
     let deltas = deltas_in(files)
     mut kept = [f.base.id]
     // LICENSED loops.index_walk: a queue read by position while it grows
@@ -829,6 +847,13 @@ export fn files_kept(files: List<FrontierFile>) -> List<ContentHash> {
         for d in deltas { if d.parent.same_as(parent) && !kept.any(it.same_as(d.id)) { kept.push(d.id) } }
     }
     kept
+}
+
+/// Whether `f` is the base `written` alone: one this process laid from places it held, whose reads lie
+/// within it as it laid them.
+fn wrote_alone(f: Frontier, written: ContentHash?) -> bool {
+    let id? = written else { return false }
+    f.chain.is_empty() && f.base.id.same_as(id)
 }
 
 /// What a process leaves of what it learned, beside `now`, the frontier as it stands when it writes,
@@ -924,7 +949,11 @@ fn sets_new(sets: List<KeptNameSet>, s: Frontier) -> List<KeptNameSet> {
 fn sets_with(held: List<KeptNameSet>, more: List<KeptNameSet>) -> List<KeptNameSet> { held.concat(sets_beyond(more, held)) }
 
 /// The sets of `sets` whose print `held` holds none of.
-fn sets_beyond(sets: List<KeptNameSet>, held: List<KeptNameSet>) -> List<KeptNameSet> { [s for s in sets if !held.any(it.print == s.print)] }
+fn sets_beyond(sets: List<KeptNameSet>, held: List<KeptNameSet>) -> List<KeptNameSet> {
+    mut printed: Map<int, bool> = {}
+    for h in held { printed.set(h.print, true) }
+    [s for s in sets if !printed.has(s.print)]
+}
 
 /// THE CHAIN REBASED: the newest entry the chain over `s`'s base wrote at each place, with `change`
 /// laid over them, written as one delta over the base; every place the chain or the change found
@@ -1011,20 +1040,26 @@ impl FrontierChange {
     /// How many places the state holds before it.
     fn before() -> int { self.state?.length() ?? 0 }
 
-    /// What it writes at `at`, absent where it writes nothing.
-    fn written_entry(at: int) -> HeldEntry? {
+    fn question_at(at: int) -> ContentHash {
         let index = self.written_at[at]
-        if index == 0 { null } else { self.written[index - 1] }
+        if index == 0 { self.state!.question_at(at) } else { self.written[index - 1].question }
     }
 
-    fn question_at(at: int) -> ContentHash { self.written_entry(at)?.question ?? self.state!.question_at(at) }
+    fn answer_at(at: int) -> ContentHash {
+        let index = self.written_at[at]
+        if index == 0 { self.state!.answer_at(at) } else { self.written[index - 1].answer }
+    }
 
-    fn answer_at(at: int) -> ContentHash { self.written_entry(at)?.answer ?? self.state!.answer_at(at) }
-
-    fn input_at(at: int) -> bool { self.written_entry(at)?.input ?? self.state!.input_at(at) }
+    fn input_at(at: int) -> bool {
+        let index = self.written_at[at]
+        if index == 0 { self.state!.input_at(at) } else { self.written[index - 1].input }
+    }
 
     /// Whether the answer at `at` is a root: written as one, or one in the state.
-    fn root_at(at: int) -> bool { self.written_entry(at)?.root ?? false || at < self.before() && self.state!.root_at(at) }
+    fn root_at(at: int) -> bool {
+        let index = self.written_at[at]
+        index != 0 && self.written[index - 1].root || at < self.before() && self.state!.root_at(at)
+    }
 
     /// How many places the answer at `at` read.
     fn read_count_at(at: int) -> int {
@@ -1039,7 +1074,7 @@ impl FrontierChange {
     }
 
     /// Whether the place `at` stands once it's laid over the state, before it marks anything stale.
-    fn stands_at(at: int) -> bool { at >= self.before() || self.state!.stands(at) || self.written_entry(at) != null }
+    fn stands_at(at: int) -> bool { at >= self.before() || self.state!.stands(at) || self.written_at[at] != 0 }
 
     /// Whether a root reaches each place once it's laid over the state, through what every entry
     /// read, stale or not, so what a stale root read stays for when it's asked again. Absent when an
@@ -1186,7 +1221,7 @@ fn lost_from(s: Frontier, change: FrontierChange, cut: List<int>) -> List<bool>?
         }
         if holding[at] > 0 { continue }
         lost.set(at, true)
-        let stood = stood_before(s, change, at)
+        let stood = stood_before(change, readers, at)
         let reads? = change.reads_at(at) else { return null }
         budget.set(budget.get() - reads.length)
         if budget.get() < 0 { return whole_lost(change) }
@@ -1213,12 +1248,19 @@ fn whole_lost(change: FrontierChange) -> List<bool>? {
 }
 
 /// Whether the place `at` stood before `change`: then a root reached it.
-fn stood_before(s: Frontier, change: FrontierChange, at: int) -> bool { at < change.before() && s.stands(at) }
+fn stood_before(change: FrontierChange, beside: Beside, at: int) -> bool { at < change.before() && !beside.stale[at] }
 
 /// The readers of each place a delta of `s`'s chain or `change` wrote, as they read once `change` is
 /// laid over `s`: the readers the base's turned-round columns don't hold. The chain's are the ones
-/// `s` turned round and holds, less each entry `change` rewrites; `change`'s are its own.
-type Beside = { written: WrittenReaders, changed: HashKeyedTable<List<int>> }
+/// `s` turned round and holds, less each entry `change` rewrites; `change`'s are its own. Beside
+/// them, each place a delta of the chain rewrote, whose base readers read no more, and each place the
+/// chain left stale.
+type Beside = {
+    written: WrittenReaders,
+    changed: HashKeyedTable<List<int>>,
+    rewritten: List<bool>,
+    stale: List<bool>,
+}
 
 /// What `change` and `s`'s chain wrote that reads each place. Absent when a chain's entry's reads
 /// don't lie within the frontier.
@@ -1230,7 +1272,14 @@ fn readers_beside(s: Frontier, change: FrontierChange) -> Beside? {
             if place_below(r, change.extent) { changed.put(place_key(r), (changed.get(place_key(r)) ?? []).concat([place])) }
         }
     }
-    Beside { written: written, changed: changed }
+    mut rewritten = [false for _i in 0..change.extent]
+    mut stale = [false for _i in 0..change.extent]
+    for o in s.overlaid.values() {
+        if o.place >= change.extent { continue }
+        if o.delta != null { rewritten.set(o.place, true) }
+        if o.stale { stale.set(o.place, true) }
+    }
+    Beside { written: written, changed: changed, rewritten: rewritten, stale: stale }
 }
 
 /// The places that read `at` once `change` is laid over `s`: those a delta of the chain wrote that
@@ -1248,7 +1297,7 @@ fn readers_now(s: Frontier, change: FrontierChange, beside: Beside, at: int) -> 
     now = now.concat(beside.changed.get(place_key(at)) ?? [])
     if at >= s.base_length() { return now }
     for r in s.base.columns.readers_at(at) {
-        if change.written_at[r] != 0 || s.overlaid.get(place_key(r))?.delta != null { continue }
+        if change.written_at[r] != 0 || beside.rewritten[r] { continue }
         now.push(r)
     }
     now
@@ -1271,7 +1320,7 @@ fn holders_of(
         budget.set(budget.get() - 1)
         if budget.get() < 0 { return count }
         if lost[r] { continue }
-        if stood_before(s, change, r) {
+        if stood_before(change, beside, r) {
             count = count + 1
             continue
         }
@@ -1300,7 +1349,7 @@ fn reached_above(
         let r = pending.pop()
         if seen.get(place_key(r)) != null { continue }
         seen.put(place_key(r), true)
-        if stood_before(s, change, r) || change.root_at(r) { return true }
+        if stood_before(change, beside, r) || change.root_at(r) { return true }
         let above? = readers_now(s, change, beside, r) else { return null }
         for u in above { if !lost[u] { pending.push(u) } }
     }
@@ -1465,7 +1514,7 @@ fn folded(change: FrontierChange, sets: List<KeptNameSet>, generation: int) -> F
     let stale_now = marked(change.stale, change.extent)
     base_file_of(
         columns_at(change, order, (r) -> numbered[r] - 1),
-        [index for index, at in order if stale_now[at] || change.written_entry(at) == null && !change.state!.stands(at)],
+        [index for index, at in order if stale_now[at] || change.written_at[at] == 0 && !change.state!.stands(at)],
         next_generation(change.state, generation),
         sets,
     )
@@ -1513,11 +1562,13 @@ type ColumnSource = {
 
 /// The answers `source` reads, as columns.
 fn columns_from(source: ColumnSource) -> FrontierColumns {
+    let questions = [(source.question)(at) for at in 0..source.count]
+    let answers = [(source.answer)(at) for at in 0..source.count]
     FrontierColumns {
-        question_highs: [(source.question)(at).high_word for at in 0..source.count],
-        question_lows: [(source.question)(at).low_word for at in 0..source.count],
-        answer_highs: [(source.answer)(at).high_word for at in 0..source.count],
-        answer_lows: [(source.answer)(at).low_word for at in 0..source.count],
+        question_highs: [q.high_word for q in questions],
+        question_lows: [q.low_word for q in questions],
+        answer_highs: [a.high_word for a in answers],
+        answer_lows: [a.low_word for a in answers],
         inputs: [(source.input)(at) for at in 0..source.count],
         roots: [(source.root)(at) for at in 0..source.count],
         read_starts: starts_of([(source.read_count)(at) for at in 0..source.count]),
