@@ -1,0 +1,74 @@
+// An `if`'s branches share one layout: written on one line they stay there only while each fits,
+// and where either breaks both do — so what `fmt` prints, read again, prints the same.
+
+use @std.avrac.compiler.{parse_source}
+use @std.avrac.compiler.format.{render_source_of}
+
+/// `source` formatted with its own text in hand, as `avra fmt` formats it; absent where it does not
+/// parse.
+fn laid_out(source: string) -> string? {
+    let p = parse_source(source)
+    if !p.voices.list.is_empty() { return null }
+    render_source_of(p.store, p.stmts, source)
+}
+
+/// A branch too wide for one line.
+const WIDE: string = "[Found { at: span_of(r.at), item: r.item, args: [kind, name, found], aside: noted_aside(r.note) }]"
+
+/// `body` as a match arm's value, the place the layout first disagreed with itself.
+fn in_arm(body: string) -> string {
+    "fn f(r: R) -> List<Found> {\n    match r.seat {\n        .Misshapen(kind, name, found) -> ${body},\n        rest -> [],\n    }\n}"
+}
+
+/// The three places an `if` is written as a value, and the statement it is without an `else`.
+fn placed(body: string, guard: string) -> List<string> {
+    [
+        in_arm(body),
+        "fn f() {\n    let x = ${body}\n}",
+        "fn f() -> List<Found> {\n    ${body}\n}",
+        "fn f() {\n    ${guard}\n}",
+    ]
+}
+
+/// An `if` over `yes` and `no`, on one line or across lines as written.
+fn if_written(yes: string, no: string, flat: bool) -> string {
+    if flat { "if c { ${yes} } else { ${no} }" } else { "if c {\n${yes}\n} else {\n${no}\n}" }
+}
+
+/// The guard over `yes`, on one line or across lines as written.
+fn guard_written(yes: string, flat: bool) -> string { if flat { "if c { ${yes} }" } else { "if c {\n${yes}\n}" } }
+
+/// Every probe: each pair of branches — a chained `else if` among the second — each written flat and
+/// broken, in each place.
+fn probes() -> List<string> {
+    let branches = ["[]", "[1]", WIDE]
+    let seconds = branches.concat([if_written("[]", WIDE, true), if_written(WIDE, "[]", true)])
+    [p for yes in branches for no in seconds for flat in [true, false] for p in placed(if_written(yes, no, flat), guard_written(yes, flat))]
+}
+
+/// Whether `source` formats, and its format, read again, formats as itself.
+fn prints_alike(source: string) -> bool {
+    let first? = laid_out(source) else { return false }
+    laid_out(first) == first
+}
+
+spec "one layout for an if's branches" {
+    given "an `if` written on one line" {
+        then "a then-branch that breaks breaks its else too" {
+            laid_out(in_arm("if kinds.contains(kind) { ${WIDE} } else { [] }")) == in_arm(
+                "if kinds.contains(kind) {\n            [\n                Found {\n                    at: span_of(r.at),\n                    item: r.item,\n                    args: [kind, name, found],\n                    aside: noted_aside(r.note),\n                },\n            ]\n        } else {\n            []\n        }",
+            )
+        }
+        then "an else-branch that breaks breaks its then too" {
+            laid_out(in_arm("if kinds.contains(kind) { [] } else { ${WIDE} }")) == in_arm(
+                "if kinds.contains(kind) {\n            []\n        } else {\n            [\n                Found {\n                    at: span_of(r.at),\n                    item: r.item,\n                    args: [kind, name, found],\n                    aside: noted_aside(r.note),\n                },\n            ]\n        }",
+            )
+        }
+        then "branches that both fit stay on the line" {
+            laid_out("fn f() {\n    let x = if c { [] } else { [1] }\n}") == "fn f() {\n    let x = if c { [] } else { [1] }\n}"
+        }
+    }
+    given "every pairing of narrow and wide branches, in every place, written either way" {
+        then "each of the 120 formats, read again, as it formatted" { probes().length == 120 && probes().all(prints_alike) }
+    }
+}
