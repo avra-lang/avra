@@ -422,6 +422,11 @@ kept_slice() {
     case "$s" in cost-ledger-* | cost-matrix-*) [ ! -f build/cost/ledger.md ] || cp build/cost/ledger.md "$kd/verdict/$s.md" ;; esac
     for r in build/ledger/*/rows; do [ ! -f "$r" ] || cp "$r" "$kd/verdict/$s.$(basename "$(dirname "$r")").rows"; done
     for f in seed.ll.gz seed.sources; do [ ! -f "build/gate/$s/$f" ] || cp "build/gate/$s/$f" "$kd/verdict/$f"; done
+    # its costs and peaks by spec file (`peaks_left`), named by the slice so no two parts' collide, for the
+    # verdict to fold
+    for b in build/gate/"$s"/*.path-costs build/gate/"$s"/*.path-peaks; do
+        [ ! -f "$b" ] || { mkdir -p "$kd/by-file" && cp "$b" "$kd/by-file/$s--$(basename "$b")"; }
+    done
     if [ "$3" != 0 ]; then [ ! -d "build/gate/$s" ] || cp -a "build/gate/$s" "$kd/failed/$s"; fi
 }
 
