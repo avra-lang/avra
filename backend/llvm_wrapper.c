@@ -425,6 +425,8 @@ static int target_is_macho(const char* triple) {
 // SITE_ROW (`avra.site`, `avra.site.1`, …) — no program symbol is spelled
 // so, every one of those starting `av_`.
 static void sites_registered(LLVMModuleRef m);
+static void census_placed(LLVMModuleRef m, const char* triple);
+int64_t avra_llvm_census_types(void);
 
 static void sites_placed(LLVMModuleRef m, const char* triple) {
     const char* section = target_is_macho(triple) ? AVRA_SITES_MACHO_SEGMENT "," AVRA_SITES_MACHO_SECTION : AVRA_SITES_ELF_SECTION;
@@ -438,6 +440,7 @@ static void sites_placed(LLVMModuleRef m, const char* triple) {
             any = 1;
         }
     }
+    if (avra_llvm_census_types()) census_placed(m, triple);
     if (any && !target_is_macho(triple)) sites_registered(m);
 }
 
@@ -512,28 +515,81 @@ int64_t avra_llvm_emit_modes(void) {
     return (int64_t)frame_pointers_wanted() | (avra_llvm_census_types() << 1) | ((int64_t)stores_tracked() << 2);
 }
 
-// A call to the census's box counter naming what was minted; `label`
-// becomes a private C string in `m`, read only by that counter.
-void avra_llvm_build_census_box(LLVMBuilderRef b, LLVMModuleRef m, const char* label) {
-    LLVMContextRef ctx = LLVMGetModuleContext(m);
-    LLVMTypeRef ptr = LLVMPointerTypeInContext(ctx, 0);
-    LLVMTypeRef fty = LLVMFunctionType(LLVMVoidTypeInContext(ctx), &ptr, 1, 0);
-    LLVMValueRef fn = LLVMGetNamedFunction(m, "avra_census_box");
-    if (!fn) fn = LLVMAddFunction(m, "avra_census_box", fty);
-    LLVMValueRef text = LLVMBuildGlobalStringPtr(b, label, "census.box");
-    LLVMBuildCall2(b, fty, fn, &text, 1, "");
+// THE CENSUS'S PER-SITE RECORDS (AvraCensusRow, avra_box.h). A counted site owns a record — what it
+// counted, the bytes it was charged, what it counts, its label and the fn it stands in — and bumps it
+// in place: no call and no table probe where it stands. A record carries the census's metadata kind,
+// which places it in the census's section where an object is written (`census_placed`); the runtime
+// reads the section at exit.
+static unsigned census_kind(LLVMContextRef ctx) { return LLVMGetMDKindIDInContext(ctx, "avra.census", 11); }
+
+// A count bumped in place. VOLATILE, so no pass drops a record only its own site reads and writes.
+static void bumped(LLVMBuilderRef b, LLVMTypeRef i64, LLVMValueRef at, LLVMValueRef by) {
+    LLVMValueRef was = LLVMBuildLoad2(b, i64, at, "census.was");
+    LLVMSetVolatile(was, 1);
+    LLVMSetVolatile(LLVMBuildStore(b, LLVMBuildAdd(b, was, by, "census.now"), at), 1);
 }
 
-// A call to the census's row counter naming the runtime row the next call reaches; `label` becomes a
-// private C string in `m`, read only by that counter.
-void avra_llvm_build_census_row(LLVMBuilderRef b, LLVMModuleRef m, const char* label) {
+// The runtime's word named `name`, declared in `m` once.
+static LLVMValueRef runtime_word(LLVMModuleRef m, const char* name) {
+    LLVMValueRef g = LLVMGetNamedGlobal(m, name);
+    return g ? g : LLVMAddGlobal(m, LLVMInt64TypeInContext(LLVMGetModuleContext(m)), name);
+}
+
+// This site's record of `kind`, labelled, bumped by one — and, `charged`, by the bytes of the box the
+// runtime minted last — unless the census's quiet mark stands, when it counts nothing.
+static void census_counted(LLVMBuilderRef b, LLVMModuleRef m, const char* label, int64_t kind, int charged) {
     LLVMContextRef ctx = LLVMGetModuleContext(m);
     LLVMTypeRef ptr = LLVMPointerTypeInContext(ctx, 0);
-    LLVMTypeRef fty = LLVMFunctionType(LLVMVoidTypeInContext(ctx), &ptr, 1, 0);
-    LLVMValueRef fn = LLVMGetNamedFunction(m, "avra_census_row");
-    if (!fn) fn = LLVMAddFunction(m, "avra_census_row", fty);
-    LLVMValueRef text = LLVMBuildGlobalStringPtr(b, label, "census.row");
-    LLVMBuildCall2(b, fty, fn, &text, 1, "");
+    LLVMTypeRef i64 = LLVMInt64TypeInContext(ctx);
+    LLVMValueRef text = LLVMConstStringInContext2(ctx, label, strlen(label), 0);
+    LLVMValueRef held = LLVMAddGlobal(m, LLVMTypeOf(text), "census.label");
+    LLVMSetInitializer(held, text);
+    LLVMSetGlobalConstant(held, 1);
+    LLVMSetLinkage(held, LLVMPrivateLinkage);
+    LLVMSetUnnamedAddress(held, LLVMGlobalUnnamedAddr);
+    LLVMTypeRef seats[5] = { i64, i64, i64, ptr, ptr };
+    LLVMTypeRef row_ty = LLVMStructTypeInContext(ctx, seats, 5, 0);
+    LLVMValueRef fields[5] = {
+        LLVMConstInt(i64, 0, 0), LLVMConstInt(i64, 0, 0), LLVMConstInt(i64, (unsigned long long)kind, 0), held,
+        LLVMGetBasicBlockParent(LLVMGetInsertBlock(b)),
+    };
+    LLVMValueRef row = LLVMAddGlobal(m, row_ty, "census.row");
+    LLVMSetInitializer(row, LLVMConstStructInContext(ctx, fields, 5, 0));
+    LLVMSetLinkage(row, LLVMPrivateLinkage);
+    LLVMSetAlignment(row, 8);
+    LLVMGlobalSetMetadata(row, census_kind(ctx), LLVMMDNodeInContext2(ctx, NULL, 0));
+    LLVMValueRef loud = LLVMBuildICmp(b, LLVMIntEQ, LLVMBuildLoad2(b, i64, runtime_word(m, "g_census_quiet_depth"), "census.quiet"),
+                                      LLVMConstInt(i64, 0, 0), "census.loud");
+    bumped(b, i64, LLVMBuildStructGEP2(b, row_ty, row, 0, "census.made"), LLVMBuildZExt(b, loud, i64, "census.one"));
+    if (!charged) return;
+    LLVMValueRef last = LLVMBuildLoad2(b, i64, runtime_word(m, "avra_census_last_bytes"), "census.last");
+    bumped(b, i64, LLVMBuildStructGEP2(b, row_ty, row, 1, "census.bytes"),
+           LLVMBuildSelect(b, loud, last, LLVMConstInt(i64, 0, 0), "census.charged"));
+}
+
+// Every census record of `m` placed in the census's section, spelled for the object format its
+// module is emitted as.
+static void census_placed(LLVMModuleRef m, const char* triple) {
+    const char* section = target_is_macho(triple) ? AVRA_CENSUS_MACHO_SEGMENT "," AVRA_CENSUS_MACHO_SECTION : AVRA_CENSUS_ELF_SECTION;
+    unsigned kind = census_kind(LLVMGetModuleContext(m));
+    for (LLVMValueRef g = LLVMGetFirstGlobal(m); g; g = LLVMGetNextGlobal(g)) {
+        size_t n = 0;
+        LLVMValueMetadataEntry* marks = LLVMGlobalCopyAllMetadata(g, &n);
+        for (unsigned i = 0; i < (unsigned)n; i++) {
+            if (LLVMValueMetadataEntriesGetKind(marks, i) == kind) LLVMSetSection(g, section);
+        }
+        if (marks) LLVMDisposeValueMetadataEntries(marks);
+    }
+}
+
+// The box a runtime row just minted, counted where it was minted by its label.
+void avra_llvm_build_census_box(LLVMBuilderRef b, LLVMModuleRef m, const char* label) {
+    census_counted(b, m, label, AVRA_CENSUS_BOX, 1);
+}
+
+// The runtime row the next call reaches, counted where it is called by its name.
+void avra_llvm_build_census_row(LLVMBuilderRef b, LLVMModuleRef m, const char* label) {
+    census_counted(b, m, label, AVRA_CENSUS_ROWCALL, 0);
 }
 
 LLVMValueRef avra_llvm_get_named_function(LLVMModuleRef m, const char* name) {
