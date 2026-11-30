@@ -913,9 +913,9 @@ determinism: $(COMPILER_OBJS) $(PACKAGE_OBJS)
 # A WARM CHECK ANSWERS WHAT A COLD ONE DOES (docs/2026_11_28_WARM_COLD.md): the cli checked cold, then
 # warm after each of the cost harness's warm edits — the noop, an unchanged tree, first — and cold again.
 # The warm check's words, exit and frontier of answers are the cold check's byte for byte, and what it
-# worked out is, as a set, what the edit reached.
+# worked out is, as a set, what the edit reached. `PART=k/n` runs the kth of n shares of the edits.
 warm-cold: $(COMPILER_OBJS) $(PACKAGE_OBJS)
-	@./wisp warm_cold
+	@./wisp warm_cold $(if $(PART),--part $(PART))
 
 # AN OWED KEEPER'S RED IS ITS DEBT ONLY FOR ITS REASON (tools/gate/owed.sh): each verdict witnessed.
 owed-judge:
