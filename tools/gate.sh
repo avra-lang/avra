@@ -1377,10 +1377,10 @@ keeper_wants() {
         tool-witnesses) [ -x build/avra-try ] || cp build/avra build/avra-try ;;
     esac
 }
-# the dev server beside the compiler, its own row: what drives `avra dev` then waits on serving, never
-# on the first use's build — the one the gate's dev job built for this tree where it is laid
+# the dev server beside the compiler, built in this share's own tree, its own row: what drives `avra dev`
+# then waits on serving, never on the first use's build
 dev_built() {
-    if [ -f "build/gate/dev-$sha8.tar.gz" ]; then row dev-built tar -xzf "build/gate/dev-$sha8.tar.gz"; else row dev-built make -s -o avra dev; fi
+    row dev-built make -s -o avra dev
 }
 # what a package's suite wants built before it: the dev server's tests run `avra dev`, which is the
 # dev server's own binary beside the compiler
