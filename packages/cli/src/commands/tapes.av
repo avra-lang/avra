@@ -912,11 +912,30 @@ fn cores_held(cores: int, slots: int?) -> int {
 fn memory_slots() -> int? {
     let slot_mb = cli_settings().debug.slot_mb
     if slot_mb < 1 { return null }
+    let mb? = available_mb() else { return null }
+    mb / slot_mb
+}
+
+/// The machine's available memory in megabytes: `/proc/meminfo`'s `MemAvailable`; absent where
+/// the machine says nothing of it.
+fn available_mb() -> int? {
     // LICENSED input.work_ahead: the memory free decides how many processes work, never an answer
     let lines = (read_text("/proc/meminfo") catch "").split("\n")
     let line? = lines.find(it.starts_with("MemAvailable:")) else { return null }
     let kb? = parse_int([w for w in line.split(" ") if !w.is_empty()].drop(1).first() ?? "") else { return null }
-    kb / 1024 / slot_mb
+    kb / 1024
+}
+
+/// THE MEGABYTES A SUITE'S SHARDS MAY HOLD TOGETHER: the cap the run is held to (`AVRA_CAP_MB`,
+/// which the watchdog says to what it watches) less a tenth for what is no shard — the runner that
+/// dealt them, the children a case spawns — and never more than the machine has available; 0 where
+/// neither is known, and the shards admit by cores alone.
+fn shards_budget_mb() -> int {
+    let cap = cli_settings().debug.cap_mb
+    let free = available_mb()
+    if cap == null { return free ?? 0 }
+    let held = cap! - cap! / 10
+    if free == null || held < free! { held } else { free! }
 }
 
 /// What a build of a program is asked: its entry, the link's leading words and the words its
@@ -2685,8 +2704,11 @@ fn binary_ran(run: string) -> Result<int, int> {
     let shards = ahead_count()
     let dir = "${run}.shards"
     let costs = joined_path(dir_of(dir_of(run)), UNIT_COSTS_KEPT)
+    let peaks = joined_path(dir_of(dir_of(run)), UNIT_PEAKS_KEPT)
     let _ = make_dirs(dir)
     let _ = write_text(joined_path(dir, "order"), longest_first(text_at(costs) ?? ""))
+    let _ = write_text(joined_path(dir, "budget"), "${shards_budget_mb()}\n")
+    let _ = write_text(joined_path(dir, "peaks"), text_at(peaks) ?? "")
     let ran = shards > 1 &&
         each_apart(
             null,
@@ -2702,6 +2724,7 @@ fn binary_ran(run: string) -> Result<int, int> {
     }
     let said = shards_said(dir, [shard_kept(joined_path(dir, "status.${k}")) for k in 0..shards])
     let _ = text_published(costs, unit_costs(dir))
+    let _ = text_published(peaks, unit_peaks(dir))
     shards_gone(dir)
     .Ok(said)
 }
@@ -2712,6 +2735,10 @@ fn shards_gone(dir: string) { let _ = removed_tree(dir) }
 /// Where a suite's last run keeps how long each of its units took, under its package's root: what
 /// the next run's shards start the longest of first.
 const UNIT_COSTS_KEPT: string = ".avra-cache/tapes-build/unit-costs"
+
+/// Where a suite's last run keeps how many megabytes each of its units grew a shard by: what the
+/// next run's shards admit each unit against.
+const UNIT_PEAKS_KEPT: string = ".avra-cache/tapes-build/unit-peaks"
 
 /// The units `costs` names — a unit and its nanoseconds a line — longest first, one a line: the order
 /// a suite's shards take them in.
@@ -2735,16 +2762,49 @@ fn unit_timed(line: string) -> UnitTimed? {
 /// How long each unit the shards under `dir` worked took, summed over its items: a unit and its
 /// nanoseconds a line, in the units' order.
 fn unit_costs(dir: string) -> string {
-    mut by_unit: Map<string, int> = {}
-    for n in names_at(dir) ?? [] {
-        if !n.ends_with(".v") { continue }
-        let lines = (text_at(joined_path(dir, n)) ?? "").split("\n")
-        if lines.length < 4 { continue }
-        let ns? = parse_int(lines[1]) else { continue }
-        by_unit.set(lines[3], (by_unit.get(lines[3]) ?? 0) + ns)
+    mut by_unit: Map<int, int> = {}
+    for r in items_worked(dir) { by_unit.set(r.unit, (by_unit.get(r.unit) ?? 0) + r.ns) }
+    unit_lines(by_unit)
+}
+
+/// How many megabytes each unit the shards under `dir` worked grew its shard by, the most of its
+/// items': a unit and its megabytes a line, in the units' order — what the next run's shards admit
+/// it against.
+fn unit_peaks(dir: string) -> string {
+    mut by_unit: Map<int, int> = {}
+    for r in items_worked(dir) {
+        let most = by_unit.get(r.unit)
+        if most == null || r.grown_mb > most! { by_unit.set(r.unit, r.grown_mb) }
     }
-    let timed = [UnitTimed { unit: parse_int(u) ?? 0, ns: ns } for u, ns in by_unit]
-    ["${t.unit} ${t.ns}\n" for t in sorted_by(timed, (a, b) -> a.unit < b.unit)].join("")
+    unit_lines(by_unit)
+}
+
+/// A number for each unit, a unit and its number a line, in the units' order.
+fn unit_lines(by_unit: Map<int, int>) -> string {
+    ["${u} ${by_unit.get(u) ?? 0}\n" for u in sorted_by(by_unit.keys(), (a, b) -> a < b)].join("")
+}
+
+/// One item a shard worked, as its verdict kept it: its unit, how long it ran and how many
+/// megabytes its unit had grown the shard by when it ended.
+type ItemWorked = { unit: int, ns: int, grown_mb: int }
+
+/// Each item the shards under `dir` kept a verdict for.
+fn items_worked(dir: string) -> List<ItemWorked> {
+    [r! for n in names_at(dir) ?? [] if n.ends_with(".v") for r in [item_worked(text_at(joined_path(dir, n)) ?? "")] if r != null]
+}
+
+/// A verdict's lines read as the item they say: its kind, nanoseconds, label, unit, then the
+/// megabytes grown; absent where they say none. A verdict kept before growth was counted grew none.
+fn item_worked(verdict: string) -> ItemWorked? {
+    let lines = verdict.split("\n")
+    if lines.length < 4 { return null }
+    let ns? = parse_int(lines[1]) else { return null }
+    let unit? = parse_int(lines[3]) else { return null }
+    ItemWorked {
+        unit: unit,
+        ns: ns,
+        grown_mb: if lines.length > 4 { parse_int(lines[4]) ?? 0 } else { 0 },
+    }
 }
 
 /// How one shard of a suite came out: its process's status.

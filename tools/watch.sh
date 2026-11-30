@@ -336,6 +336,9 @@ if [ "$1" = "--self-test" ]; then
     exit $?
 fi
 cap_mb="$1"; shift
+# WHAT IS WATCHED KNOWS ITS CAP: a run that shares itself out across processes admits them against
+# the cap it will be killed at, not the machine's free memory alone
+export AVRA_CAP_MB="$cap_mb"
 if [ -n "$AVRA_WATCH_HELD" ]; then
     exec "$@"
 fi
