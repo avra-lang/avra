@@ -287,9 +287,10 @@ made_by() {
 # WHAT A SLICE WAITS FOR, by name, one a line: the std answers unless it stands cold, the suites a std-avrac or
 # cli part lays, the dev server a page is served by and the dev package's suite drives, and from the build
 # runner the census compiler a counted cost part counts with, the warm store and the snapshot's answers. A
-# maker waits for nothing, and a slice starts the moment what it names stands
+# maker waits for nothing — the snapshot answers' among them, made by the pack's compiler on the build runner —
+# and a slice starts the moment what it names stands
 needs_of() {
-    case $1 in std-answers-*of* | make-*) return 0 ;; esac
+    case $1 in std-answers-*of* | make-* | cost-answers) return 0 ;; esac
     stands_cold "$1" || echo answers
     s=${1%@cold}
     case $s in
