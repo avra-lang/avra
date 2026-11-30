@@ -1,0 +1,59 @@
+// proves: a seat whose only use is the subject of a declared method's call is borrowed — a method
+// borrows its receiver and keeps nothing — so neither the body nor its caller counts it (`labelled`,
+// `labelled_twice`, the shape of `@std/program`'s `label_at`); a seat handed to a verb that is one row
+// reusing its box is still consumed, and that row's reusing twin is the one called (`grown`).
+use @std.avrac.testing.{ir_of}
+use @std.avrac.compiler.lower.{Body}
+use @std.avrac.core.{Ins}
+use @std.text.{from_codepoint}
+
+let lines = [
+    "enum Source {",
+    "    InMemory(octets: Bytes)",
+    "    Mapped(mapping: int)",
+    "}",
+    "impl Source {",
+    "    fn word_at(at: int) -> int {",
+    "        match self {",
+    "            .Mapped(m) -> m + at,",
+    "            .InMemory(octets) -> octets.length + at,",
+    "        }",
+    "    }",
+    "}",
+    "fn labelled(source: Source, start: int) -> int {",
+    "    let word = source.word_at(start)",
+    "    word + 1",
+    "}",
+    "fn labelled_twice(source: Source, start: int) -> int { labelled(source, start) + labelled(source, start + 1) }",
+    "fn grown(xs: List<int>) -> List<int> { xs.concat([1]) }",
+    "let s = Source.InMemory(\"abcdefgh\".bytes())",
+    "labelled_twice(s, 3) + grown([2]).length",
+]
+
+let fns = ir_of(lines.join(from_codepoint(10))).fns
+
+/// How many retains and releases the body whose name ends `name` makes.
+fn counts(fns: List<Body>, name: string) -> int {
+    mut n = 0
+    for b in fns {
+        if b.name.ends_with(name) {
+            for i in b.ins { if counted(i) { n = n + 1 } }
+        }
+    }
+    n
+}
+
+fn counted(i: Ins) -> bool {
+    match i { .Retain(_) or .Release(_) -> true, rest -> false }
+}
+
+/// Whether the body whose name ends `name` calls a row's reusing twin.
+fn reuses(fns: List<Body>, name: string) -> bool {
+    fns.any((b) -> b.name.ends_with(name) && b.ins.any((i) -> reusing_call(i)))
+}
+
+fn reusing_call(i: Ins) -> bool {
+    match i { .CallRt(_, callee, _) -> callee.ends_with("_reusing"), rest -> false }
+}
+
+"labelled ${counts(fns, ".labelled")} labelled_twice ${counts(fns, ".labelled_twice")} grown reuses ${reuses(fns, ".grown")}"
