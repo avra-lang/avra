@@ -1,20 +1,21 @@
 //! THE VOUCH: answers that stand by a verdict, never read by read. The toolchain's writer works out
 //! its std's answers over the std's own bytes, and beside the packs it ships it writes the key of
-//! every (question, answer) pair a record of those packs holds (`vouch-<print>`). THE LAW: while the
-//! toolchain's verdict holds for a program — this compiler's print, every std file it names standing
-//! with the digest it judged, no std package pinned, no std file it doesn't name — a kept record
-//! whose (question, answer) pair the vouch holds stands without a read of it being asked, since
-//! the vouch says what those bytes answer and those bytes stand now; anything that breaks the verdict
-//! holds no vouch, and every record stands read by read again. A record made over other bytes (by
+//! every (question, answer) pair a record of those packs holds (`vouch-<print>`). THE LAW, A PACKAGE AT A
+//! TIME: a std package's verdict holds for a program where this compiler's print made it, every file of
+//! the package it names stands with the digest it judged, the package is unpinned, and the program
+//! reads no file of it the verdict doesn't name; a kept record whose (question, answer) pair the vouch
+//! holds, and every package its answer read holding its verdict, stands without a read of it being
+//! asked, since the vouch says what those bytes answer and those bytes stand now. A package whose
+//! verdict breaks holds no answer that read it, and those stand read by read again. A record made over other bytes (by
 //! another tree, before an edit) stands by the vouch only where its answer is the vouched one, which
 //! is the answer the standing bytes give; any other is read by read.
-//! AN ANSWER STOOD BY THE VOUCH READS THE VERDICT, never its own reads, which nothing here asked: kept so,
-//! a frontier holds it and every answer over it, and whatever breaks the verdict reaches all of them.
+//! AN ANSWER STOOD BY THE VOUCH IS KEPT WITH ITS OWN READS, settled from the records the vouch holds
+//! before a frontier is kept, none of them asked (`QueryEngine.vouched_reads_settled`): so a frontier
+//! holds it and all it read, and an edit reaches the answers that read the edited file, and those alone.
 //! A KEY IS 128 BITS, the first sixteen octets of BLAKE3 over the pair's four words written as
 //! `<question high>:<question low> <answer high>:<answer low>`: four numbers, so no word can move
 //! between them.
 use answer_record.{ContentHash, content_hash, place_keyed_by, sorted_by_hash}
-use hash_keyed_table.{HashKeyedTable, hash_keyed_table}
 use @std.io.{drafted, read_bytes, word_hex}
 use @std.meta.{derive}
 use saved_derive.{Saved}
@@ -94,11 +95,8 @@ export fn vouch_at(path: string) -> VouchTable? {
     VouchTable { source: source, highs: highs, lows: lows }
 }
 
-/// A vouch in force: its keys; the question whose answer says the verdict holds — what an answer
-/// standing by it reads in place of its own reads, so whatever breaks the verdict reaches the answer;
-/// and every question that answer rests on, none of which stands by the vouch, so no answer the
-/// verdict reads reads the verdict.
-type HeldVouch = { keys: VouchTable, verdict: ContentHash, rests_on: HashKeyedTable<bool> }
+/// A vouch in force: its keys, and each std package whose verdict holds.
+type HeldVouch = { keys: VouchTable, holding: Map<string, bool> }
 
 /// The vouch this process stands answers by: none until a verdict is found to hold.
 once fn vouch_held() -> Cell<HeldVouch?> {
@@ -106,28 +104,24 @@ once fn vouch_held() -> Cell<HeldVouch?> {
     held
 }
 
-/// This process stands answers by `vouch` from here on, each read as reading `verdict`, the question
-/// whose answer says the verdict holds, but for the questions `rests_on` names, which that answer
-/// rests on; where `vouch` is none, by their reads alone.
-export fn vouch_from(vouch: VouchTable?, verdict: ContentHash, rests_on: List<ContentHash>) {
+/// This process stands answers by `vouch` from here on, where every package they read is one of
+/// `holding`, the std packages whose verdict holds; where `vouch` is none, by their reads alone.
+export fn vouch_from(vouch: VouchTable?, holding: List<string>) {
     let keys? = vouch else {
         vouch_let_go()
         return
     }
-    let resting: HashKeyedTable<bool> = hash_keyed_table()
-    for q in rests_on { resting.put(q, true) }
-    vouch_held().set(HeldVouch { keys: keys, verdict: verdict, rests_on: resting })
+    mut held: Map<string, bool> = {}
+    for p in holding { held.set(p, true) }
+    vouch_held().set(HeldVouch { keys: keys, holding: held })
 }
 
 /// This process stands answers by their reads alone from here on.
 export fn vouch_let_go() { vouch_held().set(null) }
 
-/// Whether the vouch this process holds vouches for the pair (`question`, `answer`); never without one,
-/// and never for a question the verdict rests on.
-export fn vouched(question: ContentHash, answer: ContentHash) -> bool {
+/// Whether the vouch this process holds vouches for an answer `answer` to `question` that read
+/// `packages`: never without one, nor where a package it read holds no verdict.
+export fn vouched(question: ContentHash, answer: ContentHash, packages: List<string>) -> bool {
     let held? = vouch_held().get() else { return false }
-    held.rests_on.get(question) == null && held.keys.holds(question, answer)
+    packages.all((p) -> held.holding.has(p)) && held.keys.holds(question, answer)
 }
-
-/// The question an answer standing by the vouch reads: absent without one.
-export fn vouched_by() -> ContentHash? { vouch_held().get()?.verdict }
