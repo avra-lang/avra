@@ -681,14 +681,17 @@ impl Frontier {
         reached
     }
 
-    /// THE PLACES A CHANGE REACHES, WALKED IN RANK ORDER FROM WHAT MOVED: the changed inputs first,
-    /// then each reader of a place reached that `meets` says its read meets, least rank first, so a
-    /// place is decided only once every place it reads that the change could reach is — as `settled`
-    /// decides it, at the cost of what moved and the readers it meets, never of every place the
-    /// change could reach. Each place is handed to `decided_as` as it is decided, with whether it is
-    /// reached, and `walking` is told the rank it is decided at. Absent where it isn't `ranked`; a
-    /// reader ranked no higher than a place it read is a defect, as `ranked` says every read rises,
-    /// and so is a place it starts from that holds no input.
+    /// THE PLACES A CHANGE MAY REACH, WALKED IN RANK ORDER FROM WHAT MOVED, ASKING ONLY WHAT A READER
+    /// NEEDS. The changed inputs are reached. A place a reached or met place may have moved is MET, a
+    /// suspect, and its readers are walked next, least rank first, so a place is decided only once every
+    /// place it reads that the change could reach is. A met place's own answer is asked — `decide`, then
+    /// whether it `meets` a reader — only where a reader's being met rests on it: a reader one of whose
+    /// reads is reached and meets it asks nothing more. So no answer is worked out to decide a place no
+    /// reader needs decided — a place an edit retired, which the program never asks, among them — and a
+    /// suspect nothing asked is proved by the program's own ask, if it comes. Each place is handed to
+    /// `decided_as` as it is decided, with whether it is a suspect, and `walking` is told the rank it is
+    /// decided at. Absent where it isn't `ranked`; a reader ranked no higher than a place it read is a
+    /// defect, as `ranked` says every read rises, and so is a place it starts from that holds no input.
     fn walked(
         changed: List<int>,
         decide: fn(int) -> int,
@@ -699,15 +702,15 @@ impl Frontier {
         if !self.ranked() { return null }
         let written? = self.written_readers() else { return null }
         let extent = self.extent
-        mut reached = [false for _i in 0..extent]
+        mut suspects = [false for _i in 0..extent]
         mut decided = [false for _i in 0..extent]
         mut pushed = [false for _i in 0..extent]
-        mut met = [false for _i in 0..extent]
-        mut origin = [false for _i in 0..extent]
+        mut known = [UNKNOWN for _i in 0..extent]
+        let sources: HashKeyedTable<List<int>> = hash_keyed_table()
         mut heap: List<int> = []
         for c in changed {
             if !self.input_at(c) { defect(walk_from_no_input(c)) }
-            origin.set(c, true)
+            known.set(c, KNOWN_REACHED)
             if !pushed[c] {
                 pushed.set(c, true)
                 heap_pushed(heap, self.rank_at(c) * extent + c)
@@ -719,23 +722,37 @@ impl Frontier {
             decided.set(at, true)
             let rank = self.rank_at(at)
             let _ = walking(rank)
-            if !(origin[at] || met[at] && decide(at) != CUT_STANDS) {
+            mut met = known[at] == KNOWN_REACHED
+            let from = sources.get(place_key(at)) ?? []
+            // the reads already known reached first: one that meets it asks nothing more
+            for s in from {
+                if met { break }
+                if known[s] == KNOWN_REACHED && meets(at, s) { met = true }
+            }
+            // then each read met but undecided, asked as this reader needs it
+            for s in from {
+                if met { break }
+                if known[s] != UNKNOWN { continue }
+                known.set(s, if decide(s) == CUT_STANDS { KNOWN_CUT } else { KNOWN_REACHED })
+                if known[s] == KNOWN_REACHED && meets(at, s) { met = true }
+            }
+            if !met {
                 let _ = decided_as(at, false)
                 continue
             }
-            reached.set(at, true)
+            suspects.set(at, true)
             let _ = decided_as(at, true)
             for r in self.readers_now(at, written) {
-                if decided[r] || met[r] || !meets(r, at) { continue }
+                if decided[r] { continue }
                 if self.rank_at(r) <= rank { defect(rank_not_rising(at, r)) }
-                met.set(r, true)
+                sources.put(place_key(r), (sources.get(place_key(r)) ?? []).concat([at]))
                 if !pushed[r] {
                     pushed.set(r, true)
                     heap_pushed(heap, self.rank_at(r) * extent + r)
                 }
             }
         }
-        reached
+        suspects
     }
 
     /// The readers of `at` now: the base's, and each place a delta wrote whose reads name it.
@@ -1247,13 +1264,32 @@ fn change_of(state: Frontier?, held: List<HeldEntry>, stale: List<int>) -> Front
         extent: extent,
     }
     let s? = state else { return change }
-    if !placeable.any((h) -> stopped_reading(s, h)) { return change }
+    let gone = gone_from(s, change)
+    if gone.is_empty() && !placeable.any((h) -> stopped_reading(s, h)) { return change }
     let cut? = reads_cut(s, change) else { return null }
-    let lost? = lost_from(s, change, cut) else { return null }
+    let gone_reads? = reads_of_gone(s, change, gone) else { return null }
+    let lost? = lost_from(s, change, cut.concat(gone_reads), gone) else { return null }
     let stale_now = marked(change.stale, extent)
     let unreached = [at for at in 0..extent if lost[at] && !stale_now[at] && change.stands_at(at)]
     if program_settings().debug.frontier_walk_check != null { whole_walk_held(change, stale_now, unreached) }
     change with { stale: change.stale.concat(unreached) }
+}
+
+/// Every place of `s` that stood and goes stale with `change`: it reads nothing from here on, so a root
+/// may stop reaching what it read.
+fn gone_from(s: Frontier, change: FrontierChange) -> List<int> {
+    [at for at in change.stale if at < change.before() && s.stands(at)]
+}
+
+/// Every place the places `gone` read in `s`: where a root may have stopped reaching, as where a
+/// rewritten entry stopped reading. Absent when such a place's reads in `s` don't lie within it.
+fn reads_of_gone(s: Frontier, change: FrontierChange, gone: List<int>) -> List<int>? {
+    mut cut: List<int> = []
+    for at in gone {
+        let was? = s.reads_at(at) else { return null }
+        cut = cut.concat([r for r in was if place_below(r, change.extent)])
+    }
+    cut
 }
 
 /// Every place an entry `change` rewrites read in `s` and reads no more: where a root may have
@@ -1288,10 +1324,12 @@ const FEW_READS: int = 16
 /// walk costs more than the whole walk from the roots, which it then takes — so a frontier read
 /// back, whatever its reads hold, cycles included, is walked in time linear in its size. Absent
 /// when a read the walk meets doesn't lie within the frontier.
-fn lost_from(s: Frontier, change: FrontierChange, cut: List<int>) -> List<bool>? {
+fn lost_from(s: Frontier, change: FrontierChange, cut: List<int>, gone: List<int>) -> List<bool>? {
     let readers? = readers_beside(s, change) else { return null }
     let budget = Cell.new(WALK_PER_PLACE * change.extent + cut.length)
     mut lost = [false for _i in 0..change.extent]
+    // a place going stale holds nothing it read
+    for g in gone { lost.set(g, true) }
     mut holding = [-1 for _i in 0..change.extent]
     mut pending = [c for c in cut]
     while !pending.is_empty() {
@@ -1320,6 +1358,11 @@ fn lost_from(s: Frontier, change: FrontierChange, cut: List<int>) -> List<bool>?
 
 /// HOW MUCH THE WALK FROM THE CUT MAY DO, per place of the frontier: past it the walk costs more than
 /// the whole walk from the roots, which finds the same places in time linear in the frontier.
+/// What a walk knows of a met place: nothing yet, reached, or cut off where its answer stands.
+const UNKNOWN: int = 0
+const KNOWN_REACHED: int = 1
+const KNOWN_CUT: int = 2
+
 const WALK_PER_PLACE: int = 4
 
 /// Every place no root reaches once `change` is laid over its state, by the whole walk from the
