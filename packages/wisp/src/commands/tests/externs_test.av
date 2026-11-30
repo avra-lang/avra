@@ -1,0 +1,175 @@
+// The externs keeper's own cases, over clang's dump of c_fixture/fixture.c: each rule refuses the
+// shape it names and lets the neighbouring one stand.
+use @std.io.{read_text}
+use commands.{
+    CBody,
+    ExternDecl,
+    RtRow,
+    c_bodies,
+    externs_held,
+    minting,
+    resolved,
+    retained,
+    terminating,
+}
+
+/// The fixture's bodies, as clang read them.
+fn fixture() -> List<CBody> {
+    let root = shell(".", "git rev-parse --show-toplevel")
+    let dump = read_text("${root}/packages/wisp/src/commands/tests/c_fixture/fixture.dump") catch ""
+    c_bodies("fixture.c", dump)
+}
+
+fn body(name: string) -> CBody { fixture().find(it.name == name)! }
+
+/// A row with no marks over one pointer seat, or two.
+fn row(name: string, params: List<string>) -> RtRow {
+    RtRow {
+        name: name,
+        params: params,
+        boxes: [],
+        answer: "Any",
+        keeps: [],
+        owns_result: false,
+        inert: false,
+    }
+}
+
+fn wall(name: string, seats: List<string>, answer: string) -> ExternDecl {
+    ExternDecl { file: "x.av", line: 1, name: name, seats: seats, answer: answer, hosted: false }
+}
+
+/// What the checks refuse over the fixture, given rows, declarations, the terminator record and the
+/// packages that name headers.
+fn refused(rows: List<RtRow>, declared: List<ExternDecl>, allowed: List<string>) -> List<string> {
+    externs_held(rows, declared, fixture(), allowed, []).refusals
+}
+
+spec "wisp externs — clang's dump read by identity" {
+    given "the fixture's dump" {
+        then "every function the file defines is read, and none it only declares" {
+            fixture().any(it.name == "keeps_stored") &&
+                !fixture().any(it.name == "getenv") &&
+                fixture().length == 22
+        }
+        then "a call names its callee and the seat each argument reads" {
+            body("keeps_stored").calls.any((c) -> c.callee == "avra_rc_retain" && c.args == [[1]])
+        }
+        then "a return through casts names the call it answers" { body("answers_minted").returned == ["float_text"] }
+        then "a parameter carries its type as written" { body("resolves_env").params.map(it.ty) == ["const char *"] }
+        then "an answer is the type before the parameter list" { body("answers_text").answer == "const char *" }
+    }
+}
+
+spec "wisp externs — the mint rule" {
+    given "bodies that make a box, return one, or allocate an immortal" {
+        then "a minter and every body returning a minter's answer mint" {
+            let m = minting(fixture())
+            m.contains("str_owned") && m.contains("float_text") && m.contains("answers_minted")
+        }
+        then "an immortal allocation, a body returning it, and a number mint nothing" {
+            let m = minting(fixture())
+            !m.contains("str_static") &&
+                !m.contains("answers_immortal") &&
+                !m.contains("one_liner") &&
+                !m.contains("answers_a_number")
+        }
+        then "an extern facing a minting body is refused unless it is a row" {
+            refused([], [wall("answers_minted", ["int"], "string")], []).length == 1 &&
+                refused(
+                    [row("answers_minted", ["i64"])],
+                    [wall("answers_minted", ["int"], "string")],
+                    [],
+                )
+                    .is_empty()
+        }
+    }
+}
+
+spec "wisp externs — the keep rule" {
+    given "row bodies that retain a seat" {
+        then "the seat retained is named by position" {
+            retained(fixture(), "keeps_stored") == [1] &&
+                retained(fixture(), "keeps_nothing") == null
+        }
+        then "a retained pointer seat the row leaves unsaid is refused" {
+            refused([row("keeps_stored", ["ptr", "ptr"])], [], []).length == 1
+        }
+        then "a row that keeps it, or answers it, stands" {
+            refused([row("keeps_stored", ["ptr", "ptr"]) with { keeps: [false, true] }], [], [])
+                    .is_empty() &&
+                refused([row("keeps_answered", ["ptr"]) with { owns_result: true }], [], [])
+                    .is_empty()
+        }
+        then "a retained word seat is `takes`' to say, never `keeps`'" {
+            refused([row("keeps_stored", ["ptr", "i64"])], [], []).is_empty()
+        }
+    }
+}
+
+spec "wisp externs — the inert rule" {
+    given "rows whose body hands a text seat on" {
+        then "a body handing its text to the environment, a file or a directory resolves it" {
+            resolved(body("resolves_env")) == ["getenv"] &&
+                resolved(body("resolves_file")) == ["fopen"] &&
+                resolved(body("resolves_dir")) == ["opendir"]
+        }
+        then "no text seat, a write, or a read of its own bytes resolves nothing" {
+            resolved(body("no_text_seat")).is_empty() &&
+                resolved(body("writes_only")).is_empty() &&
+                resolved(body("reads_own_bytes")).is_empty()
+        }
+        then "a row marked inert over a resolving body is refused; unmarked, it stands" {
+            refused([row("resolves_env", ["ptr"]) with { inert: true }], [], []).length == 1 &&
+                refused([row("resolves_env", ["ptr"])], [], []).is_empty()
+        }
+    }
+}
+
+spec "wisp externs — the box rule" {
+    given "rows naming the box their C seat and answer read" {
+        then "a text box over a `char*` and a list box over a `void*` stand" {
+            refused([row("seats_text", ["ptr", "ptr"]) with { boxes: ["Text", "List"] }], [], [])
+                .is_empty()
+        }
+        then "a list box over a `char*` is refused" {
+            refused([row("seats_text", ["ptr", "ptr"]) with { boxes: ["List", "List"] }], [], [])
+                .length == 1
+        }
+        then "an answer box disagreeing with the C return is refused" {
+            refused([row("answers_text", ["i64"]) with { answer: "List" }], [], []).length == 1 &&
+                refused([row("answers_box", ["i64"]) with { answer: "Text" }], [], []).length == 1 &&
+                refused([row("answers_text", ["i64"]) with { answer: "Text" }], [], []).is_empty()
+        }
+    }
+}
+
+spec "wisp externs — the terminator rule" {
+    given "externs taking text" {
+        then "text handed to a helper that opens it ends there" {
+            terminating(fixture(), ["ends_through_helper", "hands_none", "resolves_env"]) == ["ends_through_helper", "resolves_env"]
+        }
+        then "an ending extern the record lacks, and a record whose C no longer ends, are each refused" {
+            refused([], [wall("resolves_env", ["string"], "int")], []).length == 1 &&
+                refused([], [], ["resolves_env"]).length == 1 &&
+                refused([], [wall("resolves_env", ["string"], "int")], ["resolves_env"]).is_empty()
+        }
+    }
+}
+
+spec "wisp externs — the unread pointer rule" {
+    given "externs answering a pointer" {
+        then "one with no body here, in a package naming no headers, is refused" {
+            refused([], [wall("atoi", ["string"], "ptr")], []).length == 1
+        }
+        then "one with a body here, or answering a width, stands" {
+            refused([], [wall("answers_box", ["int"], "ptr")], []).is_empty() &&
+                refused([], [wall("atoi", ["string"], "int")], []).is_empty()
+        }
+        then "one in a package that names headers is the compiler's to hold" {
+            externs_held([], [wall("atoi", ["string"], "ptr")], fixture(), [], ["x.av"])
+                .refusals
+                .is_empty()
+        }
+    }
+}
