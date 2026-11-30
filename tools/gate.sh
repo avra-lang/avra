@@ -1621,7 +1621,8 @@ if compiler; then
         dev)
             # THE DEV SERVER IS ONE BUILD A GATE: every slice that serves a page lays the one this job made
             row dev-build make -s -o avra dev || { echo "GATE $slice $sha8 FAIL rows=$rows failed=$failed $(( $(date +%s) - began ))s"; exit 1; }
-            row dev-pack tar -czf "build/gate/dev-$sha8.tar.gz" build/avra-dev
+            # with the server's package store, so `avra dev`'s own build of the server answers kept
+            row dev-pack tar -czf "build/gate/dev-$sha8.tar.gz" build/avra-dev $(find packages/dev -maxdepth 1 -name .avra-cache)
             ;;
         build) slice_build ;;
         build-cli) cli_built ;;
