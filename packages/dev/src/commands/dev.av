@@ -545,7 +545,7 @@ impl Page {
     /// build said; what it read is saved at `reads_at`.
     fn built() -> Result<Bytes, string> {
         let _ = remove(self.reads_at())
-        let said = self.warm_said()?
+        let said = if self.warm.get() == null && self.standing.get().number == 0 { self.once_said()? } else { self.warm_said()? }
         if said.code != 0 { return .Err(said.words) }
         let module_path = said.out.last() ?? ""
         // LICENSED compiler.host_asked_directly: the module a build just wrote is read as it stands at this instant
@@ -587,6 +587,40 @@ impl Page {
         .Err(warm_gone(""))
     }
 
+    /// THE FIRST BUILD IS A CHILD OF ITS OWN, which ends: it is the cold one, the heaviest a page
+    /// asks, and a warm compiler that made it would stand holding that memory while the page is
+    /// served. The warm compiler starts with the first edit, whose build is small.
+    fn once_said() -> Result<WarmSaid, string> {
+        let asked = cmd(self.compiler, self.build_words(false)) with { env: inherited() }
+        // LICENSED input.live_process: the first build is a process this server runs, never an input of what is built
+        let o = match asked.outcome() {
+            .Ok(o) -> o,
+            .Err(e) -> { return .Err(e.describe().message) },
+        }
+        let out = o.out.stdout.trim().split("\n")
+        WarmSaid {
+            code: status_of_exit(o.exit),
+            out: out,
+            words: [o.out.stdout.trim(), o.out.stderr.trim()].filter(it != "").join("\n"),
+        }
+    }
+
+    /// The words that build the page, warm where `warm`.
+    fn build_words(warm: bool) -> List<string> {
+        ["build"]
+            .concat(if warm { ["--kept_warm"] } else { [] })
+            .concat(
+                [
+                    "--target",
+                    self.tools.target,
+                    "--wasm_reactor",
+                    "--reads_saved",
+                    self.reads_at(),
+                    self.root,
+                ],
+            )
+    }
+
     /// The warm compiler asked for a build: the standing one where it takes the line, else one
     /// started.
     fn warm_child() -> Result<Child, string> {
@@ -596,19 +630,7 @@ impl Page {
             if !(c.write("\n") is .Err) { return c }
             let _ = c.stop()
         }
-        let asked = cmd(
-            self.compiler,
-            [
-                "build",
-                "--kept_warm",
-                "--target",
-                self.tools.target,
-                "--wasm_reactor",
-                "--reads_saved",
-                self.reads_at(),
-                self.root,
-            ],
-        ) with { env: inherited(), stdin: .Open }
+        let asked = cmd(self.compiler, self.build_words(true)) with { env: inherited(), stdin: .Open }
         // LICENSED input.live_process: the warm compiler is a process this server runs, never an input of what is built
         match asked.start(Ready.Started, ms(0)) {
             .Ok(c) -> c,
