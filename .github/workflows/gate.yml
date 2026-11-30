@@ -216,13 +216,13 @@ jobs:
           sh tools/gate.sh jobs | sed 's/^/gate: job /'
           # THE SHARES: every slice this gate runs, dealt into five runner jobs that run their slices side by
           # side (tools/gate.sh `shares`, `share`). A run whose slices' verdicts are reused deals its cost slices
-          # alone; one whose every verdict is reused deals none. One element a share: its name, then its slices
-          lines() { jq -R -s -c 'split("\n") | map(select(length > 0))'; }
+          # alone; one whose every verdict is reused deals none. One element a share: its name and its slices
+          lines() { jq -R -s -c 'split("\n") | map(select(length > 0) | split(" ") | { name: .[0], slices: (.[1:] | join(" ")) })'; }
           if [ -n '${{ steps.reuse.outputs.whole }}' ]; then dealt=
           elif [ -n '${{ steps.reuse.outputs.run }}' ]; then dealt=$(sh tools/gate.sh shares 5 | awk '{ l = $1; for (i = 2; i <= NF; i++) if ($i ~ /^cost-/) l = l " " $i; if (l != $1) print l }')
           else dealt=$(sh tools/gate.sh shares 5); fi
           echo "shares=$(printf '%s\n' "$dealt" | lines)" >> "$GITHUB_OUTPUT"
-          echo "browser_shares=$(printf '%s\n' "$dealt" | { grep -E ' keepers-(b|wasm|tw)( |-|$)' || :; } | lines)" >> "$GITHUB_OUTPUT"
+          echo "browser_shares=$(printf '%s\n' "$dealt" | { grep -E ' keepers-(b|wasm|tw)( |-|$)' || :; } | lines | jq -c 'map(.name)')" >> "$GITHUB_OUTPUT"
           printf '%s\n' "$dealt" | sed 's/^/gate: share /'
           echo "sha8=$(git rev-parse --short=8 HEAD)" >> "$GITHUB_OUTPUT"
           # A TREE THAT MOVED NOTHING THE COST RECORD MEASURES runs no cost slice (gate.sh's `cost_moved`), so the
@@ -337,12 +337,12 @@ jobs:
   # one job a slice, on six runners and a verdict. A share that holds a keeper of KEEPERS_B, KEEPERS_WASM or
   # the tool witnesses runs on avra-ci:llvm22-browser.
   share:
-    name: share (${{ strategy.job-index }})
+    name: ${{ matrix.share.name }}
     needs: [seed]
     if: needs.seed.outputs.shares != '[]'
     runs-on: ubuntu-latest
     container:
-      image: ${{ contains(fromJSON(needs.seed.outputs.browser_shares), matrix.share) && 'ghcr.io/avra-lang/avra-ci:llvm22-browser' || 'ghcr.io/avra-lang/avra-ci:llvm22' }}
+      image: ${{ contains(fromJSON(needs.seed.outputs.browser_shares), matrix.share.name) && 'ghcr.io/avra-lang/avra-ci:llvm22-browser' || 'ghcr.io/avra-lang/avra-ci:llvm22' }}
       credentials: { username: "${{ github.actor }}", password: "${{ secrets.GITHUB_TOKEN }}" }
       options: --cap-add=SYS_PTRACE
     # every slice's wall budget is tools/gate.sh's own (900 s, keepers-heavy-1 1500 s), and a share runs a
@@ -372,7 +372,7 @@ jobs:
       - name: holds
         id: holds
         run: |
-          set -- ${{ matrix.share }}
+          set -- ${{ matrix.share.name }} ${{ matrix.share.slices }}
           echo "name=$1" >> "$GITHUB_OUTPUT"
           shift
           held=$(for s in "$@"; do printf '%s\n' "$s"; done)
@@ -382,7 +382,7 @@ jobs:
           ! holds '^keepers-(b|wasm|tw)(-|$)' || echo "browser=1" >> "$GITHUB_OUTPUT"
           ! holds '^cost-answers$' || echo "answers=1" >> "$GITHUB_OUTPUT"
           ! holds '^cost-answers-gen2$' || echo "gen2=1" >> "$GITHUB_OUTPUT"
-          echo "gate: ${{ matrix.share }}"
+          echo "gate: ${{ matrix.share.name }} ${{ matrix.share.slices }}"
       - if: steps.holds.outputs.census == '1'
         uses: actions/download-artifact@v4
         with: { name: gate-census, path: census }
@@ -473,7 +473,7 @@ jobs:
           rm -f cost-answers.tar.gz
       - name: ${{ steps.holds.outputs.name }}
         timeout-minutes: 85
-        run: sh tools/gate.sh share ${{ matrix.share }}
+        run: sh tools/gate.sh share ${{ matrix.share.name }} ${{ matrix.share.slices }}
       # WHAT THE SHARE MADE FOR A LANDING TO PUBLISH, judged by the making slice's own verdict, never by the
       # job's: a share whose cost slices moved fails, and the verdict accepts those moves and lands the run
       - name: made
