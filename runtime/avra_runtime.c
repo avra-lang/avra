@@ -1012,7 +1012,9 @@ void avra_frozen_retained(Header* h) {
 void avra_frozen_released(Header* h) {
     int8_t* d = frozen_delta(h);
     if (*d == DELTA_STUCK) return;
-    *d = *d == INT8_MIN ? DELTA_STUCK : *d - 1;
+    if (*d == INT8_MIN) { *d = DELTA_STUCK; return; }
+    (*d)--;
+    if ((int64_t)h->rc + *d <= 0) avra_release_dead((void*)(h + 1), avra_kind(h));
 }
 
 void* avra_frozen_owned(void* p) {
