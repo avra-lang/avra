@@ -1,0 +1,561 @@
+//! `wisp clock_holds [--self-test]` — EVERY BLOCKING CALL HOLDS THE WORLD, or says why it is no wait
+//! on time.
+//!
+//! A virtual clock moves only when every task waits on time; a call that blocks the thread on the
+//! world must hold the clock across it, or every deadline read around it stands still. Two doors
+//! reach C, and both are read:
+//!
+//!   - C the runtime and the packages own (`runtime/*.c`, `runtime/host/*.c`,
+//!     `packages/*/src/c/*.c`): a call of a BLOCKING name;
+//!   - an `extern fn` an `.av` file declares with a BLOCKING name: Avra calls the library straight,
+//!     so no C of ours stands between to hold.
+//!
+//! THE BLOCKING NAMES: waits (`poll` `ppoll` `select` `pselect` `kevent` `epoll_wait`), sleeps
+//! (`nanosleep` `usleep` `sleep`), reaps (`waitpid`), the read family (`read` `recv` `recvfrom`
+//! `recvmsg` `accept` `accept4` `connect`), the disk (`fsync` `fdatasync` `flock`), the resolver
+//! (`getaddrinfo`), and a database that sleeps in its busy handler (`sqlite3_step` `sqlite3_exec`).
+//! NOT READ, and why: writes and sends (`write` `send` …) — they wait on a reader's room, a wait no
+//! deadline around them is written against today; and VENDORED C (`packages/*/vendor`), counted —
+//! compression, hashing and TLS block on nothing, and sqlite's waits are taken at its door, the
+//! `extern fn` above.
+//!
+//! A call is HELD when, in code with comments taken out, `avra_clock_hold(1)` stands within three
+//! lines above it and `avra_clock_hold(-1)` within three lines below. PROXIMITY CANNOT TELL a hold
+//! inside an `if` from one on the call's own path, nor a hold given back early on another branch:
+//! those are the reader's to see. A call that cannot wait on time, or is knowingly not held, says so
+//! on the line above: `// the clock: <why>`, with a reason of three words at least. A call HELD
+//! ELSEWHERE names the C fn that holds: `// the clock: held by <fn>`, the name in backticks — and that
+//! fn must stand in the C read here with both halves of a hold in its body, or the line is refused as
+//! any unheld call is. Anything else is refused, by file and line.
+//!
+//! `--self-test` holds the keeper to its own cases alone. Exit 0 clean, 1 refused.
+use @std.cli.{CliResult, Runnable, command, flag}
+use @std.io.{is_dir, list_dir, read_text}
+
+/// The names a call or an extern blocks under, in the order a line is asked for them.
+const BLOCKING: List<string> = [
+    "poll",
+    "ppoll",
+    "select",
+    "pselect",
+    "kevent",
+    "epoll_wait",
+    "nanosleep",
+    "usleep",
+    "sleep",
+    "waitpid",
+    "read",
+    "recv",
+    "recvfrom",
+    "recvmsg",
+    "accept",
+    "accept4",
+    "connect",
+    "fsync",
+    "fdatasync",
+    "flock",
+    "getaddrinfo",
+    "sqlite3_step",
+    "sqlite3_exec",
+]
+
+/// How many lines above and below a call its hold may stand.
+const REACH: int = 3
+
+const TAKES: string = "avra_clock_hold(1)"
+
+const GIVES: string = "avra_clock_hold(-1)"
+
+/// The extern the extern cases declare.
+const STEP_EXTERN: string = "extern fn sqlite3_step(s: ptr?) -> i32"
+
+/// Which door a line reaches C through: a call in C code, or an `extern fn` an `.av` file declares.
+export enum Door { Call, Extern }
+
+type ClockHoldsCmd = {}
+
+impl Runnable for ClockHoldsCmd {
+    fn run(args: CliResult) -> int {
+        let missed = clock_misses()
+        if !missed.is_empty() {
+            println("clock-holds: the keeper fails its own cases: ${missed.join(", ")}")
+            return 1
+        }
+        if args.has_flag("self_test") {
+            println("clock-holds: ${clock_cases()} of the keeper's own cases hold")
+            return 0
+        }
+        tree_check()
+    }
+}
+
+export command clock_holds {
+    description: "Every blocking call in C, and every blocking `extern fn`, holds the virtual clock or says why"
+    flag self_test { description: "the keeper's own cases alone" }
+    run: ClockHoldsCmd {}
+}
+
+// ── the tree ──
+
+fn tree_check() -> int {
+    let sources = sorted_texts(
+        c_files("runtime")
+            .concat(c_files("runtime/host"))
+            .concat(flatten_texts([c_files("${p}/src/c") for p in package_dirs()])),
+    )
+    let declaring = av_files("packages")
+    let vendored = flatten_texts(
+        [[f for f in files_under("${p}/vendor") if f.ends_with(".c")] for p in package_dirs()],
+    )
+    mut found: List<string> = []
+    mut calls = 0
+    mut holders: List<string> = []
+    for path in sources {
+        let lines = lines_read(path)
+        calls = calls + c_code(lines).filter((l) -> call_hit(l) != null).length
+        holders = sorted_distinct(holders.concat(holders_of(lines)))
+        found = found.concat(clock_faults(path, lines, Door.Call, holders))
+    }
+    mut externs = 0
+    for path in declaring {
+        let lines = lines_read(path)
+        externs = externs + lines.filter((l) -> extern_hit(l) != null).length
+        found = found.concat(clock_faults(path, lines, Door.Extern, holders))
+    }
+    for f in found { println(f) }
+    println(
+        "clock-holds: ${sources.length} C source(s) read, ${calls} blocking call(s); ${declaring.length} .av file(s) read, ${externs} blocking extern(s); ${vendored.length} vendored C file(s) not read; ${found.length} unheld; ${clock_cases()} of the keeper's own cases hold",
+    )
+    if found.is_empty() { 0 } else { 1 }
+}
+
+/// Each package's directory, hidden names left out.
+fn package_dirs() -> List<string> {
+    ["packages/${n}" for n in list_dir("packages") catch [] if !n.starts_with(".") && is_dir("packages/${n}")]
+}
+
+/// The `.c` files directly in `dir`, hidden names left out.
+fn c_files(dir: string) -> List<string> {
+    ["${dir}/${n}" for n in list_dir(dir) catch [] if n.ends_with(".c") && !n.starts_with(".")]
+}
+
+/// A file's lines, every line ending read as one.
+fn lines_read(path: string) -> List<string> {
+    (read_text(path) catch "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
+}
+
+// ── the reading ──
+
+/// Each line with its comments taken out — `//` to the end, and every `/* … */`, which may span
+/// lines — and each string or character literal emptied, so a word inside one is no call and a `//`
+/// inside one no comment.
+export fn c_code(lines: List<string>) -> List<string> {
+    mut out: List<string> = []
+    mut inside = false
+    for line in lines {
+        let c = coded(line, inside)
+        out.push(c.kept)
+        inside = c.inside
+    }
+    out
+}
+
+/// A line's code, and whether a comment is still open past its end.
+type Coded = { kept: string, inside: bool }
+
+fn coded(line: string, open: bool) -> Coded {
+    mut kept = ""
+    mut inside = open
+    mut i = 0
+    while i < line.length {
+        if inside {
+            let end = found_from(line, "*/", i)
+            if end < 0 {
+                i = line.length
+            } else {
+                inside = false
+                i = end + 2
+            }
+        } else if word_at(line, i, "/*") {
+            inside = true
+            i = i + 2
+        } else if word_at(line, i, "//") {
+            i = line.length
+        } else if line.char_code(i) == 34 || line.char_code(i) == 39 {
+            let mark = line.char_code(i)
+            mut j = i + 1
+            while j < line.length && line.char_code(j) != mark {
+                j = j + literal_step(line.char_code(j))
+            }
+            kept = kept + line.substring(i, i + 1) + line.substring(i, i + 1)
+            i = j + 1
+        } else {
+            kept = kept + line.substring(i, i + 1)
+            i = i + 1
+        }
+    }
+    Coded { kept: kept, inside: inside }
+}
+
+/// The blocking name a code line calls first: a name no word character, `.` or `>` stands before,
+/// then spaces and its `(`.
+export fn call_hit(code: string) -> string? {
+    if !BLOCKING.any((w) -> code.contains(w)) { return null }
+    let at? = (0..code.length).find((k) -> call_at(code, k) != null) else { return null }
+    call_at(code, at)
+}
+
+fn call_at(code: string, i: int) -> string? {
+    if i > 0 && blocks_call(code.char_code(i - 1)) { return null }
+    BLOCKING.find((w) -> called(code, i, w))
+}
+
+fn blocks_call(c: int) -> bool { ascii_word(c) || c == 46 || c == 62 }
+
+/// Whether `name` stands at `i`, followed by spaces and an opening parenthesis.
+fn called(text: string, i: int, name: string) -> bool {
+    word_at(text, i, name) && word_at(text, spaces_end(text, i + name.length), "(")
+}
+
+/// The blocking name an `extern fn` line declares: `[export] extern fn <name>(` at the line's start.
+export fn extern_hit(line: string) -> string? {
+    let lead = spaces_end(line, 0)
+    let exported = if word_at(line, lead, "export") && spaces_end(line, lead + 6) > lead + 6 {
+        spaces_end(line, lead + 6)
+    } else {
+        lead
+    }
+    let declared? = after_word(line, exported, "extern") else { return null }
+    let named? = after_word(line, declared, "fn") else { return null }
+    BLOCKING.find((w) -> called(line, named, w))
+}
+
+/// Where the next word starts once `word`, standing at `i`, is followed by one space or more.
+fn after_word(line: string, i: int, word: string) -> int? {
+    if !word_at(line, i, word) { return null }
+    let next = spaces_end(line, i + word.length)
+    if next > i + word.length { next } else { null }
+}
+
+/// The reason a `// the clock:` line gives, from its first such mark that stands.
+fn excuse_of(line: string) -> string? {
+    let at? = (0..line.length).find((k) -> clock_mark_end(line, k) != null) else { return null }
+    let from = clock_mark_end(line, at)!
+    line.substring(from, line.length)
+}
+
+/// Where a `//`, spaces, `the clock:` and spaces standing at `i` end.
+fn clock_mark_end(line: string, i: int) -> int? {
+    if !word_at(line, i, "//") { return null }
+    let mark = spaces_end(line, i + 2)
+    if !word_at(line, mark, "the clock:") { return null }
+    spaces_end(line, mark + 10)
+}
+
+/// Whether `line` excuses the call under it: a reason, not a bare mark.
+export fn excused(line: string) -> bool { words_in(excuse_of(line) ?? "") >= 3 }
+
+/// The C fn a `// the clock: held by `<fn>`` line names, from its first such mark.
+export fn held_by(line: string) -> string? {
+    let at? = (0..line.length).find((k) -> held_name(line, k) != null) else { return null }
+    held_name(line, at)
+}
+
+fn held_name(line: string, i: int) -> string? {
+    let from? = clock_mark_end(line, i) else { return null }
+    if !word_at(line, from, "held by") { return null }
+    let tick = spaces_end(line, from + 7)
+    if tick == from + 7 || !word_at(line, tick, "`") { return null }
+    let end = word_end(line, tick + 1)
+    if end == tick + 1 || !word_at(line, end, "`") { return null }
+    line.substring(tick + 1, end)
+}
+
+/// The C fn a code line opens: `<type words> <name>(<params>) {`, the `{` the first after the `(` and
+/// no `;` before it.
+export fn defined_name(code: string) -> string? {
+    if code.length == 0 || !(ascii_letter(code.char_code(0)) || code.char_code(0) == 95) { return null }
+    let open = code.index_of("(")
+    if open < 0 { return null }
+    let head = code.substring(0, open)
+    if !(0..head.length).all((k) -> head_char(head.char_code(k))) { return null }
+    let named = trimmed_end(head)
+    let start = word_start(named, named.length)
+    if start == named.length { return null }
+    let brace = found_from(code, "{", open + 1)
+    if brace < 0 { return null }
+    let params = code.substring(open + 1, brace)
+    if params.contains(";") || !trimmed_end(params).ends_with(")") { return null }
+    named.substring(start, named.length)
+}
+
+fn head_char(c: int) -> bool { ascii_word(c) || c >= 128 || is_space(c) || c == 42 }
+
+/// Every C fn defined in `lines` whose body takes a hold and gives it back: the name, by its body's
+/// own braces.
+export fn holders_of(lines: List<string>) -> List<string> {
+    let code = c_code(lines)
+    let after = depths_after(code)
+    sorted_distinct([n for i in 0..code.length for n in holder_at(code, after, i)])
+}
+
+/// The depth of braces standing after each line.
+fn depths_after(code: List<string>) -> List<int> {
+    mut depth = 0
+    mut out: List<int> = []
+    for c in code {
+        depth = depth + braces(c, "{") - braces(c, "}")
+        out.push(depth)
+    }
+    out
+}
+
+/// The holder a unit opening at line `i` defines, if any: a unit opens on a line that starts at depth 0
+/// and ends on the first line after which the depth is 0 again.
+fn holder_at(code: List<string>, after: List<int>, i: int) -> List<string> {
+    if i > 0 && after[i - 1] != 0 { return [] }
+    let name? = defined_name(code[i]) else { return [] }
+    let end? = (i..code.length).find(after[it] == 0) else { return [] }
+    let body = code.drop(i).take(end + 1 - i)
+    if body.any(it.contains(TAKES)) && body.any(it.contains(GIVES)) { [name] } else { [] }
+}
+
+fn braces(code: string, brace: string) -> int { [i for i in 0..code.length if word_at(code, i, brace)].length }
+
+/// Each blocking call in `lines` neither held nor excused, as `<path>:<line>: <why>`.
+export fn clock_faults(path: string, lines: List<string>, door: Door, holders: List<string>) -> List<
+    string,
+> {
+    let code = match door { .Call -> c_code(lines), .Extern -> lines }
+    [f for i in 0..code.length for f in fault_at(path, lines, code, i, door, holders)]
+}
+
+fn fault_at(
+    path: string,
+    lines: List<string>,
+    code: List<string>,
+    i: int,
+    door: Door,
+    holders: List<string>,
+) -> List<string> {
+    let hit? = match door { .Call -> call_hit(code[i]), .Extern -> extern_hit(code[i]) } else { return [] }
+    let above = if i > 0 { lines[i - 1] } else { "" }
+    let named? = held_by(above) else {
+        if excused(above) || held_around(code, i) { return [] }
+        return [unheld_voice(path, i + 1, hit)]
+    }
+    if holders.contains(named) { [] } else { [held_elsewhere_voice(path, i + 1, hit, named)] }
+}
+
+/// Whether a hold is taken within REACH lines above line `i` and given back within REACH below.
+fn held_around(code: List<string>, i: int) -> bool {
+    let from = if i > REACH { i - REACH } else { 0 }
+    (from..i).any(code[it].contains(TAKES)) &&
+        (i + 1..i + 1 + REACH).any(it < code.length && code[it].contains(GIVES))
+}
+
+// ── text ──
+
+fn word_at(s: string, i: int, w: string) -> bool { i + w.length <= s.length && s.substring(i, i + w.length) == w }
+
+fn found_from(s: string, w: string, from: int) -> int {
+    let at = s.substring(from, s.length).index_of(w)
+    if at < 0 { -1 } else { from + at }
+}
+
+fn spaces_end(s: string, from: int) -> int {
+    mut i = from
+    while i < s.length && is_space(s.char_code(i)) { i = i + 1 }
+    i
+}
+
+fn word_end(s: string, from: int) -> int {
+    mut i = from
+    while i < s.length && ascii_word(s.char_code(i)) { i = i + 1 }
+    i
+}
+
+fn word_start(s: string, end: int) -> int {
+    mut i = end
+    while i > 0 && (ascii_word(s.char_code(i - 1)) || s.char_code(i - 1) >= 128) { i = i - 1 }
+    i
+}
+
+fn trimmed_end(s: string) -> string {
+    mut end = s.length
+    while end > 0 && is_space(s.char_code(end - 1)) { end = end - 1 }
+    s.substring(0, end)
+}
+
+/// How many runs of non-space characters `s` holds.
+fn words_in(s: string) -> int {
+    [i for i in 0..s.length if !is_space(s.char_code(i)) && (i == 0 || is_space(s.char_code(i - 1)))]
+        .length
+}
+
+/// How far a literal's scan steps past one character: a backslash takes the next with it.
+fn literal_step(c: int) -> int { if c == 92 { 2 } else { 1 } }
+
+fn is_space(c: int) -> bool { c == 32 || c >= 9 && c <= 13 }
+
+fn ascii_letter(c: int) -> bool { c >= 65 && c <= 90 || c >= 97 && c <= 122 }
+
+fn ascii_word(c: int) -> bool { ascii_letter(c) || c >= 48 && c <= 57 || c == 95 }
+
+// ── the keeper's own cases ──
+
+/// A case: its name, its lines, how many faults it must hold.
+type ClockCase = { name: string, lines: List<string>, want: int }
+
+fn c_cases() -> List<ClockCase> {
+    [
+        ClockCase {
+            name: "held",
+            lines: ["avra_clock_hold(1);", "int r = poll(fds, n, ms);", "avra_clock_hold(-1);"],
+            want: 0,
+        },
+        ClockCase {
+            name: "excused",
+            lines: ["// the clock: a zero timeout", "int n = kevent(fd, NULL, 0, evs, 8, &now);"],
+            want: 0,
+        },
+        ClockCase { name: "bare", lines: ["nanosleep(&ts, NULL);"], want: 1 },
+        ClockCase {
+            name: "half held",
+            lines: ["avra_clock_hold(1);", "waitpid(pid, &st, 0);"],
+            want: 1,
+        },
+        ClockCase {
+            name: "excused too far up",
+            lines: ["// the clock: far away here", "int x = 0;", "usleep(10);"],
+            want: 1,
+        },
+        ClockCase {
+            name: "a method named alike",
+            lines: ["w->sleep(3);", "self.poll(1);"],
+            want: 0,
+        },
+        ClockCase {
+            name: "a comment",
+            lines: ["// poll(fds) would block", "/* sleep(1) */"],
+            want: 0,
+        },
+        ClockCase {
+            name: "a comment over lines",
+            lines: ["/* a server", "   may select (one) */", "x = 1;"],
+            want: 0,
+        },
+        ClockCase { name: "code after a closed comment", lines: ["/* note */ usleep(5);"], want: 1 },
+        ClockCase {
+            name: "a hold commented out",
+            lines: ["// avra_clock_hold(1);", "poll(fds, n, ms);", "// avra_clock_hold(-1);"],
+            want: 1,
+        },
+        ClockCase {
+            name: "an excuse with no reason",
+            lines: ["// the clock:", "fsync(fd);"],
+            want: 1,
+        },
+        ClockCase {
+            name: "an excuse of one word",
+            lines: ["// the clock: fine", "fsync(fd);"],
+            want: 1,
+        },
+        ClockCase {
+            name: "the resolver",
+            lines: ["int rc = getaddrinfo(host, service, &hints, out);"],
+            want: 1,
+        },
+        ClockCase { name: "a read", lines: ["ssize_t got = read(fd, buf, n);"], want: 1 },
+        ClockCase { name: "a database step", lines: ["int rc = sqlite3_step(stmt);"], want: 1 },
+        ClockCase {
+            name: "a word in a string",
+            lines: ["avra_trap(\"its waiters are read (0) or write (1)\");"],
+            want: 0,
+        },
+        ClockCase {
+            name: "a comment mark in a string",
+            lines: ["printf(\"// x\"); sleep(1);"],
+            want: 1,
+        },
+        ClockCase { name: "a quote in a character", lines: ["char q = '\"'; usleep(1);"], want: 1 },
+        ClockCase {
+            name: "an escaped quote in a string",
+            lines: ["puts(\"say \\\"read(\\\" now\"); poll(fds, 1, 0);"],
+            want: 1,
+        },
+    ]
+}
+
+fn extern_cases() -> List<ClockCase> {
+    [
+        ClockCase {
+            name: "an extern to a step",
+            lines: ["export extern fn sqlite3_step(stmt: ptr?) -> i32"],
+            want: 1,
+        },
+        ClockCase {
+            name: "an extern excused",
+            lines: ["// the clock: not held, a reason here", STEP_EXTERN],
+            want: 0,
+        },
+        ClockCase {
+            name: "an extern of another name",
+            lines: ["extern fn sqlite3_reset(s: ptr?) -> i32"],
+            want: 0,
+        },
+        ClockCase {
+            name: "an extern held by a fn that holds",
+            lines: ["// the clock: held by `held_sleep` — where sqlite sleeps", STEP_EXTERN],
+            want: 0,
+        },
+        ClockCase {
+            name: "an extern held by a fn that does not",
+            lines: ["// the clock: held by `half_sleep` — where sqlite sleeps", STEP_EXTERN],
+            want: 1,
+        },
+        ClockCase {
+            name: "an extern held by nobody read",
+            lines: ["// the clock: held by `nobody` — where sqlite sleeps", STEP_EXTERN],
+            want: 1,
+        },
+    ]
+}
+
+fn holder_lines() -> List<string> {
+    [
+        "static int held_sleep(sqlite3_vfs* v, int us) {",
+        "    avra_clock_hold(1);",
+        "    int r = base->xSleep(base, us);",
+        "    avra_clock_hold(-1);",
+        "    return r;",
+        "}",
+        "static int half_sleep(sqlite3_vfs* v, int us) {",
+        "    avra_clock_hold(1);",
+        "    return base->xSleep(base, us);",
+        "}",
+        "int one_line(void) { avra_clock_hold(1); usleep(1); avra_clock_hold(-1); return 0; }",
+    ]
+}
+
+/// How many cases the keeper holds itself to: every call case, every extern case, and the holders read.
+export fn clock_cases() -> int { c_cases().length + extern_cases().length + 1 }
+
+/// The name of every case the keeper fails.
+export fn clock_misses() -> List<string> {
+    let held = holders_of(holder_lines())
+    let calls = [c.name for c in c_cases() if clock_faults("fixture", c.lines, Door.Call, []).length != c.want]
+    let externs = [c.name for c in extern_cases() if clock_faults("fixture", c.lines, Door.Extern, held).length != c.want]
+    let holders = if sorted_texts(held) == ["held_sleep", "one_line"] { [] } else { ["the holders read"] }
+    calls.concat(externs).concat(holders)
+}
+
+// ── voices ──
+
+fn unheld_voice(path: string, line: int, name: string) -> string {
+    "${path}:${line}: `${name}` blocks without holding the clock — wrap it in avra_clock_hold(1)/(-1), or say `// the clock: <why>` above it"
+}
+
+fn held_elsewhere_voice(path: string, line: int, name: string, holder: string) -> string {
+    "${path}:${line}: `${name}` says `${holder}` holds the clock for it, and no C fn of that name read here takes a hold and gives it back"
+}
