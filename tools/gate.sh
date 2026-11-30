@@ -90,6 +90,7 @@ keepers-wasm the same of KEEPERS_WASM, the browser's libraries beside it
 keepers-clock clock-holds, the keeper that reads a stopwatch, alone on its runner
 keepers-heavy-1 witness_place_kill, a tools witness too long to share (892 s on train35), alone, its budget 1500 s
 keepers-heavy-2 witness_machine_store, a tools witness too long to share (412-712 s), alone
+keepers-seat-mutants seat-mutants, a share of the program tests' `let`s each given a type its value is not and refused by check, the share moving with HEAD, a worker a core
 EOF
     splits | while IFS='|' read -r family parts what; do
         n=1
@@ -1799,6 +1800,7 @@ if compiler; then
         keepers-heavy-1) [ -x build/avra-try ] || cp build/avra build/avra-try; row witness-place-kill env AVRA_NO_SUPERVISOR_TESTS=1 sh tools/witness_place_kill.sh; planted_row witness-place-kill ;;
         keepers-heavy-2) [ -x build/avra-try ] || cp build/avra build/avra-try; row witness-machine-store env AVRA_NO_SUPERVISOR_TESTS=1 sh tools/witness_machine_store.sh; planted_row witness-machine-store ;;
         keepers-determinism) keeper_make="PART=$2/$3" keepers_run determinism ;;
+        keepers-seat-mutants) keepers_run seat-mutants ;;
         keepers-clock)
             keepers_run clock-holds
             planted_row clock-holds
