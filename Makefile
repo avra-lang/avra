@@ -1213,10 +1213,10 @@ dev-server:
 	@sh tools/bounded.sh 600 sh tools/dev_server_check.sh
 
 # THE DEV SERVER: `avra dev`'s own program (packages/dev), built by the compiler
-# beside it, which the shim and the compiler's own `dev` hand off to
+# beside it, which the shim and the compiler's own `dev` hand off to — through that
+# same hand-off, which writes the print it stands for, so `avra dev` runs it unbuilt
 dev:
-	@sh tools/capped.sh build/avra-dev-build.out 200000 env AVRA_PROGRAM_MODE=release ./avra build packages/dev || { cat build/avra-dev-build.out; exit 1; }
-	@cp packages/dev/src/main build/avra-dev.next && mv -f build/avra-dev.next build/avra-dev
+	@./avra dev --built-only
 
 # THE BOARD IN A REAL BROWSER: the same module served over an HTTP origin and
 # driven in headless Firefox, each claim checked (tools/ui-board/browser.mjs).
