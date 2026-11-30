@@ -1491,9 +1491,9 @@ _Static_assert(__builtin_types_compatible_p(__typeof__(avra_wait_gate(AVRA_RT_PT
     "avra_wait_gate: its row answers void, so its C body answers void");
 _Static_assert(__builtin_types_compatible_p(__typeof__(avra_wait_sig(AVRA_RT_I64, AVRA_RT_I64, AVRA_RT_I64)), void),
     "avra_wait_sig: its row answers void, so its C body answers void");
-_Static_assert(__builtin_types_compatible_p(__typeof__(avra_sig_hold(AVRA_RT_I64)), int64_t),
-    "avra_sig_hold: its row answers i64, so its C body answers int64_t");
-_Static_assert(__builtin_types_compatible_p(__typeof__(avra_sig_let_go(AVRA_RT_I64)), void),
+_Static_assert(__builtin_classify_type(avra_sig_hold(AVRA_RT_I64)) == AVRA_RT_POINTER,
+    "avra_sig_hold: its row answers ptr, so its C body answers a pointer");
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_sig_let_go(AVRA_RT_PTR)), void),
     "avra_sig_let_go: its row answers void, so its C body answers void");
 _Static_assert(__builtin_types_compatible_p(__typeof__(avra_wait_task(AVRA_RT_PTR, AVRA_RT_I64, AVRA_RT_I64)), void),
     "avra_wait_task: its row answers void, so its C body answers void");

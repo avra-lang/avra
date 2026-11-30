@@ -2392,23 +2392,29 @@ void avra_wait_gate(void* gate, int64_t arm, int64_t member) { waits_gate(g_curr
 void avra_wait_sig(int64_t sig, int64_t arm, int64_t member) { waits_sig(g_current, sig, arm, member); }
 
 // Signal `kind` held for the program: its disposition spent until the hold is let go, whoever waits.
-// The hold's token — the kind plus one, which `avra_sig_let_go` is handed back — or 0 where this
-// platform cannot watch the signal, so a hold is a handle and none is no handle at all.
-int64_t avra_sig_hold(int64_t kind) {
+// The hold is the address of its signal's count, which `avra_sig_let_go` is handed back — or NULL
+// where this platform cannot watch the signal, so a hold is a handle and none is no handle at all.
+void* avra_sig_hold(int64_t kind) {
     int64_t sig = avra_sig_number(kind);
-    if (sig <= 0 || sig >= NSIG) return 0;
+    if (sig <= 0 || sig >= NSIG) return NULL;
     poller_open();
-    if (!sig_arm((int)sig)) return 0;
+    if (!sig_arm((int)sig)) return NULL;
     g_sig_holds[sig]++;
-    return kind + 1;
+    return &g_sig_holds[sig];
 }
 
-// The hold `token` let go: with none left on its signal and no task waiting, the signal is the
+// The hold `held` let go: with none left on its signal and no task waiting, the signal is the
 // process's own again, and one kept for a wait that never came is dropped.
-void avra_sig_let_go(int64_t token) {
-    if (token <= 0) return;
-    int64_t sig = avra_sig_number(token - 1);
-    if (sig <= 0 || sig >= NSIG || g_sig_holds[sig] == 0) return;
+void avra_sig_let_go(void* held) {
+    int64_t* count = (int64_t*)held;
+    if (count < &g_sig_holds[1] || count >= &g_sig_holds[NSIG]) return;
+    int64_t sig = count - g_sig_holds;
+    if (g_sig_holds[sig] == 0) return;
+#if AVRA_EPOLL
+    // THE LAST HOLD TAKES IN WHAT IS STILL PENDING FIRST: a held signal the poller has not read yet is
+    // blocked in the kernel, and the disarm below unblocks it into its default action
+    if (g_sig_holds[sig] == 1 && g_signalfd >= 0) sigfd_drain();
+#endif
     if (--g_sig_holds[sig] > 0) return;
     g_sig_kept[sig] = 0;
     if (!g_sig_head[sig]) sig_disarm((int)sig);
