@@ -1,0 +1,455 @@
+From 6bb84c6107462a1d0bd92d4a6e624d428350ae86 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 30 Nov 2026 13:55:08 +0000
+Subject: [PATCH 1/2] walk: the asking process lowers nothing the cores could
+ and reads each unit's tests where they lie
+
+A file's wave lowers every top-level value a unit builds alike for every program (an instance, a module state, a collect over no closure) and each collect gathering over the walked program's closure, so the walk's survey lowers none on the asking process. The walk reads a unit's tests in place: each call's body field by field, a test whole only where its notes speak; the survey keeps each reached body's key, so none is folded twice, and a body filled by nothing lays out without asking its program.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01F8zAGcHMtsv9YJ3GQ1d5bN
+(cherry picked from commit 531803e4702a20713da97d50e77e39fdb09fdd7a)
+---
+ packages/std-avrac/src/compiler/item_ahead.av | 43 +++++++++---
+ .../std-avrac/src/compiler/item_cancels.av    | 65 ++++++++++++++++---
+ .../std-avrac/src/compiler/item_lowered.av    | 13 ++++
+ .../std-avrac/src/compiler/item_program.av    | 30 ++++++++-
+ packages/std-avrac/src/core/task_tests.av     | 12 ++++
+ .../src/core/tests/test_site_lying_test.av    | 33 ++++++++++
+ 6 files changed, 176 insertions(+), 20 deletions(-)
+ create mode 100644 packages/std-avrac/src/core/tests/test_site_lying_test.av
+
+diff --git a/packages/std-avrac/src/compiler/item_ahead.av b/packages/std-avrac/src/compiler/item_ahead.av
+index 6ffc0eb2a..604ed5021 100644
+--- a/packages/std-avrac/src/compiler/item_ahead.av
++++ b/packages/std-avrac/src/compiler/item_ahead.av
+@@ -113,7 +113,13 @@ export fn program_worked(
+             items: (_engine: QueryEngine) -> parsed.program,
+             is_known: (e, f) -> file_work_is_known(e, f, work, stands.contains(spelled_file(f))) &&
+                 walk_known(e, walks),
+-            ask: (e, f) -> file_work_done(e, f, work, stands.contains(spelled_file(f))),
++            ask: (e, f) -> file_work_done(
++                e,
++                f,
++                work,
++                stands.contains(spelled_file(f)),
++                walks?.package_name,
++            ),
+             process_count: at.process_count,
+             timed: at.timed,
+             counted: at.counted,
+@@ -390,9 +396,15 @@ fn file_work_is_known(engine: QueryEngine, file: SourceFileAddress, work: FileWo
+ 
+ /// What `work` asks of `file`, its laws standing where `vouched`: how many bodies it lowered, or
+ /// how many findings it holds.
+-fn file_work_done(engine: QueryEngine, file: SourceFileAddress, work: FileWork, vouched: bool) -> int {
++fn file_work_done(
++    engine: QueryEngine,
++    file: SourceFileAddress,
++    work: FileWork,
++    vouched: bool,
++    program: string?,
++) -> int {
+     match work {
+-        .Built -> file_worked(engine, file, vouched),
++        .Built -> file_worked(engine, file, vouched, program),
+         .Checked(package) -> file_checked(engine, file, package, vouched),
+     }
+ }
+@@ -413,13 +425,14 @@ fn file_worked_is_known(engine: QueryEngine, file: SourceFileAddress, vouched: b
+     (vouched || file_erring_is_known(engine, file)) && bodies_known(engine, file)
+ }
+ 
+-/// Every body `file` declares lowered, then, unless a verdict vouches for it, what every law finds in
++/// Every body `file` declares lowered, and each collect of it gathering over the closure of the
++/// walked package `program`, then, unless a verdict vouches for it, what every law finds in
+ /// its written items, in one process so the laws read the typing the lowering held, then what a
+ /// program's whole shape reads of the file alone: the host fns it declares, the fns its hosts are
+ /// judged against, whether it runs a statement at its top, and whether a program gathers a const of
+ /// it over its own closure, which every program's check asks of each file it reads. How many lowered.
+-fn file_worked(engine: QueryEngine, file: SourceFileAddress, vouched: bool) -> int {
+-    let lowered = bodies_lowered(engine, file)
++fn file_worked(engine: QueryEngine, file: SourceFileAddress, vouched: bool, program: string?) -> int {
++    let lowered = bodies_lowered(engine, file) + gathered_lowered(engine, file, program)
+     if !vouched { let _ = file_erring(engine, file) }
+     let _ = file_host_fns(engine, file)
+     let _ = file_bound_fns(engine, file)
+@@ -434,15 +447,16 @@ fn file_worked(engine: QueryEngine, file: SourceFileAddress, vouched: bool) -> i
+ export fn dependent_worked(engine: QueryEngine, file: SourceFileAddress) -> int {
+     let _ = file_declares(engine, file)
+     let _ = file_reads(engine, file)
+-    file_worked(engine, file, true)
++    file_worked(engine, file, true, null)
+ }
+ 
+ /// Every body `file` declares, written or generated, that the walk asks for with no layouts.
+ fn declared_bodies(engine: QueryEngine, file: SourceFileAddress) -> List<DeclaredBody> { free_bodies(engine, file).concat(method_bodies(engine, file)) }
+ 
+-/// The fns `file` declares, written then generated.
++/// The fns `file` declares, written then generated, and each top-level value a unit builds alike for
++/// every program (`built_alike`), which a walk asks for by its name as it asks for a fn.
+ fn free_bodies(engine: QueryEngine, file: SourceFileAddress) -> List<DeclaredBody> {
+-    [DeclaredBody.Free(file, d.name) for d in file_declares(engine, file).names.concat(generated_declares(engine, file).names) if d.kind == ItemKind.Fn]
++    [DeclaredBody.Free(file, d.name) for d in file_declares(engine, file).names.concat(generated_declares(engine, file).names) if d.kind == ItemKind.Fn || built_alike(engine, d)]
+ }
+ 
+ /// The methods and statics of every impl in `file` whose target takes no type parameters, written
+@@ -497,6 +511,17 @@ fn body_lowered(engine: QueryEngine, b: DeclaredBody) -> bool {
+     }
+ }
+ 
++/// Every collect `file` declares that gathers `in closure`, lowered as the program of the package
++/// `program` reads it, its facts asked as that program's walk asks them, and then those of each body
++/// only its calls name; none where no program is walked. How many lowered.
++fn gathered_lowered(engine: QueryEngine, file: SourceFileAddress, program: string?) -> int {
++    let p? = program else { return 0 }
++    [d for d in file_declares(engine, file).names.concat(generated_declares(engine, file).names) if d.kind == ItemKind.Collect &&
++        gathers_closure(engine, d) &&
++        called_units_worked(engine, body_facts(engine, BodyAsked.Gathered(file, d.name, p)))]
++        .length
++}
++
+ /// Whether the fn `file` declares as `name` takes type parameters.
+ fn is_generic_fn(engine: QueryEngine, file: SourceFileAddress, name: string) -> bool {
+     let signature? = fn_signature(engine, file, name) else { return false }
+diff --git a/packages/std-avrac/src/compiler/item_cancels.av b/packages/std-avrac/src/compiler/item_cancels.av
+index cae87715a..3087d8a66 100644
+--- a/packages/std-avrac/src/compiler/item_cancels.av
++++ b/packages/std-avrac/src/compiler/item_cancels.av
+@@ -26,6 +26,7 @@ use @std.program.hash_keyed_table.{HashKeyedTable, hash_keyed_table}
+ use @std.program.interned.{HIGH_LANE, LOW_LANE, KeyLane, key_of_lanes}
+ use @std.program.query_engine.{QueryEngine}
+ use @std.program.saved_derive.{Saved}
++use @std.program.saved_layout.{SavedRecord, SavedSource}
+ 
+ /// A body a call runs: the fn, method, static, trait's body or field default `CalledFn` names, and
+ /// for a generic one's unit, the type filling each type parameter.
+@@ -99,6 +100,26 @@ impl BodyAt {
+ }
+ 
+ /// The body a call of `c` runs.
++/// The body a call saved at `call` runs, read field by field where it lies, as `body_at` reads the
++/// call.
++fn body_lying(source: SavedSource, call: SavedRecord) -> BodyAt {
++    BodyAt {
++        file: CalledFn.file_in(source, call),
++        name: CalledFn.name_in(source, call),
++        external: CalledFn.external_in(source, call),
++        owner: CalledFn.owner_in(source, call),
++        of: CalledFn.of_in(source, call),
++        statics: CalledFn.statics_in(source, call),
++        defaulted: CalledFn.defaulted_in(source, call),
++        seat_of: CalledFn.seat_of_in(source, call),
++        given_by: CalledFn.given_by_in(source, call),
++        fills: CalledFn.fills_in(source, call),
++        bounded: CalledFn.bounded_in(source, call),
++        case_item: CalledFn.case_item_in(source, call),
++        case_index: CalledFn.case_index_in(source, call),
++    }
++}
++
+ export fn body_at(c: CalledFn) -> BodyAt {
+     BodyAt {
+         file: c.file,
+@@ -177,6 +198,19 @@ impl TaskSurvey {
+         TestsKept { checks: checks, reaching: prints_of(called) }
+     }
+ 
++    /// `kept_at` over the sites whose calls lie at `calls`: each call's body read where it lies.
++    fn kept_lying(source: SavedSource, calls: List<SavedRecord>, checks: TaskChecks) -> TestsKept {
++        if !checks.tests() { return kept_bare(checks) }
++        let bodies = [body_lying(source, c) for c in calls]
++        let keys = [b.print() for b in bodies]
++        TestsKept {
++            checks: checks,
++            reaching: sorted_prints(
++                [k for j, k in keys if self.finds_keyed(bodies[j], k, self.reaching, (f: CancelFact) -> f.may())],
++            ),
++        }
++    }
++
+     /// Whether `checks` places a test at `site`, a fn's call tested where the fn may reach a cancel
+     /// point.
+     fn keeps(site: TestSite, checks: TaskChecks) -> bool { checks.keeps(site, (c: CalledFn) -> self.reaches(c)) }
+@@ -198,8 +232,15 @@ impl TaskSurvey {
+ 
+     /// Whether `at`, or a body it reaches, holds evidence `found` answers for, kept in `known`: each
+     /// surveyed once, in one walk that stops at the first.
+-    fn finds(at: BodyAt, known: HashKeyedTable<bool>, found: fn(CancelFact) -> bool) -> bool {
+-        let key = at.print()
++    fn finds(at: BodyAt, known: HashKeyedTable<bool>, found: fn(CancelFact) -> bool) -> bool { self.finds_keyed(at, at.print(), known, found) }
++
++    /// `finds`, `at`'s key `key`.
++    fn finds_keyed(
++        at: BodyAt,
++        key: ContentHash,
++        known: HashKeyedTable<bool>,
++        found: fn(CancelFact) -> bool,
++    ) -> bool {
+         let asked = known.get(key)
+         if asked != null { return asked! }
+         let answer = self.walk_finds(at, key, known, found)
+@@ -217,11 +258,12 @@ impl TaskSurvey {
+         found: fn(CancelFact) -> bool,
+     ) -> bool {
+         mut reached = [at]
++        mut keys = [key]
+         let seen: HashKeyedTable<bool> = hash_keyed_table()
+         seen.put(key, true)
+         mut i = 0
+         while i < reached.length {
+-            let own = self.cancels(reached[i])
++            let own = self.cancels_keyed(reached[i], keys[i])
+             if found(own.own) { return true }
+             for c in own.callees {
+                 let met = c.print()
+@@ -232,16 +274,19 @@ impl TaskSurvey {
+                     continue
+                 }
+                 reached.push(c)
++                keys.push(met)
+             }
+             i = i + 1
+         }
+-        for r in reached { known.put(r.print(), false) }
++        for k in keys { known.put(k, false) }
+         false
+     }
+ 
+     /// The body `at`'s evidence, read once for the walk.
+-    fn cancels(at: BodyAt) -> BodyCancels {
+-        let key = at.print()
++    fn cancels(at: BodyAt) -> BodyCancels { self.cancels_keyed(at, at.print()) }
++
++    /// The body `at`'s evidence, its key `key`, read once for the walk.
++    fn cancels_keyed(at: BodyAt, key: ContentHash) -> BodyCancels {
+         let met = self.met.get(key)
+         if met != null { return met! }
+         let cancels = self.evidence(at)
+@@ -251,6 +296,7 @@ impl TaskSurvey {
+ 
+     /// The layout of each type filling `at`'s type parameters, absent where one isn't laid out.
+     fn laid(at: BodyAt) -> List<ParameterLayout>? {
++        if at.fills.is_empty() { return [] }
+         let program = program_of(
+             self.engine,
+             at.file,
+@@ -303,10 +349,13 @@ fn row_fact(name: string) -> CancelFact { CancelFact { parks: rt_waits(name), sp
+ fn unseen() -> BodyCancels { BodyCancels { own: CancelFact { parks: true, spins: true, links: false }, callees: [] } }
+ 
+ /// The prints of `bodies`, each once, in their order: what `TestsKept` names the reaching bodies by.
+-fn prints_of(bodies: List<BodyAt>) -> List<ContentHash> {
++fn prints_of(bodies: List<BodyAt>) -> List<ContentHash> { sorted_prints([b.print() for b in bodies]) }
++
++/// `prints`, each once, in order.
++fn sorted_prints(prints: List<ContentHash>) -> List<ContentHash> {
+     let seen: HashKeyedTable<bool> = hash_keyed_table()
+     sorted_by(
+-        [p for b in bodies for p in [b.print()] if seen.first_put(p, true)],
++        [p for p in prints if seen.first_put(p, true)],
+         (a: ContentHash, b: ContentHash) -> a.comes_before(b),
+     )
+ }
+diff --git a/packages/std-avrac/src/compiler/item_lowered.av b/packages/std-avrac/src/compiler/item_lowered.av
+index 64cfb4954..8d68ad6dc 100644
+--- a/packages/std-avrac/src/compiler/item_lowered.av
++++ b/packages/std-avrac/src/compiler/item_lowered.av
+@@ -1125,6 +1125,19 @@ fn built_where_read(engine: QueryEngine, d: DeclaredName) -> bool {
+         d.kind == ItemKind.Const && const_settlement(engine, d.file, d.name, d.item).per_program
+ }
+ 
++/// Whether the top-level value `d` declares is built by a unit every program reads alike, called with
++/// nothing where it's read: a component's instance, a module `state`, and a `collect` that gathers
++/// nothing over a program's own closure. A fn is no value here, and every other declaration is built
++/// by no unit or by one each program makes its own.
++fn built_alike(engine: QueryEngine, d: DeclaredName) -> bool {
++    match d.kind {
++        .Const -> built_instance(engine, d),
++        .State -> state_type(engine, d) != null,
++        .Collect -> collected(engine, d.file, d.name, "") != null && !gathers_closure(engine, d),
++        .Fn or .Record or .Enum or .Named or .Alias or .Trait or .Component or .Syntax or .CollectEnum or .Ctx -> false,
++    }
++}
++
+ /// Whether the `const` `d` is a component's instance, whose value its unit builds where it's read.
+ fn built_instance(engine: QueryEngine, d: DeclaredName) -> bool {
+     d.kind == ItemKind.Const && file_instances(engine, d.file).any(it.name == d.name)
+diff --git a/packages/std-avrac/src/compiler/item_program.av b/packages/std-avrac/src/compiler/item_program.av
+index 06b3d26f9..d5d5e1b09 100644
+--- a/packages/std-avrac/src/compiler/item_program.av
++++ b/packages/std-avrac/src/compiler/item_program.av
+@@ -2585,6 +2585,31 @@ impl FactsAt {
+ 
+     fn tests() -> List<TestHeld> { if UnitFacts.tests_in_place(self.source, self.lies).length == 0 { [] } else { UnitFacts.tests_in(self.source, self.lies) } }
+ 
++    /// Which of the tests of the body and its lambdas `survey` places as `checks` names them.
++    fn kept_by(survey: TaskSurvey, checks: TaskChecks) -> TestsKept { survey.kept_lying(self.source, self.test_calls(), checks) }
++
++    /// Why the body isn't lowered with the tests `kept` placed: the first note it carries; absent
++    /// where it is.
++    fn unmade(kept: TestsKept) -> string? { facts_unmade(self.missing(), self.tests_noted(), kept) }
++
++    /// Each call a test of the body, or of one of its lambdas, follows, where it lies.
++    fn test_calls() -> List<SavedRecord> {
++        let own = UnitFacts.tests_in_place(self.source, self.lies)
++        let lifted = UnitFacts.lift_sites_in_place(self.source, self.lies)
++        let sites = [TestHeld.site_in_place(self.source, own.record_in(self.source, i)) for i in 0..own.length]
++            .concat(
++                [l.record_in(self.source, j) for i in 0..lifted.length for l in [lifted.list_in(self.source, i)] for j in 0..l.length],
++            )
++        [c! for s in sites for c in [TestSite.call_lying(self.source, s)] if c != null]
++    }
++
++    /// The tests of the body that note something wasn't lowered, each read whole; a test noting
++    /// nothing is left where it lies.
++    fn tests_noted() -> List<TestHeld> {
++        let own = UnitFacts.tests_in_place(self.source, self.lies)
++        [TestHeld.read_from(self.source, t) for i in 0..own.length for t in [own.record_in(self.source, i)] if Noted.notes_in_place(self.source, TestHeld.noted_in_place(self.source, t)).length > 0]
++    }
++
+     /// Every site a test of the body, `tests`, or of its lambdas stands at.
+     fn sites_with(tests: List<TestHeld>) -> List<TestSite> {
+         let own = [t.site for t in tests]
+@@ -2791,9 +2816,8 @@ fn walked(
+                 continue
+             }
+             let facts = facts_lying(engine, c)
+-            let tests = facts?.tests() ?? []
+-            let kept = survey.kept_at(facts?.sites_with(tests) ?? [], checks)
+-            let why = if facts == null { no_body_here() } else { facts_unmade(facts!.missing(), tests, kept) }
++            let kept = facts?.kept_by(survey, checks) ?? survey.kept_at([], checks)
++            let why = if facts == null { no_body_here() } else { facts!.unmade(kept) }
+             if why != null {
+                 let gone = Missed {
+                     symbol: c.symbol,
+diff --git a/packages/std-avrac/src/core/task_tests.av b/packages/std-avrac/src/core/task_tests.av
+index e1b45f5f8..8c827182f 100644
+--- a/packages/std-avrac/src/core/task_tests.av
++++ b/packages/std-avrac/src/core/task_tests.av
+@@ -5,6 +5,7 @@
+ //! kept. No register a test mints is read outside it.
+ use @std.meta.{derive}
+ use @std.program.saved_derive.{Saved}
++use @std.program.saved_layout.{SavedRecord, SavedSlots, SavedSource}
+ 
+ /// Where a task test stands, and what it waits on.
+ @derive(Saved)
+@@ -22,8 +23,19 @@ impl TestSite {
+     fn callee() -> CalledFn? {
+         match self { .Calls(c) -> c, _ -> null }
+     }
++
++    /// The call the site saved at `site` follows, where it lies, read by nothing else; absent for a
++    /// site that follows no call. A variant is saved under its place in this declaration.
++    static fn call_lying(source: SavedSource, site: SavedRecord) -> SavedRecord? {
++        if site.variant_within(SITE_KINDS) != CALLS_SITE { return null }
++        site.record_in(source, 0)
++    }
+ }
+ 
++/// How many kinds of site there are, and the place of `Calls` among them, as a saved site says them.
++const SITE_KINDS: int = 3
++const CALLS_SITE: int = 1
++
+ /// A task test held beside a body: its site, how many of the body's instructions stand before it,
+ /// its own instructions, its `count` registers from `first`, and what it noted wasn't lowered, after
+ /// `missed_at` of the body's notes.
+diff --git a/packages/std-avrac/src/core/tests/test_site_lying_test.av b/packages/std-avrac/src/core/tests/test_site_lying_test.av
+new file mode 100644
+index 000000000..21c138b7b
+--- /dev/null
++++ b/packages/std-avrac/src/core/tests/test_site_lying_test.av
+@@ -0,0 +1,33 @@
++// A TEST'S CALL IS READ WHERE IT LIES: `TestSite.call_lying` reads a saved site's variant by its
++// number, so a site that follows a call answers that call's record and every other answers none.
++use core.{CalledFn, TestSite}
++use @std.program.address.{source_file}
++use @std.program.saved_layout.{SavedSource, saved_root_record}
++
++/// The symbol of the call the site `site` follows, read where its saved bytes lie; absent where it
++/// lies none.
++fn lying(site: TestSite) -> string? {
++    let bytes = site.saved_bytes()
++    let source = SavedSource.InMemory(bytes)
++    let call? = TestSite.call_lying(source, saved_root_record(source, bytes.length)) else { return null }
++    CalledFn.symbol_in(source, call)
++}
++
++/// A call of the fn `symbol` names.
++fn call_of(symbol: string) -> CalledFn {
++    CalledFn {
++        file: source_file("app", "src/main.av"),
++        name: "f",
++        symbol: symbol,
++        external: false,
++        plain: true,
++    }
++}
++
++spec "core/task tests — a site's call read where it lies" {
++    given "a site saved alone" {
++        then "a call's site lies its call" { lying(TestSite.Calls(call_of("app_f"))) == "app_f" }
++        then "a site that waits lies no call" { lying(TestSite.Waits) == null }
++        then "a back edge's tick lies no call" { lying(TestSite.Ticks) == null }
++    }
++}
+-- 
+2.43.0
+
+
+From 30d01571d82c6f73d3c89638e111e8ae30c4730d Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 30 Nov 2026 15:04:58 +0000
+Subject: [PATCH 2/2] cancel_reach: one instance's symbol over two fills laid
+ out alike, each call keeping its own test
+
+Two record types of one layout fill one generic fn's unit, so its two calls share a symbol while their bodies' keys differ; the walk keeps the test after each. Witnessed failing with the walk reading a call's body once per symbol (28/29).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01F8zAGcHMtsv9YJ3GQ1d5bN
+(cherry picked from commit 0d70e1bae64ada749a54c5f097ec87e72d16026e)
+---
+ .../src/compiler/tests/cancel_reach_test.av   | 30 +++++++++++++++++++
+ 1 file changed, 30 insertions(+)
+
+diff --git a/packages/std-avrac/src/compiler/tests/cancel_reach_test.av b/packages/std-avrac/src/compiler/tests/cancel_reach_test.av
+index 932eb0a5b..e67aadf7f 100644
+--- a/packages/std-avrac/src/compiler/tests/cancel_reach_test.av
++++ b/packages/std-avrac/src/compiler/tests/cancel_reach_test.av
+@@ -447,3 +447,33 @@ spec "compiler/cancel_reach — nodes that call without a call node" {
+     }
+ }
+ 
++/// How many task tests the fn `name` of the program `lines` write places, read off its IR.
++fn tests_placed(lines: List<string>, name: string) -> int {
++    let body = ir_text(lines).split("\nfn ").find(it.contains(".${name}("))
++    (body ?? "").split("flag unwinding").length - 1
++}
++
++spec "compiler/cancel_reach — one symbol, two bodies" {
++    then "two fills laid out alike share an instance's symbol, and each call of it keeps its test" {
++        tests_placed(
++            napping()
++                .concat(
++                    [
++                        "type A = { n: int, s: string }",
++                        "type B = { m: int, t: string }",
++                        "fn held<T>(x: T) -> T {",
++                        "    nap()",
++                        "    x",
++                        "}",
++                        "fn both() -> int {",
++                        "    let a = held(A { n: 1, s: \"a\" })",
++                        "    let b = held(B { m: 2, t: \"b\" })",
++                        "    a.n + b.m",
++                        "}",
++                        "both()",
++                    ],
++                ),
++            "both",
++        ) == 2
++    }
++}
+-- 
+2.43.0
+

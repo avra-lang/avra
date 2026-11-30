@@ -1,0 +1,162 @@
+From 0a410d4379142734bdac1aba0c85edbae76df7c5 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 30 Nov 2026 14:07:32 +0000
+Subject: [PATCH] memory: a cell's value answered at its last touch moves out
+ of the cell
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+A `mut` local answered where its cell is read for the last time was loaded, retained, and the cell then released — a move at last use paid as a count pair. The load now takes the cell's reference (`cell_forget`) when it is the cell's last touch, at the cell's own nesting, the cell reached only by loads, stores and rows, and no other load of it read past it. Witness: memory/tests/cell_moved_out, eval == native.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01F8zAGeYYGEXEEfEXMUmvQK
+(cherry picked from commit 005f97b3e6e859610bb4303c73402f3eff9909e4)
+---
+ .../std-avrac/src/compiler/memory/memory.av   | 32 ++++++++++-
+ .../memory/tests/cell_moved_out/avra.toml     |  3 +
+ .../memory/tests/cell_moved_out/src/main.av   | 56 +++++++++++++++++++
+ .../tests/cell_moved_out/src/main.expected    |  1 +
+ 4 files changed, 90 insertions(+), 2 deletions(-)
+ create mode 100644 packages/std-avrac/src/compiler/memory/tests/cell_moved_out/avra.toml
+ create mode 100644 packages/std-avrac/src/compiler/memory/tests/cell_moved_out/src/main.av
+ create mode 100644 packages/std-avrac/src/compiler/memory/tests/cell_moved_out/src/main.expected
+
+diff --git a/packages/std-avrac/src/compiler/memory/memory.av b/packages/std-avrac/src/compiler/memory/memory.av
+index d7e1fa332..0e6623e9f 100644
+--- a/packages/std-avrac/src/compiler/memory/memory.av
++++ b/packages/std-avrac/src/compiler/memory/memory.av
+@@ -454,8 +454,13 @@ fn memory_ins(
+                         slot,
+                         false,
+                     ) {
+-                    noted("retain: a load that outlives its cell", 1)
+-                    out.push(Ins.Retain(dst))
++                    if life.empties(slot, dst, at) {
++                        noted("moved: out of a cell read for the last time", 1)
++                        out.push(cell_forget(slot))
++                    } else {
++                        noted("retain: a load that outlives its cell", 1)
++                        out.push(Ins.Retain(dst))
++                    }
+                     manages(layouts, open_scopes, i)
+                 }
+             },
+@@ -1038,6 +1043,14 @@ fn level_span(ins: List<Ins>, from: int, to: int) -> bool {
+     depth == 0
+ }
+ 
++/// Whether `i` reaches a cell only as a cell: a load, a store or a row's.
++fn cell_step(i: Ins) -> bool {
++    match i {
++        .Load(_, _) or .Store(_, _) or .CallRt(_, _, _) or .CallRtVoid(_, _) -> true,
++        rest -> false,
++    }
++}
++
+ /// Whether `i` reads `r`.
+ fn touches(i: Ins, r: Reg) -> bool {
+     reads_reg(i, r)
+@@ -1823,6 +1836,21 @@ impl Lives {
+         level_span(self.ins, d, at)
+     }
+ 
++    /// Whether the load of `slot` into `dst` at `at` may take the cell's reference: the cell's last
++    /// touch, at the cell's own nesting, every touch before it a load, a store or a row's, and no
++    /// other load of it read past it.
++    fn empties(slot: Reg, dst: Reg, at: int) -> bool {
++        level_span(self.ins, self.defs[slot.index], at) &&
++            !self.touched_after(slot, at) &&
++            [i for i in self.ins.slice(0, at) if reads_reg(i, slot)].all(cell_step(it)) &&
++            !self.borrowed_past(slot, dst, at)
++    }
++
++    /// Whether an instruction after `at` reads `slot`.
++    fn touched_after(slot: Reg, at: int) -> bool {
++        (at + 1..self.ins.length).any(reads_reg(self.ins[it], slot))
++    }
++
+     /// Whether, after `at`, the cell is next touched by a store into it,
+     /// with no bracket or exit between.
+     fn refilled(slot: Reg, at: int) -> bool {
+diff --git a/packages/std-avrac/src/compiler/memory/tests/cell_moved_out/avra.toml b/packages/std-avrac/src/compiler/memory/tests/cell_moved_out/avra.toml
+new file mode 100644
+index 000000000..750d34038
+--- /dev/null
++++ b/packages/std-avrac/src/compiler/memory/tests/cell_moved_out/avra.toml
+@@ -0,0 +1,3 @@
++[package]
++name = "cell_moved_out"
++version = "0.1.0"
+diff --git a/packages/std-avrac/src/compiler/memory/tests/cell_moved_out/src/main.av b/packages/std-avrac/src/compiler/memory/tests/cell_moved_out/src/main.av
+new file mode 100644
+index 000000000..086ed1edb
+--- /dev/null
++++ b/packages/std-avrac/src/compiler/memory/tests/cell_moved_out/src/main.av
+@@ -0,0 +1,56 @@
++// proves: a cell's value answered where the cell is read for the last time moves out of the cell —
++// no retain, the cell forgotten (`collected`, the shape of `@std/program`'s `placed_reads`) — while a
++// load the cell is touched after still takes its own reference (`kept`), and both answer the same in
++// either engine.
++use @std.avrac.testing.{ir_of}
++use @std.avrac.compiler.lower.{Body}
++use @std.avrac.core.{Ins}
++use @std.text.{from_codepoint}
++
++let lines = [
++    "fn collected(n: int) -> List<int> {",
++    "    mut out: List<int> = []",
++    "    for r in 0..n { out.push(r) }",
++    "    out",
++    "}",
++    "fn kept(n: int) -> int {",
++    "    mut out: List<int> = []",
++    "    for r in 0..n { out.push(r) }",
++    "    let first = out",
++    "    out.push(9)",
++    "    first.length + out.length",
++    "}",
++    "collected(3).length + kept(2)",
++]
++
++let fns = ir_of(lines.join(from_codepoint(10))).fns
++
++/// How many retains the body whose name ends `name` makes.
++fn retains(fns: List<Body>, name: string) -> int {
++    [i for b in fns if b.name.ends_with(name) for i in b.ins if i is .Retain].length
++}
++
++/// Whether the body whose name ends `name` forgets a cell.
++fn forgets(fns: List<Body>, name: string) -> bool {
++    fns.any((b) -> b.name.ends_with(name) && b.ins.any((i) -> forgotten(i)))
++}
++
++fn forgotten(i: Ins) -> bool {
++    match i { .CallRtVoid(callee, _) -> callee == "avra_cell_forget", rest -> false }
++}
++
++fn collected(n: int) -> List<int> {
++    mut out: List<int> = []
++    for r in 0..n { out.push(r) }
++    out
++}
++
++fn kept(n: int) -> int {
++    mut out: List<int> = []
++    for r in 0..n { out.push(r) }
++    let first = out
++    out.push(9)
++    first.length + out.length
++}
++
++"collected ${retains(fns, ".collected")} ${forgets(fns, ".collected")} kept ${retains(fns, ".kept")} ${forgets(fns, ".kept")} answers ${collected(3).length} ${kept(2)}"
+diff --git a/packages/std-avrac/src/compiler/memory/tests/cell_moved_out/src/main.expected b/packages/std-avrac/src/compiler/memory/tests/cell_moved_out/src/main.expected
+new file mode 100644
+index 000000000..6495fdaae
+--- /dev/null
++++ b/packages/std-avrac/src/compiler/memory/tests/cell_moved_out/src/main.expected
+@@ -0,0 +1 @@
++collected 0 true kept 1 false answers 3 5
+-- 
+2.43.0
+
