@@ -49,6 +49,7 @@
 #include <errno.h>
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
+#include <mach-o/getsect.h>
 #include <malloc/malloc.h>
 #elif defined(__wasm32__)
 #include <malloc.h>
@@ -338,6 +339,11 @@ static intptr_t image_slide(void) {
 #endif
 }
 
+// The bytes of the box a runtime row minted last: the census charges them to the site that asked
+// (AvraCensusRow), right after the row. A shipping runtime keeps it at zero, so a program built for
+// the census links against either.
+int64_t avra_census_last_bytes = 0;
+
 // THE CENSUS (build with -DAVRA_CENSUS; `make census`): exact call
 // counts, not a sample. Refcount traffic is the compiler's largest
 // single cost, and a sampling profiler charges a cascade to whoever
@@ -395,9 +401,6 @@ void note_push(void* site) {
     Site* s = site_in(g_push_sites, &g_push_slots, site);
     if (s) s->made++;
 }
-
-// The bytes of the box minted last: a type label is noted right after the row that minted it.
-static int64_t g_last_box_bytes = 0;
 
 // Blocks asked for, by size: 16-byte steps up to 1024 (the slabs' sizes), then powers of two.
 #define SIZE_ROWS 96
@@ -460,7 +463,7 @@ static void pair_in(Pair* table, int64_t size, int64_t* slots, void* made, void*
 static void report_pairs(const char* label, Pair* table, int64_t size, intptr_t slide);
 
 static void note_made(void* site, void* up, int64_t bytes) {
-    g_last_box_bytes = bytes;
+    avra_census_last_bytes = bytes;
     g_last_made_site = site;
     note_block(bytes);
     if (g_freed_at != NULL) {
@@ -529,35 +532,75 @@ void note_release(void* box, void* site) {
 static Site g_streq_sites[SITES];
 static int64_t g_streq_slots = 0;
 
-// Boxes a row answered owned, by what they are: each label is a type
-// and the row (`List<int> by avra_array_sized`), counted where the
-// backend was asked to (AVRA_CENSUS_TYPES), keyed by the label's address.
-static Site g_type_sites[SITES];
-static int64_t g_type_slots = 0;
-// The same boxes by the Avra code that asked for them, each site keeping its label: a label that
-// names a machine type (`List<int>`, `[]`) says what the box is only beside where it was made.
-static Site g_type_at_sites[SITES];
-static int64_t g_type_at_slots = 0;
-
-// Runtime rows a body called, by the body's call site, each site keeping the row's name: where the
-// read, write and count traffic is asked for.
-static Site g_row_sites[SITES];
-static int64_t g_row_slots = 0;
-
 // A table's heaviest sites with their labels, most first; a printed row is spent.
 static int by_made_first(const void* a, const void* b);
 
-static void report_labelled_sites(const char* name, Site* tbl, int limit, intptr_t slide) {
-    Site* rows = malloc(sizeof(Site) * (size_t)(SITES / 2 + 1));
+// The census's per-site records the backend filed in the main image (AvraCensusRow, avra_box.h):
+// every runtime row a body called, by the body and the row's name, and every box a row answered
+// owned, by the body and the box's label.
+#if defined(__APPLE__)
+static AvraCensusRow* census_records(size_t* n) {
+    unsigned long bytes = 0;
+    const struct mach_header_64* header = (const struct mach_header_64*)_dyld_get_image_header(0);
+    uint8_t* at = header ? getsectiondata(header, AVRA_CENSUS_MACHO_SEGMENT, AVRA_CENSUS_MACHO_SECTION, &bytes) : NULL;
+    *n = at ? bytes / sizeof(AvraCensusRow) : 0;
+    return (AvraCensusRow*)at;
+}
+#elif defined(__wasm32__)
+static AvraCensusRow* census_records(size_t* n) {
+    *n = 0;
+    return NULL;
+}
+#else
+extern AvraCensusRow __start_avra_census[] __attribute__((weak));
+extern AvraCensusRow __stop_avra_census[] __attribute__((weak));
+static AvraCensusRow* census_records(size_t* n) {
+    *n = __start_avra_census ? (size_t)(__stop_avra_census - __start_avra_census) : 0;
+    return __start_avra_census;
+}
+#endif
+
+// The records of `kind` that counted, as `*n` sites keyed by their fn — `by_label`, by their label —
+// each keeping its label. Freed by the caller.
+static Site* record_sites(int64_t kind, int by_label, int64_t* n) {
+    size_t records = 0;
+    AvraCensusRow* r = census_records(&records);
+    Site* rows = malloc(sizeof(Site) * (records + 1));
+    *n = 0;
+    if (!rows) return NULL;
+    for (size_t i = 0; i < records; i++) {
+        if (r[i].kind != kind || r[i].made <= 0) continue;
+        void* label = (void*)(uintptr_t)r[i].label;
+        rows[(*n)++] = (Site){ .site = by_label ? label : (void*)(uintptr_t)r[i].fn, .made = r[i].made,
+                               .count = r[i].bytes, .sample = label };
+    }
+    return rows;
+}
+
+// `n` sites, heaviest first, at most `limit` said under `name`; the list is freed.
+static void sites_said(const char* name, Site* rows, int64_t n, int limit, intptr_t slide) {
     if (!rows) return;
-    int64_t n = 0;
-    for (int i = 0; i < SITES; i++) if (tbl[i].site && tbl[i].made > 0) rows[n++] = tbl[i];
     qsort(rows, (size_t)n, sizeof(Site), by_made_first);
     for (int64_t i = 0; i < n && i < limit; i++) {
         avra_say("%s: site %p %lld %lldB %s\n", name, (void*)((char*)rows[i].site - slide), (long long)rows[i].made,
                 (long long)rows[i].count, rows[i].sample ? (const char*)rows[i].sample : "-");
     }
     free(rows);
+}
+
+static void report_labelled_sites(const char* name, Site* tbl, int limit, intptr_t slide) {
+    Site* rows = malloc(sizeof(Site) * (size_t)(SITES / 2 + 1));
+    if (!rows) return;
+    int64_t n = 0;
+    for (int i = 0; i < SITES; i++) if (tbl[i].site && tbl[i].made > 0) rows[n++] = tbl[i];
+    sites_said(name, rows, n, limit, slide);
+}
+
+// The records of `kind`, by the fn each stands in.
+static void report_records(const char* name, int64_t kind, int limit, intptr_t slide) {
+    int64_t n = 0;
+    Site* rows = record_sites(kind, 0, &n);
+    sites_said(name, rows, n, limit, slide);
 }
 
 static int by_label(const void* a, const void* b) {
@@ -577,11 +620,10 @@ static int by_made(const void* a, const void* b) {
 // The labels with the most boxes, most first. One label stands at
 // one address per module that spells it, so equal texts are summed.
 static void report_types(int limit) {
-    if (g_type_slots == 0) return;
-    Site* rows = malloc((size_t)g_type_slots * sizeof(Site));
-    if (!rows) return;
     int64_t n = 0;
-    for (int i = 0; i < SITES; i++) if (g_type_sites[i].site) rows[n++] = g_type_sites[i];
+    Site* rows = record_sites(AVRA_CENSUS_BOX, 1, &n);
+    if (!rows) return;
+    if (n == 0) { free(rows); return; }
     qsort(rows, (size_t)n, sizeof(Site), by_label);
     int64_t merged = 0;
     for (int64_t i = 0; i < n; i++) {
@@ -728,9 +770,9 @@ static void acc_report(void) {
         report_made("empty-grown", g_empty_grown_sites, top ? (int)avra_number(top, 10) : 30, slide);
         report_made("insist", g_insist_sites, top ? (int)avra_number(top, 10) : 20, slide);
         report_made("retain", g_retain_sites, top ? (int)avra_number(top, 10) : 20, slide);
-        report_labelled_sites("typed", g_type_at_sites, top ? (int)avra_number(top, 10) : 30, slide);
+        report_records("typed", AVRA_CENSUS_BOX, top ? (int)avra_number(top, 10) : 30, slide);
         const char* rows_top = getenv(AVRA_SET_CENSUS_ROWS_TOP);
-        report_labelled_sites("rowcall", g_row_sites, rows_top ? (int)avra_number(rows_top, 10) : 30, slide);
+        report_records("rowcall", AVRA_CENSUS_ROWCALL, rows_top ? (int)avra_number(rows_top, 10) : 30, slide);
         report_made("streq", g_streq_sites, top ? (int)avra_number(top, 10) : 30, slide);
         report_made("empty-open", g_empty_open_sites, top ? (int)avra_number(top, 10) : 30, slide);
         report_pairs("move", g_move_pairs, SITE_PAIRS, slide);
@@ -853,32 +895,6 @@ static void acc_settled(void) {
 }
 
 static inline int accounting(void) { return g_acc_on; }
-
-// A box a runtime row just minted, named by `label`: counted by a census
-// build, nothing in a shipping one. The calls exist only in a program
-// the backend built with AVRA_CENSUS_TYPES set.
-void avra_census_row(const char* label) {
-#ifdef AVRA_CENSUS
-    if (!g_sites_census) return;
-    Site* at = site_in(g_row_sites, &g_row_slots, __builtin_return_address(0));
-    if (at) { at->made++; at->sample = (void*)(uintptr_t)label; }
-#else
-    (void)label;
-#endif
-}
-
-void avra_census_box(const char* label) {
-#ifdef AVRA_CENSUS
-    Site* s = site_in(g_type_sites, &g_type_slots, (void*)(uintptr_t)label);
-    if (s) { s->made++; s->count += g_last_box_bytes; }
-    if (g_sites_census) {
-        Site* at = site_in(g_type_at_sites, &g_type_at_slots, __builtin_return_address(0));
-        if (at) { at->made++; at->count += g_last_box_bytes; at->sample = (void*)(uintptr_t)label; }
-    }
-#else
-    (void)label;
-#endif
-}
 
 // EVERY BOX AND BUFFER ALIVE, in bytes, counted whether or not the
 // report is on: a settlement's memory ceiling reads it, so it is

@@ -149,4 +149,14 @@ typedef struct { const void* code; const char* site; } AvraSiteRow;
 #define AVRA_SITES_MACHO_SECTION "__avra_sites"
 #define AVRA_SITES_ELF_SECTION "avra_sites"
 
+// A CENSUS SITE'S RECORD: a census build's backend files one for each site it counts in the section
+// named here, and the code standing there bumps it in place (backend/llvm_wrapper.c
+// `census_counted`). `made` is how often the site ran, `bytes` what it was charged, `kind` what it
+// counts, `label` its words and `fn` the fn it stands in. The census reads the section at exit.
+typedef struct { int64_t made; int64_t bytes; int64_t kind; const char* label; const void* fn; } AvraCensusRow;
+enum { AVRA_CENSUS_ROWCALL = 1, AVRA_CENSUS_BOX = 2 };
+#define AVRA_CENSUS_MACHO_SEGMENT "__DATA"
+#define AVRA_CENSUS_MACHO_SECTION "__avra_census"
+#define AVRA_CENSUS_ELF_SECTION "avra_census"
+
 #endif
