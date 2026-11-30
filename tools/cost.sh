@@ -201,6 +201,8 @@ counted() {
     # THE LEDGER RIDES ITS COUNTED RUN: an instrument moves no count (the census's quiet mark), so a run
     # whose workload keeps a ledger asks for its passes, and its pass rows are its ledger twin's
     if [ -n "${ledger:-}" ]; then sub=$1; shift; set -- "$sub" --passes --passes-rows "$@"; fi
+    # THE READS RIDE IT TOO: the cli's cold check, unlaid, says each query's longest read list
+    if [ -n "${read_lists:-}" ]; then sub=$1; shift; set -- "$sub" --read-lists "$@"; fi
     machine=0
     [ "${store:-off}" = off ] || machine=1
     sleep 3
@@ -216,6 +218,11 @@ counted() {
         sh "$root/tools/memcap.sh" "${COST_CAP_MB:-8000}" taskset -c 0 build/avra "$@" \
         > "$root/$out/$name.stdout" 2> "$root/$out/$name.out") || {
         tail -20 "$out/$name.out"; echo "cost: $name failed ($*)"; exit 1; }
+    if [ -n "${read_lists:-}" ]; then
+        awk '$1 == "read-list" && NF == 4 && $4 ~ /^[0-9]+$/ { print "reads:-:check-cli " $2 " " $4 }' "$out/$name.out" >> "$out/rows"
+        grep -q '^reads:' "$out/rows" || { echo "cost: $name said no read list"; exit 1; }
+        grep -v '^read-list' "$out/$name.out" > "$out/$name.out.counted" && mv "$out/$name.out.counted" "$out/$name.out"
+    fi
     if [ -n "${ledger:-}" ]; then
         grep -E '^(pass-row|counts: |worked: )' "$out/$name.out" > "$out/ledger-$name.out" || :
         grep -q '^pass-row' "$out/ledger-$name.out" || { echo "cost: $name printed no pass rows"; exit 1; }
@@ -352,7 +359,7 @@ noop_check() {
     mv "$place/noop-held/cache" "$cache"
     cp -a "$place/noop-held/edited" "$src/$edited"
     find "$place/noop-held" -delete
-    ledger=
+    ledger= read_lists=
     counted noop-check check --counts packages/cli
 }
 
@@ -651,10 +658,12 @@ measure() {
         # the same whichever part, or which run before it, the measurement holds
         if [ "$store" = laid ]; then laid; else unlaid; fi
         # every workload but the laid one keeps a ledger, and its counted run carries it
-        ledger=
+        ledger= read_lists=
         [ "$how" != counted ] || [ "$in_part" = laid ] || ledger=1
+        [ "$how" != counted ] || [ "$name" != check-cli ] || read_lists=1
         # shellcheck disable=SC2086
         $how "$lname" $command
+        read_lists=
         [ "$how" = ledgered ] || [ "$census" = none ] || resolved "$name"
         # THE LAID NOOP: the laid check again over the store it left, the std answers still laid
         # beside the compiler — what a user's second `avra check` does, the toolchain's std vouched for
