@@ -720,6 +720,7 @@ fn binary_asked(
         wasm_opt: t.wasm_opt,
         fallback: t.fallback && t.wasm_opt != "",
         shrunk: mode.shrunk,
+        builtins: t.builtins,
         tools: tools_marked([t.linker, t.wasm_opt].concat([s.path for s in t.tools])),
     }
 }
@@ -727,17 +728,18 @@ fn binary_asked(
 /// The words a link for the non-host target `t` names starts with, its binary landing at `stem`.
 fn target_link_head(t: Toolchain, stem: string) -> List<string> {
     match platform_of(t.target) {
-        .Wasm -> wasm_link_head(t.target, t.reactor, t.debug),
+        .Wasm -> wasm_link_head(t.target, t.reactor, t.debug, t.libc),
         .Apple(_) -> apple_link_head(t.target, t.sysroot, stem),
         .Native -> ["--target=${t.target}"].concat(native_link_head(false, t.ld, [], stem)),
     }
 }
 
 /// The words a link for the non-host target `target` ends with: its runtime archive `runtime`, what
-/// the platform links beside it, and the binary it writes at `out`.
-fn target_link_tail(target: string, runtime: string, out: string) -> List<string> {
+/// the platform links beside it — a wasm module the compiler's `builtins` — and the binary it writes
+/// at `out`.
+fn target_link_tail(target: string, runtime: string, builtins: string, out: string) -> List<string> {
     match platform_of(target) {
-        .Wasm -> wasm_link_tail(runtime, out),
+        .Wasm -> wasm_link_tail(runtime, builtins, out),
         .Apple(_) -> apple_link_tail(runtime, out),
         .Native -> [runtime, "-lm", "-o", out],
     }
@@ -853,6 +855,7 @@ fn binary_question(engine: QueryEngine, asked: BinaryAsked) -> Question {
         asked.wasm_opt,
         asked.fallback,
         asked.shrunk,
+        asked.builtins,
         asked.placed,
         asked.tools,
     )
@@ -982,6 +985,8 @@ type BinaryAsked = {
     fallback: bool = false,
     /// Whether a wasm module ships shrunk by the optimizer: a release's, never a dev build's.
     shrunk: bool = false,
+    /// The compiler's builtins archive a wasm link names; empty for any other.
+    builtins: string = "",
     /// The directory the binary is placed in, from `dir`: where a layered binary finds its layers
     /// from when it's run there.
     placed: string = "",
@@ -1079,6 +1084,7 @@ fn program_binary(
     wasm_opt: string,
     fallback: bool,
     shrunk: bool,
+    builtins: string,
     placed: string,
     tools: List<string>,
 ) -> BuiltBinary {
@@ -1100,6 +1106,7 @@ fn program_binary(
             wasm_opt: wasm_opt,
             fallback: fallback,
             shrunk: shrunk,
+            builtins: builtins,
             placed: placed,
             tools: tools,
         },
@@ -1236,6 +1243,7 @@ fn standing_binary(engine: QueryEngine, asked: BinaryAsked) -> BuiltBinary {
         asked.wasm_opt,
         asked.fallback,
         asked.shrunk,
+        asked.builtins,
         asked.placed,
         asked.tools,
     )
@@ -3764,7 +3772,7 @@ fn target_refused(asked: BinaryAsked, objects: List<string>, stem: string) -> st
             .head
             .concat(objects)
             .concat(asked.words)
-            .concat(target_link_tail(asked.target, asked.runtime, stem)),
+            .concat(target_link_tail(asked.target, asked.runtime, asked.builtins, stem)),
         stem,
         link_bytes(inputs, ""),
         asked.linker,
