@@ -55,7 +55,7 @@ use query_engine.{
     MovedRead,
     QueryDefinition,
     QueryEngine,
-    answers_decoded,
+    answer_decoded,
     answers_held,
     held_bool,
     held_file,
@@ -74,7 +74,7 @@ use answer_record.{Question, content_hash}
 use read_memo.{AskedMemo, asked_memo}
 use pass.{Pass, pass_code, pass_named, pass_words}
 use hash_keyed_table.{HashKeyedTable, hash_keyed_table}
-use held_values.{HeldValues, held_values}
+use held_values.{HeldValues, held_values, held_values_whole}
 use saved_derive.{
     FOLDED,
     FOLD_LANE,
@@ -184,6 +184,10 @@ export fn cut_parted_query(f: Fn, pass: string) -> Declared { remembered(f, fals
 /// `<name>_part(engine, …, part_name)`. A reader of one part stands when other parts change.
 export fn parted_query(f: Fn, pass: string) -> Declared { remembered(f, false, part_door(f), false, false, pass) }
 
+/// `@whole_query(pass)`: a query whose answers this process holds whole, outside the budget other
+/// held tables turn under: one read back by many units is read once, and held for the run.
+export fn whole_query(f: Fn, pass: string) -> Declared { remembered(f, false, [], false, false, pass, whole: true) }
+
 /// `@folded_query(step)`: a query whose answer is folded forward from its last one by `step`.
 export fn folded_query(f: Fn, step: Fn, pass: string) -> Declared {
     let problems = step_problems(f, step)
@@ -198,6 +202,7 @@ fn remembered(
     folds: bool,
     cuts: bool,
     pass: string,
+    whole: bool = false,
 ) -> Declared {
     let named = pass_named(pass)
     let problems = problems_of(f).concat(if named == null { [no_such_pass(f, pass)] } else { [] })
@@ -205,7 +210,7 @@ fn remembered(
     let made = [
         Directive { twin: "", name: f.name, at: f.at, wraps: true, source: asking_wrapper(f) },
     ]
-        .concat(held_answers(f))
+        .concat(held_answers(f, whole))
         .concat(held_questions(f))
         .concat(
             [
@@ -308,11 +313,14 @@ fn folded_door(f: Fn) -> string { "${f.name}_folded" }
 /// holds a cell, which each reader must make its own.
 fn answer_held(f: Fn) -> bool { !holds_a_cell(saved_shape(f.answers)!) }
 
-/// The table of what each answer of `f` read back as, by the answer's hash, where it's held.
-fn held_answers(f: Fn) -> List<Directive> {
+/// The table of what each answer of `f` read back as, by the answer's hash, where it's held: under the
+/// held budget, or `whole` outside it.
+fn held_answers(f: Fn, whole: bool) -> List<Directive> {
     if !answer_held(f) { return [] }
-    let source = quote {
-        once fn ${held_door(f)}() -> HeldValues<HeldAnswer<${f.answer}>> { held_values() }
+    let source = if whole {
+        quote { once fn ${held_door(f)}() -> HeldValues<HeldAnswer<${f.answer}>> { held_values_whole() } }
+    } else {
+        quote { once fn ${held_door(f)}() -> HeldValues<HeldAnswer<${f.answer}>> { held_values() } }
     }
     let fresh = quote {
         once fn ${fresh_door(f)}() -> Cell<List<FreshAnswer<${f.answer}>>> {
@@ -359,8 +367,8 @@ fn asking_wrapper(f: Fn) -> Decls {
                 ${held_door(f)}().put(answer, HeldAnswer { value: fresh!.value }, fresh!.bytes)
                 return fresh!.value
             }
-            answers_decoded().set(answers_decoded().get() + 1)
             let saved = ${engine_of(f)}.answer_bytes_of(asked, answer)
+            answer_decoded(${literal(f.name)}, saved.to - saved.from)
             let value = ${answer_read_door(f)}(saved)
             if answers_held() { ${held_door(f)}().put(answer, HeldAnswer { value: value }, saved.to - saved.from) }
             value
@@ -372,8 +380,9 @@ fn asking_wrapper(f: Fn) -> Decls {
 fn decoding_wrapper(f: Fn) -> Decls {
     quote {
         fn ${f.name}(..${seats_of(f)}) -> ${f.answer} {
-            answers_decoded().set(answers_decoded().get() + 1)
-            ${answer_read_door(f)}(${engine_of(f)}.answer_to(${asked_of(f)}.question))
+            let saved = ${engine_of(f)}.answer_to(${asked_of(f)}.question)
+            answer_decoded(${literal(f.name)}, saved.to - saved.from)
+            ${answer_read_door(f)}(saved)
         }
     }
 }
