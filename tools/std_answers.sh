@@ -99,18 +99,25 @@ scratch_dir scratch
 mkdir -p "$out"
 find "$out" -mindepth 1 -delete
 jobs=${STD_ANSWERS_JOBS:-$(nproc 2> /dev/null || echo 2)}
+# the judged packages by name, listed once
+judged_names=" $(for p in $(judged); do basename "$p"; done | tr '\n' ' ') "
 # the judged std packages the package at `$1` imports, one a line: the prelude is every package's
 imports() {
     { [ "$(basename "$1")" = std-prelude ] || echo std-prelude
       grep -rhoE '@std\.[a-z_]+' "$1/src" --include='*.av' 2> /dev/null | sed 's/@std\./std-/'; } |
-        LC_ALL=C sort -u | while read -r n; do [ "$n" != "$(basename "$1")" ] && judged | grep -qx "$std/$n" && echo "$n"; done
+        LC_ALL=C sort -u | while read -r n; do
+            [ "$n" != "$(basename "$1")" ] || continue
+            case "$judged_names" in *" $n "*) echo "$n" ;; esac
+        done
 }
+# each judged package's judged imports, worked out once: `<package> <import>…` a line
+for p in $(judged); do echo "$(basename "$p") $(imports "$p" | tr '\n' ' ')"; done > "$scratch/imports"
 # the next wave: every package left whose imports are all made, sorted, on one line; an import
 # cycle's members, none of which can wait for another, are one wave
 wave() {
     for p in $left; do
         ready=1
-        for i in $(imports "$p"); do case " $made " in *" $i "*) ;; *) ready=0 ;; esac; done
+        for i in $(sed -n "s/^$(basename "$p") //p" "$scratch/imports"); do case " $made " in *" $i "*) ;; *) ready=0 ;; esac; done
         [ "$ready" = 0 ] || printf '%s ' "$p"
     done
 }
@@ -123,6 +130,9 @@ linked() {
         [ -e "$2/${f##*/}" ] || ln "$f" "$2/${f##*/}" 2>/dev/null || cp "$f" "$2/${f##*/}" || return 1
     done
 }
+# the packages `$@`, one a line, the heaviest sources first: a wave's longest jobs start first, so it
+# ends on short ones and no core waits out a long job started last
+heaviest_first() { for p in "$@"; do echo "$(du -sk "$p/src" | cut -f1) $p"; done | sort -rn | cut -d' ' -f2-; }
 # what a wave's jobs made, folded into `out` and compacted
 folded() {
     for p in "$@"; do linked "$scratch/stores/$(basename "$p")" "$out" || return 1; done
@@ -135,7 +145,7 @@ while [ -n "$(printf '%s' "$left" | tr -d ' ')" ]; do
     [ -n "$now" ] || now=$left
     for p in $now; do mkdir -p "$scratch/stores/$(basename "$p")" && linked "$out" "$scratch/stores/$(basename "$p")" || exit 1; done
     # shellcheck disable=SC2086
-    printf '%s\n' $now | xargs -r -P "$jobs" -I{} sh -c 'sh "$0" --one "$1" "$2" "$3/stores/$(basename "$2")" "$3"' "$0" "$avra" {} "$scratch" || exit 1
+    heaviest_first $now | xargs -r -P "$jobs" -I{} sh -c 'sh "$0" --one "$1" "$2" "$3/stores/$(basename "$2")" "$3"' "$0" "$avra" {} "$scratch" || exit 1
     # shellcheck disable=SC2086
     folded $now || { echo "std_answers: a wave's answers were not folded" >&2; exit 1; }
     for p in $now; do made="$made $(basename "$p")"; done
