@@ -201,7 +201,7 @@ cost-matrix-build-bare|3|cost.sh --uncounted, COST_PART=matrix-build-bare: the w
 cost-matrix-check-laid|1|cost.sh --uncounted, COST_PART=matrix-check-laid: the warm-edit matrix met by a warm check, generation 2's std answers (cost-answers-gen2) laid beside it — the cold check once, then every edit
 cost-matrix-build-laid|3|cost.sh --uncounted, COST_PART=matrix-build-laid: the same met by a warm build, generation 2's std answers laid — each part the cold build, then its edits dealt in turn
 keepers-b|5|every keeper of KEEPERS_B no other slice runs, a row each, dealt in turn, the browser's libraries beside it
-keepers-tw|4|tool-witnesses, a share of its witnesses each (TOOL_WITNESS_SHARD), every witness its seconds
+keepers-tw|4|tool-witnesses, its witnesses dealt by their measured seconds (tools/gate/path.seconds), every witness its seconds
 keepers-determinism|2|determinism, the cli checked cold and warm as legs that must agree to the line: the first leg and a block of the rest (`--part`), alone
 keepers-alone|8|KEEPERS_ALONE, held to a clock and alone on its runner: runtime-mutations' part (MUTATION_SHARD); the runtime tests are program's rows
 EOF
@@ -1548,10 +1548,17 @@ part_of() {
             planted_row "$(sh tools/keeper_planted.sh --pick $names)"
             ;;
         keepers-tw)
-            export TOOL_WITNESS_SHARD="$(($2 - 1))/$3"
             # the witnesses this gate runs by rows of its own (the edit witness: edit)
-            export TOOL_WITNESS_ELSEWHERE="witness_compiler_key.sh witness_program_doors.sh witness_program_fixes.sh witness_program_ledger.sh witness_program_needs.sh witness_program_refusal.sh witness_program_runs.sh witness_program_suites.sh witness_program_waits.sh witness_program_warnings.sh witness_program_edit.sh witness_place_kill.sh witness_machine_store.sh"
-            keeper_share=$TOOL_WITNESS_SHARD keepers_run tool-witnesses
+            elsewhere="witness_compiler_key.sh witness_program_doors.sh witness_program_fixes.sh witness_program_ledger.sh witness_program_needs.sh witness_program_refusal.sh witness_program_runs.sh witness_program_suites.sh witness_program_waits.sh witness_program_warnings.sh witness_program_edit.sh witness_place_kill.sh witness_machine_store.sh"
+            # THE WITNESSES ARE DEALT BY THEIR MEASURED SECONDS (tools/gate/path.seconds), never every n-th: two
+            # heavy ones dealt into one share made it the gate's longest slice. This part runs its own; every
+            # other part's are named elsewhere, so the keeper runs each witness in exactly one part
+            witnesses=$(sh tools/tool_witnesses.sh list | awk -v e=" $elsewhere " '$3 == "here" && index(e, " " $1 " ") == 0 { print "tools/" $1 }')
+            mine=$(printf '%s\n' "$witnesses" | dealt_by_seconds "$(($2 - 1))" "$3")
+            others=$(printf '%s\n' "$witnesses" | awk -v m=" $(echo $mine) " 'NF && index(m, " " $1 " ") == 0 { sub(/^tools\//, ""); print }')
+            export TOOL_WITNESS_SHARD=0/1
+            export TOOL_WITNESS_ELSEWHERE="$elsewhere $(echo $others)"
+            keeper_share="$(($2 - 1))/$3" keepers_run tool-witnesses
             planted_row tool-witnesses
             ;;
         keepers-alone)
