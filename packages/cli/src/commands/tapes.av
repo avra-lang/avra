@@ -1231,12 +1231,34 @@ export fn last_rebuild_said(root: string) -> string? { text_at(joined_path(root,
 /// The program `asked` names made, its objects and binary kept: its shape, then each bucket keyed
 /// by the answers it's made of, the program made again only where an object isn't kept.
 fn binary_made(engine: QueryEngine, asked: BinaryAsked) -> BuiltBinary {
+    match objects_keyed(engine, asked) {
+        .Ok(k) -> bucket_kept(engine, asked, k.shape, k.hashes, k.made),
+        .Err(ended) -> ended,
+    }
+}
+
+/// The objects the program `asked` names is built from, made and kept, nothing linked: absent when
+/// every one stands, else why the program wasn't made or its objects weren't.
+fn objects_built(engine: QueryEngine, asked: BinaryAsked) -> BuiltBinary? {
+    match objects_keyed(engine, asked) {
+        .Ok(k) -> objects_emitted(engine, asked, k.shape, k.hashes, k.made),
+        .Err(ended) -> ended,
+    }
+}
+
+/// What a program's build is made from: its shape, the code hashes it calls and each bucket's object
+/// keyed by the answers it's made of.
+type KeyedObjects = { shape: ShapeAt, hashes: List<HashAnswer>, made: List<Made> }
+
+/// The objects the program `asked` names is built from, keyed: the build's outcome where its shape
+/// doesn't stand or a code hash it calls is unanswered.
+fn objects_keyed(engine: QueryEngine, asked: BinaryAsked) -> Result<KeyedObjects, BuiltBinary> {
     let shape = match phased(
         engine,
         "the shape",
         Pass.Lower,
         () -> shape_reached(engine, asked.entry),
-    ) { .At(s) -> s, .Unmade(why, at) -> { return BuiltBinary.Unmade(why, at) } }
+    ) { .At(s) -> s, .Unmade(why, at) -> { return .Err(BuiltBinary.Unmade(why, at)) } }
     let hashes = phased(
         engine,
         "the code hashes",
@@ -1244,7 +1266,7 @@ fn binary_made(engine: QueryEngine, asked: BinaryAsked) -> BuiltBinary {
         () -> program_code_hashes(engine, asked.entry).hashes,
     )
     let absent = hashes.find(it.hash == null)
-    if absent != null { return BuiltBinary.Unmade(unhashed(), absent!.target) }
+    if absent != null { return .Err(BuiltBinary.Unmade(unhashed(), absent!.target)) }
     let made = phased(
         engine,
         "the keys",
@@ -1259,7 +1281,7 @@ fn binary_made(engine: QueryEngine, asked: BinaryAsked) -> BuiltBinary {
             asked.case,
         ),
     )
-    bucket_kept(engine, asked, shape, hashes, made)
+    .Ok(KeyedObjects { shape: shape, hashes: hashes, made: made })
 }
 
 /// What makes a program's objects besides its own answers: the compiler that emits them,
@@ -2624,7 +2646,7 @@ export enum SuiteShape {
     /// The package's whole suite, made and kept, nothing run.
     MadeOnly
     /// Every program test's native objects made and kept where its build keeps them, nothing linked
-    /// past its build and nothing run: what a share that lays them links and runs alone.
+    /// and nothing run: what a share that lays them links and runs alone.
     ProgramsMade
 }
 
@@ -3556,8 +3578,8 @@ type Ran = { engine: string, differs: string? }
 /// The symbol a made program's top level is known by.
 const ENTRY_SYMBOL: string = "main"
 
-/// WHY EACH OF THE PROGRAM TESTS `tests` WASN'T BUILT, each built natively as its suite's runner
-/// builds it and nothing run, its objects kept where its build keeps them (`case_asked`) for a share
+/// WHY EACH OF THE PROGRAM TESTS `tests` WASN'T BUILT, each one's objects made as its suite's runner
+/// builds it and nothing linked or run, its objects kept where its build keeps them (`case_asked`) for a share
 /// that lays them to link and run alone. Each is said by its label as `spell` names it.
 fn programs_built(
     engine: QueryEngine,
@@ -3569,8 +3591,8 @@ fn programs_built(
     [said! for p in tests for said in [program_unbuilt(engine, disk, spell(p.path), p, packaged)] if said != null]
 }
 
-/// Why the program test `p` labelled `label` wasn't built natively as its suite's runner builds it;
-/// absent where it linked.
+/// Why the objects of the program test `p` labelled `label` weren't made as its suite's runner
+/// builds them, nothing linked; absent where they were.
 fn program_unbuilt(
     engine: QueryEngine,
     disk: Disk,
@@ -3581,7 +3603,8 @@ fn program_unbuilt(
     let path = p.path.substring(disk.root.length + 1, p.path.length)
     let kept = joined_path(disk.root, ".avra-cache/tapes-ran/${path.replace("/", "_")}")
     let case = ProgramCase { label: label, expected: p.expected ?? "" }
-    match binary_made(engine, case_asked(disk, path, case, staged_beside(kept), packaged)) {
+    let ended? = objects_built(engine, case_asked(disk, path, case, staged_beside(kept), packaged)) else { return null }
+    match ended {
         .Linked(_, _) -> null,
         .Unmade(why, at) -> "unbuilt: ${label}: ${why}, at ${at}",
         .Unlinked(why) -> "unbuilt: ${label}: ${why}",
@@ -3663,33 +3686,8 @@ fn bucket_kept(
         .concat(if asked.shrunk { [SHRUNK] } else { [] })
     let kept = joined_path(asked.dir, "${digest_of(linking.join("\n"))}.bin")
     if exists_at(kept) && file_placed(kept, held_beside(kept)) { return BuiltBinary.Linked(kept, shape.unlowered()) }
-    let owed = [o for o in made if !exists_at(o.obj)]
-    objects_counted().set([owed.length, made.length])
-    if traced() {
-        qtrace("Q\tobjects\t${owed.length}\t${made.length}\n")
-        for o in owed { qtrace("Q\towed\t${owed_said(shape, o)}\n") }
-    }
-    if !owed.is_empty() {
-        let _ = make_dirs(joined_path(asked.dir, "obj"))
-        let seen = seen_bodies(engine, shape, asked.entry, asked.case)
-        let emitted = timed_phase(
-            engine,
-            "emit",
-            Pass.Codegen,
-            () -> written_across(
-                (i: int) -> bucket_made_whole(engine, asked, shape, hashes, owed[i], seen),
-                owed,
-                bucket_weights(shape, owed),
-                opt_level(asked.opt),
-                asked.target,
-                apart: asked.case == null,
-            ),
-        )
-        if emitted != null {
-            if owed.any((o) -> !owed_lowers(engine, asked, shape, hashes, o, seen)) { return BuiltBinary.Unmade(lowering_moved(), spelled_file(asked.entry)) }
-            return BuiltBinary.Unlinked(emitted!)
-        }
-    }
+    let unemitted = objects_emitted(engine, asked, shape, hashes, made)
+    if unemitted != null { return unemitted! }
     let staged = staged_beside(kept)
     let linked = timed_phase(
         engine,
@@ -3883,6 +3881,45 @@ fn bucket_weights(shape: ShapeAt, owed: List<Made>) -> List<int> {
             )
     }
     [(homed.get("${bucket_of(o)}") ?? 0) + 1 for o in owed]
+}
+
+/// EACH OBJECT OF `made` NOT KEPT YET, MADE: each owed bucket lowered and emitted across the cores;
+/// absent when every object stands, else why the program wasn't made or wasn't emitted.
+fn objects_emitted(
+    engine: QueryEngine,
+    asked: BinaryAsked,
+    shape: ShapeAt,
+    hashes: List<HashAnswer>,
+    made: List<Made>,
+) -> BuiltBinary? {
+    let owed = [o for o in made if !exists_at(o.obj)]
+    objects_counted().set([owed.length, made.length])
+    if traced() {
+        qtrace("Q\tobjects\t${owed.length}\t${made.length}\n")
+        for o in owed { qtrace("Q\towed\t${owed_said(shape, o)}\n") }
+    }
+    if !owed.is_empty() {
+        let _ = make_dirs(joined_path(asked.dir, "obj"))
+        let seen = seen_bodies(engine, shape, asked.entry, asked.case)
+        let emitted = timed_phase(
+            engine,
+            "emit",
+            Pass.Codegen,
+            () -> written_across(
+                (i: int) -> bucket_made_whole(engine, asked, shape, hashes, owed[i], seen),
+                owed,
+                bucket_weights(shape, owed),
+                opt_level(asked.opt),
+                asked.target,
+                apart: asked.case == null,
+            ),
+        )
+        if emitted != null {
+            if owed.any((o) -> !owed_lowers(engine, asked, shape, hashes, o, seen)) { return BuiltBinary.Unmade(lowering_moved(), spelled_file(asked.entry)) }
+            return BuiltBinary.Unlinked(emitted!)
+        }
+    }
+    null
 }
 
 /// The binary linked at `staged` kept at `kept`; absent when it was, else why not. A layered binary
