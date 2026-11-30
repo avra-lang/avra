@@ -53,6 +53,7 @@ jobs:
       measured: ${{ steps.slices.outputs.measured }}
       shares: ${{ steps.slices.outputs.shares }}
       browser_shares: ${{ steps.slices.outputs.browser_shares }}
+      suites: ${{ steps.suites.outputs.made }}
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 2 }
@@ -303,6 +304,33 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
+      # THE SUITES, MADE ONCE A GATE (tools/gate.sh `suites`): std-avrac's and the cli's whole suites, each
+      # beside the costs and peaks by spec file the last landing kept (`by-file.tar.gz` beside the builder,
+      # laid at build/gate/by-file), packed for every share; a run whose slices' verdicts are reused makes none
+      - if: steps.reuse.outputs.run == ''
+        name: suites
+        id: suites
+        timeout-minutes: 20
+        run: |
+          if curl -fsSL --retry 3 -o by-file.tar.gz https://github.com/avra-lang/avra/releases/download/gate-builder/by-file.tar.gz \
+              && tar -tzf by-file.tar.gz | awk '$0 !~ /^[a-z0-9-]+\.path-(costs|peaks)$/ { bad = 1 } END { exit bad }'; then
+            mkdir -p build/gate/by-file && tar -xzf by-file.tar.gz -C build/gate/by-file
+            echo "suites: the landing's costs and peaks by file, $(ls build/gate/by-file | wc -l | tr -d ' ') laid"
+          else
+            echo "suites: the release holds no costs or peaks by file — the shards admit by what they hold"
+          fi
+          rm -f by-file.tar.gz
+          sh tools/gate.sh suites && echo "made=1" >> "$GITHUB_OUTPUT" && exit 0
+          find build/gate/suites -type f -exec sh -c 'echo "== $1"; tail -60 "$1"' _ {} \;
+          exit 1
+      - if: steps.suites.outputs.made == '1'
+        uses: actions/upload-artifact@v4
+        with:
+          name: gate-suites
+          path: build/gate/suites-*.tar.gz
+          retention-days: 3
+          if-no-files-found: error
+
 
   # THE SHARES: five runner jobs, each running its slices side by side within the runner's cores and
   # memory, each slice in a tree of its own (tools/gate.sh `share`) — the same slices, rows and counts as
@@ -333,6 +361,11 @@ jobs:
         with: { name: gate-pack, path: pack }
       - name: unpack
         run: sh tools/gate.sh unpack pack/compiler-${{ needs.seed.outputs.sha8 }}.tar.gz
+      # THE SUITES THE SEED MADE, laid where every slice's tree copy finds them (`suites_laid`): a part runs
+      # its share of each package's whole suite and makes none
+      - if: needs.seed.outputs.suites == '1'
+        uses: actions/download-artifact@v4
+        with: { name: gate-suites, path: build/gate }
       # WHAT THE SHARE HOLDS decides what it lays before its slices run: the census compiler for a counted
       # cost part or the answers, the landing's cost runs for any cost slice, the browser's machine for a
       # browser keeper, and each set of std answers a slice of it makes
@@ -488,6 +521,13 @@ jobs:
           name: gate-verdict-${{ steps.holds.outputs.name }}
           path: gate-kept/verdict/
           retention-days: 7
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gate-byfile-${{ steps.holds.outputs.name }}
+          path: gate-kept/by-file/
+          retention-days: 7
+          if-no-files-found: ignore
       - if: failure()
         uses: actions/upload-artifact@v4
         with:
@@ -597,6 +637,26 @@ jobs:
           else
             echo "::notice title=gate wall::the run's job clocks could not be read — not told"
           fi
+      # THE COSTS AND PEAKS BY SPEC FILE THIS GATE'S PARTS LEFT, each package's of each kind folded at the most
+      # any part says (tools/gate.sh `peaks`), for a landing to publish beside the builder as by-file.tar.gz
+      - if: always() && needs.seed.result == 'success' && steps.table.outputs.others == '0'
+        uses: actions/download-artifact@v4
+        with: { pattern: gate-byfile-*, path: byfile, merge-multiple: true }
+      - if: always() && needs.seed.result == 'success' && steps.table.outputs.others == '0' && hashFiles('byfile/*') != ''
+        name: by file
+        run: |
+          mkdir -p folded
+          for name in $(ls byfile | sed 's/^.*--//' | sort -u); do
+            sh tools/gate.sh peaks byfile/*--"$name" > "folded/$name"
+          done
+          (cd folded && tar -czf ../by-file.tar.gz -- *.path-*)
+          echo "by file: $(ls folded | wc -l | tr -d ' ') folded — $(ls folded | tr '\n' ' ')"
+      - if: always() && hashFiles('by-file.tar.gz') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: gate-by-file
+          path: by-file.tar.gz
+          retention-days: 7
       # THE ACCEPT, WRITTEN BY THE RUN THAT MEASURED IT: where every slice but cost passed, each cost
       # slice's run is recorded in turn (`wisp cost accept`, a part at a time, so no two touch one row),
       # and the candidates are every part's together. Its CAUSE is the train's own: every `Cost:` line
