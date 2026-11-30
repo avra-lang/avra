@@ -89,6 +89,7 @@ LLVMValueRef avra_llvm_build_text(LLVMBuilderRef b, const char* s, int64_t len, 
 LLVMValueRef avra_llvm_intern_text(LLVMModuleRef m, const char* s, int64_t len);
 LLVMValueRef avra_llvm_build_interned_text(LLVMBuilderRef b, const char* s, int64_t len);
 LLVMValueRef avra_llvm_static_array(LLVMModuleRef m, const char* name, LLVMValueRef* cells, LLVMValueRef* given_marks, int n);
+void avra_llvm_closer_table(LLVMModuleRef m, LLVMValueRef* closers, int32_t n);
 LLVMValueRef avra_llvm_static_map(LLVMModuleRef m, const char* name, LLVMValueRef keys, LLVMValueRef vals);
 void avra_llvm_static_declared(LLVMModuleRef m, const char* name);
 void avra_llvm_static_shared(LLVMModuleRef m, const char* name);
