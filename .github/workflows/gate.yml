@@ -346,16 +346,14 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
-  # THE MACH-O LINK OF HEAD'S RUNTIME: the gate-builder release's Mac compiler builds one program that
-  # holds no handle against the runtime library this tree's C makes, and runs it. A symbol the runtime
-  # names and a program need not define refuses here, at the gate, and not after a landing. The program's
-  # object is the release's compiler's, never this tree's: a codegen change that only Mach-O refuses is
-  # compiler-macos.yml's to find, after the landing.
+  # THE MACH-O LINK OF THIS TREE: its committed seed linked into a compiler against the runtime this
+  # tree's C makes, as a cold Mac tree does it (`make recover`), and run. The seed keeps every runtime
+  # row, so a symbol any row names and no program need define refuses here; a small program would
+  # never meet it, its linker stripping the code that names it. A codegen change only Mach-O refuses
+  # is compiler-macos.yml's to find, after the landing: the seed is the landed compiler's.
   macos-link:
-    needs: [seed]
-    if: needs.seed.result == 'success'
     runs-on: macos-latest
-    timeout-minutes: 15
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 1 }
@@ -364,29 +362,18 @@ jobs:
           brew install llvm@22 || brew install llvm
           p=$(brew --prefix llvm@22 2>/dev/null || brew --prefix llvm)
           echo "LLVM_PREFIX=$p" >> "$GITHUB_ENV"
-      - name: the release's Mac compiler
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          mkdir -p build/fetch
-          gh release download gate-builder -p compiler-macos.tar.gz -D build/fetch
-          tar -xzf build/fetch/compiler-macos.tar.gz build/avra
-          echo "macos-link: the release's Mac compiler, $(tar -xzOf build/fetch/compiler-macos.tar.gz build/.avra-built-from 2>/dev/null || echo 'no stamp')"
       - name: macos-link
+        timeout-minutes: 30
         run: |
-          h="$RUNNER_TEMP/hello"; mkdir -p gate-kept/verdict "$h/src"
+          mkdir -p gate-kept/verdict
           began=$(date +%s)
-          printf '[package]\nname = "hello"\nversion = "0.1.0"\n' > "$h/avra.toml"
-          printf 'println("hello, no handles")\n' > "$h/src/main.av"
-          if make -s build/libavra_runtime.a > macos-link.log 2>&1 &&
-              build/avra build "$h" >> macos-link.log 2>&1 &&
-              [ "$("$h/src/main")" = "hello, no handles" ]; then
+          if make -s recover > macos-link.log 2>&1 && build/avra --version >> macos-link.log 2>&1; then
             v=PASS f=0
           else
             v=FAIL f=1
             tail -40 macos-link.log
           fi
-          echo "GATE macos-link ${{ needs.seed.outputs.sha8 }} $v rows=1 failed=$f $(( $(date +%s) - began ))s" | tee gate-kept/verdict/macos-link
+          echo "GATE macos-link $(echo "$GITHUB_SHA" | cut -c1-8) $v rows=1 failed=$f $(( $(date +%s) - began ))s" | tee gate-kept/verdict/macos-link
           [ "$v" = PASS ]
       - if: always()
         uses: actions/upload-artifact@v4
