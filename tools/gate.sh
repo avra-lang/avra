@@ -169,7 +169,7 @@ avrac-d|4|test packages/std-avrac — src/features/[n-r]*, its dirs dealt in tur
 avrac-c|4|test packages/std-avrac — src/features/[f-m]*, its dirs dealt in turn
 avrac-e|3|test packages/std-avrac — src/features/[s-z]*, its dirs dealt in turn
 cli|8|test packages/cli, a row a test, dealt by their measured seconds (tools/gate/path.seconds), failing names held to tools/gate/cli.names
-dev|2|test packages/dev, a row a test, the dev server built first in each part, dealt by their measured seconds (tools/gate/path.seconds), failing names held to tools/gate/dev.names — where the diff from <base> reaches dev, as the pkgs family would run it, else said
+pkgs-dev|2|test packages/dev, a row a test, the dev server built first in each part, dealt by their measured seconds (tools/gate/path.seconds), failing names held to tools/gate/dev.names — where the diff from <base> reaches dev, as the pkgs family would run it, else said
 program|6|the rows of program_rows — std-program, std-relation, rt-header, rt-ns and each runtime test (runtime/tests/*.c) — dealt in turn
 refusal|8|witness_program_refusal over its cases, dealt in turn
 needs|6|witness_program_needs over every package and refusal witness, dealt in turn
@@ -1405,7 +1405,7 @@ part_of() {
         avrac-e) avrac $(features '[s-z]*' | dealt "$(($2 - 1))" "$3") ;;
         pkgs) pkgs_part "$2" "$3" "${4:-}" ;;
         cli) slice_cli $(find packages/cli/src/tests packages/cli/src/commands/tests -mindepth 1 -maxdepth 1 ! -name '.*' | sort | dealt_by_seconds "$(($2 - 1))" "$3") ;;
-        dev) slice_dev "${4:-}" $(find $(find packages/dev/src -type d -name tests) -mindepth 1 -maxdepth 1 ! -name '.*' | sort | dealt_by_seconds "$(($2 - 1))" "$3") ;;
+        pkgs-dev) slice_dev "${4:-}" $(find $(find packages/dev/src -type d -name tests) -mindepth 1 -maxdepth 1 ! -name '.*' | sort | dealt_by_seconds "$(($2 - 1))" "$3") ;;
         program)
             cold std-program std-relation
             rows_dealt program_rows "$2" "$3"
