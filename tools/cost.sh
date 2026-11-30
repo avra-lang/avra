@@ -613,6 +613,8 @@ warm_stored() {
 # THE WARM EDITS OVER THE LAID STORE: this part's share of the edits, each over the store the one before
 # it left, the first over the store `warm_stored` packed
 warm_edits_laid() {
+    # counted bare: no candidate reads a warm edit's tables, and every verdict reads totals
+    census=none
     [ -f "$warm_store" ] || { echo "cost: COST_PART=warm-edits lays the warm store, and none stands at $warm_store"; exit 1; }
     bare
     unlaid
@@ -665,6 +667,9 @@ measure() {
         $how "$lname" $command
         read_lists=
         [ "$how" = ledgered ] || [ "$census" = none ] || resolved "$name"
+        # THE TABLES ARE THE CANDIDATES' ALONE (`resolved`), and every verdict reads totals: the runs after
+        # this workload's own (its noop, its warm edits) count bare
+        census=none
         # THE LAID NOOP: the laid check again over the store it left, the std answers still laid
         # beside the compiler — what a user's second `avra check` does, the toolchain's std vouched for
         if [ "$lname" = check-cli-laid ]; then
