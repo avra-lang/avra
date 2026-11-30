@@ -2774,8 +2774,8 @@ export enum SuiteShape {
     Whole
     /// The package's whole suite, made and kept, nothing run.
     MadeOnly
-    /// THE BUILD STAGE: the package's whole suite made and kept, every program test built and its
-    /// binary kept and its evaluator leg run with its verdict kept, and the package's artifact list
+    /// THE BUILD STAGE: the package's whole suite made and kept, every program test's objects made
+    /// and its evaluator leg run with its verdict kept, and the package's artifact list
     /// written (`laid_list`): what a laid run lays and runs alone.
     Laying
     /// The package's whole suite and its program tests as the build stage laid them, run over the
@@ -2901,7 +2901,7 @@ fn tested_within(a: Admitted, paths: List<string>, timed: bool, shape: SuiteShap
             let unbuilt = programs_built(s.engine, s.disk, spell, printing)
             for u in unbuilt { eprintln(u) }
             println(
-                "laid: ${printing.length - unbuilt.length} of ${counted(printing.length, "program test")}, each binary built and its evaluator leg run",
+                "laid: ${printing.length - unbuilt.length} of ${counted(printing.length, "program test")}, each one's objects made and its evaluator leg run",
             )
             if !unbuilt.is_empty() { unbuilt_any = true }
         }
@@ -3553,11 +3553,11 @@ fn whole_made_here() -> string { "avra: no whole suite was kept under its key â€
 /// WHAT A LAID RUN OF THE PACKAGE AT `root` LAYS, written one path a line at `<root>/${LAID_LIST}`, its
 /// path answered. Each path names the root it stands under, since the build stage and a laid run may
 /// stand in different trees with different machine stores: `tree/<path>` under the tree the toolchain's
-/// std stands in, for each of `roots`' store, builds and kept verdicts, and `store/<path>` under the
+/// std stands in, for each of `roots`' store, kept verdicts and builds but their linked binaries, and `store/<path>` under the
 /// machine's cache, for the one directory program tests keep their objects in.
 fn laid_list(root: string, roots: List<string>) -> string {
     let tree = dir_of(std_root() ?? root)
-    let in_tree = [k for r in roots for d in LAID_DIRS for k in [joined_path(r, ".avra-cache/${d}")] if exists_at(k)]
+    let in_tree = flatten([laid_in(r) for r in roots])
     let objects = [o for o in some_list(test_objects_dir()) if exists_at(o)]
     let cache = machine_cache() ?? ""
     let lines = [LAID_TREE + relative_path(tree, k) for k in in_tree]
@@ -3573,8 +3573,18 @@ const LAID_TREE: string = "tree/"
 /// The root a laid list's path under the machine's cache names.
 const LAID_STORE: string = "store/"
 
-/// The directories of a package's `.avra-cache` a laid run lays.
-const LAID_DIRS: List<string> = ["tapes", "tapes-build", "verdicts"]
+/// What a laid run lays of the package root `r`: its store, its kept verdicts and its builds but the
+/// binaries they linked, which a share links again from the objects laid beside them.
+fn laid_in(r: string) -> List<string> {
+    let cache = joined_path(r, ".avra-cache")
+    let built = joined_path(cache, "tapes-build")
+    [joined_path(cache, "tapes"), joined_path(cache, "verdicts")]
+        .concat([joined_path(built, n) for n in names_at(built) ?? [] if laid_built(n)])
+        .filter(exists_at(it))
+}
+
+/// Whether a name in a package's builds is laid: not a linked binary, a staged one, or a laid run's suite.
+fn laid_built(name: string) -> bool { !name.ends_with(".bin") && !name.contains(".staged") && name != file_name(LAID_SUITE) }
 
 /// Where a laid run places the suite it runs, under the package's root.
 const LAID_SUITE: string = ".avra-cache/tapes-build/laid-suite"
@@ -3781,9 +3791,9 @@ type Ran = { engine: string, differs: string? }
 /// The symbol a made program's top level is known by.
 const ENTRY_SYMBOL: string = "main"
 
-/// WHY EACH OF THE PROGRAM TESTS `tests` ISN'T LAID FOR A SHARE, each built as its suite's runner builds
-/// it (`case_asked`) and its binary kept, and its evaluator leg run here with its verdict kept, so a share
-/// that lays them runs the native leg alone. Each is said by its label as `spell` names it.
+/// WHY EACH OF THE PROGRAM TESTS `tests` ISN'T LAID FOR A SHARE, each one's objects made as its suite's
+/// runner builds it (`case_asked`) and its evaluator leg run here with its verdict kept, so a share that
+/// lays them links and runs the native leg alone. Each is said by its label as `spell` names it.
 fn programs_built(
     engine: QueryEngine,
     disk: Disk,
@@ -3795,7 +3805,7 @@ fn programs_built(
 }
 
 /// Why the program test `p` labelled `label` isn't laid for a share: its evaluator leg's failure, or
-/// why its binary wasn't built; absent where it is, or where the layer makes no program of it yet,
+/// why its objects weren't made; absent where it is, or where the layer makes no program of it yet,
 /// since a program not made owes nothing.
 fn program_unbuilt(
     engine: QueryEngine,
@@ -3810,11 +3820,9 @@ fn program_unbuilt(
     let keys = test_verdict_keys(engine, disk.file_at(path), p, case, packaged)
     let failed = if p.evaluated { eval_unkept(engine, disk, path, case, kept, keys?.evaluated) } else { null }
     if failed != null { return failed }
-    match binary_made(engine, case_asked(disk, path, case, staged_beside(kept), packaged)) {
-        .Linked(bin, _) -> {
-            let _ = remove(held_beside(bin))
-            null
-        },
+    let ended? = objects_built(engine, case_asked(disk, path, case, staged_beside(kept), packaged)) else { return null }
+    match ended {
+        .Linked(_, _) -> null,
         .Unmade(_why, _at) -> null,
         .Unlinked(why) -> "unbuilt: ${label}: ${why}",
     }
@@ -3884,12 +3892,26 @@ fn binary_kept_at(asked: BinaryAsked, made: List<Made>) -> string {
     joined_path(asked.dir, "${digest_of(linking.join("\n"))}.bin")
 }
 
-/// The binary the program `asked` names as a build kept it, held for a run; absent where none is kept,
-/// which a run that compiles nothing doesn't make.
-fn binary_laid(engine: QueryEngine, asked: BinaryAsked) -> string? {
-    let k? = match objects_keyed(engine, asked) { .Ok(k) -> k, .Err(_) -> null } else { return null }
-    let kept = binary_kept_at(asked, k.made)
-    if exists_at(kept) && file_placed(kept, held_beside(kept)) { kept } else { null }
+/// The objects the program `asked` names is built from, made and kept, nothing linked: absent when
+/// every one stands, else why the program wasn't made or its objects weren't.
+fn objects_built(engine: QueryEngine, asked: BinaryAsked) -> BuiltBinary? {
+    match objects_keyed(engine, asked) {
+        .Ok(k) -> objects_emitted(engine, asked, k.shape, k.hashes, k.made),
+        .Err(ended) -> ended,
+    }
+}
+
+/// The binary the program `asked` names, held for a run: the one kept, else linked from the objects the
+/// build stage laid, every one of which must stand, since a run that compiles nothing emits none. What
+/// isn't laid where it isn't.
+fn binary_laid(engine: QueryEngine, asked: BinaryAsked) -> Result<string, string> {
+    let k? = match objects_keyed(engine, asked) { .Ok(k) -> k, .Err(_) -> null } else { return .Err("its program's shape") }
+    if k.made.any(!exists_at(it.obj)) { return .Err("its objects") }
+    match bucket_kept(engine, asked, k.shape, k.hashes, k.made) {
+        .Linked(bin, _) -> .Ok(bin),
+        .Unmade(why, _at) -> .Err(why),
+        .Unlinked(why) -> .Err(why),
+    }
 }
 
 /// THE PROGRAM TEST AT `path` RUN AS THE BUILD STAGE LAID IT, compiling nothing: each leg's kept
@@ -3929,8 +3951,9 @@ fn laid_ran(
         )
 }
 
-/// The program test at `path` run natively as `case` runs it from the binary the build stage kept
-/// for it: absent when it printed what it must, else what the runner said, or that none is laid.
+/// The program test at `path` run natively as `case` runs it from the objects the build stage laid
+/// for it, linked here: absent when it printed what it must, else what the runner said, or what isn't
+/// laid.
 fn laid_native_differs(
     engine: QueryEngine,
     disk: Disk,
@@ -3939,8 +3962,10 @@ fn laid_native_differs(
     kept: string,
     packaged: Linking,
 ) -> string? {
-    let bin? = binary_laid(engine, case_asked(disk, path, case, staged_beside(kept), packaged)) else { return not_laid("its binary") }
-    ran_through_hold(bin)
+    match binary_laid(engine, case_asked(disk, path, case, staged_beside(kept), packaged)) {
+        .Ok(bin) -> ran_through_hold(bin),
+        .Err(what) -> not_laid(what),
+    }
 }
 
 /// The binary kept at `kept` run as a program test runs, through the hold its build took on it
