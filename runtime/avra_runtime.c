@@ -7169,7 +7169,9 @@ static const char** g_argv = NULL;
 void avra_args_init(int64_t argc, char** argv) {
     g_argc = argc;
     g_argv = (const char**)malloc((size_t)(argc > 0 ? argc : 1) * sizeof(char*));
+    avra_census_quiet(1);
     for (int64_t i = 0; i < argc; i++) g_argv[i] = str_static(argv[i]);
+    avra_census_quiet(0);
     // A write to a closed pipe is an EPIPE the writer sees, never a
     // signal that kills the program mid-sentence; every child spawned
     // here gets the default back (posix_spawn's SETSIGDEF).
