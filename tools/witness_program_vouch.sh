@@ -8,8 +8,9 @@
 # this one's, built otherwise — the census compiler is one) stands records by the answers this one
 # laid, and a compiler whose code, shapes or runtime moved (`<other>`) stands none by them. A std file
 # broken after the cold check is read again by the warm check over the store it kept, which finds the
-# break: an input an answer that stood by the vouch read is kept as an input, proved before anything
-# stands on it. The
+# break, and so is a std file ADDED after it, which the directory's listing must show: an input an
+# answer that stood by the vouch read — a source text or a listing — is kept as an input, proved
+# before anything stands on it. The
 # answers are laid beside the compiler first where they aren't (std_answers.sh, keyed, so laid ones
 # stand; its scratch beside them, since it links into them), and taken away after where none stood
 # before.
@@ -32,7 +33,8 @@ added=packages/cli/src/commands/cache.av
 scratch_dir work
 cp "$edited" "$work/kept.av"
 cp "$added" "$work/kept_added.av"
-put_back() { cp "$work/kept.av" "$edited"; cp "$work/kept_added.av" "$added"; }
+fresh=packages/std-text/src/vouch_witness_fresh.av
+put_back() { cp "$work/kept.av" "$edited"; cp "$work/kept_added.av" "$added"; rm -f "$fresh"; }
 scratch_also put_back
 # a check of the cli from an empty package store over a machine store a first such check filled, so
 # the main process stands what it reuses (a first check's work-ahead processes stand theirs, uncounted):
@@ -100,6 +102,16 @@ warm_broken() {
 }
 broken=$(warm_broken held)
 check "$([ "${broken:-0}" -gt 0 ] && echo found || echo missed)" found "a std file broken after the cold check is found by the warm check over its store (${broken:-0} mention(s)): a vouched answer's inputs are proved"
+# the check of `$1` run again over the stores it left, a broken std file added: how many times it names
+# it (a listing kept as any other answer stands unproved and lists it never)
+warm_fresh() {
+    printf 'fn vouch_witness_fresh( {\n' > "$fresh"
+    AVRA_PROGRAM_NET=0 AVRA_MACHINE_STORE_DIR="$work/$1.machine" "$avra" check packages/cli > "$work/$1.fresh.out" 2>&1
+    put_back
+    grep -c 'vouch_witness_fresh' "$work/$1.fresh.out"
+}
+fresh_found=$(warm_fresh held)
+check "$([ "${fresh_found:-0}" -gt 0 ] && echo found || echo missed)" found "a broken std file added after the cold check is found by the warm check over its store (${fresh_found:-0} mention(s)): a vouched answer's listings are proved"
 set -- $(std_and_back vouched)
 vouched_std=${1:-?} vouched_back=${2:-?}
 mkdir -p "$work/aside"
