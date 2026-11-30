@@ -255,6 +255,24 @@ unpacked() {
     exit 0
 }
 
+# A SLICE THAT STANDS COLD lays no std answers: a cost slice counts its own (the census compiler's, the
+# snapshot's), the idioms family asks every package root's own laws — std's among them — cold, and the gate's
+# cold sample runs one slice again with none (`cold_sample`)
+stands_cold() { case $1 in cost-* | idioms-* | *@cold) return 0 ;; esac; return 1; }
+
+# THE COLD SAMPLE: one slice a gate, by HEAD's sha, run a second time with no std answers beside its compiler,
+# its rows' verdicts held to the laid run's — so the answers never change what a slice finds unseen. A slice
+# that stands cold, or runs alone, is never the sample
+cold_sample() {
+    names=$(slices | awk '{ print $1 }' | while read -r s; do stands_cold "$s" || case $s in (keepers-alone* | keepers-clock* | keepers-heavy*) ;; (*) echo "$s" ;; esac; done)
+    n=$(printf '%s\n' "$names" | grep -c .)
+    [ "$n" -gt 0 ] || return 0
+    printf '%s\n' "$names" | sed -n "$(( $(printf '%d' "0x$(git rev-parse --short=7 HEAD)") % n + 1 ))p"
+}
+
+# a slice's verdicts, one `<row> <pass|FAIL|OWED>` a line in order of name: what the cold sample holds alike
+verdict_rows() { sed -n 's/^row \([^ ]*\) \([A-Za-z]*\).*/\1 \2/p' "$1" 2> /dev/null | sort; }
+
 # THE RUNNER JOBS: the slices dealt into jobs by their measured seconds (tools/gate/slice.seconds; a slice
 # it does not name weighs 300), heaviest first, each into the first job it fits under the budget
 # (GATE_JOB_SECS, 420 s; a job's setup is about 50 s more) — a slice past the budget is a job alone, and
@@ -421,8 +439,20 @@ share() {
     find "$sd" -mindepth 1 -delete 2> /dev/null || :
     mkdir -p "$sd" gate-kept/verdict gate-kept/failed
     cp -a . "$sd/pristine"
+    # THE STD ANSWERS, laid once into the tree every slice copies; a slice that stands cold has them taken out of its own
+    answers="build/gate/std-answers-$(git rev-parse --short=8 HEAD).tar.gz"
+    if [ -f "$answers" ]; then
+        rm -rf "$sd/pristine/build/answers"
+        tar -xzf "$answers" -C "$sd/pristine/build"
+        echo "gate: $name lays the std answers ($answers) beside its slices' compiler"
+    else
+        echo "gate: $name holds no std answers ($answers): every slice stands cold"
+    fi
+    # the cold sample, where this share holds it: its twin runs beside it, cold
+    sample=$(cold_sample)
+    case "$members " in *" $sample "*) [ ! -f "$answers" ] || members="$members $sample@cold" ;; esac
     cores_max=4 mb_max=14000
-    demand() { awk -v s="$1" -v f="$2" '$1 == s { print (f == 1 ? $2 : $3); found = 1 } END { if (!found) print (f == 1 ? 1 : 4000) }' "$work/tools/gate/slice.demand"; }
+    demand() { awk -v s="${1%@cold}" -v f="$2" '$1 == s { print (f == 1 ? $2 : $3); found = 1 } END { if (!found) print (f == 1 ? 1 : 4000) }' "$work/tools/gate/slice.demand"; }
     alone_slice() { case $1 in keepers-alone* | keepers-clock* | keepers-heavy*) return 0 ;; esac; return 1; }
     lays() { case $1 in cost-matrix-*laid*) echo cost-answers-gen2 ;; cost-answers | cost-answers-gen2) ;; *laid*) echo cost-answers ;; esac; }
     echo "gate: $name —$members"
@@ -439,8 +469,14 @@ share() {
             line=$(grep '^GATE ' "$sd/$s/gate.out" | tail -1)
             [ -n "$line" ] || line="GATE $s $(git rev-parse --short=8 HEAD) FAIL rows=0 failed=0 0s (no GATE line, exit $(cat "$sd/$s.status"))"
             echo "$line"
-            (cd "$sd/$s" && kept_slice "$s" "$work/gate-kept" "$(cat "$sd/$s.status")")
+            cp "$sd/$s/build/gate/${s%@cold}/rows" "$sd/$s.rows" 2> /dev/null || :
+            case $s in
+                *@cold) ;;
+                *)
+                (cd "$sd/$s" && kept_slice "$s" "$work/gate-kept" "$(cat "$sd/$s.status")")
             echo "$line" > "$work/gate-kept/verdict/$s"
+                ;;
+            esac
             [ "$(cat "$sd/$s.status")" = 0 ] || failed_any=1
             # what it made, laid where every slice after it and the job's uploads read it
             for made in cost-answers cost-answers-gen2; do
@@ -476,6 +512,7 @@ share() {
             l=$(lane_of "$s"); [ -z "$l" ] || lanes="$lanes $l"
             ! alone_slice "$s" || alone=1
             cp -a "$sd/pristine" "$sd/$s"
+            ! stands_cold "$s" || rm -rf "$sd/$s/build/answers"
             (
                 cd "$sd/$s"
                 base=
@@ -484,10 +521,12 @@ share() {
                     git fetch -q origin program:refs/remotes/origin/program
                     base=$(git merge-base origin/program HEAD) ;;
                 esac
+                # the cold sample's twin reads no machine store its siblings laid the answers into: a store of its own
+                case $s in *@cold) export AVRA_CACHE_DIR="$sd/$s/build/cold-cache" ;; esac
                 st=0
                 # the share admits its slices by their demand, so the machine pool admits nothing twice, and a
                 # slice works ahead across the cores it was admitted with, never every core the runner has
-                AVRA_MEM_POOL_MB=0 AVRA_WORK_AHEAD_CORES="$c" sh tools/gate.sh "$s" $base > gate.out 2>&1 || st=$?
+                AVRA_MEM_POOL_MB=0 AVRA_WORK_AHEAD_CORES="$c" sh tools/gate.sh "${s%@cold}" $base > gate.out 2>&1 || st=$?
                 echo "$st" > "$sd/$s.status"
             ) &
             echo "gate: $s started ($c core(s), $m MB; beside it:$(echo " $running " | sed "s/ $s / /" | sed "s/^ *\$/ nothing/"))"
@@ -496,6 +535,19 @@ share() {
         sleep 5
     done
     wait
+    # THE COLD SAMPLE'S VERDICTS, held to the laid run's: the answers change what a slice costs, never what it finds
+    if [ -f "$sd/$sample@cold.status" ]; then
+        verdict_rows "$sd/$sample.rows" > "$sd/$sample.laid-verdicts"
+        verdict_rows "$sd/$sample@cold.rows" > "$sd/$sample.cold-verdicts"
+        if [ -s "$sd/$sample.laid-verdicts" ] && cmp -s "$sd/$sample.laid-verdicts" "$sd/$sample.cold-verdicts"; then
+            echo "gate: cold sample $sample — its $(grep -c . "$sd/$sample.cold-verdicts") row verdicts alike with the std answers and without"
+        else
+            echo "gate: cold sample $sample — its verdicts differ with the std answers and without (laid <, cold >):"
+            diff "$sd/$sample.laid-verdicts" "$sd/$sample.cold-verdicts" | head -20
+            echo "GATE $sample $(git rev-parse --short=8 HEAD) FAIL (cold sample: verdicts differ without the std answers)" > "$work/gate-kept/verdict/$sample"
+            failed_any=1
+        fi
+    fi
     exit "$failed_any"
 }
 
@@ -554,6 +606,21 @@ pkgs_suites() {
 [ $# -ge 1 ] || { echo "gate: name a slice, or \`list\`" >&2; exit 2; }
 slice=$1
 shift
+# THE STD ANSWERS, made once a gate (gate.yml's std-answers job) by the pack's own compiler: every std package
+# checked cold and its answers kept (tools/std_answers.sh, as `make avra` makes a checkout's), packed for every
+# share to lay beside its slices' compiler. A std package its compiler refuses fails it, so std's own laws are
+# asked of every std file here, cold, once a gate.
+if [ "$slice" = std-answers ]; then
+    [ -x build/avra ] || { echo "gate: std-answers wants build/avra — unpack the pack first"; exit 1; }
+    rm -rf build/answers
+    t0=$(date +%s)
+    STD_ANSWERS_COMPILER=1 sh tools/std_answers.sh "$root/build/avra" "$root/packages" "$root/build/answers" ||
+        { echo "gate: std-answers: a std package its compiler refuses, or no answers made"; exit 1; }
+    mkdir -p build/gate
+    tar -czf "build/gate/std-answers-$(git rev-parse --short=8 HEAD).tar.gz" -C build answers
+    echo "gate: std-answers made in $(( $(date +%s) - t0 ))s"
+    exit 0
+fi
 if [ "$slice" = list ]; then slices; exit 0; fi
 if [ "$slice" = jobs ]; then jobs; exit 0; fi
 if [ "$slice" = shares ]; then shares "$@"; exit 0; fi
