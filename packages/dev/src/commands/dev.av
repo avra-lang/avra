@@ -365,6 +365,7 @@ export type Page = {
     scripts: Cell<List<Hosted>>,
     glue_marks: Cell<List<Watched>>,
     warm: Cell<Child?>,
+    priming: Cell<bool>,
 }
 
 /// The page glue beside the compiler: `runtime/dom` in a checkout,
@@ -409,6 +410,7 @@ export fn page_of(root: string, tools: Toolchain, compiler: Tool, glue: string) 
         scripts: Cell.new(glue_hosted(glue)),
         glue_marks: Cell.new(glue_looked(glue)),
         warm: Cell.new(no_child()),
+        priming: Cell.new(false),
     }
 }
 
@@ -559,10 +561,13 @@ impl Page {
         module
     }
 
-    /// The warm compiler started over the store the first build left, its own first build a warm
-    /// one, so the first edit finds it standing.
+    /// The warm compiler started beside the page the first build made, its own first build a warm
+    /// one over that build's store, so the first edit finds it standing. Nothing waits on it: the
+    /// next build hears that first one out before asking its own.
     fn primed() {
-        let _ = self.warm_said()
+        let c = match self.started() { .Ok(c) -> c, .Err(_) -> { return } }
+        self.warm.set(c)
+        self.priming.set(true)
     }
 
     /// ONE BUILD BY THE WARM COMPILER, `avra build --kept_warm`: a child kept between builds, so
@@ -571,7 +576,18 @@ impl Page {
     /// a new one is started, and its first build is its start. A child that ends mid-build is let
     /// go with what it said, so a compiler that traps takes no server with it.
     fn warm_said() -> Result<WarmSaid, string> {
-        mut child = self.warm_child()?
+        let primed = self.warm.get()
+        if self.priming.get() && primed != null {
+            self.priming.set(false)
+            let _ = self.told(primed!)
+        }
+        self.told(self.warm_child()?)
+    }
+
+    /// What the warm compiler `c` said of one build, up to its `WARM_END` line: the child kept
+    /// standing where it ended the build, let go where it ended itself.
+    fn told(c: Child) -> Result<WarmSaid, string> {
+        mut child = c
         mut out: List<string> = []
         while true {
             let line? = child.read_line(build_bound()) else {
@@ -639,6 +655,11 @@ impl Page {
             if !(c.write("\n") is .Err) { return c }
             let _ = c.stop()
         }
+        self.started()
+    }
+
+    /// A warm compiler started, its first build its start.
+    fn started() -> Result<Child, string> {
         let asked = cmd(self.compiler, self.build_words(true)) with { env: inherited(), stdin: .Open }
         // LICENSED input.live_process: the warm compiler is a process this server runs, never an input of what is built
         match asked.start(Ready.Started, ms(0)) {
@@ -651,6 +672,7 @@ impl Page {
     fn cooled() {
         let c? = self.warm.get() else { return }
         self.warm.set(no_child())
+        self.priming.set(false)
         mut held = c
         held.close_stdin()
         let _ = held.stop()
