@@ -883,9 +883,9 @@ int64_t avra_pool_admitted(const char* where) {
     return 0;
 }
 
-void avra_pool_rested(void) {
+void avra_pool_released(void) {
 #if AVRA_MEASURES_MEMORY
-    if (g_pool) g_pool->rested();
+    if (g_pool) g_pool->released();
 #endif
 }
 
