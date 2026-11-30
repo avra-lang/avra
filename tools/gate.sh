@@ -91,6 +91,7 @@ keepers-clock clock-holds, the keeper that reads a stopwatch, alone on its runne
 keepers-heavy-1 witness_place_kill, a tools witness too long to share (892 s on train35), alone, its budget 1500 s
 keepers-heavy-2 witness_machine_store, a tools witness too long to share (412-712 s), alone
 keepers-work-moved work-moved, store_fuzz's model edits each warm over the one before, held to what its step reached, alone
+keepers-seat-mutants seat-mutants, a share of the program tests' `let`s each given a type its value is not and refused by check, the share moving with HEAD, a worker a core
 EOF
     splits | while IFS='|' read -r family parts what; do
         n=1
@@ -1812,6 +1813,7 @@ if compiler; then
         keepers-heavy-2) [ -x build/avra-try ] || cp build/avra build/avra-try; row witness-machine-store env AVRA_NO_SUPERVISOR_TESTS=1 sh tools/witness_machine_store.sh; planted_row witness-machine-store ;;
         keepers-determinism) keeper_make="PART=$2/$3" keepers_run determinism ;;
         keepers-work-moved) keepers_run work-moved ;;
+        keepers-seat-mutants) keepers_run seat-mutants ;;
         keepers-clock)
             keepers_run clock-holds
             planted_row clock-holds
