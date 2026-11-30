@@ -2,8 +2,8 @@
 // reference to one box, an early close leaves the last release nothing to
 // do, a read after a close traps naming the closer, a handle is never
 // cloned, and the count of open handles by resource says what a run left
-// open. Under AVRA_RC_GUARD, where a dead box is kept, the closer still
-// runs once.
+// open — and what a test run left open past where it began. Under
+// AVRA_RC_GUARD, where a dead box is kept, the closer still runs once.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,6 +17,8 @@ void avra_closer_set(const char* closer, void (*call)(void* ctx, int64_t raw), v
 int64_t avra_handle_raw(void* h);
 void avra_handle_close(void* h);
 int64_t avra_handles_open(const char* resource);
+int avra_handles_marked(int64_t* open, int cap);
+int avra_handles_left_open(const int64_t* before, int kinds, FILE* to, const char* lead);
 
 static int g_checks = 0, g_fails = 0;
 #define CHECK(cond, what) do { g_checks++; if (!(cond)) { g_fails++; fprintf(stderr, "handle_test: FAILED %s (%s:%d)\n", what, __FILE__, __LINE__); } } while (0)
@@ -108,6 +110,23 @@ int main(int argc, char** argv) {
     CHECK(avra_handles_open("") == 1, "the empty name counts every resource");
     avra_rc_release(kept);
     CHECK(avra_handles_open("") == 0, "released, it counts no more");
+
+    int64_t before[64];
+    int kinds = avra_handles_marked(before, 64);
+    CHECK(!avra_handles_left_open(before, kinds, NULL, ""), "a run that opened nothing left nothing open");
+    void* held = avra_handle_made(6, "kept_close", "Kept", 0);
+    void* leaked = avra_handle_made(7, "probe_close", "Leaked", 0);
+    CHECK(avra_handles_left_open(before, kinds, NULL, ""), "a run that ends holding more than it began with says so");
+    char* said = NULL;
+    size_t said_len = 0;
+    FILE* to = open_memstream(&said, &said_len);
+    avra_handles_left_open(before, kinds, to, "  ");
+    fclose(to);
+    CHECK(strcmp(said, "  handles left open: Kept 1 (kept_close), Leaked 1 (probe_close)\n") == 0, "each resource left open is named with its count and its closer");
+    free(said);
+    avra_rc_release(held);
+    avra_rc_release(leaked);
+    CHECK(!avra_handles_left_open(before, kinds, NULL, ""), "released, the run ends where it began");
 
     CHECK(child_status(read_after_close) == 2, "a read after a close traps");
     CHECK(child_status(unslotted) == 2, "a handle whose closer the table does not hold traps at its open, naming its closer and resource");
