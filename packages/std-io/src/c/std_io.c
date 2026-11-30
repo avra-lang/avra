@@ -646,6 +646,17 @@ int64_t avra_io_pool_hold(int64_t mb) {
 #endif
 }
 
+int64_t avra_pool_peaks_said(void);
+
+/* The peaks this machine measured, as demand rows on stdout: how many, or -1 with no pool. */
+int64_t avra_io_pool_peaks_said(void) {
+#if defined(__wasm32__)
+    return -1;
+#else
+    return avra_pool_peaks_said();
+#endif
+}
+
 /* The cores the grant this process runs under gives it; 0 outside one. */
 int64_t avra_io_held_cores(void) {
 #if defined(__wasm32__)
