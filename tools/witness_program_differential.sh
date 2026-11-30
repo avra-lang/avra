@@ -20,7 +20,7 @@
 #                   counted, its program-layer first line shown
 # Prints one row per code that isn't SAME (code, verdict, the lane whose kinds it is — a guess from
 # the kind — and both first lines), then the counts. With --bar N it exits 1 where fewer than N are
-# SAME, else 0.
+# SAME or any is UNBUILT or ACCEPTED, else 0.
 #   sh tools/witness_program_differential.sh [compiler] [--bar N] [--jobs J] [code…]
 #   (default build/avra-try; J defaults to 3; naming codes judges only those)
 . "$(dirname "$0")/lib/scratch.sh"
@@ -49,4 +49,13 @@ find "$tmp/dump" -name .avra-cache -prune -exec find {} -delete \;
     cat "$tmp/dump.err" >&2
     exit 1
 }
-python3 -I "$root/tools/witness_program_differential.py" "$avra" "$tmp" "$bar" "$jobs" "$@"
+python3 -I "$root/tools/witness_program_differential.py" "$avra" "$tmp" "$bar" "$jobs" "$@" >"$tmp/table"
+status=$?
+cat "$tmp/table"
+# A BUILD SAYS WHAT CHECK SAYS: one that refuses only as unbuilt, or accepts what was refused, is barred
+barred=$(grep -cE '^\| [^|]+ \| (UNBUILT|ACCEPTED) \|' "$tmp/table")
+if [ "$barred" -gt 0 ]; then
+    echo "witness_program_differential: $barred UNBUILT or ACCEPTED — a build may refuse only as check refuses, and accept only what check accepts"
+    exit 1
+fi
+exit $status
