@@ -142,8 +142,6 @@ void avra_trap(const char* msg) __attribute__((noreturn));
 #define AVRA_SET_STORE_KEPT_HERE "AVRA_STORE_KEPT_HERE"
 // debug.cli.work_ahead_off: a switch, off when unset
 #define AVRA_SET_WORK_AHEAD_OFF "AVRA_WORK_AHEAD_OFF"
-// debug.cli.work_ahead_cores: a whole number, else unset
-#define AVRA_SET_WORK_AHEAD_CORES "AVRA_WORK_AHEAD_CORES"
 // debug.cli.slot_mb: a whole number, 3500 when unset
 #define AVRA_SET_SLOT_MB "AVRA_SLOT_MB"
 // debug.cli.cap_mb: a whole number, else unset

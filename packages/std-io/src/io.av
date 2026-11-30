@@ -62,6 +62,8 @@ extern fn avra_io_open_own(dir: int, name: string) -> int
 extern fn avra_io_unlink_at(dir: int, name: string) -> int
 extern fn avra_io_compile_slot() -> int
 extern fn avra_io_compile_admitted(where: string) -> int
+extern fn avra_io_pool_hold(mb: int) -> int
+extern fn avra_io_held_cores() -> int
 extern fn avra_io_compile_released() -> int
 
 // THE RUNTIME'S OWN, which mint or answer immortal text — the only
@@ -741,6 +743,39 @@ export fn admitted_while<T>(where: string, act: fn(Admitted) -> T) -> T {
     let _ = avra_io_compile_admitted(where)
     defer released()
     act(Admitted {})
+}
+
+/// THE POOL HELD FOR A RUN: `mb` of the machine's memory pool taken for every compile this process
+/// starts, waiting in turn while the pool cannot give it, and held until the process ends. A compile
+/// under it takes none of the pool itself: its child is started with `AVRA_COMPILE_SLOT` saying
+/// `held:<cores>` (`held_slot`). What it holds, in MB — 0 with no pool — or why the pool refused it.
+export fn pool_held(mb: int) -> Result<int, PoolRefusal> {
+    let held = avra_io_pool_hold(mb)
+    when {
+        held == -1 -> .Err(PoolRefusal.PastPool)
+        held == -2 -> .Err(PoolRefusal.Waited)
+        held < 0 -> .Err(PoolRefusal.Deadlock)
+        _ -> .Ok(held)
+    }
+}
+
+/// Why the pool refused a hold.
+export enum PoolRefusal {
+    /// It asked for more than the machine's whole pool.
+    PastPool
+    /// Others held what it asked for past its wait (`AVRA_MEM_POOL_WAIT_MS`).
+    Waited
+    /// It ended a deadlock among the pool's holders.
+    Deadlock
+}
+
+/// The value of `AVRA_COMPILE_SLOT` that starts a process inside a held grant of `cores` cores.
+export fn held_slot(cores: int) -> string { "held:${cores}" }
+
+/// The cores the grant this process runs under gives its compiles; absent outside one.
+export fn held_cores() -> int? {
+    let cores = avra_io_held_cores()
+    if cores > 0 { cores } else { null }
 }
 
 /// One compile let go.

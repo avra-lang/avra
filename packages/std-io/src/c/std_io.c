@@ -630,6 +630,31 @@ int64_t avra_io_compile_released(void) {
     return 0;
 }
 
+int64_t avra_pool_hold(int64_t bytes);
+int64_t avra_pool_held_cores(void);
+
+/* `mb` of the machine's pool held for every compile under this process: what it holds in MB, a
+   refusal's negative code (-1 more than the whole pool, -2 held past the wait, -3 a deadlock it
+   ends), or 0 with no pool. */
+int64_t avra_io_pool_hold(int64_t mb) {
+#if defined(__wasm32__)
+    (void)mb;
+    return 0;
+#else
+    int64_t held = avra_pool_hold(mb * 1048576);
+    return held > 0 ? held / 1048576 : held;
+#endif
+}
+
+/* The cores the grant this process runs under gives it; 0 outside one. */
+int64_t avra_io_held_cores(void) {
+#if defined(__wasm32__)
+    return 0;
+#else
+    return avra_pool_held_cores();
+#endif
+}
+
 int64_t avra_io_compile_slot(void) {
 #if defined(__wasm32__)
     // WASI has no semaphores and no machine-wide compile slots; only the compiler's

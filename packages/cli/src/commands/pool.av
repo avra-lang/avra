@@ -1,0 +1,82 @@
+//! `avra pool --hold <MB> [--cores <n>] -- <command…>` — A RUN HELD BY THE MACHINE'S MEMORY POOL:
+//! `<MB>` of the pool taken for the command, waiting in turn while the pool cannot give it, and the
+//! command run under that grant, every compile in it working ahead across `<n>` cores and taking
+//! none of the pool itself. The grant is let go when the command ends, and this answers the
+//! command's own status.
+use @std.cli.{CliResult, Runnable, command, arg, option}
+use @std.io.{PoolRefusal, held_slot, pool_held}
+use @std.process.{cmd, inherited}
+use @std.text.{parse_int}
+
+type PoolCmd = {}
+
+impl Runnable for PoolCmd {
+    fn run(args: CliResult) -> int {
+        let words = args.args_of("words")
+        let mb? = parse_int(args.option("hold")) else { return hold_unread(args.option("hold")) }
+        let cores_said = if args.option("cores") == "" { "1" } else { args.option("cores") }
+        let cores? = parse_int(cores_said) else { return cores_unread(cores_said) }
+        if mb < 1 { return hold_unread("${mb}") }
+        if cores < 1 { return cores_unread("${cores}") }
+        match pool_held(mb) { .Ok(_) -> {}, .Err(why) -> { return hold_refused(mb, why) } }
+        held_ran(words, cores)
+    }
+}
+
+/// `words` run at the terminal under a grant of `cores` cores: its status.
+fn held_ran(words: List<string>, cores: int) -> int {
+    let program? = words.first() else { return nothing_held() }
+    let child = match tool(program) {
+        .Ok(t) -> at_the_terminal(cmd(t, words.drop(1))) with { env: inherited().with_var("AVRA_COMPILE_SLOT", held_slot(cores)) },
+        .Err(e) -> { return refused_by_host(e) },
+    }
+    // LICENSED input.live_process: the command a hold runs is a process this command starts, never an input of what is built
+    match child.outcome() { .Ok(ran) -> status_of_exit(ran.exit), .Err(e) -> refused_by_host(e) }
+}
+
+export option hold {
+    description: "the megabytes of the machine's memory pool to hold for the command"
+}
+
+export option cores {
+    description: "the cores every compile under the hold works ahead across (default 1)"
+}
+
+export command pool {
+    description: "Run a command holding part of the machine's memory pool, its compiles inside the grant"
+    options: [hold, cores]
+    arg words {
+        description: "the command to run under the hold, after `--`"
+        required: true
+        variadic: true
+    }
+    run: PoolCmd {}
+}
+
+// ── The voices ──
+
+fn hold_unread(text: string) -> int {
+    eprintln("avra pool: `--hold` takes a whole number of megabytes above 0, found `${text}`")
+    2
+}
+
+fn cores_unread(text: string) -> int {
+    eprintln("avra pool: `--cores` takes a whole number of cores above 0, found `${text}`")
+    2
+}
+
+fn nothing_held() -> int {
+    eprintln("avra pool: a hold runs a command — `avra pool --hold <MB> -- <command…>`")
+    2
+}
+
+fn hold_refused(mb: int, why: PoolRefusal) -> int {
+    eprintln(
+        match why {
+            .PastPool -> "avra pool: a hold of ${mb} MB is more than the machine's whole memory pool (AVRA_MEM_POOL_MB)",
+            .Waited -> "avra pool: other runs held the machine's memory pool past this hold's wait (AVRA_MEM_POOL_WAIT_MS)",
+            .Deadlock -> "avra pool: this hold ended a deadlock among the pool's holders, and holds nothing",
+        },
+    )
+    1
+}
