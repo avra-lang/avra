@@ -1,0 +1,114 @@
+//! `wisp voices_spoken` — every kind a voice speaks by literal is a REGISTERED kind.
+//!
+//! `refusal`, `warning` and `error_at` take the kind as their first argument; a literal there that
+//! docs/DIAGNOSTICS.md (generated from the assembled registry by `make witnesses`) has no entry for is
+//! a voice that speaks a kind nothing registered — no row, no summary, no witness, no help for `avra
+//! docs` to find. Reports what it examined. Exit 0 clean, 1 refused.
+use @std.cli.{CliResult, Runnable, command}
+use @std.io.{is_dir, list_dir, read_text}
+
+/// The voices whose first argument is a kind.
+const SPEAKERS: List<string> = ["refusal", "warning", "error_at"]
+
+/// Kinds of the program `avra`, never of the language the registry describes: the CLI's own failure
+/// wrapper.
+const OUTSIDE_KINDS: List<string> = ["build.command_failed"]
+
+type VoicesSpokenCmd = {}
+
+impl Runnable for VoicesSpokenCmd {
+    fn run(_args: CliResult) -> int {
+        let registered = registered_kinds(spoken_text("docs/DIAGNOSTICS.md"))
+        if registered.is_empty() {
+            println(
+                "voices-spoken: docs/DIAGNOSTICS.md names no kind — nothing to compare against",
+            )
+            return 1
+        }
+        let files = sorted_texts(
+            [f for p in package_dirs_here() for f in files_under("${p}/src") if f.ends_with(".av") && !"/${f}".contains("/tests/")],
+        )
+        mut spoken: Map<string, string> = {}
+        for f in files {
+            let text = spoken_text(f)
+            for s in kinds_spoken(text) {
+                if !spoken.has(s.kind) { spoken.set(s.kind, "${f}:${s.line}") }
+            }
+        }
+        let missing = sorted_texts(
+            [k for k in spoken.keys() if !registered.contains(k) && !OUTSIDE_KINDS.contains(k)],
+        )
+        for k in missing {
+            println(
+                "voices-spoken: `${k}` is spoken at ${spoken.get(k) ?? ""} and no registry row names it",
+            )
+        }
+        println(
+            "voices-spoken: ${spoken.length} spoken kind(s) in ${files.length} file(s) held against ${registered.length} registered",
+        )
+        if missing.is_empty() { 0 } else { 1 }
+    }
+}
+
+export command voices_spoken {
+    description: "Every kind a voice speaks by literal is a kind docs/DIAGNOSTICS.md registers"
+    run: VoicesSpokenCmd {}
+}
+
+/// Each package's directory, hidden names left out.
+fn package_dirs_here() -> List<string> {
+    ["packages/${n}" for n in list_dir("packages") catch [] if !n.starts_with(".") && is_dir("packages/${n}")]
+}
+
+fn spoken_text(path: string) -> string { (read_text(path) catch "").replace("\r\n", "\n").replace("\r", "\n") }
+
+/// The kinds a registry document's `## <kind>` lines name, each line no more than that.
+export fn registered_kinds(text: string) -> List<string> {
+    sorted_distinct(
+        [line.substring(3, line.length) for line in text.split("\n") if line.starts_with("## ") &&
+            line.length > 3 &&
+            !(3..line.length).any((k) -> is_blank(line.char_code(k)))],
+    )
+}
+
+/// A kind spoken by literal, and the line it is spoken on.
+export type Spoken = { kind: string, line: int }
+
+/// Each `refusal(`, `warning(` or `error_at(` whose first argument is a `"<module>.<kind>"` literal,
+/// in order.
+export fn kinds_spoken(text: string) -> List<Spoken> {
+    if !SPEAKERS.any((s) -> text.contains("${s}(")) { return [] }
+    [Spoken { kind: k, line: spoken_line(text, i) } for i in 0..text.length for k in kind_at(text, i)]
+}
+
+fn kind_at(text: string, i: int) -> List<string> {
+    if i > 0 && voice_word(text.char_code(i - 1)) { return [] }
+    let speaker? = SPEAKERS.find(text_at(text, i, "${it}(")) else { return [] }
+    let q = blank_end(text, i + speaker.length + 1)
+    if !text_at(text, q, "\"") { return [] }
+    let dot = lower_end(text, q + 1)
+    if dot == q + 1 || !text_at(text, dot, ".") { return [] }
+    let end = lower_end(text, dot + 1)
+    if end == dot + 1 || !text_at(text, end, "\"") { return [] }
+    [text.substring(q + 1, end)]
+}
+
+fn spoken_line(text: string, at: int) -> int { [i for i in 0..at if text.char_code(i) == 10].length + 1 }
+
+fn text_at(s: string, i: int, w: string) -> bool { i + w.length <= s.length && s.substring(i, i + w.length) == w }
+
+fn lower_end(s: string, from: int) -> int {
+    mut i = from
+    while i < s.length && (s.char_code(i) >= 97 && s.char_code(i) <= 122 || s.char_code(i) == 95) { i = i + 1 }
+    i
+}
+
+fn blank_end(s: string, from: int) -> int {
+    mut i = from
+    while i < s.length && is_blank(s.char_code(i)) { i = i + 1 }
+    i
+}
+
+fn is_blank(c: int) -> bool { c == 32 || c >= 9 && c <= 13 }
+
+fn voice_word(c: int) -> bool { c >= 65 && c <= 90 || c >= 97 && c <= 122 || c >= 48 && c <= 57 || c == 95 || c >= 128 }
