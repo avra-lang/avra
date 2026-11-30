@@ -75,7 +75,7 @@ cost-ledger-cold-a make cost, COST_PART=ledger-cold-a: the pass ledger of cold-a
 cost-ledger-cold-b make cost, COST_PART=ledger-cold-b: the same of cold-b's runs
 cost-ledger-warm make cost, COST_PART=ledger-warm: the pass ledger of the cli's cold check and every warm edit, made again uncounted beside cost-warm; asks per moved item
 cost-matrix-check-bare cost.sh --uncounted, COST_PART=matrix-check-bare: the warm-edit matrix — every kind of edit and its taking back, met by a warm check of the cli, no std answers laid; each pass's asks per cell a row, each wall said; run by generation 2, which prints them as the census does (cost-rows-agree)
-doors-a    test std-json std-task std-validate std-text std-sql std-queue std-time
+doors-a    test std-json std-task std-validate std-text std-sql std-queue std-time; graph: its suite, its build, the native smoke over the built binary, the unrelated consumer
 doors-b    test std-ui std-http; make ui-host-test and ui-host, std-ui's program tests built and run
 ui-browser the UI board: its wasm claims over the page glue (tools/ui_board.sh), its native binary's symbols and bytes (tools/ui_board_native.sh), then its claims in headless Firefox (tools/ui_board_browser.sh)
 storyboard test std-ui_gallery: every view std-ui declares told by a story, every case's semantic snapshot on each target held to its golden; then every case under every dial judged in headless Firefox (tools/storyboard_browser.sh)
@@ -1116,7 +1116,22 @@ census_stands() {
 }
 
 doors() { for p in "$@"; do cold "$p"; tested "test-$p" "packages/$p"; done; }
-slice_doors_a() { doors $DOORS_A; }
+slice_doors_a() {
+    doors $DOORS_A
+    graph_rows
+}
+
+# GRAPH, BUILT AND DRIVEN, beside the doors it stands on (std-json, std-validate, std-sql): it lives outside
+# packages/, so no affected set reaches it, and a package nothing builds is a check that examines nothing.
+# Its suite, its binary, the native smoke driving that binary over the CLI and HTTP, and the unrelated
+# library consumer against its expected line.
+graph_rows() {
+    tested test-graph graph
+    row graph-build build/avra build graph || return
+    row graph-smoke-build build/avra build graph/tests/smoke || return
+    row graph-smoke graph/tests/smoke/src/main graph/src/main
+    row graph-unrelated sh -c 'build/avra build graph/tests/unrelated/src/main.av && graph/tests/unrelated/src/main | cmp -s - graph/tests/unrelated/src/main.expected'
+}
 
 # part `$1` of `$2` of the pkgs family over the diff from `$3`: each suite dealt here, a row each; an owed
 # one (tools/gate/suites.owed) runs as any, its red the line's debt, its green a line to strike
