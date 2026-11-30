@@ -1804,6 +1804,7 @@ export fn keyed_objects(
     hashes: List<HashAnswer>,
     salt: List<string>,
     dir: string,
+    case: ProgramCase? = null,
 ) -> List<Made> {
     let entry = "${hash_text(engine.hash_of_answer_to(entry_lowered_question(engine, file)))} ${kept_text(shape.entry_kept())} ${shape.entry_sees()}"
     let last = CHUNKS - 1
@@ -1820,13 +1821,14 @@ export fn keyed_objects(
         .concat([content_text(h.saved_bytes()) for h in shape.hashed()])
         .concat([content_text(s.saved_bytes()) for s in shape.stand_ins()])
     mut occupied: Map<string, bool> = {}
-    for b in by_home.concat(wrapped_in).concat([0, entry_home, last]) { occupied.set("${b}", true) }
+    for b in by_home.concat(wrapped_in).concat([0, entry_home, last]).concat(case_homes(case)) { occupied.set("${b}", true) }
     [bucket_made(
         b,
         digest_of(
             salt
                 .concat(["${b}"])
                 .concat(if b == 0 && !closers.is_empty() { ["closers " + closers.join(" ")] } else { [] })
+                .concat(if case_homes(case).contains(b) { case_words(case) } else { [] })
                 .concat(if b == 0 || b == entry_home { [entry] } else { [] })
                 .concat([h for i, h in held if by_home[i] == b])
                 .concat([w for i, w in wrapped if wrapped_in[i] == b])
@@ -1836,6 +1838,18 @@ export fn keyed_objects(
         dir,
     ) for b in 0..CHUNKS if occupied.has("${b}")]
         .concat(frames_keyed(engine, shape, held, salt, dir))
+}
+
+/// The buckets a program run as `case` holds the case in: the first, whose entry is the case runner,
+/// and the one `CASE_BODY` falls in, which defines the program's top level under that name; none where
+/// the program runs as itself.
+fn case_homes(case: ProgramCase?) -> List<int> { if case == null { [] } else { [0, symbol_chunk(CASE_BODY)] } }
+
+/// What a bucket holding the case is keyed by besides its bodies, run as `case`: the case's label and text,
+/// one word each; nothing where the program runs as itself.
+fn case_words(case: ProgramCase?) -> List<string> {
+    let c? = case else { return [] }
+    ["case", c.label, c.expected]
 }
 
 /// The body each of `wrappers` calls as the bodies naming it see it (`BodySeen`, its consumed seats
@@ -2358,18 +2372,31 @@ export type BucketAsked = { b: int, own: List<Body>, entry: Body, externs: List<
 /// are made, so a module costs what it holds and never the program's size.
 export type SeenBodies = { bodies: Map<string, BodySeen>, rows: List<RtSig> }
 
-/// The bodies and rows the shape `shape` declares, read once; the first body of a name stands.
-export fn seen_bodies(engine: QueryEngine, shape: ShapeAt) -> SeenBodies {
+/// The bodies and rows the shape `shape` declares, read once; the first body of a name stands. Run as a
+/// case, the program's top level is declared too, as `CASE_BODY` answering what the entry of `file`
+/// answers, for the bucket whose entry is the case runner.
+export fn seen_bodies(
+    engine: QueryEngine,
+    shape: ShapeAt,
+    file: SourceFileAddress,
+    case: ProgramCase? = null,
+) -> SeenBodies {
     mut bodies: Map<string, BodySeen> = {}
     for d in shape.declared() {
         if !bodies.has(d.name) { bodies.set(d.name, d) }
+    }
+    if case != null {
+        let root = entry_lowered(engine, file)
+        if root != null { bodies.set(CASE_BODY, BodySeen { name: CASE_BODY, seats: [], answer: root!.answer }) }
     }
     SeenBodies { bodies: bodies, rows: extern_rows(engine, shape.externs()) }
 }
 
 /// BUCKET `b` OF THE PROGRAM `shape` NAMES, asked of `engine`: the last bucket from the code hashes
 /// `hashes` and the stand-ins, any other from its own bodies, wrappers and data and, for the entry's
-/// buckets, the entry. Absent where a body the shape holds no longer lowers.
+/// buckets, the entry — run as `case`, the bucket `CASE_BODY` falls in defines the entry under that
+/// name, and the first bucket's entry is the case runner. Absent where a body the shape holds no longer
+/// lowers.
 export fn bucket_asked(
     engine: QueryEngine,
     file: SourceFileAddress,
@@ -2377,6 +2404,7 @@ export fn bucket_asked(
     hashes: List<HashAnswer>,
     b: int,
     seen: SeenBodies,
+    case: ProgramCase? = null,
 ) -> BucketAsked? {
     let root? = entry_lowered(engine, file)?.placed_keeping(shape.entry_kept()) else { return null }
     let last = CHUNKS - 1
@@ -2392,8 +2420,8 @@ export fn bucket_asked(
             .concat([wrapper_body(w) for w in shape.wrappers() if symbol_chunk(w.symbol) == b])
             .concat(if b == entry_home { lifted_bodies(root, ENTRY) } else { [] })
     }
-    let entry_data = if b == 0 || b == entry_home { root.statics } else { [] }
-    BucketAsked {
+    let entry_data = if b == 0 || b == entry_home || case_homes(case).contains(b) { root.statics } else { [] }
+    let asked = BucketAsked {
         b: b,
         own: own,
         entry: entry_body(root),
@@ -2402,6 +2430,9 @@ export fn bucket_asked(
         declared: seen.bodies,
         closers: if b == 0 { closers_once(root.closers.concat(shape.closers())) } else { [] },
     }
+    let c? = case else { return asked }
+    let named = if b == symbol_chunk(CASE_BODY) { asked with { own: asked.own.concat([asked.entry with { name: CASE_BODY, home: CASE_BODY }]) } } else { asked }
+    if b == 0 { named with { entry: case_runner(c), externs: case_externs(named.externs) } } else { named }
 }
 
 /// A bucket's size as its bodies' instructions.
@@ -3491,16 +3522,19 @@ fn unanswered(l: Lowered) -> MadeProgram? {
     MadeProgram.Unmade(unanswered_name(), open)
 }
 
-/// A program test as the suite's case runner runs one: its top level the body `CASE_BODY`, run by an
-/// entry under a case's schedules and clock, what it prints held to `expected` under each, and the
-/// process leaving 0 when every schedule printed it, else 1, the runtime saying what printed otherwise.
-export fn heard_as_case(l: Lowered, label: string, expected: string) -> Lowered {
-    let rows = ["avra_program_verdict", "avra_process_exit"]
-    l with { fns: l.fns.concat([l.entry with { name: CASE_BODY }]), entry: unit_body(
+/// What a program test is held to under the suite's case runner: the name it is said by, and the
+/// text it must print.
+export type ProgramCase = { label: string, expected: string }
+
+/// The case runner's entry for `case`: a program test's top level the body `CASE_BODY`, run under a
+/// case's schedules and clock, what it prints held to `case`'s text under each, and the process
+/// leaving 0 when every schedule printed it, else 1, the runtime saying what printed otherwise.
+fn case_runner(case: ProgramCase) -> Body {
+    unit_body(
         ENTRY,
         [],
         Layout.Word,
-        case_entry(label, expected),
+        case_entry(case.label, case.expected),
         [
             Layout.Word,
             Layout.Boxed(BoxKind.Text),
@@ -3509,11 +3543,18 @@ export fn heard_as_case(l: Lowered, label: string, expected: string) -> Lowered 
             Layout.Word,
             Layout.Word,
         ],
-    ), externs: l
-        .externs
-        .filter((r) -> !rows.contains(r.name))
-        .concat(program_rows.filter((r) -> rows.contains(r.name))) }
+    )
 }
+
+/// `externs` with the rows the case runner calls, as the runner declares them.
+fn case_externs(externs: List<RtSig>) -> List<RtSig> {
+    externs
+        .filter((r) -> !CASE_ROWS.contains(r.name))
+        .concat(program_rows.filter((r) -> CASE_ROWS.contains(r.name)))
+}
+
+/// The rows the case runner calls.
+const CASE_ROWS: List<string> = ["avra_program_verdict", "avra_process_exit"]
 
 /// The symbol a program test's top level is known by under the case runner.
 const CASE_BODY: string = "avra_case_program"

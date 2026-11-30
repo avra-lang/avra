@@ -220,7 +220,7 @@ use @std.avrac.compiler.{
     task_survey,
     BodyKind,
     ReachedBody,
-    heard_as_case,
+    ProgramCase,
     quarrel,
     ProgramCall,
     made_generator,
@@ -996,6 +996,9 @@ type BinaryAsked = {
     /// Each tool the link runs, by its identity (`tools_marked`): a kept binary is a function of the
     /// tools that linked it, so one that moved is linked again.
     tools: List<string> = [],
+    /// What a program test run under the suite's case runner is held to; absent for a program run as
+    /// itself.
+    case: ProgramCase? = null,
 }
 
 /// HOW THE PROGRAM LAYER MAKES A BINARY: the level its objects are emitted at, as clang spells it;
@@ -1196,6 +1199,7 @@ fn binary_made(engine: QueryEngine, asked: BinaryAsked) -> BuiltBinary {
             hashes,
             objects_salt(engine, asked),
             joined_path(asked.dir, "obj"),
+            asked.case,
         ),
     )
     bucket_kept(engine, asked, shape, hashes, made)
@@ -2341,55 +2345,87 @@ fn ran_test(
     agreeing: string?,
 ) -> TestRan {
     let path = p.path.substring(disk.root.length + 1, p.path.length)
-    let label = spell(p.path)
-    let expected = p.expected ?? ""
+    let case = ProgramCase { label: spell(p.path), expected: p.expected ?? "" }
     let kept = joined_path(disk.root, ".avra-cache/tapes-ran/${path.replace("/", "_")}")
+    let proof = "${kept}.proof"
+    let reads = agreement(engine, disk, p, agreeing)
+    let agreed = p.evaluated && reads != null && text_at(proof) == reads && !trap_named(path)
+    // the whole program is made only where a leg reads it — the eval leg, or the making itself where
+    // no agreement vouches for the program — and let go before the native leg builds
+    let evaluated = if agreed {
+        UNHEARD
+    } else {
+        match evaluated_leg(engine, disk, path, p.evaluated, case, libraries, kept) {
+            .Ok(leg) -> leg,
+            .Err(ended) -> { return ended },
+        }
+    }
+    let heard = evaluated.heard
+    let owed_ns = evaluated.owed_ns
+    agreement_kept(proof, reads, heard)
+    let native = Ran {
+        engine: "native",
+        differs: native_case_differs(engine, disk, path, case, kept, packaged),
+    }
+    TestRan.Made(p.evaluated && !agreed, owed_ns, agreed, heard.concat([native]))
+}
+
+/// What a program test's eval leg heard, and the nanoseconds it took.
+type EvalLeg = { heard: List<Ran>, owed_ns: int }
+
+/// An eval leg that ran nothing.
+const UNHEARD: EvalLeg = EvalLeg { heard: [], owed_ns: 0 }
+
+/// THE EVAL LEG of the program test at `path`: the program made whole and, where `evaluated`, run in
+/// the evaluator as `case` runs it; the test's outcome where making it ends the test. The whole
+/// program is held here alone, so it is let go before anything after it runs.
+fn evaluated_leg(
+    engine: QueryEngine,
+    disk: Disk,
+    path: string,
+    evaluated: bool,
+    case: ProgramCase,
+    libraries: List<LinkedPackage>,
+    kept: string,
+) -> Result<EvalLeg, TestRan> {
+    let lowered = made_whole(engine, disk, path)?
+    if !evaluated { return .Ok(UNHEARD) }
+    // LICENSED input.clock: a timing reads the clock, never an input of what is built
+    let began = now_ns()
+    let differs = evaluated_apart(
+        lowered with { libraries: libraries },
+        ProgramCall {
+            symbol: ENTRY_SYMBOL,
+            label: case.label,
+            expected: case.expected,
+            evaluated: true,
+        },
+        "${kept}.eval",
+    )
+    // LICENSED input.clock: a timing reads the clock, never an input of what is built
+    .Ok(EvalLeg { heard: [Ran { engine: "eval", differs: differs }], owed_ns: now_ns() - began })
+}
+
+/// Whether `AVRA_RAN_TRAP` names the program test at `path`, whose making then traps.
+fn trap_named(path: string) -> bool { !trap_hook().is_empty() && path.ends_with(trap_hook()) }
+
+/// The program at `path` made whole, as a test's eval leg reads it; the test's outcome where making it
+/// ends the test — trapped, not made yet, or refused.
+fn made_whole(engine: QueryEngine, disk: Disk, path: string) -> Result<Lowered, TestRan> {
     let got: Cell<MadeProgram?> = Cell.new(null)
     let trapped = guarded(
         () -> {
-            if !trap_hook().is_empty() && path.ends_with(trap_hook()) { defect("the making of ${path} trapped, as AVRA_RAN_TRAP asks") }
+            if trap_named(path) { defect("the making of ${path} trapped, as AVRA_RAN_TRAP asks") }
             got.set(made_program(engine, disk.file_at(path)))
             true
         },
     )
-    if trapped != null { return TestRan.Trapped(trapped ?? "") }
-    let lowered = match got.get()! {
-        .Made(l) -> l,
-        .Unmade(why, at) -> { return TestRan.Unmade(why, "${at}") },
-        .Refused(_) -> { return TestRan.Refused },
+    if trapped != null { return .Err(TestRan.Trapped(trapped ?? "")) }
+    match got.get()! {
+        .Made(l) -> .Ok(l),
+        .Unmade(why, at) -> .Err(TestRan.Unmade(why, "${at}")),
+        .Refused(_) -> .Err(TestRan.Refused),
     }
-    let proof = "${kept}.proof"
-    let reads = agreement(engine, disk, p, agreeing)
-    let agreed = reads != null && text_at(proof) == reads
-    // LICENSED input.clock: a timing reads the clock, never an input of what is built
-    let began = now_ns()
-    let heard = if p.evaluated && !agreed {
-        [
-            Ran {
-                engine: "eval",
-                differs: evaluated_apart(
-                    lowered with { libraries: libraries },
-                    ProgramCall {
-                        symbol: ENTRY_SYMBOL,
-                        label: label,
-                        expected: expected,
-                        evaluated: true,
-                    },
-                    "${kept}.eval",
-                ),
-            },
-        ]
-    } else {
-        []
-    }
-    // LICENSED input.clock: a timing reads the clock, never an input of what is built
-    let owed_ns = now_ns() - began
-    agreement_kept(proof, reads, heard)
-    let native = Ran {
-        engine: "native",
-        differs: native_differs(heard_as_case(lowered, label, expected), kept, packaged),
-    }
-    TestRan.Made(p.evaluated && !agreed, owed_ns, p.evaluated && agreed, heard.concat([native]))
 }
 
 /// `tally` with the program test `label`'s outcome `r` added, each line said as the suite says it.
@@ -3396,15 +3432,46 @@ type Ran = { engine: string, differs: string? }
 /// The symbol a made program's top level is known by.
 const ENTRY_SYMBOL: string = "main"
 
-/// A program test built natively at `stem` under the case runner, linked with its packages' objects
-/// as `packaged` links it, and run: absent when it printed what it must under every schedule, else what
-/// the runner said or why it didn't run. The binary is gone once it has run: each run links it anew.
-fn native_differs(l: Lowered, stem: string, packaged: Linking) -> string? {
-    let own = staged_beside(stem)
-    let why = unbuilt(l, own, packaged)
-    let differs = if why == null { ran_natively(own) } else { "didn't run: ${why!}" }
-    for f in [own, "${own}.o"] { let _ = remove(f) }
-    differs
+/// THE PROGRAM TEST AT `path` BUILT NATIVELY AS `case` RUNS IT, and run: absent when it printed what
+/// it must under every schedule, else what the runner said or why it didn't run. It is built as a build
+/// is (`binary_made`), from the objects its package keeps under its build directory, keyed by the
+/// answers each is made of: only the bucket that carries the entry is the case's own, every other the
+/// one a plain build of the program makes, and a binary these objects already linked is run as it stands.
+fn native_case_differs(
+    engine: QueryEngine,
+    disk: Disk,
+    path: string,
+    case: ProgramCase,
+    kept: string,
+    packaged: Linking,
+) -> string? {
+    match binary_made(engine, case_asked(disk, path, case, staged_beside(kept), packaged)) {
+        .Linked(binary, _) -> ran_natively(binary),
+        .Unmade(why, at) -> "didn't run: ${why}, at ${at}",
+        .Unlinked(why) -> "didn't run: ${why}",
+    }
+}
+
+/// What a native build of the program test at `path` run as `case` asks: unoptimised, its runtime the
+/// instrumented one with the machine's memory pool, linked as `packaged` links the package's programs,
+/// its objects and binary kept in the package's build directory.
+fn case_asked(disk: Disk, path: string, case: ProgramCase, stem: string, packaged: Linking) -> BinaryAsked {
+    let words = packaged.words.concat(pool_words(true))
+    let runtime = native_runtime(true)
+    BinaryAsked {
+        entry: disk.file_at(path),
+        compiler: compiler_identity(),
+        head: native_link_head(packaged.names_symbols, "", [], stem),
+        words: words,
+        linked: linked_digests(words, runtime),
+        dir: joined_path(disk.root, BUILD_DIR),
+        opt: "-O0",
+        layered: false,
+        inlined: inlines_runtime(),
+        runtime: runtime,
+        tools: tools_marked([link_compiler()]),
+        case: case,
+    }
 }
 
 /// Why the program didn't build at `stem`, absent when it did: emitted as an object, then linked
@@ -3448,7 +3515,7 @@ fn bucket_kept(
     }
     if !owed.is_empty() {
         let _ = make_dirs(joined_path(asked.dir, "obj"))
-        let seen = seen_bodies(engine, shape)
+        let seen = seen_bodies(engine, shape, asked.entry, asked.case)
         let emitted = timed_phase(
             engine,
             "emit",
@@ -3459,6 +3526,7 @@ fn bucket_kept(
                 bucket_weights(shape, owed),
                 opt_level(asked.opt),
                 asked.target,
+                apart: asked.case == null,
             ),
         )
         if emitted != null {
@@ -3599,7 +3667,9 @@ fn bucket_made_whole(
 ) -> Lowered {
     match o.which {
         .Frames(at) -> frames_lowered(engine, shape, at)!,
-        rest -> bucket_lowered(bucket_asked(engine, asked.entry, shape, hashes, bucket_of(o), seen)!),
+        rest -> bucket_lowered(
+            bucket_asked(engine, asked.entry, shape, hashes, bucket_of(o), seen, asked.case)!,
+        ),
     }
 }
 
@@ -3614,7 +3684,7 @@ fn owed_lowers(
 ) -> bool {
     match o.which {
         .Frames(at) -> frames_lowered(engine, shape, at) != null,
-        rest -> bucket_asked(engine, asked.entry, shape, hashes, bucket_of(o), seen) != null,
+        rest -> bucket_asked(engine, asked.entry, shape, hashes, bucket_of(o), seen, asked.case) != null,
     }
 }
 
