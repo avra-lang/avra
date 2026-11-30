@@ -448,7 +448,7 @@ wasm-archive:
 # `$(shell)` runs on every make, `try` included.
 SUITES = $(shell ./wisp suites 2>/dev/null)
 
-.PHONY: determinism ui-board-native compiler-key pool-check ready fetch fetch-witness dev-server dev cost cost-accept cost-snapshot trap-marks llvm-libs libs-self-test db-corpus try footprint footprint-accept tick-object no-threads flow-gate flow-gate-accept ui-host ui-host-test ui-fuzz exact-patches ui-board ui-browser ui-browser-skip host-events layout-oracle wasm-host-check wasm-tasks-mutations h2spec objects census census-types sizes traps compile-slots runtime-tests hash-door cache-attacks cache-attacks-b cache-attacks-b1 cache-attacks-b2 store-attacks code-hash-attacks test tested clean seed-check gate externs idioms fuzz-http soak-http dogfooding-rules rule-examples idioms-accept bench bench-collections bench-build fuzz scaffold-check vocab stems runtime-mutations sweep seed recover bootstrap rt-header parser witnesses libs libscope layers pre-commit-hook inputs inputs-accept store-fuzz-regressions read-cost \
+.PHONY: determinism seat-mutants ui-board-native compiler-key pool-check ready fetch fetch-witness dev-server dev cost cost-accept cost-snapshot trap-marks llvm-libs libs-self-test db-corpus try footprint footprint-accept tick-object no-threads flow-gate flow-gate-accept ui-host ui-host-test ui-fuzz exact-patches ui-board ui-browser ui-browser-skip host-events layout-oracle wasm-host-check wasm-tasks-mutations h2spec objects census census-types sizes traps compile-slots runtime-tests hash-door cache-attacks cache-attacks-b cache-attacks-b1 cache-attacks-b2 store-attacks code-hash-attacks test tested clean seed-check gate externs idioms fuzz-http soak-http dogfooding-rules rule-examples idioms-accept bench bench-collections bench-build fuzz scaffold-check vocab stems runtime-mutations sweep seed recover bootstrap rt-header parser witnesses libs libscope layers pre-commit-hook inputs inputs-accept store-fuzz-regressions read-cost \
         check run ir emit build-native native-check avra suites install sprite sprite-check codecs-static keepers voices voices-accept defects tool-witnesses ci-invariants wasm-runtime wasm-packages wasm-check wasm-seam wasm-archive wasm-refuses wasm-cache wasm-size wasm-body wasm-size-guard wasm-size-accept wasm-routes-size speed-ratchet speed-accept wall-ratchet wall-accept warm-edit warm-accept work-accept
 # THE COMPILER, BUILT BY ITSELF: the binary in build/ compiles the
 # tree into the next one. `./avra` prefers it and bootstraps a cold
@@ -891,6 +891,13 @@ cache-attacks-b2: $(COMPILER_OBJS) $(PACKAGE_OBJS)
 # alike, twice serial, forked across two and across four, a binary a byte longer — every finding
 # alike, and every count, pass row and read list alike between legs that fork alike; the forked
 # legs' deal reversed and each leg under a hash seed of its own.
+# A SEAT ITS VALUE DISAGREES WITH IS REFUSED AT CHECK: a share of the program tests' `let`s, each
+# given a type its value is not, must each be refused by `check` there. The share moves with the
+# tree's HEAD, so every gate checks other sites; `wisp seat_mutants` with no `--count` checks all.
+SEAT_SITES ?= 800
+seat-mutants: $(COMPILER_OBJS) $(PACKAGE_OBJS)
+	@./wisp seat_mutants --from $$(git rev-parse HEAD) --count $(SEAT_SITES)
+
 determinism: $(COMPILER_OBJS) $(PACKAGE_OBJS)
 	@./wisp determinism --plant reverse-deal,hash-seed $(if $(PART),--part $(PART))
 
