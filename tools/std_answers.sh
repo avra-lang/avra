@@ -36,6 +36,9 @@ export AVRA_WORK_AHEAD_OFF=1
 if [ "${1:-}" = --one ]; then
     avra=$2; p=$3; out=$4; job="$5/$(basename "$3")"
     mkdir -p "$job/verdict"
+    # THE WAVE'S HEAVIEST JOB WORKS AHEAD: it outlasts the rest, and works alone once they're done, so it
+    # takes the cores its memory admits beside them; every other job works on one
+    [ "$(cat "$5/heaviest" 2> /dev/null)" != "$p" ] || unset AVRA_WORK_AHEAD_OFF
     # the verdict: the package's own check, its answers kept apart and let go
     if ! AVRA_CACHE_DIR="$job" AVRA_MACHINE_STORE_DIR="$job/judged" AVRA_VERDICT_DIR="$job/verdict" AVRA_PROGRAM_NET=0 "$avra" check "$p" >"$job/said" 2>&1; then
         { echo "std_answers: $(basename "$p") is refused by its own compiler:"; head -40 "$job/said"; } >&2
@@ -143,7 +146,9 @@ while [ -n "$(printf '%s' "$left" | tr -d ' ')" ]; do
     [ -n "$now" ] || now=$left
     for p in $now; do mkdir -p "$scratch/stores/$(basename "$p")" && linked "$out" "$scratch/stores/$(basename "$p")" || exit 1; done
     # shellcheck disable=SC2086
-    heaviest_first $now | xargs -r -P "$jobs" -I{} sh -c 'sh "$0" --one "$1" "$2" "$3/stores/$(basename "$2")" "$3"' "$0" "$avra" {} "$scratch" || exit 1
+    order=$(heaviest_first $now)
+    printf '%s\n' "$order" | head -n 1 > "$scratch/heaviest"
+    printf '%s\n' "$order" | xargs -r -P "$jobs" -I{} sh -c 'sh "$0" --one "$1" "$2" "$3/stores/$(basename "$2")" "$3"' "$0" "$avra" {} "$scratch" || exit 1
     # shellcheck disable=SC2086
     folded $now || { echo "std_answers: a wave's answers were not folded" >&2; exit 1; }
     for p in $now; do made="$made $(basename "$p")"; done
