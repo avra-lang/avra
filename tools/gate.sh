@@ -535,7 +535,7 @@ share() {
                 st=0
                 # the share admits its slices by their demand, so the machine pool admits nothing twice, and a
                 # slice works ahead across the cores it was admitted with, never every core the runner has
-                AVRA_MEM_POOL_MB=0 AVRA_COMPILE_SLOT="held:$c" sh tools/gate.sh "${s%@cold}" $base > gate.out 2>&1 || st=$?
+                AVRA_MEM_POOL_MB=0 AVRA_WORK_AHEAD_CORES="$c" sh tools/gate.sh "${s%@cold}" $base > gate.out 2>&1 || st=$?
                 echo "$st" > "$sd/$s.status"
             ) &
             echo "gate: $s started ($c core(s), $m MB; beside it:$(echo " $running " | sed "s/ $s / /" | sed "s/^ *\$/ nothing/"))"
