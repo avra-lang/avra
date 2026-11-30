@@ -1918,6 +1918,8 @@ void avra_release_guarded(void* p, Header* h) {
 
 __attribute__((noinline))
 void avra_release_dead(void* p, int32_t kind) {
+    // a reclaim is counted where it happens, whoever released the box
+    COUNTED(p, g_rc_frees++);
     CENSUS(int loud = !avra_census_quieted(p));
     CENSUS(if (loud) cascade_opened(__builtin_return_address(0)));
     if (kind == KIND_ARRAY) {
@@ -2764,7 +2766,8 @@ static void array_cells_released(AvraArray* a, int64_t i) {
 // Releases every owned slot, then the array itself.
 static void array_reclaim(void* p) {
     AvraArray* a = (AvraArray*)p;
-    COUNTED(a, if (g_deaths_on) { g_list_deaths++; if (a->cap == 0) g_empty_list_deaths++; list_death_noted(a); });
+    // a death is the box's own, so a quiet box's is never the run's, whenever it dies
+    CENSUS(if (g_deaths_on && !avra_census_quieted(a)) { g_list_deaths++; if (a->cap == 0) g_empty_list_deaths++; list_death_noted(a); });
     int64_t first = avra_packed(a) ? a->len : next_owned(a->marks, 0, a->len);
     if (first < a->len) {
         array_cells_released(a, first);
