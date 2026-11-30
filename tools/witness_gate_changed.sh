@@ -62,10 +62,10 @@ run() {
 fail=0
 say() { echo "witness_gate_changed: $1"; fail=1; }
 
-# (a) a changed .av the compiler refuses: the gate fails, and keepers ran.
+# (a) a changed .av the compiler refuses: the gate fails before the keepers' long runs.
 : > "$makelog"
 run --files broken.av >/dev/null 2>&1 && say "(a) a refused changed .av answered success"
-[ -s "$makelog" ] || say "(a) the keepers never ran"
+[ -s "$makelog" ] && say "(a) the keepers ran past a refused .av"
 
 # (b) an affected package whose idioms refuse: the gate fails.
 run --files a.av --packages pkg/bad >/dev/null 2>&1 && say "(b) a refused package answered success"
