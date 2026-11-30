@@ -9,6 +9,9 @@
 #include <unistd.h>
 #include <errno.h>
 #include <sys/stat.h>
+#ifndef __wasm__
+#include <sys/resource.h>
+#endif
 #include "avra_settings.h"
 
 // The case in flight, the trap contract's (avra_runtime.c).
@@ -78,6 +81,197 @@ static void shard_scratch_for(long long item) {
 #endif
 }
 
+// SHARDS ADMIT BY MEMORY AS WELL AS CORES. The runner that dealt them writes the run's budget at
+// <dir>/budget and, a line each, the megabytes each unit grew a shard by when it last ran at
+// <dir>/peaks. Each shard says at <dir>/rss.<k> what it holds and whether it works or waits, and
+// opens a unit only while what every shard holds, with what that unit is owed, fits the budget.
+// One that does not fit waits while any other works; where none works, the lowest waiting shard
+// opens its unit alone — so the waits always end, and a unit that fits no budget still runs, alone.
+static long long g_budget_mb = -1;
+static long long* g_peaks = NULL;
+static long long g_peaks_len = 0;
+static long long g_base_kb = -1;
+
+// A number a file holds; -1 where it holds none.
+static long long number_at(const char* path) {
+    FILE* f = fopen(path, "r");
+    long long v = -1;
+    if (f) {
+        if (fscanf(f, "%lld", &v) != 1) v = -1;
+        fclose(f);
+    }
+    return v;
+}
+
+// What this process holds resident now, in kilobytes.
+static long long resident_kb(void) {
+#ifdef __linux__
+    long long pages = 0, held = 0;
+    FILE* f = fopen("/proc/self/statm", "r");
+    if (f) {
+        if (fscanf(f, "%lld %lld", &pages, &held) != 2) held = 0;
+        fclose(f);
+    }
+    return held * (sysconf(_SC_PAGESIZE) / 1024);
+#else
+    return 0;
+#endif
+}
+
+// The most this process has held resident since `high_reset`, in kilobytes: Linux's `VmHWM`, which
+// a reset starts again; elsewhere the process's whole-life most, which no reset moves.
+static long long high_kb(void) {
+#ifdef __linux__
+    FILE* f = fopen("/proc/self/status", "r");
+    char line[256];
+    long long kb = 0;
+    while (f && fgets(line, sizeof line, f)) {
+        if (sscanf(line, "VmHWM: %lld kB", &kb) == 1) break;
+    }
+    if (f) fclose(f);
+    return kb;
+#elif !defined(__wasm__)
+    struct rusage u;
+    if (getrusage(RUSAGE_SELF, &u) != 0) return 0;
+#ifdef __APPLE__
+    return (long long)u.ru_maxrss / 1024;
+#else
+    return (long long)u.ru_maxrss;
+#endif
+#else
+    return 0;
+#endif
+}
+
+// The high-water mark started again from what is held now, where the system can.
+static void high_reset(void) {
+#ifdef __linux__
+    FILE* f = fopen("/proc/self/clear_refs", "w");
+    if (f) {
+        fputs("5", f);
+        fclose(f);
+    }
+#endif
+}
+
+// This shard's holding, said where the others read it: the megabytes it holds or reserves, and
+// whether it works (1) or waits (0); `0 0` once it works no more.
+static void rss_said(long long mb, int working) {
+    char path[1100], tmp[1110];
+    snprintf(path, sizeof path, "%s/rss.%d", g_shard_dir, g_shard_k);
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    FILE* f = fopen(tmp, "w");
+    if (!f) return;
+    fprintf(f, "%lld %d\n", mb, working);
+    fclose(f);
+    rename(tmp, path);
+}
+
+// What the budget and the units' peaks say, read once.
+static void admission_read(void) {
+    if (g_budget_mb >= 0) return;
+    char path[1100];
+    snprintf(path, sizeof path, "%s/budget", g_shard_dir);
+    long long b = number_at(path);
+    g_budget_mb = b > 0 ? b : 0;
+    snprintf(path, sizeof path, "%s/peaks", g_shard_dir);
+    FILE* f = fopen(path, "r");
+    long long u, mb;
+    while (f && fscanf(f, "%lld %lld", &u, &mb) == 2) {
+        if (u < 0 || mb < 0) continue;
+        if (u >= g_peaks_len) {
+            long long room = u + 64;
+            g_peaks = realloc(g_peaks, (size_t)room * sizeof *g_peaks);
+            if (!g_peaks) abort();
+            for (long long i = g_peaks_len; i < room; i++) g_peaks[i] = 0;
+            g_peaks_len = room;
+        }
+        g_peaks[u] = mb;
+    }
+    if (f) fclose(f);
+}
+
+// What the other shards say: what they hold and reserve together, whether any works, and whether a
+// lower one works or waits.
+typedef struct { long long mb; int working, lower_working, lower_waiting; } ShardsSaid;
+
+static ShardsSaid others_said(void) {
+    ShardsSaid s = { 0, 0, 0, 0 };
+    char path[1100];
+    for (int j = 0; j < g_shard_n; j++) {
+        if (j == g_shard_k) continue;
+        snprintf(path, sizeof path, "%s/rss.%d", g_shard_dir, j);
+        FILE* f = fopen(path, "r");
+        long long mb = 0;
+        int working = 0;
+        if (!f) continue;
+        if (fscanf(f, "%lld %d", &mb, &working) != 2) mb = 0;
+        fclose(f);
+        if (mb <= 0) continue;
+        s.mb += mb;
+        if (working) s.working = 1;
+        if (j < g_shard_k && working) s.lower_working = 1;
+        if (j < g_shard_k && !working) s.lower_waiting = 1;
+    }
+    return s;
+}
+
+// Waits until unit `u` may open. A shard that opens one says what it RESERVES — the more of what it
+// holds now and its floor with what the unit is owed — so one whose unit has not grown yet is
+// counted at its unit's peak, and it looks again once it has said so: where a lower shard reserved
+// at the same time and the two do not fit, the lower one keeps its unit and this one steps back.
+static void shard_admitted(long long u) {
+    admission_read();
+    if (g_base_kb < 0) g_base_kb = resident_kb();
+    long long owed = u < g_peaks_len ? g_peaks[u] : 0;
+    for (;;) {
+        long long mine = resident_kb() / 1024;
+        if (mine < 1) mine = 1;
+        long long reserved = g_base_kb / 1024 + owed;
+        if (reserved < mine) reserved = mine;
+        if (g_budget_mb <= 0) {
+            rss_said(reserved, 1);
+            return;
+        }
+        ShardsSaid seen = others_said();
+        if (seen.mb + reserved <= g_budget_mb || (!seen.working && !seen.lower_waiting)) {
+            rss_said(reserved, 1);
+            ShardsSaid after = others_said();
+            if (after.mb + reserved <= g_budget_mb || !after.lower_working) return;
+        }
+        rss_said(mine, 0);
+        struct timespec nap = { 0, 20000000 };
+        nanosleep(&nap, NULL);
+    }
+}
+
+// Whether this run opens unit `u`: nobody has claimed it, it fits the budget, and this run claims
+// it first. What it holds as the unit begins is what the unit's growth is counted from.
+static int shard_opened(long long u) {
+#ifndef __wasm__
+    char path[1100];
+    snprintf(path, sizeof path, "%s/unit-%lld.claim", g_shard_dir, u);
+    if (access(path, F_OK) == 0) return 0;
+    shard_admitted(u);
+#endif
+    if (!shard_claimed(u)) return 0;
+    high_reset();
+    return 1;
+}
+
+// The megabytes the unit in flight needs above the shard's own floor: the most the shard held
+// while the unit ran, less what it held before it opened any unit. A unit that reuses memory an
+// earlier one left resident is still owed it, since a fresh shard has none to reuse.
+static long long shard_grown_mb(void) {
+    long long grown = (high_kb() - g_base_kb) / 1024;
+    return grown > 0 ? grown : 0;
+}
+
+// A shard that works no more holds nothing the others must count.
+__attribute__((destructor)) static void shard_left(void) {
+    if (g_shard_n) rss_said(0, 0);
+}
+
 // The process's words from here on: kept at `path`, or gone where it is null.
 static void shard_words_to(const char* path) {
 #ifndef __wasm__
@@ -99,7 +293,7 @@ void avra_case_begin(const char* label) {
     if (!g_shard_n) return;
     if (!label) {
         g_shard_unit++;
-        g_shard_mine = !g_shard_walking && shard_claimed(g_shard_unit);
+        g_shard_mine = !g_shard_walking && shard_opened(g_shard_unit);
         shard_words_to(NULL);
         return;
     }
@@ -179,7 +373,7 @@ void avra_case_shard_cases_run(int64_t (*run)(int64_t code, const char* label)) 
                 break;
             }
         }
-        if (first < 0 || !shard_claimed(u)) continue;
+        if (first < 0 || !shard_opened(u)) continue;
         for (long long c = first; c < g_shard_kept && g_shard_cases[c].unit == u; c++) {
             ShardCase* k = &g_shard_cases[c];
             avra_case_label = k->label;
@@ -217,7 +411,7 @@ static void shard_verdict_kept(long long item, long long unit, const char* label
     snprintf(path, sizeof path, "%s/%lld.v", g_shard_dir, item);
     FILE* f = fopen(path, "w");
     if (!f) return;
-    fprintf(f, "%c%d\n%lld\n%s\n%lld\n", kind, passed ? 1 : 0, ns, label ? label : "", unit);
+    fprintf(f, "%c%d\n%lld\n%s\n%lld\n%lld\n", kind, passed ? 1 : 0, ns, label ? label : "", unit, shard_grown_mb());
     fclose(f);
 }
 
