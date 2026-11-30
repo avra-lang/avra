@@ -276,10 +276,48 @@ answers_parts() {
         END { for (i = 1; i <= (n < 2 ? 1 : n); i++) { sub(/^ /, "", part[i]); print part[i] } }'
 }
 
+# THE UNITS std-avrac's parts deal: each dir of src/compiler/tests, each other dir of src/compiler,
+# each dir of src/features, src/features' own files, and each dir of src/ but compiler and features —
+# a unit holding a heavy program opened to its entries, so the heavy program is avrac-heavy's alone
+avrac_units() {
+    {
+        find packages/std-avrac/src/compiler/tests packages/std-avrac/src/features -mindepth 1 -maxdepth 1 ! -name '.*'
+        find packages/std-avrac/src/compiler -mindepth 1 -maxdepth 1 ! -name tests ! -name '.*'
+        find packages/std-avrac/src -mindepth 1 -maxdepth 1 ! -name compiler ! -name features ! -name '.*'
+    } | LC_ALL=C sort | heavy_apart
+}
+# std-avrac's program tests that import the whole compiler: each a program of the compiler's size, whose
+# child holds a runner's share of memory
+heavy_programs() {
+    printf '%s\n' \
+        packages/std-avrac/src/compiler/memory/tests/borrow_across_quiet_call \
+        packages/std-avrac/src/compiler/memory/tests/borrowed_cell_read \
+        packages/std-avrac/src/features/quote/tests/open_shape \
+        packages/std-avrac/src/features/quote/tests/whole_binder
+}
+# the paths on stdin with every heavy program left out: a path holding one stands as its entries instead
+heavy_apart() {
+    while read -r u; do
+        if heavy_programs | grep -qxF "$u"; then
+            :
+        elif heavy_programs | grep -qF "$u/"; then
+            find "$u" -mindepth 1 -maxdepth 1 ! -name '.*' | LC_ALL=C sort | heavy_apart
+        else
+            echo "$u"
+        fi
+    done
+}
+
 # WHAT A GATE BUILDS BEFORE ANY SHARE RUNS, one unit a line, `<weight> <package> suite|programs <path>`: every
 # package's suite binary, and its program tests' objects — std-avrac's by its units (avrac_units, each heavy
-# program a unit of its own), so no part holds them all. A unit weighs its test files, a suite its spec files
+# program a unit of its own), so no part holds them all. A unit weighs the seconds the last landing measured it
+# at (tools/gate/built.seconds, `<mode> <path> <seconds>`), else its test files, a suite its spec files
 built_units() {
+    built_counted | awk -v kept="$root/tools/gate/built.seconds" '
+        BEGIN { while ((getline l < kept) > 0) { split(l, f, " "); if (l !~ /^#/ && f[3] != "") secs[f[1] " " f[2]] = f[3] } }
+        { k = $3 " " $4; print ((k in secs) ? secs[k] : $1), $2, $3, $4 }'
+}
+built_counted() {
     for d in "$root"/packages/*; do
         p=$(basename "$d")
         [ -f "$d/avra.toml" ] && [ -d "$d/src" ] || continue
@@ -296,13 +334,43 @@ built_units() {
         [ "$progs" -eq 0 ] || echo "$((progs * 3)) std-avrac programs $u"
     done
 }
-# THE BUILD'S PARTS: built_units dealt into $BUILT_PARTS, heaviest first to the lightest part, said
-# `<part> <package> suite|programs <path>` a line
+# THE BUILD'S PARTS: built_units dealt into $BUILT_PARTS, said `<part> <package> suite|programs <path>` a line,
+# in two pools — std-avrac's units on parts of their own, which its slices wait for, and every other
+# package's on the rest — each pool taking its share of the parts by its share of the seconds. A unit at
+# least its pool's part length holds a part alone (dev's suite, std-relation's); the others go heaviest
+# first to the lightest open part
 BUILT_PARTS=10
 built_parts() {
     built_units | LC_ALL=C sort -k1,1rn -k4,4 | awk -v n="$BUILT_PARTS" '
-        { b = 1; for (i = 2; i <= n; i++) if (load[i] < load[b]) b = i; load[b] += $1; print b, $2, $3, $4 }'
+        { w[NR] = $1; line[NR] = $2 " " $3 " " $4; q[NR] = ($2 == "std-avrac") ? 1 : 2; sum[q[NR]] += $1 }
+        END {
+            k[1] = int(n * sum[1] / (sum[1] + sum[2]) + 0.5); if (k[1] < 1) k[1] = 1; if (k[1] > n - 1) k[1] = n - 1
+            k[2] = n - k[1]; lo[1] = 1; lo[2] = k[1] + 1
+            for (p = 1; p <= 2; p++) target[p] = sum[p] / k[p]
+            for (i = 1; i <= NR; i++) {
+                p = q[i]; b = 0
+                if (w[i] >= target[p]) {
+                    for (j = lo[p]; j < lo[p] + k[p]; j++) if (load[j] == 0) { b = j; break }
+                }
+                if (b == 0) for (j = lo[p]; j < lo[p] + k[p]; j++) if (!closed[j] && (b == 0 || load[j] < load[b])) b = j
+                if (b == 0) for (j = lo[p]; j < lo[p] + k[p]; j++) if (b == 0 || load[j] < load[b]) b = j
+                if (w[i] >= target[p] && load[b] == 0) closed[b] = 1
+                load[b] += w[i]; print b, line[i]
+            }
+        }'
 }
+# the build's parts, kept for this tree once dealt: every slice's needs read them
+built_dealt() {
+    f="$root/build/gate/built-parts-$(git -C "$root" rev-parse --short=8 HEAD)"
+    [ -s "$f" ] || { mkdir -p "$root/build/gate" && built_parts > "$f.$$" && mv "$f.$$" "$f"; }
+    cat "$f"
+}
+# the inputs the build makes, one a part
+built_inputs() { i=1; while [ "$i" -le "$BUILT_PARTS" ]; do printf 'built-%s ' "$i"; i=$((i + 1)); done; }
+# the build's parts holding a unit of any package named, said `built-<k>` a line
+built_of() { built_dealt | awk -v want=" $* " 'index(want, " " $2 " ") { print "built-" $1 }' | LC_ALL=C sort -u; }
+# every package a `pkgs` part may test: the suites no named slice holds
+built_rest() { built_dealt | awk '$2 != "std-avrac" && $2 != "cli" && $2 != "dev" { print $2 }' | LC_ALL=C sort -u | tr '\n' ' '; }
 # A PART OF THE BUILD (`build-<k>of<n>`): its units, each package checked cold once; a suite packed as the
 # suites makers pack one, and the program tests' objects this machine store took, one pack. A unit that does
 # not build is said, with its last words, and never fails the part: what it would have made is absent, so its
@@ -361,7 +429,7 @@ answers_merged() {
 made_by() {
     case $1 in
         std-answers-*of*) echo answers ;;
-        build-[0-9]*of[0-9]*) echo built ;;
+        build-[0-9]*of[0-9]*) k=${1#build-}; echo "built-${k%of*}" ;;
         make-suites-*) echo "${1#make-}" ;;
         make-dev) echo dev ;;
     esac
@@ -376,7 +444,12 @@ needs_of() {
     stands_cold "$1" || echo answers
     s=${1%@cold}
     case $s in
-        avrac-* | cli-* | pkgs-[0-9]* | pkgs-dev-* | doors-* | program-*) echo built ;;
+        avrac-*) built_of std-avrac ;;
+        cli-*) built_of cli ;;
+        pkgs-dev-*) built_of dev ;;
+        doors-*) built_of std-ui std-http ;;
+        program-*) built_of std-program std-relation ;;
+        pkgs-[0-9]*) built_of $(built_rest) ;;
     esac
     case $s in
         ui-board | ui-browser | storyboard | pkgs-dev-*) echo dev ;;
@@ -402,7 +475,7 @@ with_makers() {
     parts=0
     [ -n "$kept" ] || ! wants answers || parts=$((n < 5 ? n : 5))
     builds=0
-    ! wants built || builds=$BUILT_PARTS
+    for s in $slices_of; do needs_of "$s"; done | grep -q '^built-' && builds=$BUILT_PARTS
     i=0
     printf '%s\n' "$lines" | while read -r name rest; do
         i=$((i + 1))
@@ -466,14 +539,12 @@ holds_said() {
     [ "$parts" -eq 0 ] || echo "parts=$parts"
     needs=$(for s in "$@"; do needs_of "$s"; done | LC_ALL=C sort -u)
     makes=$(for s in "$@"; do made_by "$s"; done | LC_ALL=C sort -u)
-    ! printf '%s\n%s\n' "$needs" "$makes" | grep -qx built || echo "built_parts=$BUILT_PARTS"
-    for x in answers built dev census store cost-answers; do
+    for x in answers $(built_inputs) dev census store cost-answers; do
         k=$(echo "$x" | tr '-' '_')
         ! printf '%s\n' "$makes" | grep -qx "$x" || echo "make_$k=1"
         printf '%s\n' "$needs" | grep -qx "$x" || continue
         case $x in
             answers) [ "$parts" -gt 0 ] || continue ;;
-            built) ;;
             *) ! printf '%s\n' "$makes" | grep -qx "$x" || continue ;;
         esac
         echo "need_$k=1"
@@ -504,13 +575,7 @@ awaited() {
             *) have=$(printf '%s\n' "$all" | grep -cx "$1") ;;
         esac
         [ "$have" -lt "$2" ] || { echo "wait: $1 made, after $(( $(date +%s) - from )) s"; return 0; }
-        # THE BUILD STANDS BY PARTS: a part never made leaves its units for their slices to build, and the rest stand
-        if [ "$3" = built ]; then
-            nevers=$(printf '%s\n' "$all" | grep -c "^gate-never-$3-")
-            [ $((have + nevers)) -lt "$2" ] || { echo "wait: $have of $2 parts made, $nevers never, after $(( $(date +%s) - from )) s"; [ "$have" -gt 0 ]; return; }
-        else
-            ! printf '%s\n' "$all" | grep -q "^gate-never-$3-" || { echo "wait: $3 was never made — its maker said so"; return 1; }
-        fi
+        ! printf '%s\n' "$all" | grep -q "^gate-never-$3-" || { echo "wait: $3 was never made — its maker said so"; return 1; }
         # `$4` names the job that makes it: once that job ends without it, it is never made
         if [ -n "${4:-}" ]; then
             state=$(asked "$api/jobs?per_page=100" | jq -r --arg j "$4" '[.jobs[] | select(.name == $j)][0].status // "none"') || state=
@@ -716,7 +781,7 @@ share() {
                 { tar -czf "$work/build/gate/std-answers-$(git rev-parse --short=8 HEAD).tar.gz" -C "$sd/pristine/build" answers & } ;;
             # every part's suites where a slice's suites_laid reads them, and its objects where each slice's
             # machine store takes them (`built-machine`)
-            built)
+            built-*)
                 mkdir -p "$sd/pristine/build/gate/built-machine" || return 1
                 for f in "$from"/*.tar.gz; do
                     case ${f##*/} in
@@ -732,16 +797,17 @@ share() {
         esac
     }
     arrive() {
-        for x in answers built dev census store cost-answers; do
+        for x in answers $(built_inputs) dev census store cost-answers; do
             case "$laid$never" in *" $x "*) continue ;; esac
-            # the std answers and the build stand once every part does, which the job's steps fetch whole, this
-            # share's own among them
-            if [ -e "$in/$x.done" ] || { [ "$x" != answers ] && [ "$x" != built ] && [ -e "$made_dir/$x.done" ]; }; then
+            # the std answers stand once every part does, which the job's steps fetch whole, this share's own among them
+            if [ -e "$in/$x.done" ] || { [ "$x" != answers ] && [ -e "$made_dir/$x.done" ]; }; then
                 if lay "$x"; then laid="$laid$x "; echo "gate: $name — $x laid, $(( $(date +%s) - t0 ))s in"; continue; fi
                 echo "gate: $name — $x stands and could not be laid"
             elif [ ! -e "$in/$x.never" ] && [ ! -e "$made_dir/$x.failed" ] && [ ! -e "$in/.all" ]; then
                 continue
             fi
+            # a build part never made leaves its units to the slices that run them, which build them as without a build
+            case $x in built-*) laid="$laid$x "; echo "gate: $name — $x was never made, $(( $(date +%s) - t0 ))s in: its units' slices build them"; continue ;; esac
             never="$never$x "
             echo "gate: $name — $x was never made, $(( $(date +%s) - t0 ))s in: every slice waiting for it fails"
         done
@@ -775,7 +841,7 @@ share() {
             # what a maker made, kept for the job's upload and for this share's own slices
             x=$(made_by "$s")
             if [ -n "$x" ]; then
-                case $x in answers) pat='std-answers-part-*' ;; *) pat="$x-*" ;; esac
+                case $x in answers) pat='std-answers-part-*' ;; built-*) pat='built-*' ;; *) pat="$x-*" ;; esac
                 mkdir -p "$made_dir/$x"
                 for f in "$sd/$s"/build/gate/$pat.tar.gz; do [ ! -f "$f" ] || cp "$f" "$made_dir/$x/"; done
                 if [ "$(cat "$sd/$s.status")" = 0 ] && ls "$made_dir/$x"/*.tar.gz > /dev/null 2>&1; then touch "$made_dir/$x.done"; else touch "$made_dir/$x.failed"; fi
@@ -1321,38 +1387,6 @@ nested_tested() {
     tested "std-avrac-$(basename "$1")" "$1"
     suite_share=$whole_held
 }
-# THE UNITS std-avrac's parts deal: each dir of src/compiler/tests, each other dir of src/compiler,
-# each dir of src/features, src/features' own files, and each dir of src/ but compiler and features —
-# a unit holding a heavy program opened to its entries, so the heavy program is avrac-heavy's alone
-avrac_units() {
-    {
-        find packages/std-avrac/src/compiler/tests packages/std-avrac/src/features -mindepth 1 -maxdepth 1 ! -name '.*'
-        find packages/std-avrac/src/compiler -mindepth 1 -maxdepth 1 ! -name tests ! -name '.*'
-        find packages/std-avrac/src -mindepth 1 -maxdepth 1 ! -name compiler ! -name features ! -name '.*'
-    } | LC_ALL=C sort | heavy_apart
-}
-# std-avrac's program tests that import the whole compiler: each a program of the compiler's size, whose
-# child holds a runner's share of memory
-heavy_programs() {
-    printf '%s\n' \
-        packages/std-avrac/src/compiler/memory/tests/borrow_across_quiet_call \
-        packages/std-avrac/src/compiler/memory/tests/borrowed_cell_read \
-        packages/std-avrac/src/features/quote/tests/open_shape \
-        packages/std-avrac/src/features/quote/tests/whole_binder
-}
-# the paths on stdin with every heavy program left out: a path holding one stands as its entries instead
-heavy_apart() {
-    while read -r u; do
-        if heavy_programs | grep -qxF "$u"; then
-            :
-        elif heavy_programs | grep -qF "$u/"; then
-            find "$u" -mindepth 1 -maxdepth 1 ! -name '.*' | LC_ALL=C sort | heavy_apart
-        else
-            echo "$u"
-        fi
-    done
-}
-
 # the words on its lines that `dealt k n` keeps: every n-th, starting at the k-th (from 0), so a
 # list's parts share its weight in turn
 dealt() { awk -v k="$1" -v n="$2" '(NR - 1) % n == k'; }
