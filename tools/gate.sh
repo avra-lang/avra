@@ -71,9 +71,6 @@ cost-rows-agree COST_PART=agree: the matrix's cold cell by the census compiler a
 cost-cold-a make cost, COST_PART=cold-a: the census compiler (built here by this tree's of generation 2) over the record under cost/'s snapshot — build-cli; every count within 0.05% of its row
 cost-cold-b make cost, COST_PART=cold-b: check-program, and the cli's check over an empty store, the store's fill
 cost-laid  make cost, COST_PART=laid: the cli's cold check over the std answers the census compiler makes of the snapshot's std, laid into an empty store
-cost-ledger-cold-a make cost, COST_PART=ledger-cold-a: the pass ledger of cold-a's run, made again uncounted beside it; each pass's asks and asks per unit within 0.05% of its row
-cost-ledger-cold-b make cost, COST_PART=ledger-cold-b: the same of cold-b's runs
-cost-ledger-warm make cost, COST_PART=ledger-warm: the pass ledger of the cli's cold check and every warm edit, made again uncounted beside cost-warm; asks per moved item
 cost-matrix-check-bare cost.sh --uncounted, COST_PART=matrix-check-bare: the warm-edit matrix — every kind of edit and its taking back, met by a warm check of the cli, no std answers laid; each pass's asks per cell a row, each wall said; run by generation 2, which prints them as the census does (cost-rows-agree)
 doors-a    test std-json std-task std-validate std-text std-sql std-queue std-time
 doors-b    test std-ui std-http; make ui-host-test and ui-host, std-ui's program tests built and run
@@ -289,7 +286,7 @@ shares() {
             g = s
             if (s == "cost-answers" || (s ~ /laid/ && s !~ /^cost-matrix-/)) g = "answers"
             if (s == "cost-answers-gen2" || s ~ /^cost-matrix-.*laid/) g = "answers-gen2"
-            if (s == "cost-rows-agree" || s == "cost-ledger-warm" || s == "cost-matrix-check-bare") g = "agree"
+            if (s == "cost-rows-agree" || s == "cost-warm-1" || s == "cost-matrix-check-bare") g = "agree"
             if (!(g in gcpu)) { ng++; gname[ng] = g }
             members[g] = members[g] " " s
             lane = (s == "cost-answers-gen2" || s ~ /^cost-matrix-.*laid/) ? "gen2" : (s ~ /^cost-matrix-/) ? "" : (s ~ /^cost-/) ? "core0" : ""
@@ -336,9 +333,9 @@ share() {
     cores_max=4 mb_max=14000
     demand() { awk -v s="$1" -v f="$2" '$1 == s { print (f == 1 ? $2 : $3); found = 1 } END { if (!found) print (f == 1 ? 1 : 4000) }' "$work/tools/gate/slice.demand"; }
     alone_slice() { case $1 in keepers-alone* | keepers-clock* | keepers-heavy*) return 0 ;; esac; return 1; }
-    lays() { case $1 in cost-rows-agree) echo cost-ledger-warm cost-matrix-check-bare ;; cost-matrix-*laid*) echo cost-answers-gen2 ;; cost-answers | cost-answers-gen2) ;; *laid*) echo cost-answers ;; esac; }
+    lays() { case $1 in cost-rows-agree) echo cost-warm-1 cost-matrix-check-bare ;; cost-matrix-*laid*) echo cost-answers-gen2 ;; cost-answers | cost-answers-gen2) ;; *laid*) echo cost-answers ;; esac; }
     # the runs a slice compares instead of making again, each kept where the slice that made it ends
-    keeps_run() { case $1 in cost-ledger-warm | cost-matrix-check-bare) return 0 ;; esac; return 1; }
+    keeps_run() { case $1 in cost-warm-1 | cost-matrix-check-bare) return 0 ;; esac; return 1; }
     echo "gate: $name —$members"
     pending=$members running= failed_any=0
     while [ -n "$pending$running" ]; do
@@ -426,7 +423,7 @@ kept_slice() {
         [ ! -f build/cost/candidates.txt ] || cp build/cost/candidates.txt "$kd/verdict/$s.candidates"
         [ ! -f build/cost/snapshot ] || { mkdir -p "$kd/costrun" && tar -czf "$kd/costrun/$s.tar.gz" -C build cost; } ;;
     esac
-    case "$s" in cost-ledger-* | cost-matrix-*) [ ! -f build/cost/ledger.md ] || cp build/cost/ledger.md "$kd/verdict/$s.md" ;; esac
+    case "$s" in cost-*) [ ! -f build/cost/ledger.md ] || cp build/cost/ledger.md "$kd/verdict/$s.md" ;; esac
     for r in build/ledger/*/rows; do [ ! -f "$r" ] || cp "$r" "$kd/verdict/$s.$(basename "$(dirname "$r")").rows"; done
     for f in seed.ll.gz seed.sources; do [ ! -f "build/gate/$s/$f" ] || cp "build/gate/$s/$f" "$kd/verdict/$f"; done
     # its costs and peaks by spec file (`peaks_left`), named by the slice so no two parts' collide, for the
@@ -1083,7 +1080,7 @@ slice_uncounted_measured() {
 # build/avra of generation 2, this tree's compiler built by this tree's compiler — as it stands where it
 # is already: a seed unpacked from the release of a tree of the same compiler source takes it as it is
 # THE MATRIX'S PASS ROWS ARE EVERY COMPILER'S ALIKE, read from runs other slices made: the census
-# compiler's cold check of the cli (cost-ledger-warm's `ledger-check-cli`) and generation 2's (the cold
+# compiler's cold check of the cli (cost-warm-1's `ledger-check-cli`, its counted run's pass rows) and generation 2's (the cold
 # cell cost-matrix-check-bare starts from), every pass row of one the other's
 rows_agree_kept() {
     grep '^pass-row' "$1/ledger-check-cli.out" > "$out/agree-census.rows" 2> /dev/null || :
@@ -1551,8 +1548,8 @@ if compiler; then
             row cost-answers-gen2 env COST_PART=answers sh tools/cost.sh --uncounted
             ;;
         cost-rows-agree)
-            if [ -d build/cost-made/cost-ledger-warm ] && [ -d build/cost-made/cost-matrix-check-bare ]; then
-                row cost-rows-agree rows_agree_kept build/cost-made/cost-ledger-warm build/cost-made/cost-matrix-check-bare
+            if [ -d build/cost-made/cost-warm-1 ] && [ -d build/cost-made/cost-matrix-check-bare ]; then
+                row cost-rows-agree rows_agree_kept build/cost-made/cost-warm-1 build/cost-made/cost-matrix-check-bare
                 return
             fi
             gen2_made
@@ -1560,9 +1557,6 @@ if compiler; then
             row cost-rows-agree env COST_PART=agree COST_COMPILER=build/avra.census sh tools/cost.sh
             ;;
         cost-laid) slice_cost laid ;;
-        cost-ledger-cold-a) slice_cost ledger-cold-a ;;
-        cost-ledger-cold-b) slice_cost ledger-cold-b ;;
-        cost-ledger-warm) slice_cost ledger-warm ;;
         cost-matrix-check-bare) slice_uncounted "${slice#cost-}" ;;
         *) part_of "${slice%-*}" "${slice##*-}" "$(splits | awk -F'|' -v f="${slice%-*}" '$1 == f { print $2 }')" "${1:-}" ;;
     esac
