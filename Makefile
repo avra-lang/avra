@@ -1386,12 +1386,12 @@ voices:
 voices-accept:
 	@./avra voices --baseline tools/voices.baseline --accept
 
-# THE EXTERN WALL'S WIDTH: Avra's `int` is 64 bits and C's is 32, so a
-# C body answering a narrow type writes only the low half and a
-# negative value reads as a large positive one. Both engines agree on
-# that wrong answer, so a program test cannot catch it.
+# THE C BODIES HELD TO WHAT AVRA SAYS OF THEM: what only a body shows — a box
+# it mints, a seat it keeps, text it resolves or ends at a NUL — read from
+# clang's AST of the tree's C and held to `avra rt` and `avra externs`. A
+# prototype is the compiler's: every extern is held to its package's headers.
 externs:
-	@python3 tools/externs.py
+	@./wisp externs --clang $(LLVM_PREFIX)/bin/clang
 
 # THE TRAPS COLUMN'S KEEPER: a row marked `traps: false` reaches no trap the
 # language raises (tools/traps.py).

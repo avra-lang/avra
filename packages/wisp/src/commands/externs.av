@@ -61,7 +61,7 @@ export command externs_keeper {
 }
 
 /// A runtime row as `avra rt --json` gives it.
-export type RtRow = { name: string, boxes: List<string>, answer: string, keeps: List<bool>, owns_result: bool, inert: bool }
+export type RtRow = { name: string, params: List<string>, boxes: List<string>, answer: string, keeps: List<bool>, owns_result: bool, inert: bool }
 
 /// An extern as `avra externs --json` gives it.
 export type ExternDecl = { file: string, line: int, name: string, seats: List<string>, answer: string, hosted: bool }
@@ -85,7 +85,7 @@ export fn externs_held(
     let names = rows.map(it.name)
     let walls = declared.filter(!it.hosted)
     let leaks = [e for e in walls if minting(bodies).contains(e.name) && !names.contains(e.name)]
-    let unsaid = [r for r in rows for h in [retained(bodies, r.name)] if h != null && !keeps_said(r, h!)]
+    let unsaid = [r for r in rows for h in [managed_retained(r, bodies)] if !h.is_empty() && !keeps_said(r, h)]
     let loud = [r for r in rows if r.inert for b in bodies_named(bodies, r.name) if !resolved(b).is_empty()]
     let boxed = [f for r in rows for b in bodies_named(bodies, r.name).take(1) for f in box_faults(r, b)]
     let answers = [f for r in rows for b in bodies_named(bodies, r.name).take(1) for f in answer_faults(r, b)]
@@ -97,7 +97,7 @@ export fn externs_held(
     let gone = [n for n in allowed if !ending.contains(n)]
     ExternsFound {
         refusals: [leak_voice(e) for e in leaks]
-            .concat([keep_voice(r, retained(bodies, r.name) ?? []) for r in unsaid])
+            .concat([keep_voice(r, managed_retained(r, bodies)) for r in unsaid])
             .concat(
                 [inert_voice(r.name, resolved(bodies_named(bodies, r.name)[0])) for r in dedup_rows(loud)],
             )
@@ -146,6 +146,10 @@ export fn retained(bodies: List<CBody>, name: string) -> List<int>? {
     )
     if held.is_empty() { null } else { held }
 }
+
+/// The POINTER seats a row's body retains: `keeps` is the memory pass's claim about a managed seat, and a
+/// word seat's reference (a tagged retain) is `takes`' to say.
+fn managed_retained(r: RtRow, bodies: List<CBody>) -> List<int> { [j for j in retained(bodies, r.name) ?? [] if j < r.params.length && r.params[j] == "ptr"] }
 
 /// Whether a row says what its body retains.
 fn keeps_said(r: RtRow, held: List<int>) -> bool { r.owns_result || [j for j, k in r.keeps if k] == held }
@@ -302,6 +306,7 @@ fn rt_rows(avra: string) -> List<RtRow>? {
 export fn row_of(j: Json) -> RtRow {
     RtRow {
         name: text_at(j, "name"),
+        params: j.member("params").items().map(it.text() ?? ""),
         boxes: j.member("boxes").items().map(it.text() ?? ""),
         answer: text_at(j, "answer"),
         keeps: j.member("keeps").items().map(it.truth() ?? false),
