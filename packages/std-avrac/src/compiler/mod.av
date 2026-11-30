@@ -126,7 +126,28 @@ export type Language = {
     untold: UntoldParse? = null,
 }
 
-export fn assemble(features: List<LanguageFeature>) -> Language {
+/// WHAT ASSEMBLY ANSWERS THAT IS DATA ALONE: the merged grammar bound to the node model and
+/// readied, what the printer and the lexer read of it, the computed builds its branches write and every
+/// defect its validation found. Avra's own is a settled const (`AVRA_ASSEMBLY`), so its validation and
+/// indexing run when the compiler is compiled and a process reads them as static data; only the
+/// builders, which hold behaviour, are put together at run time (`language_of`).
+export type Assembly = {
+    rows: List<PayloadRow>,
+    syntax: Ready?,
+    wordings: Map<string, Wording>,
+    keywords: List<string>,
+    roles: TokenRoles,
+    codes: List<DiagCode>,
+    computed: List<ComputedBuild>,
+    defects: List<Diagnostic>,
+    // the readied grammar's print, which the generated parser is checked against
+    print: int,
+}
+
+export fn assemble(features: List<LanguageFeature>) -> Language { language_of(features, assembly_of(features)) }
+
+/// `features` assembled as data: composed, merged, bound, readied and validated.
+export fn assembly_of(features: List<LanguageFeature>) -> Assembly {
     // NOTHING IS PARSED HERE. Each feature read its own
     // `grammar { … }` when the compiler ran; assembly is a merge.
     let g = compose_grammar(features).built.merged()
@@ -154,16 +175,32 @@ export fn assemble(features: List<LanguageFeature>) -> Language {
             soft_word_defects(features),
         ],
     )
-    if !defects.is_empty() { return unassembled(features, defects) }
-    Language {
-        features: features,
-        identity: language_identity(features),
-        builders: with_nodes(builder_index(features), rows, refusal_builders(features), g),
-        syntax: rd,
+    Assembly {
+        rows: rows,
+        syntax: if defects.is_empty() { rd } else { null },
         wordings: wordings.found,
         keywords: reserved_words(features, g),
         roles: token_roles(rd),
-        rows: rows_of(features, codes),
+        codes: codes,
+        computed: computed_builds(g, rows),
+        defects: defects,
+        print: if defects.is_empty() { grammar_print(rd) } else { 0 },
+    }
+}
+
+/// `features` as a language over what assembling them answered, `a`: its builders put together, or
+/// its defects said where assembly found any.
+fn language_of(features: List<LanguageFeature>, a: Assembly) -> Language {
+    let rd? = a.syntax else { return unassembled(features, a.defects) }
+    Language {
+        features: features,
+        identity: language_identity(features),
+        builders: with_nodes(builder_index(features), a.rows, refusal_builders(features), a.computed),
+        syntax: rd,
+        wordings: a.wordings,
+        keywords: a.keywords,
+        roles: a.roles,
+        rows: rows_of(features, a.codes),
         dispatch: new_dispatch(),
         diagnostics: [],
     }
@@ -177,7 +214,7 @@ fn with_nodes(
     index: Map<string, BuilderRow>,
     rows: List<PayloadRow>,
     refusals: List<BuilderRow>,
-    g: Grammar,
+    computed: List<ComputedBuild>,
 ) -> Map<string, BuilderRow> {
     mut out = index
     for row in node_builders().concat(refusals) { out.set(row.name, row) }
@@ -191,7 +228,7 @@ fn with_nodes(
             )
     }
     // a computed node's fn reads its node's labels, then the branch's own
-    for c in computed_builds(g, rows) {
+    for c in computed {
         let row? = row_for(rows, c.owner, c.variant) else { continue }
         let held? = out.get(c.by) else { continue }
         let extras = [Field { name: x, ty: "", at: null } for x in c.extras]
@@ -441,16 +478,27 @@ export once fn avra() -> Language {
 
 /// The language as its grammar alone, read by the engine: the GENERATOR's own input (`avra
 /// grammar`), never a parse of a program. A stale parser is made again from it.
-export once fn avra_assembled() -> Language {
-    assemble(language_features())
+export once fn avra_assembled() -> Language { language_of(language_features(), AVRA_ASSEMBLY) }
+
+/// THE LANGUAGE'S ASSEMBLY, SETTLED WHEN THE COMPILER IS COMPILED: its grammar merged, bound,
+/// readied and validated once, laid out as the binary's own data, so no process pays for it and a
+/// defect is found by the compile that made it.
+const AVRA_ASSEMBLY: Assembly = settled_assembly(language_features())
+
+/// `features` assembled as data, refused where assembly finds a defect: the compile that settles the
+/// language is the one that made the defect, so it is said there, never in a process that runs it.
+fn settled_assembly(features: List<LanguageFeature>) -> Assembly {
+    let a = assembly_of(features)
+    if !a.defects.is_empty() { wreck(assembly_defective(a.defects.length, a.defects[0].message)) }
+    a
 }
 
 /// The generated parser's tables for `lang`; absent only where it has no grammar. Avra's own grammar
 /// parses through the generated parser alone: one made from another grammar than this compiler's
 /// TRAPS, naming how to make it again — there is no engine path to fall back to.
 fn generated_parse(lang: Language) -> UntoldParse? {
-    let rd? = lang.syntax else { return null }
-    if grammar_print(rd) != avra_print { wreck(stale_parser()) }
+    if lang.syntax == null { return null }
+    if AVRA_ASSEMBLY.print != avra_print { wreck(stale_parser()) }
     UntoldParse {
         rows: [lang.builders.get(name) for name in avra_builders],
         kinds: [avra_lexeme().kind_of(term) for term in avra_terms],
@@ -468,6 +516,10 @@ export fn parse_on_engine(text: string) -> Parsed {
 /// stands in no package, so it names no import: no block words.
 export fn parse_source(text: string) -> Parsed {
     parse_program(avra(), new_source_file("<source>", text), BlockWords {})
+}
+
+fn assembly_defective(count: int, first: string) -> string {
+    "avra: the language's grammar has ${count} defect(s), and a language with a defect is not settled — the first: ${first}"
 }
 
 fn stale_parser() -> string {
