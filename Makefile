@@ -1203,7 +1203,7 @@ layout-oracle:
 # kinds may wear one number, or they fingerprint alike by construction.
 fingerprints:
 	@python3 tools/avsrc.py >/dev/null
-	@python3 tools/fingerprints.py
+	@./wisp fingerprints
 
 # THE FOOTPRINT: a program that spawns nothing links no scheduler (tools/footprint.py), and the
 # smallest programs' bytes are ledger rows, exact within their toolchain (tools/footprint_bytes.sh).

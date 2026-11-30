@@ -1,0 +1,372 @@
+//! `wisp fingerprints` — a fingerprint tag NAMES a node kind: inside one fold space no two kinds may
+//! wear one number, or their fingerprints are equal by construction and every consumer reads two
+//! things as one.
+//!
+//! AND A PARTS LIST IS FIXED ARITY. A flat concatenation of two sequences has a boundary that MOVES:
+//! `f<A>(B)` and `f<A, B?>()` spliced to one list and wore one fingerprint. Every variable-length run
+//! folds through `fp_list` first, which is what this reader checks — a `.concat` or a `flatten`
+//! standing in a parts list, with the nested folds removed, is a run that never became one value.
+//!
+//! A space is a file: core/nodes.av's patterns, expressions and statements are ONE space because the
+//! folds mix them (`arm_fps` flattens pattern and expression fingerprints into one list, a statement
+//! folds its expression's, and `restamp` wraps a statement's). The memo tags in workspace.av and
+//! receivers.av are their own spaces.
+//!
+//! THE KEEPER ANSWERS "WHAT IS FREE", so nobody has to grep for it. A grep cannot see a COMPUTED tag —
+//! `fp(if … { 106 } else { 107 }, …)` holds no `fp(106` anywhere — and two lanes picking a free number
+//! the same night is how tag 105 collided. This reader resolves the conditional spelling, so it says
+//! the next free tag of each file. Every run holds the keeper to its own cases first. Exit 0 clean, 1
+//! refused.
+use @std.cli.{CliResult, Runnable, command}
+use @std.io.{read_text}
+use @std.path.{file_name}
+use @std.text.{chars}
+
+/// The tag the shared fold `fp_list` mixes into every file that calls it.
+const SHARED_TAG: int = 105
+
+type FingerprintsCmd = {}
+
+impl Runnable for FingerprintsCmd {
+    fn run(_args: CliResult) -> int {
+        let missed = fp_misses()
+        if !missed.is_empty() {
+            eprintln("fingerprints: the keeper fails its own cases: ${missed.join(", ")}")
+            return 1
+        }
+        let paths = fp_sources().filter(!it.contains("/tests/"))
+        mut bad = 0
+        mut folds = 0
+        for path in paths {
+            let text = fp_text(path)
+            let read = splices_in(text)
+            folds = folds + read.calls
+            for s in read.spliced {
+                bad = bad + 1
+                println(
+                    "fingerprints: a run spliced into a parts list — ${path}:${s.line}: ${s.snippet}",
+                )
+            }
+            for twice in claimed_twice(tags_in(text, true)) {
+                bad = bad + 1
+                println(
+                    "fingerprints: tag ${twice.tag} claimed ${twice.lines.length} times — ${twice.lines.map("${path}:${it}").join(", ")}",
+                )
+            }
+        }
+        if bad > 0 {
+            println(
+                "fingerprints: ${bad} DEFECT(S) — a repeated tag makes two node kinds fingerprint alike; a spliced run makes a payload's boundary move",
+            )
+            return 1
+        }
+        println(
+            "fingerprints: every tag names one kind, and ${folds} parts list(s) are fixed arity${free_report(paths)}",
+        )
+        0
+    }
+}
+
+export command fingerprints {
+    description: "Inside one fold space no two node kinds share a fingerprint tag, and no parts list splices a run"
+    run: FingerprintsCmd {}
+}
+
+// ── the tree ──
+
+/// The compiler's files and the engine's, tests included: where a fingerprint is folded.
+fn fp_sources() -> List<string> {
+    sorted_texts(
+        [f for f in files_under("packages/std-avrac/src")
+            .concat(files_under("packages/std-relation/src/engine")) if f.ends_with(".av")],
+    )
+}
+
+fn fp_text(path: string) -> string { (read_text(path) catch "").replace("\r\n", "\n").replace("\r", "\n") }
+
+/// The next free tag in each file that claims any, a borrowed tag never deciding what is free.
+fn free_report(paths: List<string>) -> string {
+    let free = [f for path in paths for f in next_free(path)]
+    if free.is_empty() { "" } else { " — ${free.join(", ")}" }
+}
+
+fn next_free(path: string) -> List<string> {
+    let claimed = tags_in(fp_text(path), false).map(it.tag)
+    if claimed.is_empty() { return [] }
+    let most = claimed.fold(claimed[0], (m, t) -> if t > m { t } else { m })
+    ["${file_name(path)} next free ${most + 1}"]
+}
+
+// ── the tags ──
+
+/// A tag a file claims, and the line it is claimed on.
+export type Claim = { tag: int, line: int }
+
+/// A tag claimed more than once, and every line that claims it.
+type Twice = { tag: int, lines: List<int> }
+
+/// The tags claimed more than once, by tag.
+fn claimed_twice(claims: List<Claim>) -> List<Twice> {
+    let tags = sorted_ints(claims.map(it.tag))
+    [Twice { tag: t, lines: [c.line for c in claims if c.tag == t] } for i, t in tags if (i == 0 || tags[i - 1] != t) && claims.filter(it.tag == t).length > 1]
+}
+
+fn sorted_ints(xs: List<int>) -> List<int> {
+    let pivot? = xs.first() else { return [] }
+    let rest = xs.drop(1)
+    sorted_ints(rest.filter(it < pivot))
+        .concat([pivot])
+        .concat(sorted_ints(rest.filter(it >= pivot)))
+}
+
+/// Every tag a file claims, by line: a conditional `fp(if … { a } else { b }, …)` claims both, a
+/// literal `fp(n,` and a `restamp(x, n` claim theirs. `fp_list` is the SHARED fold: calling it mixes
+/// its tag into this file's space, so a caller claims it once, at its first call — unless `shared`
+/// is off, or the file defines the fold itself.
+export fn tags_in(text: string, shared: bool) -> List<Claim> {
+    let lines = text.split("\n")
+    let own = [c for n, line in lines for c in line_claims(line, n + 1)]
+    if !shared || text.contains("fn fp_list(") { return own }
+    let first? = (0..text.length).find(called_at(text, it, "fp_list")) else { return own }
+    own.concat([Claim { tag: SHARED_TAG, line: line_at(text, first) }])
+}
+
+fn line_claims(line: string, n: int) -> List<Claim> {
+    let picks = picks_in(line)
+    [t for p in picks for t in [p.first, p.second]]
+        .concat(literal_tags(without_picks(line, picks)))
+        .concat(restamp_tags(line))
+        .map(Claim { tag: it, line: n })
+}
+
+/// A conditional tag: where it stands in the line, and the two numbers it chooses between.
+type Pick = { from: int, to: int, first: int, second: int }
+
+/// Each `fp(if … { a } else { b }` in a line, left to right, none overlapping.
+fn picks_in(line: string) -> List<Pick> {
+    mut out: List<Pick> = []
+    mut i = 0
+    while i < line.length {
+        let p? = pick_at(line, i) else {
+            i = i + 1
+            continue
+        }
+        out.push(p)
+        i = if p.to > i { p.to } else { i + 1 }
+    }
+    out
+}
+
+fn pick_at(line: string, i: int) -> Pick? {
+    if !word_starts(line, i, "fp(") { return null }
+    let cond = spaces_end(line, i + 3)
+    if !word_at(line, cond, "if") || word_continues(line, cond + 2) { return null }
+    mut q = cond + 2
+    while q < line.length && line.char_code(q) != 44 {
+        let chosen = braced_choice(line, q)
+        if chosen != null { return chosen! with { from: i } }
+        q = q + 1
+    }
+    null
+}
+
+/// `{ a } else { b }` standing at `q`.
+fn braced_choice(line: string, q: int) -> Pick? {
+    let a? = braced_number(line, q) else { return null }
+    let e = spaces_end(line, a.to)
+    if !word_at(line, e, "else") { return null }
+    let b? = braced_number(line, spaces_end(line, e + 4)) else { return null }
+    Pick { from: q, to: b.to, first: a.first, second: b.first }
+}
+
+/// `{ n }` standing at `q`: the number, and where its brace ends.
+fn braced_number(line: string, q: int) -> Pick? {
+    if !word_at(line, q, "{") { return null }
+    let d = spaces_end(line, q + 1)
+    let n? = number_at(line, d) else { return null }
+    let close = spaces_end(line, digits_end(line, d))
+    if !word_at(line, close, "}") { return null }
+    Pick { from: q, to: close + 1, first: n, second: n }
+}
+
+fn without_picks(line: string, picks: List<Pick>) -> string {
+    mut out = ""
+    mut at = 0
+    for p in picks {
+        out = out + line.substring(at, p.from)
+        at = p.to
+    }
+    out + line.substring(at, line.length)
+}
+
+/// Each `fp(n,` in a line.
+fn literal_tags(line: string) -> List<int> {
+    [n for i in 0..line.length if word_starts(line, i, "fp(") for n in literal_at(line, i)]
+}
+
+fn literal_at(line: string, i: int) -> List<int> {
+    let d = spaces_end(line, i + 3)
+    let n? = number_at(line, d) else { return [] }
+    if word_at(line, spaces_end(line, digits_end(line, d)), ",") { [n] } else { [] }
+}
+
+/// Each `restamp(x, n` in a line.
+fn restamp_tags(line: string) -> List<int> {
+    [n for i in 0..line.length if word_starts(line, i, "restamp(") for n in restamp_at(line, i)]
+}
+
+fn restamp_at(line: string, i: int) -> List<int> {
+    let w = spaces_end(line, i + 8)
+    let we = word_end(line, w)
+    if we == w { return [] }
+    let comma = spaces_end(line, we)
+    if !word_at(line, comma, ",") { return [] }
+    let n? = number_at(line, spaces_end(line, comma + 1)) else { return [] }
+    [n]
+}
+
+// ── the parts lists ──
+
+/// A parts list that splices a run: its line and its text, spaces folded, cut at ninety characters.
+export type Splice = { line: int, snippet: string }
+
+/// The splices of a file, and how many `fp(` calls it holds.
+export type SpliceRead = { spliced: List<Splice>, calls: int }
+
+/// Every `fp(` call whose own parts list splices a run — `.concat(` or `flatten(` with the nested
+/// folds taken out — and how many calls were read.
+export fn splices_in(text: string) -> SpliceRead {
+    let starts = [i for i in 0..text.length if called_at(text, i, "fp")]
+    let spliced = [Splice { line: line_at(text, s), snippet: snippet_of(call_text(text, s)) } for s in starts if spliced_run(own_parts(call_text(text, s)))]
+    SpliceRead { spliced: spliced, calls: starts.length }
+}
+
+fn spliced_run(own: string) -> bool { own.contains(".concat(") || own.contains("flatten(") }
+
+/// The text of the call starting at `at`, to its balanced close, or to the end.
+fn call_text(text: string, at: int) -> string {
+    mut depth = 0
+    mut j = at
+    while j < text.length {
+        let c = text.char_code(j)
+        if c == 40 { depth = depth + 1 }
+        if c == 41 {
+            depth = depth - 1
+            if depth == 0 { return text.substring(at, j + 1) }
+        }
+        j = j + 1
+    }
+    text.substring(at, text.length)
+}
+
+/// A call's OWN parts: every nested `fp(` or `fp_list(` call removed.
+fn own_parts(call: string) -> string {
+    mut out = ""
+    mut j = call.index_of("(") + 1
+    while j < call.length {
+        if called_at(call, j, "fp") || called_at(call, j, "fp_list") {
+            j = j + call_text(call, j).length
+        } else {
+            out = out + call.substring(j, j + 1)
+            j = j + 1
+        }
+    }
+    out
+}
+
+fn snippet_of(call: string) -> string {
+    let words = [call.substring(i, word_run_end(call, i)) for i in 0..call.length if !is_space(call.char_code(i)) && (i == 0 || is_space(call.char_code(i - 1)))]
+    chars(words.join(" ")).take(90).join("")
+}
+
+fn word_run_end(s: string, from: int) -> int {
+    mut i = from
+    while i < s.length && !is_space(s.char_code(i)) { i = i + 1 }
+    i
+}
+
+// ── text ──
+
+/// Whether `name(` stands at `i` with no word character before it.
+fn called_at(s: string, i: int, name: string) -> bool { word_at(s, i, "${name}(") && (i == 0 || !ascii_word(s.char_code(i - 1))) }
+
+fn ascii_word(c: int) -> bool { c >= 65 && c <= 90 || c >= 97 && c <= 122 || c >= 48 && c <= 57 || c == 95 }
+
+/// Whether `w` stands at `i` at a word's start.
+fn word_starts(s: string, i: int, w: string) -> bool { word_at(s, i, w) && (i == 0 || !is_word(s.char_code(i - 1))) }
+
+fn line_at(text: string, at: int) -> int { [i for i in 0..at if text.char_code(i) == 10].length + 1 }
+
+fn number_at(s: string, at: int) -> int? {
+    let end = digits_end(s, at)
+    if end == at { null } else { parse_digits(s.substring(at, end)) }
+}
+
+fn parse_digits(s: string) -> int { (0..s.length).fold(0, (n, i) -> n * 10 + s.char_code(i) - 48) }
+
+fn digits_end(s: string, from: int) -> int {
+    mut i = from
+    while i < s.length && s.char_code(i) >= 48 && s.char_code(i) <= 57 { i = i + 1 }
+    i
+}
+
+fn word_at(s: string, i: int, w: string) -> bool { i + w.length <= s.length && s.substring(i, i + w.length) == w }
+
+fn word_continues(s: string, at: int) -> bool { at < s.length && is_word(s.char_code(at)) }
+
+fn spaces_end(s: string, from: int) -> int {
+    mut i = from
+    while i < s.length && is_space(s.char_code(i)) { i = i + 1 }
+    i
+}
+
+fn word_end(s: string, from: int) -> int {
+    mut i = from
+    while i < s.length && is_word(s.char_code(i)) { i = i + 1 }
+    i
+}
+
+fn is_space(c: int) -> bool { c == 32 || c >= 9 && c <= 13 }
+
+fn is_word(c: int) -> bool { c >= 65 && c <= 90 || c >= 97 && c <= 122 || c >= 48 && c <= 57 || c == 95 || c >= 128 }
+
+// ── the keeper's own cases ──
+
+/// A tag case: its text, and the tags it must claim.
+type TagCase = { text: string, want: List<int> }
+
+/// A splice case: its text, and how many splices it must hold.
+type SpliceCase = { text: string, want: int }
+
+fn tag_cases() -> List<TagCase> {
+    [
+        TagCase { text: "fp(50, [])", want: [50] },
+        TagCase { text: "fp( 7 ,[a])", want: [7] },
+        TagCase { text: "self.restamp(s, 61)", want: [61] },
+        TagCase { text: "fp(if hi == null { 55 } else { 61 }, [x])", want: [55, 61] },
+        TagCase { text: "fp(tag, [x])", want: [] },
+        TagCase { text: "fp_str(name)", want: [] },
+        TagCase { text: "// fp(99, [])", want: [99] },
+        TagCase { text: "x = fp_list(xs)", want: [105] },
+        TagCase { text: "fn fp_list(p: List<int>) -> int { fp(105, p) }", want: [105] },
+    ]
+}
+
+fn splice_cases() -> List<SpliceCase> {
+    [
+        SpliceCase { text: "fp(1, [a, b])", want: 0 },
+        SpliceCase { text: "fp(1, [a].concat(bs))", want: 1 },
+        SpliceCase { text: "fp(1, [a, fp_list(bs.concat(cs))])", want: 0 },
+        SpliceCase { text: "fp(1, flatten([[a], bs]))", want: 1 },
+        SpliceCase { text: "fp(1, [fp_list(xs), fp_list(ys.concat(zs))])", want: 0 },
+        SpliceCase { text: "fp_str(name).concat(x)", want: 0 },
+        SpliceCase { text: "fp(1,\n  [a]\n    .concat(bs))", want: 1 },
+    ]
+}
+
+/// Every case the keeper fails, by its text.
+export fn fp_misses() -> List<string> {
+    let tags = [c.text for c in tag_cases() if sorted_ints(tags_in(c.text, true).map(it.tag)) != sorted_ints(c.want)]
+    let splices = [c.text for c in splice_cases() if splices_in(c.text).spliced.length != c.want]
+    tags.concat(splices)
+}
