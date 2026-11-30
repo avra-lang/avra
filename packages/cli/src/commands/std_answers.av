@@ -26,7 +26,18 @@ use @std.avrac.compiler.{
 }
 use @std.avrac.compiler.backend.{disk_free_at}
 use @std.avrac.core.{digest_of, distinct}
-use @std.io.{IoError, append_bytes, drafted, env, exists, link, make_dirs, read_bytes, remove}
+use @std.io.{
+    IoError,
+    append_bytes,
+    drafted,
+    env,
+    exists,
+    link,
+    make_dirs,
+    read_bytes,
+    remove,
+    symlink,
+}
 use @std.path.{joined_path}
 use @std.program.address.{SourceFileAddress, source_file}
 use @std.program.disk_store.{packs_answering, vouch_keys_in}
@@ -70,7 +81,7 @@ fn std_answers_laid(directory: string, print: string) {
     let mark = joined_path(directory, "${MARK}${print}")
     // a mark stands for packs the store still holds: once its eviction took them, they're laid in again
     // LICENSED input.store_io: the std answers laid into the machine's store, the store's own files
-    if exists(mark) && !packs_answering(directory, print).is_empty() { return }
+    if exists(mark) && packs_read(directory, print) { return }
     marks_swept(directory)
     let shipped? = shipped_answers() else { return }
     let packs = packs_answering(shipped, print)
@@ -100,13 +111,29 @@ fn marks_swept(directory: string) {
     }
 }
 
-/// The pack at `from` laid at `to`, unless one stands there: by a second name where it can be.
+/// Whether the machine's store at `directory` holds packs answering `print`, and every one reads: a
+/// pack known by a symbolic link whose file is gone answers nothing.
+fn packs_read(directory: string, print: string) -> bool {
+    let names = packs_answering(directory, print)
+    // LICENSED input.store_io: the std answers laid into the machine's store, the store's own files
+    !names.is_empty() && names.all((n) -> exists(joined_path(directory, n)))
+}
+
+/// The pack at `from` laid at `to`, unless one reads there: by a second name, never a copy where
+/// the system makes one.
 fn pack_laid(from: string, to: string) -> Result<string, IoError> {
     // LICENSED input.store_io: the std answers laid into the machine's store, the store's own files
     if exists(to) { return .Ok(to) }
+    // a name standing at `to` whose file is gone answers nothing, and is laid again
+    let _ = remove(to)
     // a pack is named by its octets and never written again, so a second name for it is exact and
-    // costs no copy; across volumes, or where another process laid it first, the bytes are copied
-    match link(from, to) {
+    // costs no copy: a hard link on one volume, a symbolic link the store maps through across volumes
+    match link(from, to) { .Ok(_) -> .Ok(to), .Err(_) -> pack_aimed(from, to) }
+}
+
+/// The pack at `from` known at `to` by a symbolic link, or copied where the system makes none.
+fn pack_aimed(from: string, to: string) -> Result<string, IoError> {
+    match symlink(from, to) {
         .Ok(_) -> .Ok(to),
         // LICENSED input.store_io: the std answers laid into the machine's store, the store's own files
         .Err(_) -> if exists(to) { .Ok(to) } else { file_laid(to, read_bytes(from)?) },

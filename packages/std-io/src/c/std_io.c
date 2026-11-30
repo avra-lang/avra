@@ -231,6 +231,13 @@ int64_t avra_io_link(const char* from, const char* to) {
     return link(from, to) == 0 ? 0 : -errno;
 }
 
+/* The file at `from` known at `to` by a symbolic link, on any volume:
+   never a copy, and `to` reads nothing once `from` is gone. A name that
+   stands at `to` already refuses. */
+int64_t avra_io_symlink(const char* from, const char* to) {
+    return symlink(from, to) == 0 ? 0 : -errno;
+}
+
 /* ── The durable write ────────────────────────────────────────────
    A reader sees the old file or the new and never half of one, so the
    bytes go to a TEMP beside the target and the rename is LAST.
