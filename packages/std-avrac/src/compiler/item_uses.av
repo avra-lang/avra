@@ -108,7 +108,7 @@ fn line_faults(
     if provider == file.package_name && m.local().join(".") == module_segments(file).join(".") { return [] }
     if !reaches(engine, file.package_name, provider) { return [fault(UseFault.Undeclared(provider, manifest_from(file)))] }
     if two_modules(engine, provider, m.local()) { return [fault(UseFault.Twofold)] }
-    let module = module_at(file, m)
+    let module = module_read(engine, file, provider, m.local())
     if module_files(engine, provider, module.local, module.with_program).is_empty() { return [fault(UseFault.Moduleless)] }
     let behind = (f: UseFault, item: string) -> if f is .Unexported { unread_in_module(engine, file, module, "`${path.join(".")}`", item) } else { null }
     [fault(f!) with { unread: behind(f!, item) } for j, item in items for f in [
@@ -124,16 +124,10 @@ fn line_faults(
 }
 
 /// The module `path` names from `file`, where a `use` line's path names one; absent otherwise.
-fn module_named(file: SourceFileAddress, path: List<string>) -> ModuleAt? {
+fn module_named(engine: QueryEngine, file: SourceFileAddress, path: List<string>) -> ModuleAt? {
     let m = module_path(path)
     if m.malformed() { return null }
-    module_at(file, m)
-}
-
-/// The module the well-formed path `m` names from `file`: its package's, or `file`'s own.
-fn module_at(file: SourceFileAddress, m: ModulePath) -> ModuleAt {
-    let provider = m.package() ?? file.package_name
-    ModuleAt { package: provider, local: m.local(), with_program: provider == file.package_name }
+    module_read(engine, file, m.package() ?? file.package_name, m.local())
 }
 
 /// The clash of the item `item` of `module`, bound as `bound`, with a line of `earlier` that binds
@@ -167,7 +161,7 @@ fn apart_from(
     item: string,
     here: List<DeclaredName>,
 ) -> bool {
-    let m? = module_named(file, path) else { return false }
+    let m? = module_named(engine, file, path) else { return false }
     let there = module_declarations_of(engine, m, item)
     !there.is_empty() && !there.any((d) -> here.any(it.name == d.name && it.file.same_as(d.file)))
 }
@@ -230,11 +224,7 @@ export fn unread_in_module(
 /// The first parse refusal among the files of `file`'s own module, said beside a refusal of `name`
 /// there.
 export fn unread_here(engine: QueryEngine, file: SourceFileAddress, name: string) -> Unread? {
-    let module = ModuleAt {
-        package: file.package_name,
-        local: module_segments(file),
-        with_program: true,
-    }
+    let module = module_read(engine, file, file.package_name, module_segments(file))
     unread_in_module(engine, file, module, "this module", name)
 }
 
@@ -488,7 +478,7 @@ fn held_uses(view: ItemView) -> List<Found> {
     if taken.is_empty() { return [] }
     let twice = [c for c in module_kept(engine, file.package_name, module_segments(file), sees_its_program(engine, file))
         .clashes if home.any(it == c.lost.file)]
-    [Found { at: l.at, args: [l.path.join("."), name, below_root(c!.holder.file.path_in_package)] } for l in lines for m in some_list(module_named(file, l.path)) for j, listed in l.items for name in [l.bound[j]] if !twice.any(it.lost.name == name) for c in [taken_by(engine, taken, m, listed, name)] if c != null && !(l.exported && c!.holder.exported)]
+    [Found { at: l.at, args: [l.path.join("."), name, below_root(c!.holder.file.path_in_package)] } for l in lines for m in some_list(module_named(engine, file, l.path)) for j, listed in l.items for name in [l.bound[j]] if !twice.any(it.lost.name == name) for c in [taken_by(engine, taken, m, listed, name)] if c != null && !(l.exported && c!.holder.exported)]
 }
 
 /// The clash among `taken` the import of `item` from the module `m`, bound as `name`, makes.
