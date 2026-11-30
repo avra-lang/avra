@@ -3610,7 +3610,7 @@ reading the record's fields again through `grouped`. The want: a body
 
 `embed(path)` reads one file at a literal path, so the std-avrac witness fixtures
 (`packages/std-avrac/src/testing/mod.av`, `vendored_beside`) name every source a vendored
-std package needs, one `embed` per file. `tools/vendored_fixture.py` keeps that list equal
+std package needs, one `embed` per file. `wisp vendored_fixture` keeps that list equal
 to the manifest closure on disk, but the list itself is still hand-written. The want: an
 `embed_dir("@std/json/src")` that answers every `.av` under a directory as a list of
 `(path, text)`, so a fixture follows the tree by construction. Wanting site: the

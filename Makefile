@@ -1283,10 +1283,9 @@ ci-invariants:
 	@python3 tools/ci_dup_run.py --self-test
 
 # The std-avrac fixtures vendor each std package whole: the files the manifest closure
-# names, no more and no fewer (tools/vendored_fixture.py).
+# names, no more and no fewer (`wisp vendored_fixture`).
 vendored-fixture:
-	@python3 tools/vendored_fixture.py --self-test
-	@python3 tools/vendored_fixture.py
+	@./wisp vendored_fixture
 
 # SCRATCH NEVER OUTLIVES ITS RUN: tools/lib/scratch.sh makes every temporary directory and owns the
 # run's exit, and no other shell file spells a mktemp or an EXIT, HUP, INT or TERM trap of its own.
