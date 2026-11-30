@@ -7757,19 +7757,21 @@ int64_t avra_exec_self(void* args) { return 127; }
 #else
 
 int64_t avra_child_waited(int64_t pid, int* status) {
-    // the clock: a turn's sleep bounds how stale a sample is, and decides nothing the child does
     long turn_us = 1000;
     while (avra_pool_child_sampled(pid)) {
+        // the clock: WNOHANG answers at once
         pid_t r = waitpid((pid_t)pid, status, WNOHANG);
         if (r != 0) {
             if (r < 0 && errno == EINTR) continue;
             return (int64_t)r;
         }
         struct timespec ts = { 0, turn_us * 1000L };
+        // the clock: held by the caller across the whole wait; a turn bounds how stale a sample is
         nanosleep(&ts, NULL);
         if (turn_us < 20000) turn_us *= 2;
     }
     pid_t r;
+    // the clock: held by the caller across the whole wait
     while ((r = waitpid((pid_t)pid, status, 0)) < 0 && errno == EINTR) {}
     return (int64_t)r;
 }
