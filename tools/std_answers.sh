@@ -11,11 +11,16 @@
 # fuzz, soak and gallery packages are its harnesses, never a program's import — but in a checkout the
 # compiler is a program's import (cli's), so STD_ANSWERS_COMPILER=1 judges std-avrac too. Prints one
 # line: how many packages, how many packs, how many kilobytes.
-# THE ANSWERS ARE KEYED BY WHAT MADE THEM: the compiler's queries (`avra cache print`, the print its own
-# store keys answers by, so a twin built otherwise keeps them), this writer's bytes, where std and `out`
-# stand, and every file of the packages judged. Where `out` holds answers of that key, they stand as they are and
-# nothing is worked out; any of it moved, and every package is judged again, since a package's
-# verdict reads the packages it uses.
+# EACH PACKAGE'S ANSWERS ARE KEYED BY WHAT DECIDES THEM, and kept apart under `out/packages/<name>`:
+# this writer's bytes, where std and `out` stand, and every file of the package and of the std packages
+# it reaches (its key), and the code each of its questions was asked by (`avra cache asked`, its check's
+# questions among them). Where `out` already holds a package whose key is the same, every question of
+# which this compiler asks by the same code (`avra cache defined`), and every std package it imports
+# was taken so too, it is taken as it stands — named for this compiler's print, since what its answers
+# are laid out as is its queries' code and the print is only their name — and nothing of it is worked
+# out: what `out` held is compacted to what the taken packages' kept files name, which is their answers
+# and nothing a package worked out again answered. So a compiler that moved no query a package's answers hold remakes nothing of it, and a gate
+# that lays the release's answers first remakes only what the change can move.
 # A PACKAGE ITS OWN COMPILER REFUSES fails an install; STD_ANSWERS_REFUSED=skip (a checkout, whose std
 # may be mid-edit) keeps its answers, which are held to what they read, and leaves it no verdict, so a
 # program judges its files.
@@ -24,7 +29,7 @@
 # job of its wave writes. The packages are worked out in WAVES — each wave the packages whose std
 # imports are all in earlier waves, the prelude the first — one job a core (STD_ANSWERS_JOBS), each in
 # a scratch cache of its own over a private store linked from what the waves before it made (a pack
-# is immutable, so a link is a copy); a wave's stores are folded in and compacted before the next
+# is immutable, so a link is a copy); what a wave made is linked into `out` before the next
 # begins. A build lowers its bodies in this process alone (AVRA_WORK_AHEAD_OFF): forked lowerers
 # publish into the store as they finish. Each job's verdict is its own file until all are in. The
 # packs are compacted into one at the end: the kept files name every question in them, so the
@@ -90,33 +95,24 @@ judged() {
 # `$1` as it stands beside std: under std's parent, its path from there (`build/answers` in a checkout, `answers` in an
 # install); anywhere else, as written
 beside_std() { case $1 in "$(dirname "$std")"/*) echo "${1#"$(dirname "$std")"/}" ;; *) echo "$1" ;; esac; }
-# the key of what the answers are made from: the compiler's queries' print (its bytes, where it prints none), this
-# writer's bytes, where `out` stands beside std, and
-# every judged file by its path in std — never where the tree stands, so a tree copied to another path keeps its
-# answers, as the reader holds each answer to what it read wherever it was kept
-keyed() {
-    {
-        "$avra" cache print 2> /dev/null || sha256sum < "$avra"
-        sha256sum < "$0"
-        echo "$(basename "$std") $(beside_std "$out")"
-        (cd "$std" && for p in $(judged); do find "$(basename "$p")/" -name .avra-cache -prune -o -type f -print; done | LC_ALL=C sort | xargs sha256sum)
-    } | sha256sum | cut -c1-64
-}
-key=$(keyed)
-if [ "$(cat "$out/inputs" 2> /dev/null)" = "$key" ]; then
-    echo "std answers: unchanged, $(ls "$out" | grep -c '^pack-') packs, $(du -sk "$out" | cut -f1) KB in $out"
-    exit 0
-fi
 scratch_dir scratch
-mkdir -p "$out"
+# what this compiler asks by: the question shape, the runtime, its queries print, each query's code
+"$avra" cache defined > "$scratch/defined" || { echo "std_answers: $avra names no queries it asks by" >&2; exit 1; }
+print=$(sed -n 's/^print //p' "$scratch/defined")
+# what `out` held, kept aside to be taken from: a package the change can't move stands as it was
+mkdir -p "$out" "$scratch/prior_packs"
+if [ -d "$out/packages" ]; then mv "$out/packages" "$scratch/prior"; else mkdir -p "$scratch/prior"; fi
+for f in "$out"/pack-*; do [ ! -f "$f" ] || mv "$f" "$scratch/prior_packs/"; done
 find "$out" -mindepth 1 -delete
+mkdir -p "$out/packages"
 jobs=${STD_ANSWERS_JOBS:-$(nproc 2> /dev/null || echo 2)}
 # the judged packages by name, listed once
 judged_names=" $(for p in $(judged); do basename "$p"; done | tr '\n' ' ') "
-# the judged std packages the package at `$1` imports, one a line: the prelude is every package's
+# the judged std packages the package at `$1` imports, one a line, by its `use` lines alone — a name a
+# comment spells imports nothing: the prelude is every package's
 imports() {
     { [ "$(basename "$1")" = std-prelude ] || echo std-prelude
-      grep -rhoE '@std\.[a-z_]+' "$1/src" --include='*.av' 2> /dev/null | sed 's/@std\./std-/'; } |
+      grep -rhoE '^[[:space:]]*(export[[:space:]]+)?use[[:space:]]+@std\.[a-z_]+' "$1/src" --include='*.av' 2> /dev/null | sed 's/.*@std\./std-/'; } |
         LC_ALL=C sort -u | while read -r n; do
             [ "$n" != "$(basename "$1")" ] || continue
             case "$judged_names" in *" $n "*) echo "$n" ;; esac
@@ -124,6 +120,85 @@ imports() {
 }
 # each judged package's judged imports, worked out once: `<package> <import>…` a line
 for p in $(judged); do echo "$(basename "$p") $(imports "$p" | tr '\n' ' ')"; done > "$scratch/imports"
+# the judged std packages the package named `$1` reaches, itself first, each once
+closure() {
+    seen=$1; next=$1
+    while [ -n "$next" ]; do
+        new=""
+        for at in $next; do
+            for i in $(sed -n "s/^$at //p" "$scratch/imports"); do
+                case " $seen $new " in *" $i "*) ;; *) new="$new $i" ;; esac
+            done
+        done
+        seen="$seen$new"; next=$new
+    done
+    echo $seen
+}
+# the key of what the package named `$1`'s answers are made from: this writer's bytes, where `out` stands
+# beside std, and every file of the package and of the std packages it reaches, by its path in std —
+# never where the tree stands, so a tree copied to another path keeps its answers
+keyed() {
+    {
+        sha256sum < "$0"
+        echo "$(basename "$std") $(beside_std "$out")"
+        (cd "$std" && for n in $(closure "$1"); do find "$n/" -name .avra-cache -prune -o -type f -print; done | LC_ALL=C sort | xargs sha256sum)
+    } | sha256sum | cut -c1-64
+}
+# whether what `out` held of the package named `$1` still stands: its key the same, and every question of
+# it asked by code this compiler asks by, under its shape and runtime
+stands() {
+    was="$scratch/prior/$1"
+    [ -f "$was/key" ] && [ "$(cat "$was/key")" = "$(keyed "$1")" ] || return 1
+    [ -z "$(grep -vxF -f "$scratch/defined" "$was/asked")" ]
+}
+# the packages of the wave `$1` taken: each that stands and whose imports are taken, or in the wave and
+# taken with it — an import cycle's members stand or fall together
+taken_of() {
+    in=""
+    for n in $1; do stands "$n" && in="$in $n"; done
+    while :; do
+        kept=""
+        for n in $in; do
+            ok=1
+            for i in $(sed -n "s/^$n //p" "$scratch/imports"); do case " $took_names $in " in *" $i "*) ;; *) ok=0 ;; esac; done
+            [ "$ok" = 0 ] || kept="$kept $n"
+        done
+        [ "$kept" != "$in" ] || break
+        in=$kept
+    done
+    echo $in
+}
+# `$1`, a pack or kept file's name, as this compiler's print names it
+named_now() { case $1 in pack-*.pack | kept-*.keep) echo "${1%%-*}-$print.${1#*.}" ;; *) echo "$1" ;; esac; }
+# the package named `$1` as `taken` found it: its kept files named for this compiler's print, beside
+# its verdict, what its questions were asked by, and its key, and its kept files laid into the base
+took() {
+    mkdir -p "$out/packages/$1" "$scratch/base"
+    for f in "$scratch/prior/$1"/*; do
+        n=$(named_now "${f##*/}")
+        ln "$f" "$out/packages/$1/$n" 2>/dev/null || cp "$f" "$out/packages/$1/$n" || return 1
+        case $n in kept-*) ln "$f" "$scratch/base/$n" 2>/dev/null || cp "$f" "$scratch/base/$n" || return 1 ;; esac
+    done
+}
+# what the package named `$1`'s job made, kept apart: the kept files its store holds that `out` didn't
+# when it began, its verdict, what its questions were asked by, and its key; its new packs and kept
+# files linked into `out` for the waves after it
+kept_apart() {
+    to="$out/packages/$1"; made_here="$scratch/new/$1"
+    mkdir -p "$to" "$made_here"
+    for f in "$scratch/stores/$1"/pack-* "$scratch/stores/$1"/kept-*; do
+        [ -f "$f" ] && [ ! -e "$scratch/seeded/$1/${f##*/}" ] || continue
+        ln "$f" "$made_here/${f##*/}" 2>/dev/null || cp "$f" "$made_here/${f##*/}" || return 1
+        case ${f##*/} in kept-*) ln "$f" "$to/${f##*/}" 2>/dev/null || cp "$f" "$to/${f##*/}" || return 1 ;; esac
+    done
+    cat "$scratch/$1"/verdict/verdict-* > "$to/verdict" 2>/dev/null || : > "$to/verdict"
+    { grep -v '^query ' "$scratch/defined" | grep -v '^print '
+      "$avra" cache asked "$made_here" && "$avra" cache asked "$scratch/$1/judged"; } | LC_ALL=C sort -u > "$to/asked" || return 1
+    keyed "$1" > "$to/key"
+    linked "$made_here" "$out"
+}
+# the packs a store at `$1` holds, compacted to what its kept files name, every other file of it let go
+compacted() { (cd "$scratch" && AVRA_CACHE_DIR="$scratch/fold" AVRA_MACHINE_STORE_DIR="$1" "$avra" cache clean >/dev/null 2>&1); }
 # the next wave: every package left whose imports are all made, sorted, on one line; an import
 # cycle's members, none of which can wait for another, are one wave
 wave() {
@@ -145,37 +220,62 @@ linked() {
 # the packages `$@`, one a line, the heaviest sources first: a wave's longest jobs start first, so it
 # ends on short ones and no core waits out a long job started last
 heaviest_first() { for p in "$@"; do echo "$(du -sk "$p/src" | cut -f1) $p"; done | sort -rn | cut -d' ' -f2-; }
-# what a wave's jobs made, folded into `out` and compacted
-folded() {
-    for p in "$@"; do linked "$scratch/stores/$(basename "$p")" "$out" || return 1; done
-    (cd "$scratch" && AVRA_CACHE_DIR="$scratch/fold" AVRA_MACHINE_STORE_DIR="$out" "$avra" cache clean >/dev/null 2>&1)
-}
+# THE PACKAGES TAKEN, decided first and in the order their imports allow: what `out` held is compacted to
+# what their kept files name, so nothing a package worked out again answered stands beside what it
+# answers now, and what they read is theirs, every import of a package taken being taken too
 left=$(judged | LC_ALL=C sort | tr '\n' ' ')
 made=""
+took_names=""
 while [ -n "$(printf '%s' "$left" | tr -d ' ')" ]; do
     now=$(wave)
     [ -n "$now" ] || now=$left
-    for p in $now; do mkdir -p "$scratch/stores/$(basename "$p")" && linked "$out" "$scratch/stores/$(basename "$p")" || exit 1; done
+    took_names=$(echo $took_names $(taken_of "$(for p in $now; do basename "$p"; done | tr '\n' ' ')"))
+    for p in $now; do made="$made $(basename "$p")"; done
+    left=$(for p in $left; do case " $now " in (*" $p "*) ;; (*) printf '%s ' "$p" ;; esac; done)
+done
+# the rest, worked out in waves over what was taken
+left=$(for p in $(judged | LC_ALL=C sort); do case " $took_names " in *" $(basename "$p") "*) ;; *) printf '%s ' "$p" ;; esac; done)
+if [ -n "$took_names" ]; then
+    for n in $took_names; do took "$n" || exit 1; done
+    for f in "$scratch/prior_packs"/pack-*; do [ ! -f "$f" ] || ln "$f" "$scratch/base/$(named_now "${f##*/}")" || exit 1; done
+    # all of it taken, what `out` held is the whole and stands as it was compacted; else it is compacted
+    # to what was taken
+    { [ -z "$left" ] || compacted "$scratch/base"; } && linked "$scratch/base" "$out" ||
+        { echo "std_answers: the answers taken were not laid" >&2; exit 1; }
+fi
+made=$took_names
+left_at_start=$left
+while [ -n "$(printf '%s' "$left" | tr -d ' ')" ]; do
+    now=$(wave)
+    [ -n "$now" ] || now=$left
+    for p in $now; do
+        n=$(basename "$p")
+        mkdir -p "$scratch/stores/$n" "$scratch/seeded/$n" && linked "$out" "$scratch/stores/$n" && linked "$out" "$scratch/seeded/$n" || exit 1
+    done
     # shellcheck disable=SC2086
     order=$(heaviest_first $now)
     printf '%s\n' "$order" | head -n 1 > "$scratch/heaviest"
     printf '%s\n' "$order" | xargs -r -P "$jobs" -I{} sh -c 'sh "$0" --one "$1" "$2" "$3/stores/$(basename "$2")" "$3"' "$0" "$avra" {} "$scratch" || exit 1
-    # shellcheck disable=SC2086
-    folded $now || { echo "std_answers: a wave's answers were not folded" >&2; exit 1; }
+    for p in $now; do
+        kept_apart "$(basename "$p")" || { echo "std_answers: what $(basename "$p")'s job made was not kept" >&2; exit 1; }
+    done
     for p in $now; do made="$made $(basename "$p")"; done
     rest=$(for p in $left; do case " $now " in (*" $p "*) ;; (*) printf '%s ' "$p" ;; esac; done)
     [ "$rest" != "$left" ] || { echo "std_answers: a wave made nothing of $left" >&2; exit 1; }
     left=$rest
 done
+# one pack: what was taken and what was made, folded with nothing a kept file names dropped
+[ -z "$left_at_start" ] || compacted "$out" || { echo "std_answers: the answers were not compacted" >&2; exit 1; }
 n=$(judged | wc -l | tr -d ' ')
-for v in "$scratch"/*/verdict/verdict-*; do [ ! -f "$v" ] || cat "$v" >> "$out/$(basename "$v")"; done
-# one pack: what every job published, folded with nothing dropped
-(cd "$scratch" && AVRA_CACHE_DIR="$scratch/fold" AVRA_MACHINE_STORE_DIR="$out" "$avra" cache clean >/dev/null 2>&1) ||
-    { echo "std_answers: the answers were not compacted" >&2; exit 1; }
+# the verdict: each package's own lines, in the order the packages are judged
+for p in $(judged); do cat "$out/packages/$(basename "$p")/verdict"; done > "$out/verdict-$print"
+[ -s "$out/verdict-$print" ] || rm -f "$out/verdict-$print"
 # the vouch: the key of every (question, answer) pair those packs hold, made over these std bytes
 "$avra" cache vouch "$out" >/dev/null || { echo "std_answers: the vouch was not written" >&2; exit 1; }
-# the packs, the kept files naming every question in them (so a store's compaction keeps them), the
-# verdict, the vouch
-find "$out" -mindepth 1 ! -name 'pack-*' ! -name 'kept-*' ! -name 'verdict-*' ! -name 'vouch-*' -delete
-echo "$key" > "$out/inputs"
-echo "std answers: $n packages, $(ls "$out" | wc -l | tr -d ' ') packs, $(du -sk "$out" | cut -f1) KB in $out"
+# the packs and the kept files naming every question in them (so a store's compaction keeps them),
+# each package's own beside them, the verdict, the vouch
+find "$out" -mindepth 1 -maxdepth 1 ! -name 'pack-*' ! -name 'kept-*' ! -name 'verdict-*' ! -name 'vouch-*' ! -name packages -exec rm -rf {} +
+# what the whole was made from: the print and every package's key, so a reader of it can tell it moved
+{ echo "$print"; for p in $(judged); do echo "$(basename "$p") $(cat "$out/packages/$(basename "$p")/key")"; done; } | sha256sum | cut -c1-64 > "$out/inputs"
+remade=$(for p in $(judged); do case " $took_names " in *" $(basename "$p") "*) ;; *) printf '%s ' "$(basename "$p")" ;; esac; done)
+echo "std answers: $n packages ($(echo $took_names | wc -w | tr -d ' ') taken as they stood), $(ls "$out" | grep -c '^pack-') packs, $(du -sk "$out" | cut -f1) KB in $out${remade:+ — remade: $remade}"
