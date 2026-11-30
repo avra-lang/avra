@@ -1,0 +1,302 @@
+//! `wisp layers` — THE LAYERING IS ONE-WAY, and this reads every `use` to hold it.
+//!
+//!     core -> grammar -> features -> compiler        (packages/std-avrac/src)
+//!
+//! A file names its own layer and the ones below it, never one above. Below them all stands
+//! `@std/relation`, whose `engine/` is the kernel a running program asks too: nothing under
+//! packages/std-relation/src names the compiler, and `engine/` names `@std/meta` and itself alone —
+//! never a sibling module of its own package (`use db.{…}`), which stands above it.
+//!
+//! A test drives the layers above the one it stands in — that is what a test of a feature is — so
+//! the compiler's `tests/` are not read. std-relation's are, with one licence spelled here: they may
+//! read the compiler's `core` (a side table's test needs the table).
+//!
+//! ROWS FILED BY ID HAVE ONE WRITER. `@std/relation` hands an owner's rows over as a value
+//! (`Rel.replaced`); the three verbs under it — `owner_named`, `put_owned`, `kept_of` — are the
+//! declaration table's alone, LICENSED to the two files named in `BY_ID_WRITERS` until its rows are a
+//! value too (avra-8sb5.57.214). Any other call outside packages/std-relation is refused, in every
+//! package.
+//!
+//! Every run holds the keeper to its own cases first. Exit 0 clean, 1 refused.
+use @std.cli.{CliResult, Runnable, command}
+use @std.io.{is_dir, list_dir, read_text}
+
+/// The compiler's layers, lowest first.
+const LAYER_ORDER: List<string> = ["core", "grammar", "features", "compiler"]
+
+/// The verbs that file rows by id.
+const BY_ID_VERBS: List<string> = ["owner_named", "put_owned", "kept_of"]
+
+/// The files licensed to file rows by id.
+const BY_ID_WRITERS: List<string> = [
+    "packages/std-avrac/src/features/decls.av",
+    "packages/std-avrac/src/features/decls_mint.av",
+]
+
+type LayersCmd = {}
+
+impl Runnable for LayersCmd {
+    fn run(_args: CliResult) -> int {
+        let missed = layer_misses()
+        if !missed.is_empty() {
+            println("layers: the keeper fails its own cases: ${missed.join(", ")}")
+            return 1
+        }
+        let compiler = [f for f in av_tree("packages/std-avrac/src", false) if LAYER_ORDER.contains(layer_of_path(f))]
+        let relation = av_tree("packages/std-relation/src", true)
+        let every = sorted_texts(flatten_texts([av_tree("${p}/src", true) for p in package_dirs()]))
+        let found = [f for path in compiler for f in climbs_in(path)]
+            .concat([f for path in relation for f in relation_faults(path)])
+        let strays = [f for path in every for f in by_id_faults(path, layer_text(path))]
+        for line in found.concat(strays) { println("layers: ${line}") }
+        if !found.is_empty() || !strays.is_empty() { return 1 }
+        let read = compiler.length + relation.length
+        if read == 0 || every.is_empty() {
+            eprintln(
+                "layers: 0 files read — run from the tree's root; a check that read nothing passed nothing",
+            )
+            return 1
+        }
+        println(
+            "layers: no `use` climbs — ${read} file(s) read; rows are filed by id in the declaration table alone — ${every.length} file(s) read",
+        )
+        0
+    }
+}
+
+export command layers {
+    description: "The layering is one-way: no compiler `use` climbs, @std/relation never names the compiler, rows are filed by id in one place"
+    run: LayersCmd {}
+}
+
+// ── the tree ──
+
+/// Every `.av` file under `root`, its `tests/` too when asked, in path order.
+fn av_tree(root: string, tests: bool) -> List<string> {
+    sorted_texts(
+        [f for f in files_under(root) if f.ends_with(".av") && (tests || !"/${f}".contains("/tests/"))],
+    )
+}
+
+/// Each package's directory, hidden names left out.
+fn package_dirs() -> List<string> {
+    ["packages/${n}" for n in list_dir("packages") catch [] if !n.starts_with(".") && is_dir("packages/${n}")]
+}
+
+/// The layer a compiler file stands in: the directory under `src/`.
+fn layer_of_path(path: string) -> string { path.split("/")[3] }
+
+fn layer_text(path: string) -> string { (read_text(path) catch "").replace("\r\n", "\n").replace("\r", "\n") }
+
+fn climbs_in(path: string) -> List<string> {
+    let own = layer_of_path(path)
+    [climb_voice(path, own, c.named, c.target) for c in climbing(own, layer_text(path))]
+}
+
+fn relation_faults(path: string) -> List<string> {
+    relation_outside(layer_text(path), path.contains("/src/engine/"), path.contains("/tests/"))
+        .map("${path}: ${it}")
+}
+
+// ── the reading ──
+
+/// What each `use` line names: `@std.` and one or two lowercase words, or lowercase words dotted.
+export fn use_targets(text: string) -> List<string> { [t for line in text.split("\n") for t in use_target(line)] }
+
+fn use_target(line: string) -> List<string> {
+    if !line.starts_with("use") { return [] }
+    let at = blank_end(line, 3)
+    if at == 3 { return [] }
+    let end = if line.substring(at, line.length).starts_with("@std.") { std_target_end(line, at + 5) } else { dotted_end(line, at) }
+    if end == at { [] } else { [line.substring(at, end)] }
+}
+
+/// Where `@std.` and its one or two words end, or where they began when no word follows.
+fn std_target_end(line: string, from: int) -> int {
+    let first = lower_end(line, from)
+    if first == from { return from - 5 }
+    if first < line.length && line.char_code(first) == 46 && lower_end(line, first + 1) > first + 1 { lower_end(line, first + 1) } else { first }
+}
+
+/// Where a run of lowercase words joined by dots ends.
+fn dotted_end(line: string, from: int) -> int {
+    let first = lower_end(line, from)
+    if first == from { return from }
+    if first < line.length && line.char_code(first) == 46 && lower_end(line, first + 1) > first + 1 { dotted_end(line, first + 1) } else { first }
+}
+
+fn lower_end(s: string, from: int) -> int {
+    mut i = from
+    while i < s.length && (s.char_code(i) >= 97 && s.char_code(i) <= 122 || s.char_code(i) == 95) { i = i + 1 }
+    i
+}
+
+fn blank_end(s: string, from: int) -> int {
+    mut i = from
+    while i < s.length && (s.char_code(i) == 32 || s.char_code(i) >= 9 && s.char_code(i) <= 13) { i = i + 1 }
+    i
+}
+
+/// The compiler layer a `use` names, or null.
+export fn layer_named(target: string) -> string? {
+    let parts = target.split(".")
+    if target.starts_with("@std.") {
+        return if parts.length > 2 && parts[1] == "avrac" && LAYER_ORDER.contains(parts[2]) { parts[2] } else { null }
+    }
+    if LAYER_ORDER.contains(parts[0]) { parts[0] } else { null }
+}
+
+/// A `use` that names a layer: the layer, and what the `use` named.
+export type LayerClimb = { named: string, target: string }
+
+/// The layers above `own` that a compiler file's text names, with the `use`.
+export fn climbing(own: string, text: string) -> List<LayerClimb> {
+    [LayerClimb { named: n, target: t } for t in use_targets(text) for n in named_list(t) if LAYER_ORDER.index_of(n) > LAYER_ORDER.index_of(own)]
+}
+
+fn named_list(target: string) -> List<string> {
+    let n? = layer_named(target) else { return [] }
+    [n]
+}
+
+/// What a std-relation file's text names that it may not.
+export fn relation_outside(text: string, engine: bool, tests: bool) -> List<string> {
+    [v for t in use_targets(text) for v in target_faults(t, engine, tests)]
+}
+
+fn target_faults(t: string, engine: bool, tests: bool) -> List<string> {
+    let compiler = if t.starts_with("@std.avrac") && !(tests && t == "@std.avrac.core") { [names_compiler_voice(t)] } else { [] }
+    let kernel = engine && !tests
+    let foreign = if kernel &&
+        t.starts_with("@std.") &&
+        !["meta", "relation"].contains(t.split(".")[1]) { [engine_foreign_voice(t)] } else { [] }
+    let own = if kernel &&
+        (t == "@std.relation" || !(t.starts_with("@std.") || t.starts_with("engine"))) &&
+        !t.starts_with("@std.relation.engine") {
+        [engine_above_voice(t)]
+    } else {
+        []
+    }
+    compiler.concat(foreign).concat(own)
+}
+
+/// The by-id writer's verbs `text` calls, where `path` is no licensed writer of them.
+export fn by_id_faults(path: string, text: string) -> List<string> {
+    if path.starts_with("packages/std-relation/") || BY_ID_WRITERS.contains(path) { return [] }
+    [by_id_voice(path, v) for v in by_id_calls(text)]
+}
+
+/// Each `.<verb>(` of a by-id verb in `text`, in order.
+fn by_id_calls(text: string) -> List<string> {
+    [v for i in 0..text.length if text.char_code(i) == 46 for v in BY_ID_VERBS if word_at(text, i + 1, "${v}(")]
+}
+
+fn word_at(s: string, i: int, w: string) -> bool { i + w.length <= s.length && s.substring(i, i + w.length) == w }
+
+// ── the keeper's own cases ──
+
+/// A case: its name, and whether it held.
+type LayerCase = { name: string, held: bool }
+
+fn layer_case_list() -> List<LayerCase> {
+    let core_use = "use @std.avrac.core.{T}\n"
+    let stray = "rs.${BY_ID_VERBS[1]}(db, \"F\", 0, r, h, ks, db.${BY_ID_VERBS[0]}(\"x\"))\nrs.${BY_ID_VERBS[2]}(db, o, [])\n"
+    [
+        LayerCase {
+            name: "a compiler module",
+            held: layer_named("compiler.families") == "compiler",
+        },
+        LayerCase {
+            name: "a compiler package path",
+            held: layer_named("@std.avrac.features") == "features",
+        },
+        LayerCase { name: "the relation engine", held: layer_named("@std.relation.engine") == null },
+        LayerCase {
+            name: "core names features",
+            held: climbing("core", "use features.{x}\n") == [LayerClimb { named: "features", target: "features" }],
+        },
+        LayerCase {
+            name: "features names the compiler",
+            held: climbing("features", "use @std.avrac.compiler.{y}\n") == [LayerClimb { named: "compiler", target: "@std.avrac.compiler" }],
+        },
+        LayerCase {
+            name: "features names its own and below",
+            held: climbing("features", "use core.{x}\nuse grammar.{g}\nuse features.{f}\n").is_empty(),
+        },
+        LayerCase {
+            name: "the relation names the compiler",
+            held: relation_outside(core_use, false, false).length == 1,
+        },
+        LayerCase {
+            name: "a relation test reads core",
+            held: relation_outside(core_use, false, true).is_empty(),
+        },
+        LayerCase {
+            name: "the engine names io",
+            held: relation_outside("use @std.io.{env}\n", true, false).length == 1,
+        },
+        LayerCase {
+            name: "the engine names meta and itself",
+            held: relation_outside(
+                "use @std.meta.{identity}\nuse engine.{Kernel}\nuse @std.relation.engine.{Key}\n",
+                true,
+                false,
+            )
+                .is_empty(),
+        },
+        LayerCase {
+            name: "the engine names a sibling",
+            held: relation_outside("use db.{Db}\n", true, false).length == 1,
+        },
+        LayerCase {
+            name: "the engine names its package",
+            held: relation_outside("use @std.relation.{relation}\n", true, false).length == 1,
+        },
+        LayerCase {
+            name: "a sibling outside the engine",
+            held: relation_outside("use db.{Db}\n", false, false).is_empty(),
+        },
+        LayerCase {
+            name: "by-id calls elsewhere",
+            held: by_id_faults("packages/std-http/src/quota.av", stray).length == 3,
+        },
+        LayerCase {
+            name: "by-id calls in the compiler",
+            held: by_id_faults("packages/std-avrac/src/compiler/failures.av", stray).length == 3,
+        },
+        LayerCase {
+            name: "a licensed writer",
+            held: by_id_faults("packages/std-avrac/src/features/decls.av", stray).is_empty(),
+        },
+        LayerCase {
+            name: "the relation's own",
+            held: by_id_faults("packages/std-relation/src/tests/named_owner/named_owner.av", stray)
+                .is_empty(),
+        },
+        LayerCase {
+            name: "verbs that only look alike",
+            held: by_id_faults(
+                "packages/std-http/src/quota.av",
+                "self.kept(buckets, k, b)\nFact.replaced(db, \"o\", rows)\n",
+            )
+                .is_empty(),
+        },
+    ]
+}
+
+/// The name of every case the keeper fails.
+export fn layer_misses() -> List<string> { [c.name for c in layer_case_list() if !c.held] }
+
+// ── voices ──
+
+fn climb_voice(path: string, own: string, named: string, target: string) -> string { "${path}: `${own}` names `${named}` — `use ${target}`" }
+
+fn names_compiler_voice(t: string) -> string { "`@std/relation` names the compiler — `use ${t}`" }
+
+fn engine_foreign_voice(t: string) -> string { "the engine names `${t}` — it reads `@std/meta` alone" }
+
+fn engine_above_voice(t: string) -> string { "the engine names `${t}`, its own package above it — it reads `@std/meta` and itself alone" }
+
+fn by_id_voice(path: string, verb: string) -> string {
+    "${path}: `.${verb}(` files rows by id — the declaration table's alone; hand rows over with `Rel.replaced`"
+}
