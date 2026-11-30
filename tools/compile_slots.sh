@@ -3,8 +3,9 @@
 # of AVRA_MAX_COMPILES machine-wide slots and waits while every slot is
 # held, saying so once to a terminal and nothing where its words are kept;
 # a single file never waits; a process whose parent holds a slot takes
-# none; 0 turns the cap off. A wait is read from the slot directory, where
-# each process that joins the queue takes the counter's next ticket. Waiters are served
+# none, and a grant (`held:<cores>`) is no slot; 0 turns the cap off. A
+# wait is read from the slot directory, where each process that joins the
+# queue takes the counter's next ticket. Waiters are served
 # in the order they began waiting and sleep in the kernel between: the
 # witness counts a waiter's voluntary context switches over a two-second
 # wait, which a timer poll would run up and a block does not. A holder made
@@ -93,6 +94,9 @@ row "a process whose parent holds a slot joins no queue" "$(joined)" "$b"
 AVRA_MAX_COMPILES=0 build/avra check packages/std-json > "$D/off.out" 2>&1
 row "a cap of 0 is off" "$(joined)" "$b"
 
+AVRA_COMPILE_SLOT=held:2/0 build/avra check packages/std-json > "$D/granted-held.out" 2>&1
+row "a process inside a grant whose parent holds a slot joins no queue" "$(joined)" "$b"
+
 build/avra check packages/std-json > "$D/package.out" 2>&1 &
 P=$!
 until_gone "[ \$(joined) -gt $b ]"
@@ -103,6 +107,10 @@ wait $H 2>/dev/null
 wait $P && s=0 || s=$?
 row "a package check that waited runs once the slot frees" "$s" "0"
 row "a wait off a terminal says nothing among the run's words" "$(said "$D/package.out")" "0"
+
+b=$(joined)
+AVRA_COMPILE_SLOT=held:2 build/avra check packages/std-json > "$D/granted.out" 2>&1
+row "a process inside a grant holds no slot by it, and joins the queue" "$(joined)" "$((b + 1))"
 
 "$D/holder" > "$D/held2.out" &
 H=$!

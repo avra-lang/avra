@@ -680,7 +680,11 @@ int64_t avra_io_compile_slot(void) {
     return -1;
 #else
     const char* held = getenv(AVRA_SET_COMPILE_SLOT);
-    if (held && *held) return -1;
+    /* A GRANT IS NO SLOT: `held:<cores>` says the memory pool was held for this run, never that
+       a parent took a compile slot, so the process takes one; its children are told both,
+       `held:<cores>/<slot>`, and take none. */
+    int granted = held && strncmp(held, "held:", 5) == 0 && !strchr(held, '/');
+    if (held && *held && !granted) return -1;
     const char* max = getenv(AVRA_SET_MAX_COMPILES);
     long n = (max && *max) ? strtol(max, NULL, 10) : 3;
     if (n <= 0) return -1;
@@ -720,8 +724,9 @@ int64_t avra_io_compile_slot(void) {
     int free_now = semctl(counter, 0, GETVAL);
     long taken = free_now < 0 ? 0 : (n - 1 - free_now);
     if (taken < 0) taken = 0;
-    char slot[24];
-    snprintf(slot, sizeof slot, "%ld", taken);
+    char slot[64];
+    if (granted) snprintf(slot, sizeof slot, "%s/%ld", held, taken);
+    else snprintf(slot, sizeof slot, "%ld", taken);
     setenv("AVRA_COMPILE_SLOT", slot, 1);
     return (int64_t)taken;
 #endif
