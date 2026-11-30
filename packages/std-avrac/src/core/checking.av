@@ -823,6 +823,9 @@ export enum Seating {
     /// A literal of `record` that leaves its parameter `param` filled by nothing: `shown` spells the
     /// type arguments that would pin it, `fields` are the unwritten fields whose type names it.
     LiteralUnpinned(record: string, param: string, shown: List<string>, fields: List<string>)
+    /// The variant `variant` that leaves its enum's parameter `param` filled by nothing, its payloads
+    /// written where `carried`.
+    VariantUnpinned(variant: string, param: string, carried: bool)
     /// A bare `null` handed seat `at` of `callee`, which names a type parameter nothing fills.
     NullPin(callee: string, at: int)
     /// A comprehension's range bound, the high one where `high`, that is no `int`.
@@ -3829,6 +3832,36 @@ impl Checking {
         true
     }
 
+    /// The variant `variant` built at `e` leaving its enum's parameter `param` filled by nothing, its
+    /// payloads written where `carried`: refused where nothing can pin it later — a want of another
+    /// type, a dropped value, or the whole value a statement binds.
+    mut fn variant_left_unpinned(
+        e: ExprId,
+        variant: string,
+        param: string,
+        carried: bool,
+        expected: Expected,
+    ) {
+        if self.meanings { return }
+        let settled = match expected {
+            .Exactly(_) or .Dropped -> true,
+            .Free -> self.stands_alone(e),
+            .Unknown or .Partly(_) -> false,
+        }
+        if !settled { return }
+        let none = owned_type("void")
+        self
+            .refused
+            .push(
+                Refused {
+                    at: e,
+                    want: none,
+                    found: none,
+                    seat: Seating.VariantUnpinned(variant, param, carried),
+                },
+            )
+    }
+
     /// Each type parameter `found` fills held to the bound `bounds` declares for it, the bound
     /// applied as the call fills it: whether each holds, the call refused at the first whose type
     /// the program's impls say doesn't implement it.
@@ -4428,8 +4461,16 @@ impl Checking {
             ) else { return null }
         let filled = [found.get("${at}") for at in 0..params]
         let owner = match enum_type.head { .Declared(_, n) -> n, rest -> name }
+        let open = [j for j, f in filled if f == null]
+        if !open.is_empty() {
+            let param = if open[0] < declared.names.length { declared.names[open[0]] } else { "T${open[0] + 1}" }
+            let enum_name = match enum_type.head { .Declared(_, n) or .Owned(n) -> n, rest -> name }
+            self.variant_left_unpinned(e, "${enum_name}.${name}", param, !args.is_empty(), expected)
+            return null
+        }
         let keyed = CalleeNamed { name: owner, type_params: declared.names, keys: declared.keys }
-        if filled.any(it == null) || !self.keys_held(keyed, found) { null } else { enum_type with { args: [a! for a in filled] } }
+        if !self.keys_held(keyed, found) { return null }
+        enum_type with { args: [a! for a in filled] }
     }
 
     /// Whether an argument among `args`, a variant's payloads, spreads: a variant takes each payload
