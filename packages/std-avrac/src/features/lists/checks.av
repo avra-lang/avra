@@ -20,6 +20,8 @@ use core.{
     walk_binds,
     Decision,
     Seating,
+    gathered,
+    StmtId,
 }
 use core.expr.{Collect, Comp, ListLit}
 use core.pat.{Seq}
@@ -136,23 +138,42 @@ fn read_alone(mut cx: Checking, values: List<ExprId>) -> List<SignedType> {
 /// The types of the values the statements at `at` keep: a statement's value that is one, else what
 /// the statements it holds keep, behind no lambda — read in the core where the body is.
 fn kept_types(cx: Checking, at: At) -> List<SignedType> {
+    gathered(at, (a: At) -> kept_under(cx, a), (a: At) -> kept_at(cx, a))
+}
+
+/// Where the kept values under `at` are read: the statements a statement means, nothing under a
+/// statement whose own value is kept or under a lambda, the expression an expression means, else its
+/// kids.
+fn kept_under(cx: Checking, at: At) -> List<At> {
     match at {
         .Stmt(s) -> {
-            let meant = if cx.meanings { cx.store.stmt_meant(s) } else { null }
-            if meant != null { return flatten([kept_types(cx, At.Stmt(m)) for m in meant!]) }
-            let v = cx.store.left_by(s)
-            let ty = if v == null { null } else { cx.type_of(v!) }
-            if ty != null && ty!.holds_value() { return [ty!] }
-            flatten([kept_types(cx, k) for k in cx.store.kids_at(at)])
+            let meant? = stmt_meant_in(cx, s) else { return if kept_value(cx, s) != null { [] } else { cx.store.kids_at(at) } }
+            [At.Stmt(m) for m in meant]
         },
         .Expr(e) -> {
             if cx.store.lambda_parts(e) != null { return [] }
             let meant = if cx.meanings { cx.store.meant(e) } else { null }
-            let kids = if meant == null { cx.store.kids_at(at) } else { [At.Expr(meant!)] }
-            flatten([kept_types(cx, k) for k in kids])
+            if meant == null { cx.store.kids_at(at) } else { [At.Expr(meant!)] }
         },
-        .Pat(_) or .Field(_, _) or .Param(_, _) -> flatten([kept_types(cx, k) for k in cx.store.kids_at(at)]),
+        .Pat(_) or .Field(_, _) or .Param(_, _) -> cx.store.kids_at(at),
     }
+}
+
+/// The type the statement `at` keeps, where it keeps its own value.
+fn kept_at(cx: Checking, at: At) -> SignedType? {
+    let s? = at.stmt() else { return null }
+    if stmt_meant_in(cx, s) != null { return null }
+    kept_value(cx, s)
+}
+
+/// The statements `s` means, where the check reads meanings.
+fn stmt_meant_in(cx: Checking, s: StmtId) -> List<StmtId>? { if cx.meanings { cx.store.stmt_meant(s) } else { null } }
+
+/// The type of the value the statement `s` leaves, where it holds one.
+fn kept_value(cx: Checking, s: StmtId) -> SignedType? {
+    let v? = cx.store.left_by(s) else { return null }
+    let ty? = cx.type_of(v) else { return null }
+    if ty.holds_value() { ty } else { null }
 }
 
 impl PatChecks for Seq {
