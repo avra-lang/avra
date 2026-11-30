@@ -9,7 +9,7 @@
 //! never a guess. A scan left whole over a relation whose `@census(n)`
 //! counts past `scan_floor` rows names the field an index would answer.
 use core.{ExprId, DeclId, DeclKind, BinOp, CompClause, Binding, TypeId, TypeRegistry, same_expr}
-use features.{FileView, NameFacts, bound_decl_of, post_order, AnnotationFact}
+use features.{FileView, NameFacts, bound_decl_of, AnnotationFact}
 use @std.text.{parse_int}
 
 /// A relation's whole set scanned by a comprehension's head: the
@@ -285,36 +285,3 @@ export fn could_be_null(types: TypeRegistry, ty: TypeId) -> bool {
     match types.seen_shape(ty) { .Opt(_) or .Null -> true, rest -> false }
 }
 
-/// The first call, in any filter after the scanned head, handed its row —
-/// what no index can answer, so a scan of the whole set would run it per
-/// row with nothing narrowing it first. Children come first, so the call
-/// named is the innermost.
-export fn residual(view: FileView, names: NameFacts, clauses: List<CompClause>, scan: Scan) -> ExprId? {
-    [k for c in clauses.slice(scan.head + 1, clauses.length) for cond in filter_cond(c) for k in post_order(view.store, cond) if hands_row(view, names, cond, k, scan.place)]
-        .first()
-}
-
-/// Whether a node is a call whose subject or arguments mention the row —
-/// `r.f.contains(v)` excepted, the list lookup's own form.
-fn hands_row(view: FileView, names: NameFacts, cond: ExprId, k: ExprId, j: int) -> bool {
-    match view.store.expr(k) {
-        .Call(_, _, args) -> args.any((a: ExprId) -> mentions_row(view, names, cond, a, j)),
-        .MethodCall(subject, name, args) -> !(name.of == "contains" && row_field(view, names, cond, subject, j) != null) &&
-            [subject].concat(args).any((a: ExprId) -> mentions_row(view, names, cond, a, j)),
-        rest -> false,
-    }
-}
-
-/// Whether the row at place `j` appears anywhere in an expression — a
-/// lambda's body is not walked, so a lambda mentions the row when it
-/// captures it.
-fn mentions_row(view: FileView, names: NameFacts, cond: ExprId, e: ExprId, j: int) -> bool {
-    post_order(view.store, e)
-        .any((k: ExprId) -> is_row(names, cond, k, j) || captures_row(names, cond, k, j))
-}
-
-/// Whether a lambda captures the row at place `j`.
-fn captures_row(names: NameFacts, cond: ExprId, lam: ExprId, j: int) -> bool {
-    let cap? = names.capture(lam) else { return false }
-    cap.sources.any((b: Binding) -> binds_row(names, cond, b, j))
-}
