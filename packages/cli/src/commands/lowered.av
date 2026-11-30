@@ -19,7 +19,9 @@ use @std.avrac.compiler.{
 use @std.avrac.compiler.host.{no_target}
 use @std.avrac.compiler.lower.{Lowered}
 use @std.avrac.diagnostics.{render_among}
-use @std.io.{env}
+use @std.io.{env, write_bytes}
+use @std.meta.{derive}
+use @std.program.saved_derive.{Saved}
 use @std.path.{joined_path}
 use @std.avrac.core.{distinct, flatten}
 use @std.program.address.{SourceFileAddress}
@@ -111,6 +113,7 @@ fn unmade_said(why: string, at: string) -> string { "avra: the program isn't mad
 export fn build_reads(root: string) -> Result<List<string>, string> { (package_reads(root)?).every() }
 
 /// What a build of the package at `root` reads, by what each file is to it.
+@derive(Saved)
 export type Reads = { sources: List<string>, data: List<string>, manifests: List<string> }
 
 impl Reads {
@@ -128,12 +131,29 @@ export fn package_reads(root: string) -> Result<Reads, string> {
         avra_fact_definitions(),
         disk.name,
     )
+    reads_in(engine, disk, bin)
+}
+
+/// What the program whose entry is `bin` in the package on `disk` reads, as `engine` reads it.
+fn reads_in(engine: QueryEngine, disk: Disk, bin: string) -> Reads {
     let files = entry_files(engine, disk.file_at(bin))
     Reads {
         sources: [disk.on_disk(f.package_name, f.path_in_package) for f in files],
         data: [disk.on_disk(f.package_name, f.path_in_package) for f in distinct_files(flatten([file_embedded(engine, f) for f in files]))],
         manifests: [joined_path(disk.package_root(p), "avra.toml") for p in distinct([f.package_name for f in files])],
     }
+}
+
+/// Where this process's build writes what it read (`build --reads_saved`); empty where it is not asked.
+export once fn reads_asked() -> Cell<string> { Cell.new("") }
+
+/// What the build of `bin` on `disk` reads, as `engine` reads it, saved at the path `reads_asked`
+/// names before the build is judged, so a refused build says what it read too; nothing where none
+/// is named.
+fn reads_kept(engine: QueryEngine, disk: Disk, bin: string) {
+    let at = reads_asked().get()
+    if at == "" { return }
+    let _ = write_bytes(at, reads_in(engine, disk, bin).saved_bytes())
 }
 
 /// Whether one of the package's own sources imports the module `module`, as its `use` lines say.
