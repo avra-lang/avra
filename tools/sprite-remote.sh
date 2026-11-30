@@ -432,7 +432,7 @@ gate_built() {
         return 1
     fi
     tar -xzf "$pack" -C "$gt" build/avra build/.avra-built-from || { echo "sprite-run: the gate-builder release holds no build/avra and its stamp" >&2; return 1; }
-    tar -xzf "$pack" -C "$gt" build/avra_hot.bc build/avra_hot.inc 2>/dev/null || :
+    tar -xzf "$pack" -C "$gt" build/avra_hot.bc build/avra_hot.inc build/avra_hot_census.bc build/avra_hot_census.inc 2>/dev/null || :
     rm -f "$pack"
     have=$(cut -d' ' -f1 "$gt/build/.avra-built-from")
     if [ "$have" = "$want" ]; then
