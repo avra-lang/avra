@@ -7,6 +7,8 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <errno.h>
+#include <sys/stat.h>
 #include "avra_settings.h"
 
 // The case in flight, the trap contract's (avra_runtime.c).
@@ -61,6 +63,21 @@ static int shard_claimed(long long u) {
 #endif
 }
 
+// ITEM `item`'S OWN SCRATCH: a shard's items run beside other shards' in one tree, so a temporary
+// directory shared by name, or by a stamp two shards read alike on the virtual clock, crosses
+// between them. Each item a shard works has `<dir>/case-<item>`, made empty, as its TMPDIR, and the
+// children it spawns inherit it.
+static void shard_scratch_for(long long item) {
+#ifndef __wasm__
+    char path[1100];
+    snprintf(path, sizeof path, "%s/case-%lld", g_shard_dir, item);
+    if (mkdir(path, 0755) != 0 && errno != EEXIST) return;
+    setenv("TMPDIR", path, 1);
+#else
+    (void)item;
+#endif
+}
+
 // The process's words from here on: kept at `path`, or gone where it is null.
 static void shard_words_to(const char* path) {
 #ifndef __wasm__
@@ -105,6 +122,7 @@ void avra_case_begin(const char* label) {
     char path[1100];
     snprintf(path, sizeof path, "%s/%lld.out", g_shard_dir, g_shard_item);
     shard_words_to(path);
+    shard_scratch_for(g_shard_item);
     clock_gettime(CLOCK_MONOTONIC, &g_shard_began);
 }
 
@@ -168,6 +186,7 @@ void avra_case_shard_cases_run(int64_t (*run)(int64_t code, const char* label)) 
             setenv("AVRA_CASE", k->label, 1);
             snprintf(path, sizeof path, "%s/%lld.out", g_shard_dir, k->item);
             shard_words_to(path);
+            shard_scratch_for(k->item);
             clock_gettime(CLOCK_MONOTONIC, &g_shard_began);
             shard_verdict_kept(k->item, u, k->label, 'c', run(k->code, k->label));
         }
