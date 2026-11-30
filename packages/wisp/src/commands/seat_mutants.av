@@ -1,9 +1,10 @@
-//! `wisp seat_mutants [--avra <compiler>] [--from <word>] [--count <n>] [--kept <dir>]` — A SEAT ITS
+//! `wisp seat_mutants [--avra <compiler>] [--from <word>] [--count <n>] [--workers <n>] [--kept <dir>]` — A SEAT ITS
 //! VALUE DISAGREES WITH IS REFUSED AT CHECK. Every program test's `let x = …` is a site: in a fresh
 //! export of this tree's HEAD, the site's binding is given a type no value of the program has, and
 //! `check` of the program must refuse the value at that line. A check that says nothing there read
 //! the value as of no type, which the build then refuses or lowers wrong — the class `check` must
-//! never let past. A program whose own check refuses is no witness and is skipped. With `--count`,
+//! never let past. A program whose own check refuses is no witness and is skipped. The programs are
+//! judged in waves, one worker a program and as many workers as the machine has cores. With `--count`,
 //! that many sites are checked, the run of them starting where `--from`'s digest falls, so a gate
 //! checks a share that moves with its sha. Exit 0 every site is refused, 1 one is not, 2 usage or a
 //! tree that could not be readied.
@@ -13,6 +14,7 @@ use @std.path.{joined_path}
 use @std.process.{Env, cmd, minimal, tool, tool_at}
 use @std.text.{parse_int}
 use @std.time.{mins}
+use @std.program.worked_ahead.{cores_online}
 
 /// Where the export stands.
 const SEAT_PLACE: string = "/tmp/avra-seat-mutants"
@@ -32,6 +34,9 @@ type SeatSite = { file: string, line: int, name: string }
 /// What one site said: the site, and how its check passed the mismatch by, empty where it refused.
 type SiteSaid = { site: SeatSite, slipped: string }
 
+/// What one program said: whether its own check was clean, and what each of its chosen sites said.
+type ProgramJudged = { clean: bool, said: List<SiteSaid> }
+
 type SeatMutantsCmd = {}
 
 impl Runnable for SeatMutantsCmd {
@@ -41,14 +46,21 @@ impl Runnable for SeatMutantsCmd {
         let count? = parse_int(
             if args.option("count").is_empty() { "0" } else { args.option("count") },
         ) else { return seat_count_unread(args.option("count")) }
+        let workers? = parse_int(
+            if args.option("workers").is_empty() { "${cores_online()}" } else { args.option("workers") },
+        ) else { return seat_workers_unread(args.option("workers")) }
         let src = joined_path(SEAT_PLACE, "src")
         let readied = seat_tree_readied(avra, src)
         if !readied.is_empty() { return seat_unreadied(readied) }
-        let programs = [p for p in seat_programs(src) if seat_check(src, p).is_empty()]
-        let all = flatten_sites([sites_of(src, p) for p in programs])
+        let all = flatten_sites([sites_of(src, p) for p in seat_programs(src)])
         let chosen = sites_window(all, args.option("from"), count)
-        let said = [site_said(src, s) for s in chosen]
-        let slipped = said.filter(!it.slipped.is_empty())
+        let held = [p for p in distinct_texts(chosen.map(it.file))]
+        let width = if workers < 1 { 1 } else { workers }
+        let judged = flatten_judged(
+            [program_wave(src, wave, chosen) for wave in waves_of(held, width)],
+        )
+        let clean = judged.filter(it.clean)
+        let slipped = flatten_said(clean.map(it.said)).filter(!it.slipped.is_empty())
         let dir = args.option("kept")
         if !dir.is_empty() {
             let _ = make_dirs(dir)
@@ -58,7 +70,15 @@ impl Runnable for SeatMutantsCmd {
             )
         }
         for s in slipped { eprintln(site_slipped(s)) }
-        println(seats_counted(programs.length, all.length, chosen.length, slipped.length))
+        println(
+            seats_counted(
+                clean.length,
+                judged.length - clean.length,
+                flatten_said(clean.map(it.said)).length,
+                slipped.length,
+                width,
+            ),
+        )
         if slipped.is_empty() { 0 } else { 1 }
     }
 }
@@ -74,6 +94,9 @@ export command seat_mutants {
     }
     option count {
         description: "how many sites to check, the whole set where none is named"
+    }
+    option workers {
+        description: "checks at once, one program each; every core the machine has where none is named"
     }
     option kept {
         description: "a directory the sites that slipped are written to"
@@ -144,15 +167,35 @@ fn word_digest(word: string) -> int {
     word.chars().fold(0, (acc, c) -> (acc * 31 + c) % 1000000007)
 }
 
+/// `xs` in waves of `width`, in order.
+fn waves_of(xs: List<string>, width: int) -> List<List<string>> { [xs.drop(at).take(width) for at in 0..xs.length if at % width == 0] }
+
+/// One wave: each program of `wave` judged at once, a worker apiece, answered in order.
+fn program_wave(src: string, wave: List<string>, chosen: List<SeatSite>) -> List<ProgramJudged> {
+    let ts = [spawn program_judged(src, p, chosen.filter(it.file == p), slot) for slot, p in wave]
+    [t.await for t in ts]
+}
+
+/// What the program `file` said, worker `slot` checking it: its own check, then each of its `sites`
+/// in turn where that was clean.
+fn program_judged(src: string, file: string, sites: List<SeatSite>, slot: int) -> ProgramJudged {
+    if !seat_check(src, file, slot).is_empty() { return ProgramJudged { clean: false, said: [] } }
+    ProgramJudged { clean: true, said: [site_said(src, s, slot) for s in sites] }
+}
+
+fn flatten_judged(xss: List<List<ProgramJudged>>) -> List<ProgramJudged> { xss.fold([], (acc, xs) -> acc.concat(xs)) }
+
+fn flatten_said(xss: List<List<SiteSaid>>) -> List<SiteSaid> { xss.fold([], (acc, xs) -> acc.concat(xs)) }
+
 // THE MUTANT AND ITS CHECK
 
 /// What the site `s` said: its program checked with the binding given `MISMATCH`, refused at its line
 /// or not, the program's own text standing again after.
-fn site_said(src: string, s: SeatSite) -> SiteSaid {
+fn site_said(src: string, s: SeatSite, slot: int) -> SiteSaid {
     let path = joined_path(src, s.file)
     let original = read_text(path) catch ""
     let _ = write_text(path, mutated(original, s))
-    let said = seat_check(src, s.file)
+    let said = seat_check(src, s.file, slot)
     let _ = write_text(path, original)
     SiteSaid { site: s, slipped: if refused_at(said, s) { "" } else { slipped_words(said) } }
 }
@@ -166,8 +209,8 @@ fn mutated(text: string, s: SeatSite) -> string {
 
 /// Every error line `check` of the program at `file` printed, each with the line it points at; empty
 /// where it printed none.
-fn seat_check(src: string, file: string) -> List<string> {
-    let c = cmd(tool_at("avra", joined_path(src, "build/avra")), ["check", joined_path(src, file)]) with { cwd: src, env: seat_env(src), timeout: mins(SEAT_MINUTES), ok_exits: [0, 1] }
+fn seat_check(src: string, file: string, slot: int) -> List<string> {
+    let c = cmd(tool_at("avra", joined_path(src, "build/avra")), ["check", joined_path(src, file)]) with { cwd: src, env: seat_env(src, slot), timeout: mins(SEAT_MINUTES), ok_exits: [0, 1] }
     match c.outcome() {
         .Ok(o) -> errors_placed(o.out.stdout + "\n" + o.out.stderr),
         .Err(e) -> ["defect: ${e.describe().message}"],
@@ -193,12 +236,12 @@ fn slipped_words(said: List<string>) -> string {
     if said.is_empty() { "checked clean" } else { said.first()!.split("\t").first() ?? "" }
 }
 
-fn seat_env(src: string) -> Env {
+fn seat_env(src: string, slot: int) -> Env {
     minimal()
         .passing(SEAT_PASSED)
         .with_var("HOME", joined_path(SEAT_PLACE, "home"))
         .with_var("AVRA_CWD", src)
-        .with_var("AVRA_CACHE_DIR", joined_path(SEAT_PLACE, "cache"))
+        .with_var("AVRA_CACHE_DIR", joined_path(SEAT_PLACE, "cache-${slot}"))
         .with_var("AVRA_MACHINE_STORE", "0")
         .with_var("AVRA_STORE_KEPT_HERE", "1")
 }
@@ -233,8 +276,8 @@ fn site_slipped(s: SiteSaid) -> string {
     "seat_mutants: ${site_named(s.site)} given `${MISMATCH}` was not refused there: ${s.slipped}"
 }
 
-fn seats_counted(programs: int, sites: int, checked: int, slipped: int) -> string {
-    "seat_mutants: ${programs} program(s) that check clean, ${sites} site(s), ${checked} checked, ${slipped} not refused"
+fn seats_counted(clean: int, skipped: int, checked: int, slipped: int, workers: int) -> string {
+    "seat_mutants: ${clean} program(s) that check clean, ${skipped} skipped as refused by their own check, ${checked} site(s) checked by ${workers} worker(s), ${slipped} not refused"
 }
 
 fn seat_no_compiler(avra: string) -> int {
@@ -249,5 +292,10 @@ fn seat_count_unread(word: string) -> int {
 
 fn seat_unreadied(why: string) -> int {
     eprintln("seat_mutants: the tree could not be readied: ${why}")
+    2
+}
+
+fn seat_workers_unread(word: string) -> int {
+    eprintln("seat_mutants: `--workers` is a number of checks at once, not `${word}`")
     2
 }
