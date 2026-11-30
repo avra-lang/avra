@@ -4,7 +4,7 @@
 //! without running anything, and a recomputed answer that comes out the same leaves its readers
 //! standing. Nothing here knows what the queries are about.
 use settings.{program_settings}
-use answer_parts.{AnswerParts, part_hash_seen, part_in_parts, part_in_saved_parts}
+use answer_parts.{AnswerParts, part_hash_seen, part_hashes_worded, part_in_parts, part_in_saved_parts}
 use @std.io.{env, exists, word_name}
 use @std.path.{dir_of}
 use @std.time.{now_ms}
@@ -570,7 +570,7 @@ impl QueryEngine {
         self.store.adopted(asked, standing)
         let reads = standing.read_question_words()
         self.read_sets.put(asked.known_as, self.set_of_reads(reads))
-        self.learned(asked, standing.answer, reads)
+        self.learned(asked, standing.answer, reads, standing.read_parts())
     }
 
     /// Whether every read of a record still sees what it saw.
@@ -833,15 +833,37 @@ impl QueryEngine {
     /// marked in `cleared` or `walk` as it is decided; absent where `f` can't be walked so.
     fn walked_suspects(f: Frontier, changed: List<int>, cleared: Cell<List<bool>>, walk: WalkMarks) -> List<bool>? {
         let decided: HashKeyedTable<int> = hash_keyed_table()
-        let readers: HashKeyedTable<ReaderRecord> = hash_keyed_table()
         f
             .walked(
                 changed,
                 (at) -> self.cut_at(f, at, decided),
-                (reader, by) -> self.meets(f, reader, by, readers),
+                (reader, by) -> self.met_in_columns(f, reader, by),
                 (at, reached) -> walk_decided(cleared, walk, at, reached),
                 (rank) -> walk_at(walk, rank),
             )
+    }
+
+    /// WHETHER A CHANGE AT `by` MEETS ITS READER AT `reader`, read off the frontier's own columns:
+    /// met where `by`'s answer moved and `reader` read it whole, or read a part of it whose hashes
+    /// moved — every part, where the bytes it was read from are kept no more. A reader that stands no
+    /// more is met without asking, and so is one whose reads don't lie within the frontier or don't
+    /// name `by`.
+    fn met_in_columns(f: Frontier, reader: int, by: int) -> bool {
+        self.meets_asked.set(self.meets_asked.get() + 1)
+        if !f.stands(reader) { return true }
+        let entry = f.entry_at(reader)
+        let reads? = entry.reads() else { return true }
+        let parts = entry.read_parts()
+        let mine = [i for i, r in reads if r == by]
+        if mine.is_empty() { return true }
+        let question = f.question_at(by)
+        let was = f.answer_at(by)
+        let now? = self.settled_now(question) else { return true }
+        if now.answer().same_as(was) { return false }
+        if mine.any(parts[it] == 0) { return true }
+        let old? = self.store.answer_bytes(was) else { return true }
+        let new? = self.settled_bytes(question, now.answer()) else { return true }
+        mine.any((i) -> !same_hashes(part_hashes_worded(old, parts[i]), part_hashes_worded(new, parts[i])))
     }
 
     /// Whether the store held a frontier for this binary.
@@ -1217,7 +1239,7 @@ impl QueryEngine {
                 if self.sharing && is_shared { self.sets.members_of(read) } else { [] },
             )
         if !self.store.records_of(asked.known_as).any(it.same_as(record)) { self.record_kept(asked, record, is_shared) }
-        self.learned(asked, answer, reads)
+        self.learned(asked, answer, reads, run.reads.read_parts())
     }
 
     /// An input's bytes are read afresh in every process, so only this process holds them.
@@ -1639,11 +1661,12 @@ impl QueryEngine {
 
     /// Remembers the answer for the rest of this process as the frontier keeps it, the questions
     /// it read as `reads`' words, and answers it: an input when its query is read afresh.
-    fn learned(asked: Question, answer: ContentHash, reads: List<int>) -> ContentHash {
+    fn learned(asked: Question, answer: ContentHash, reads: List<int>, parts: List<int>) -> ContentHash {
         let entry = HeldEntry {
             question: asked.known_as,
             answer: answer,
             reads: reads,
+            read_parts: parts,
             input: self.read_afresh(asked.query_name),
             root: false,
         }
@@ -1760,11 +1783,18 @@ impl QueryEngine {
     /// A spilled answer's entry, its reads read back from the kept record they print as. A record
     /// gone is a defect: an answer is spilled only while its record stands apart.
     fn unspilled(question: ContentHash, answer: ContentHash, reads: int) -> HeldEntry? {
-        let words? = self.store.records_of(question).find_map(spilled_words(it, answer, reads)) else {
+        let record? = self.store.records_of(question).find(spilled_words(it, answer, reads) != null) else {
             defect(spilled_record_gone(question))
             return null
         }
-        HeldEntry { question: question, answer: answer, reads: words, input: false, root: false }
+        HeldEntry {
+            question: question,
+            answer: answer,
+            reads: record.read_question_words(),
+            input: false,
+            root: false,
+            read_parts: record.read_parts(),
+        }
     }
 
     /// How a question's query runs. Asking a query nobody defined is the caller's defect.
@@ -2130,3 +2160,7 @@ fn cleared_at(cleared: Cell<List<bool>>, at: int) -> int {
     cleared.set_at(at, true)
     0
 }
+
+/// Whether two runs of part hashes are one, hash for hash.
+// LICENSED compiler.trait_family: a part's hashes agree as content keys, which `same_as` compares
+fn same_hashes(a: List<ContentHash>, b: List<ContentHash>) -> bool { a.length == b.length && (0..a.length).all((i) -> a[i].same_as(b[i])) }
