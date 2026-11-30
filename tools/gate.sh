@@ -200,7 +200,7 @@ cost-warm-edits|2|make cost, COST_PART=warm-edits: the warm edits dealt in turn,
 cost-matrix-build-bare|3|cost.sh --uncounted, COST_PART=matrix-build-bare: the warm-edit matrix met by a warm build — each part the cold build, then its edits dealt in turn, each over the store the one before it left
 cost-matrix-check-laid|1|cost.sh --uncounted, COST_PART=matrix-check-laid: the warm-edit matrix met by a warm check, generation 2's std answers (cost-answers-gen2) laid beside it — the cold check once, then every edit
 cost-matrix-build-laid|3|cost.sh --uncounted, COST_PART=matrix-build-laid: the same met by a warm build, generation 2's std answers laid — each part the cold build, then its edits dealt in turn
-keepers-b|5|every keeper of KEEPERS_B no other slice runs, a row each, dealt in turn, the browser's libraries beside it
+keepers-b|5|every keeper of KEEPERS_B no other slice runs, a row each, a planted one first in each part and the rest dealt by their measured seconds (tools/gate/keeper.seconds), the browser's libraries beside it
 keepers-tw|4|tool-witnesses, its witnesses dealt by their measured seconds (tools/gate/path.seconds), every witness its seconds
 keepers-determinism|2|determinism, the cli checked cold and warm as legs that must agree to the line: the first leg and a block of the rest (`--part`), alone
 keepers-alone|8|KEEPERS_ALONE, held to a clock and alone on its runner: runtime-mutations' part (MUTATION_SHARD); the runtime tests are program's rows
@@ -1012,26 +1012,31 @@ dealt_by_costs() {
 }
 
 # the `$1`-th (from 0) of `$2` shares of the paths on stdin, dealt by their measured seconds
-# (tools/gate/path.seconds; a path it does not name weighs the median of those it does, or 60): heaviest
-# first, each into the lightest share so far, ties by path, so a tree deals one way
+# (`$3`, else tools/gate/path.seconds; a path it does not name weighs the median of those it does, or 60):
+# a line `<path> <part>` stands in that part first, its weight that part's; then the rest heaviest first,
+# each into the lightest share so far, ties by path, so a tree deals one way
 dealt_by_seconds() {
     awk -v k="$1" -v n="$2" '
         NR == FNR { if ($0 !~ /^#/ && NF == 2) { secs[$1] = $2; known[++m] = $2 } next }
-        NF { p[++c] = $1 }
+        NF { p[++c] = $1; pin[c] = (NF >= 2) ? $2 : -1 }
         END {
             for (i = 1; i <= m; i++) for (j = i + 1; j <= m; j++) if (known[j] < known[i]) { t = known[i]; known[i] = known[j]; known[j] = t }
             dflt = m ? known[int((m + 1) / 2)] : 60
             for (i = 1; i <= c; i++) w[i] = (p[i] in secs) ? secs[p[i]] : dflt
             for (i = 1; i <= c; i++) for (j = i + 1; j <= c; j++)
-                if (w[j] > w[i] || (w[j] == w[i] && p[j] < p[i])) { t = w[i]; w[i] = w[j]; w[j] = t; t = p[i]; p[i] = p[j]; p[j] = t }
+                if (w[j] > w[i] || (w[j] == w[i] && p[j] < p[i])) {
+                    t = w[i]; w[i] = w[j]; w[j] = t; t = p[i]; p[i] = p[j]; p[j] = t; t = pin[i]; pin[i] = pin[j]; pin[j] = t
+                }
             for (b = 0; b < n; b++) load[b] = 0
+            for (i = 1; i <= c; i++) if (pin[i] >= 0) { load[pin[i]] += w[i]; if (pin[i] == k) print p[i] }
             for (i = 1; i <= c; i++) {
+                if (pin[i] >= 0) continue
                 best = 0
                 for (b = 1; b < n; b++) if (load[b] < load[best]) best = b
                 load[best] += w[i]
                 if (best == k) print p[i]
             }
-        }' "$root/tools/gate/path.seconds" -
+        }' "${3:-$root/tools/gate/path.seconds}" -
 }
 
 # `test` over `$2…` as the row `$1`, judged by the NAMES that fail: each must be one
@@ -1617,7 +1622,11 @@ part_of() {
         cost-matrix-build-bare | cost-matrix-build-laid | cost-matrix-check-laid) slice_uncounted "${1#cost-}" "$2/$3" ;;
         keepers-b)
             planted_enough KEEPERS_B "$3" || return
-            names=$(keepers_of KEEPERS_B | grep -vx tool-witnesses | planted_first | dealt "$(($2 - 1))" "$3")
+            # A PART HOLDS ONE PLANTED KEEPER FIRST, pinned (the first `$3` of planted_first), and the rest are dealt by
+            # their measured seconds (tools/gate/keeper.seconds), never in turn: two heavy keepers dealt into one part
+            # made it the gate's longest slice
+            names=$(keepers_of KEEPERS_B | grep -vx tool-witnesses | planted_first | awk -v n="$3" 'NR <= n { print $0, NR - 1; next } { print }' |
+                dealt_by_seconds "$(($2 - 1))" "$3" "$root/tools/gate/keeper.seconds")
             [ -n "$names" ] || { judged "keepers-b-named" 1; return; }
             keepers_run $names
             planted_row "$(sh tools/keeper_planted.sh --pick $names)"
