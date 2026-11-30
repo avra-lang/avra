@@ -118,6 +118,7 @@ static int64_t owned_now(void) {
     int fd = open("/proc/self/statm", O_RDONLY | O_CLOEXEC);
     if (fd < 0) return 0;
     char text[96] = {0};
+    // the clock: the kernel answers this process's own statm at once
     ssize_t got = read(fd, text, sizeof text - 1);
     close(fd);
     if (got <= 0) return 0;
