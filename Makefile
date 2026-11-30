@@ -857,6 +857,10 @@ determinism: $(COMPILER_OBJS) $(PACKAGE_OBJS)
 warm-cold: $(COMPILER_OBJS) $(PACKAGE_OBJS)
 	@./wisp warm_cold
 
+# One share of those edits, `warm-cold-<k>-of-<n>` the kth of n dealt in turn, over a cold check of its own.
+warm-cold-%: $(COMPILER_OBJS) $(PACKAGE_OBJS)
+	@./wisp warm_cold --part $(subst -of-,/,$*)
+
 # AN OWED KEEPER'S RED IS ITS DEBT ONLY FOR ITS REASON (tools/gate/owed.sh): each verdict witnessed.
 owed-judge:
 	@sh tools/gate/owed.sh --self-test
