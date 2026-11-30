@@ -5396,6 +5396,26 @@ error[type.sealed]: `Url` is sealed — only `urls`, the module that declares it
 help: ask `urls` for one through a fn it exports; reading it — a field, equality, a pattern — is open everywhere
 ```
 
+## type.handle_cycle
+
+a type that holds a handle cannot reach itself
+
+```avra
+type Mapping = { }
+type Store = { mapping: Handle<Mapping>, verify: fn() -> bool }
+1
+```
+
+```
+error[type.handle_cycle]: `Store` holds `Handle<Mapping>` through `mapping`, and can reach itself through `verify`, a fn
+  ╭─[<source>:2:1]
+2 │ type Store = { mapping: Handle<Mapping>, verify: fn() -> bool }
+  · ┬
+  · ╰── declared here
+──╯
+help: counting never frees a cycle, so the handle would never close — hold it in a type that holds no fn and no cell reaching back
+```
+
 ## parse.spread
 
 a field spread is written `..R`
