@@ -5927,15 +5927,16 @@ static HandleTally* handle_tally(const char* resource, const char* closer) {
 static HandleTally* handle_tally_of(AvraHandle* hd) { return handle_tally(hd->resource, hd->closer); }
 
 // THE CLOSER TABLE: one entry per resource closer the program declares. A
-// native program carries its own as `avra_program_closers` (weak here, so a
-// program with no resource links without one); the evaluator sets its
-// entries at a program's start, and an entry it set is the one asked
+// native program carries its own as `avra_program_closers`, a strong
+// definition over the empty weak one here; a program with no resource links
+// with the empty one (a definition, never an undefined weak reference, which
+// Mach-O refuses). The evaluator sets its entries at a program's start, and an entry it set is the one asked
 // first. A handle finds its closer's entry by name once, at its open, and
 // keeps the entry's place: its close is a call, never a search.
 #define CLOSER_SLOTS 256
 
-extern const AvraCloser avra_program_closers[] __attribute__((weak));
-extern const int64_t avra_program_closer_count __attribute__((weak));
+__attribute__((weak)) const AvraCloser avra_program_closers[1] = { { NULL, NULL, NULL } };
+__attribute__((weak)) const int64_t avra_program_closer_count = 0;
 
 static AvraCloser g_closers[CLOSER_SLOTS];
 static int64_t g_closer_count = 0;
@@ -5950,7 +5951,7 @@ void avra_closer_set(const char* closer, void (*call)(void* ctx, int64_t raw), v
 
 // The closer table's entries in the order a handle's place counts them: the
 // evaluator's first, then the program's own.
-static int64_t closers_counted(void) { return g_closer_count + (&avra_program_closer_count != NULL ? avra_program_closer_count : 0); }
+static int64_t closers_counted(void) { return g_closer_count + avra_program_closer_count; }
 
 static const AvraCloser* closer_entry(int64_t at) {
     return at < g_closer_count ? &g_closers[at] : &avra_program_closers[at - g_closer_count];
