@@ -2040,9 +2040,16 @@ if compiler; then
                 echo "fact gen2-is-gen1 - (the seed stood at generation 2)" >>"$out/rows"
             else
                 cp build/avra "$out/avra-gen1"
+                cp build/avra build/avra-census-builder
+                cp build/.avra-built-from build/.avra-census-builder-built-from
                 row compiler-gen2 env AVRA_PROGRAM_NET=0 AVRA_STD_ANSWERS=0 make avra
                 # THE STORES THAT BUILD FILLED, the cli's and the machine's, for the next builder to lay
                 builder_stores
+                # THE CENSUS IS GENERATION 1'S SECOND CODEGEN of the lowering that build just made: the same
+                # compiler over the same store, so only its census objects are emitted and linked
+                # (a compiler resolves @std from its own directory, so its copy stands beside build/avra)
+                row census-compiler env CENSUS_BUILDER=build/avra-census-builder sh tools/census_compiler.sh build/avra.census &&
+                    row census-pack tar -czf "build/gate/census-$sha8.tar.gz" build/avra.census build/.avra.census-built-from
                 if cmp -s build/avra "$out/avra-gen1"; then same=yes; else same=no; fi
                 echo "fact gen2-is-gen1 $same $(wc -c < "$out/avra-gen1" | tr -d ' ') $(wc -c < build/avra | tr -d ' ')" >>"$out/rows"
                 # WHERE THEY DIFFER: how many bytes, the first, and the ELF section it falls in — a stamp or one
@@ -2054,7 +2061,7 @@ if compiler; then
                 # generation 2 emits the cli exactly as generation 1 does. Generation 2's pack is then the one
                 # the landing ships (compiler-gen2-<sha8>.tar.gz)
                 [ "$same" = yes ] || gen2_held
-                find "$out/avra-gen1" -delete
+                find "$out/avra-gen1" build/avra-census-builder build/.avra-census-builder-built-from -delete
             fi
             ;;
         census)
