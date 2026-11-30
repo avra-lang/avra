@@ -74,13 +74,18 @@ judged() {
         echo "$p"
     done
 }
-# the key of what the answers are made from: the compiler's bytes, this writer's, the paths, every judged file
+# `$1` as it stands beside std: under std's parent, its path from there (`build/answers` in a checkout, `answers` in an
+# install); anywhere else, as written
+beside_std() { case $1 in "$(dirname "$std")"/*) echo "${1#"$(dirname "$std")"/}" ;; *) echo "$1" ;; esac; }
+# the key of what the answers are made from: the compiler's bytes, this writer's, where `out` stands beside std, and
+# every judged file by its path in std — never where the tree stands, so a tree copied to another path keeps its
+# answers, as the reader holds each answer to what it read wherever it was kept
 keyed() {
     {
         sha256sum < "$avra"
         sha256sum < "$0"
-        echo "$std $out"
-        for p in $(judged); do find "$p/" -name .avra-cache -prune -o -type f -print; done | LC_ALL=C sort | xargs sha256sum
+        echo "$(basename "$std") $(beside_std "$out")"
+        (cd "$std" && for p in $(judged); do find "$(basename "$p")/" -name .avra-cache -prune -o -type f -print; done | LC_ALL=C sort | xargs sha256sum)
     } | sha256sum | cut -c1-64
 }
 key=$(keyed)
