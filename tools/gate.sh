@@ -155,17 +155,22 @@ measured_or_kept() {
 
 # generation 2 held where it differs from generation 1: its fixed point, its emit of the cli against generation
 # 1's, and its pack
+# no package's kept answers: a guard leg that reads a kept build or a kept emit compares nothing, and two
+# generations of one source carry one stamp
+caches_gone() { find packages -depth -path '*/.avra-cache*' -delete; }
 gen2_held() {
     cp build/avra "$out/avra-gen2"
     cap=$(awk '/^MemTotal:/ { print int($2 / 1024) - 1200 }' /proc/meminfo)
     for g in gen2 gen1; do
         cp "$out/avra-$g" build/avra
+        caches_gone
         row "emit-$g" sh -c "AVRA_CAP_MB=$cap ./avra emit packages/cli > '$out/emit-$g.ll'"
     done
     cp "$out/avra-gen2" build/avra
     cmp -s "$out/emit-gen1.ll" "$out/emit-gen2.ll"
     judged gen2-emits-as-gen1 $?
     find "$out/emit-gen1.ll" "$out/emit-gen2.ll" -delete
+    caches_gone
     row compiler-gen3 env AVRA_PROGRAM_NET=0 AVRA_STD_ANSWERS=0 make avra
     cmp -s build/avra "$out/avra-gen2" || echo "fact gen3-differs $(differs_at "$out/avra-gen2" build/avra)" >>"$out/rows"
     cmp -s build/avra "$out/avra-gen2"
