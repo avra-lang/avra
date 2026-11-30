@@ -375,11 +375,12 @@ shares() {
             if (!(g in gcpu)) gcpu[g] += 0
         }
         END {
-            # ONE POOL: the build runner made everything a slice lays before any share starts, so every
-            # slice is dealt across the same shares
+            # TWO POOLS: the cost slices, which wait for the census and the snapshot answers, on shares of
+            # their own, so every other share starts once the std answers and the suites stand; each
+            # pool takes its part of the shares by its part of the work, at least one
             for (i = 1; i <= ng; i++) {
                 g = gname[i]; weight[i] = gzero[g] + ggen[g] + galone[g] + gcpu[g] / 4
-                pool[g] = 1; pw[1] += weight[i]; groups[1]++
+                pool[g] = (g ~ /^cost-/) ? 2 : 1; pw[pool[g]] += weight[i]; groups[pool[g]]++
             }
             # THE TARGET LENGTH (`$2`, seconds; 0 for none) is the dial: each pool takes the shares its work
             # needs at that length, and the count `$1` caps the runners; a cap that leaves a share past the
@@ -389,7 +390,14 @@ shares() {
                 for (q = 1; q <= 4; q++) { k[q] = (pw[q] > 0) ? int((pw[q] + target - 1) / target) : 0; if (q == 3) k[q] = groups[3]; used += k[q] }
                 if (k[1] < 1) { k[1] = 1; used++ }
             }
-            if (target <= 0 || used > n) {
+            # two pools and no target: the split whose slower pool finishes soonest
+            pooled2 = 0
+            if (target <= 0 && pw[1] > 0 && pw[2] > 0 && n > 1) {
+                best = -1
+                for (t = 1; t < n; t++) { a = pw[1] / (n - t); b = pw[2] / t; m = (a > b) ? a : b; if (best < 0 || m < best) { best = m; k[2] = t } }
+                k[1] = n - k[2]; k[3] = 0; k[4] = 0; pooled2 = 1
+            }
+            if (!pooled2 && (target <= 0 || used > n)) {
                 if (target > 0) printf "gate: %d s of work at %d s a share wants %d shares, past the %d runners — some run longer\n", all, target, used, n > "/dev/stderr"
                 left = n
                 for (q = 4; q >= 2; q--) {
