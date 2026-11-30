@@ -18,8 +18,17 @@ extern int64_t g_rc_retains, g_rc_releases, g_rc_frees, g_list_gets, g_list_push
 void note_retain(void* box, void* site);
 void note_release(void* box, void* site);
 void note_push(void* site);
+// THE QUIET MARK: while it is open, and for the whole life of a box made under it, the census
+// counts nothing — an instrument's own work is never the work it measures.
+extern int64_t g_census_quiet_depth, g_census_quiet_boxes;
+int avra_census_quiet_box(const void* payload);
+static inline int avra_census_quieted(const void* payload) {
+    return g_census_quiet_depth > 0 || (g_census_quiet_boxes > 0 && avra_census_quiet_box(payload));
+}
+#define COUNTED(box, x) do { if (!avra_census_quieted(box)) { x; } } while (0)
 #else
 #define CENSUS(x)
+#define COUNTED(box, x)
 #endif
 
 // The lowest address a box may have: the page no mapping ever gets.

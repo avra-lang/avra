@@ -16,6 +16,11 @@
 #include "../avra_fiber.h"
 #include "../avra_runtime.h"
 
+// Text the binary carries, laid as the backend lays a literal: a STATIC header, sixteen-aligned, its
+// length beside it. A bare C literal is no box, and whatever sits sixteen bytes before it is read
+// as its header.
+#define SITE(text) (__extension__({ static _Alignas(16) const struct { Header h; char s[sizeof(text)]; } site_ = { { AVRA_TAG, -1, 0, sizeof(text) - 1 }, text }; site_.s; }))
+
 static int g_checks = 0;
 static int g_fails = 0;
 #define CHECK(cond, what) do { g_checks++; if (!(cond)) { g_fails++; fprintf(stderr, "flow_test: FAILED %s (%s:%d)\n", what, __FILE__, __LINE__); } } while (0)
@@ -1674,12 +1679,12 @@ static void stamps_follow_the_ends(void) {
 // the clock once, and the next reads it afresh.
 static void a_due_time_is_ready_first(void) {
     int64_t soon = avra_now_ns() + 20 * 1000000;
-    CHECK(avra_wait_enter("pkg/main.av:7") == 0, "a scan begins with nothing standing");
+    CHECK(avra_wait_enter(SITE("pkg/main.av:7")) == 0, "a scan begins with nothing standing");
     CHECK(avra_time_since(avra_now_ns() - 1) < 0, "a time that has come is ready, below every task's stamp");
     CHECK(avra_time_since(soon) == 0, "a time to come is not");
     avra_fiber_sleep(30);
     CHECK(avra_time_since(soon) == 0, "one scan reads the clock once: a time that came since is not seen by it");
-    CHECK(avra_wait_enter("pkg/main.av:7") == 0 && avra_time_since(soon) < 0, "and the next scan sees it");
+    CHECK(avra_wait_enter(SITE("pkg/main.av:7")) == 0 && avra_time_since(soon) < 0, "and the next scan sees it");
 }
 
 static void* scans_for_ever(void* self) {
@@ -1687,7 +1692,7 @@ static void* scans_for_ever(void* self) {
     void* done = ended_task();
     avra_fiber_yield();
     for (g_busy_turns = 0; g_busy_turns < BUSY_TURNS; g_busy_turns++) {
-        g_byte_b = avra_wait_enter("pkg/main.av:7");
+        g_byte_b = avra_wait_enter(SITE("pkg/main.av:7"));
         if (g_byte_b != 0 || !avra_task_since(done)) break;
     }
     g_byte_a = avra_unwinding;
@@ -1712,7 +1717,7 @@ static void a_scan_hears_a_limit(void) {
     int64_t scope = avra_fiber_within(50);
     int64_t word = 0, turns = 0;
     while (turns < (int64_t)1 << 40) {
-        word = avra_wait_enter("pkg/main.av:7");
+        word = avra_wait_enter(SITE("pkg/main.av:7"));
         turns++;
         if (word != 0 || !avra_task_since(done) || ((turns & 0xffff) == 0 && ms_since(t0) > 2000)) break;
     }
@@ -1740,12 +1745,12 @@ static void the_scan_outranks_the_claim(void) {
     g_task = avra_task_pending();
     g_pending = avra_task_pending();
     void* ender = spawn1(answers_low_then_high, 0);
-    CHECK(avra_wait_enter("pkg/main.av:7") == 0 && avra_task_since(g_task) == 0 && avra_task_since(g_pending) == 0, "the first scan finds neither arm ready");
+    CHECK(avra_wait_enter(SITE("pkg/main.av:7")) == 0 && avra_task_since(g_task) == 0 && avra_task_since(g_pending) == 0, "the first scan finds neither arm ready");
     avra_wait_task(g_task, 0, 0);
     avra_wait_task(g_pending, 1, 0);
     int64_t claim = avra_wait_rest();
     CHECK(arm_of(claim) == 1, "the arm that ended first claims the park: the lower");
-    CHECK(avra_wait_enter("pkg/main.av:7") == 0 && avra_task_since(g_task) != 0, "and the scan from the top finds the upper ready");
+    CHECK(avra_wait_enter(SITE("pkg/main.av:7")) == 0 && avra_task_since(g_task) != 0, "and the scan from the top finds the upper ready");
     CHECK(avra_task_since(g_pending) < avra_task_since(g_task), "the stamps keep the order the two ended in");
     joined(ender);
     avra_rc_release(g_task);
@@ -1771,7 +1776,7 @@ static void a_cancelled_member_is_passed_over(void) {
     void* members[] = { g_task, g_pending };
     void* other = spawn1(cancels_then_answers, 0);
     int taken = -1, parks = 0;
-    while (taken < 0 && parks < 10 && avra_wait_enter("pkg/main.av:7") == 0) {
+    while (taken < 0 && parks < 10 && avra_wait_enter(SITE("pkg/main.av:7")) == 0) {
         for (int i = 0; i < 2 && taken < 0; i++) if (avra_task_since(members[i])) taken = i;
         if (taken >= 0) break;
         for (int i = 0; i < 2; i++) if (!avra_task_done(members[i])) avra_wait_task(members[i], 0, i);
@@ -1798,7 +1803,7 @@ static int oldest(const int64_t* since, int n) {
 static void due_times_go_first(void) {
     void* done = ended_task();
     int64_t now = avra_now_ns();
-    CHECK(avra_wait_enter("pkg/main.av:7") == 0, "a scan begins");
+    CHECK(avra_wait_enter(SITE("pkg/main.av:7")) == 0, "a scan begins");
     int64_t since[] = { avra_task_since(done), avra_time_since(now - 1000), avra_time_since(now - 5000), avra_time_since(now + 5000000000LL) };
     CHECK(since[3] == 0, "a time to come is not ready");
     CHECK(oldest(since, 4) == 2, "of a task that answered and two times that have come, the earlier time is the oldest");
@@ -1890,20 +1895,20 @@ static void a_counted_site_is_kept(void) {
     avra_rc_release((void*)site);
     CHECK(avra_mem_live() > live, "its writer lets go and the record still holds it");
     CHECK(avra_wait_enter(site) == 0 && avra_mem_live() > live, "the same site again takes nothing more");
-    CHECK(avra_wait_enter("pkg/main.av:7") == 0 && avra_mem_live() == live, "the next site lets it go");
+    CHECK(avra_wait_enter(SITE("pkg/main.av:7")) == 0 && avra_mem_live() == live, "the next site lets it go");
     joined(spawn1(scans_under_owned_text, 0));
     avra_fiber_yield();
     CHECK(avra_mem_live() == live, "and a task's end lets go of the site it held");
 }
 
 static void rests_on_nothing(void) {
-    if (avra_wait_enter("pkg/main.av:7") == 0) avra_wait_rest();
+    if (avra_wait_enter(SITE("pkg/main.av:7")) == 0) avra_wait_rest();
 }
 
 static void scans_inside_a_set(void) {
     g_gate = avra_gate_new();
     avra_wait_gate(g_gate, 0, 0);
-    avra_wait_enter("pkg/main.av:7");
+    avra_wait_enter(SITE("pkg/main.av:7"));
 }
 
 // ── an interrupt reads as time, not readiness ───────────────────
