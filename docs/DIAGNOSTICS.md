@@ -6446,7 +6446,42 @@ help: a host fn's seat is `int`, `float`, `string`, `Bytes` or `ptr`
 
 `provided` names its kind — the file's octets do not choose it
 
-No witness here: `provided` is `@std/meta`'s, which a lone source cannot import — the golden is features/fns/tests/provided_test.av.
+```
+// /w/avra.toml
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+"@std/meta" = { path = "vendor/meta" }
+
+// /w/src/main.av
+use @std.meta.{provided, Provider}
+type K = { n: int }
+impl Provider for K {
+    static fn provide(path: string, octets: Bytes, digest: string) -> K? { null }
+}
+const A = provided("x.txt")
+0
+```
+
+```
+error[type.provided_kind]: `provided` names its kind — the file's octets do not choose it
+  ╭─[/w/src/main.av:6:11]
+6 │ const A = provided("x.txt")
+  ·           ┬
+  ·           ╰── no kind written here
+──╯
+help: write it: `provided<Picture>("art/logo.svg")`, or give the const its type
+
+error[type.embed_file]: `provided` finds no `x.txt` at this package's root
+  ╭─[/w/src/main.av:6:20]
+6 │ const A = provided("x.txt")
+  ·                    ┬
+  ·                    ╰── no file stands here
+──╯
+help: the path is read from the package's root, whatever directory this file is in
+```
 
 ## type.embed_literal
 
