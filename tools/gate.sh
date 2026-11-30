@@ -189,6 +189,7 @@ splits() {
 avrac|18|test packages/std-avrac — every test-holding dir and file of src/ (avrac_units), dealt by what their spec files cost in the suite pack's last landing (dealt_by_costs)
 avrac-heavy|4|test packages/std-avrac's program tests that import the whole compiler (heavy_programs), one a part, alone on a runner's memory
 cli|8|test packages/cli, a row a test, dealt by their measured seconds (tools/gate/path.seconds), failing names held to tools/gate/cli.names
+dev|2|test packages/dev, a row a test, the dev server built first in each part, dealt by their measured seconds (tools/gate/path.seconds), failing names held to tools/gate/dev.names — where the diff from <base> reaches dev, as the pkgs family would run it, else said
 program|6|the rows of program_rows — std-program, std-relation, rt-header and each runtime test (runtime/tests/*.c) — dealt in turn
 refusal|8|witness_program_refusal over its cases, dealt in turn
 needs|6|witness_program_needs over every package and refusal witness, dealt in turn
@@ -534,7 +535,7 @@ held() {
 }
 
 # THE SUITES A SLICE NAMES: every other package's suite is the pkgs family's
-named_suites() { printf '%s\n' std-avrac cli std-program std-relation std-ui_gallery $DOORS_A $DOORS_B; }
+named_suites() { printf '%s\n' std-avrac cli dev std-program std-relation std-ui_gallery $DOORS_A $DOORS_B; }
 
 # THE PKGS FAMILY'S SUITES, as package paths into `$2`: of `wisp suites`, those the diff from `$1` reaches
 # (every one where `$1` is empty), less the ones a slice names; 1 where the suites could not be listed
@@ -1017,6 +1018,28 @@ share_row() {
     EMPTY_SCOPE_PASSES=
     [ ! -f "$out/$1.empty" ] || rows_empty=$((rows_empty + 1))
     [ "$#" != 2 ] || echo "fact path $2 $(( $(date +%s) - t0 ))" >>"$out/rows"
+}
+
+# THE DEV SERVER'S SUITE, a row a test: its tests run `avra dev`, the dev server's own binary beside the
+# compiler, so a part builds it first. It runs where the diff from `$1` reaches dev (every part, with no
+# base), as the pkgs family ran it; a part the diff does not reach, or dealt no test, says so.
+slice_dev() {
+    dev_base=$1
+    shift
+    if [ -n "$dev_base" ] && ! sh tools/affected_packages.sh "$dev_base" HEAD . 2>/dev/null | grep -qx dev; then
+        echo "fact dev: the diff from $dev_base reaches no dev" >>"$out/rows"
+        return 0
+    fi
+    if [ "$#" = 0 ]; then
+        echo "fact dev: no test of dev is dealt to this part" >>"$out/rows"
+        return 0
+    fi
+    cold dev
+    dev_built || return 1
+    rows_held=0
+    rows_empty=0
+    for p in "$@"; do share_row "dev@$(echo "${p#packages/dev/src/}" | tr '/' '+')" "$p"; done
+    [ "$rows_held" -gt "$rows_empty" ] || judged dev-held-no-proof 1
 }
 
 # THE CLI'S SUITE: the one suite that runs the compiler as a child; every other test row holds what it
@@ -1507,6 +1530,7 @@ part_of() {
         avrac-heavy) avrac $(heavy_programs | dealt "$(($2 - 1))" "$3") ;;
         pkgs) pkgs_part "$2" "$3" "${4:-}" ;;
         cli) slice_cli $(find packages/cli/src/tests packages/cli/src/commands/tests -mindepth 1 -maxdepth 1 ! -name '.*' | sort | dealt_by_seconds "$(($2 - 1))" "$3") ;;
+        dev) slice_dev "${4:-}" $(find $(find packages/dev/src -type d -name tests) -mindepth 1 -maxdepth 1 ! -name '.*' | sort | dealt_by_seconds "$(($2 - 1))" "$3") ;;
         program)
             cold std-program std-relation
             rows_dealt program_rows "$2" "$3"
