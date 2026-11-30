@@ -27,7 +27,6 @@
 #include <stdatomic.h>
 #include <sys/file.h>
 #include <sys/mman.h>
-#include <sys/resource.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -42,6 +41,7 @@
 #include "avra_runtime.h"
 
 #if AVRA_MEASURES_MEMORY && !defined(__wasm32__)
+#include <sys/resource.h>
 
 enum { SLOT_BYTES = 256 << 20, MOST_SLOTS = 1024, PATH_BYTES = 4096 };
 
