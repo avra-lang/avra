@@ -80,24 +80,47 @@ export fn places_now() -> string { places_cell().get() }
 /// store names no checkout.
 export fn places_held() -> string { places_held_cell().get() }
 
-/// Every input a store holds by a stamp, SORTED BY QUESTION, each question's two words beside them:
-/// a process finds the stamp of each input it asks where it lies, and decodes that one alone.
+/// Every input a store holds by a stamp, SORTED BY QUESTION, a column a field: a process finds the
+/// stamp of each input it asks where it lies, and reads that one's words and texts alone.
 @derive(Saved)
-type InputStamps = { question_highs: List<int>, question_lows: List<int>, stamps: List<InputStamp> }
+type InputStamps = {
+    question_highs: List<int>,
+    question_lows: List<int>,
+    answer_highs: List<int>,
+    answer_lows: List<int>,
+    stamps: List<int>,
+    paths: List<string>,
+    places: List<string>,
+}
 
-/// `stamps` as a store keeps them: sorted by question, each question's words beside them.
+/// `stamps` as a store keeps them: sorted by question, a column a field.
 fn stamps_laid(stamps: List<InputStamp>) -> InputStamps {
     let sorted = sorted_by(stamps, (a, b) -> a.question.comes_before(b.question))
     InputStamps {
         question_highs: [s.question.high_word for s in sorted],
         question_lows: [s.question.low_word for s in sorted],
-        stamps: sorted,
+        answer_highs: [s.answer.high_word for s in sorted],
+        answer_lows: [s.answer.low_word for s in sorted],
+        stamps: [s.stamp for s in sorted],
+        paths: [s.path for s in sorted],
+        places: [s.places for s in sorted],
     }
+}
+
+/// The stamps `laid` holds, each as it was kept.
+fn unlaid(laid: InputStamps) -> List<InputStamp> {
+    [InputStamp {
+        question: ContentHash { high_word: laid.question_highs[at], low_word: laid.question_lows[at] },
+        answer: ContentHash { high_word: laid.answer_highs[at], low_word: laid.answer_lows[at] },
+        path: laid.paths[at],
+        stamp: laid.stamps[at],
+        places: laid.places[at],
+    } for at in 0..laid.stamps.length]
 }
 
 /// What a file of stamps starts with: its name and the version of `InputStamp` it holds, then its
 /// body's hash, then a newline. A file of another version holds no stamp.
-const STAMPS_SEAL: string = "avrastamps3"
+const STAMPS_SEAL: string = "avrastamps4"
 
 /// What changed since a base of stamps: the head of the base it stands over, every stamp that's new
 /// or other than the base's, and every question whose stamp went.
@@ -129,7 +152,7 @@ type SealedBody = { head: string, body: Bytes }
 /// The base at `path`: its head and stamps, none where it doesn't read.
 fn base_at(path: string) -> StampsBase {
     let sealed? = sealed_body(path) else { return StampsBase { head: "", stamps: [] } }
-    StampsBase { head: sealed.head, stamps: InputStamps.from_saved_bytes(sealed.body).stamps }
+    StampsBase { head: sealed.head, stamps: unlaid(InputStamps.from_saved_bytes(sealed.body)) }
 }
 
 /// THE STAMPS A STORE KEEPS, READ AS THEY'RE ASKED: the base where it lies, its stamps sorted by
@@ -142,7 +165,11 @@ export type KeptStamps = {
     source: SavedSource,
     highs: SavedList,
     lows: SavedList,
+    answer_highs: SavedList,
+    answer_lows: SavedList,
     stamps: SavedList,
+    paths: SavedList,
+    places: SavedList,
     changed: HashKeyedTable<InputStamp>,
     gone: HashKeyedTable<bool>,
     count: int,
@@ -179,8 +206,18 @@ impl KeptStamps {
     fn based(question: ContentHash) -> InputStamp? {
         if self.gone.get(question) != null { return null }
         let at? = self.place_in_base(question) else { return null }
-        let record? = self.stamps.record_at(self.source, at) else { return null }
-        InputStamp.read_from(self.source, record)
+        let path? = self.paths.text_at(self.source, at) else { return null }
+        let places? = self.places.text_at(self.source, at) else { return null }
+        InputStamp {
+            question: question,
+            answer: ContentHash {
+                high_word: self.answer_highs.number_at(self.source, at),
+                low_word: self.answer_lows.number_at(self.source, at),
+            },
+            path: path,
+            stamp: self.stamps.number_at(self.source, at),
+            places: places,
+        }
     }
 
     /// Where `question` lies among the base's stamps; absent where it doesn't. Each question's words
@@ -245,7 +282,11 @@ fn laid_over(
         source: source,
         highs: InputStamps.question_highs_in_place(source, root),
         lows: InputStamps.question_lows_in_place(source, root),
+        answer_highs: InputStamps.answer_highs_in_place(source, root),
+        answer_lows: InputStamps.answer_lows_in_place(source, root),
         stamps: InputStamps.stamps_in_place(source, root),
+        paths: InputStamps.paths_in_place(source, root),
+        places: InputStamps.places_in_place(source, root),
         changed: changed,
         gone: gone,
         count: 0,
