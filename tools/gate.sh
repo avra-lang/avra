@@ -172,9 +172,9 @@ witness-b|5|the witnesses and attacks of witness_b_rows, dealt in turn
 idioms|4|check --baseline tools/idioms.baseline on every package root the manifests name but std-avrac and cli, dealt in turn; a root tools/gate/checks.owed names is judged by its line
 pkgs|2|test every package's suite no slice above names, of the packages the diff from <base> reaches (tools/affected_packages.sh; every one where there is no <base>), dealt by their measured seconds; an owed one (tools/gate/suites.owed) judged by its line
 cost-warm-edits|2|make cost, COST_PART=warm-edits: the warm edits dealt in turn, each part over the warm store the gate made once (`cost-store`, COST_PART=warm-store), each edit meeting the store the one before it in its part left
-cost-matrix-build-bare|1|cost.sh --uncounted, COST_PART=matrix-build-bare: the warm-edit matrix met by a warm build — the cold build once, then every edit over the store it leaves
+cost-matrix-build-bare|3|cost.sh --uncounted, COST_PART=matrix-build-bare: the warm-edit matrix met by a warm build — each part the cold build, then its edits dealt in turn, each over the store the one before it left
 cost-matrix-check-laid|1|cost.sh --uncounted, COST_PART=matrix-check-laid: the warm-edit matrix met by a warm check, generation 2's std answers (cost-answers-gen2) laid beside it — the cold check once, then every edit
-cost-matrix-build-laid|1|cost.sh --uncounted, COST_PART=matrix-build-laid: the same met by a warm build, generation 2's std answers laid — the cold build once, then every edit
+cost-matrix-build-laid|3|cost.sh --uncounted, COST_PART=matrix-build-laid: the same met by a warm build, generation 2's std answers laid — each part the cold build, then its edits dealt in turn
 keepers-b|4|every keeper of KEEPERS_B no other slice runs, a row each, dealt in turn, the browser's libraries beside it
 keepers-tw|4|tool-witnesses, a share of its witnesses each (TOOL_WITNESS_SHARD), every witness its seconds
 keepers-determinism|2|determinism, the cli checked cold and warm as legs that must agree to the line: the first leg and a block of the rest (`--part`), alone
