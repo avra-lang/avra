@@ -304,7 +304,7 @@ jobs() {
 
 # THE SHARES: the slices dealt into `$1` runner jobs that each run their slices side by side (`share`). A
 # slice weighs its measured seconds (tools/gate/slice.seconds; 300 where unnamed) times its cores
-# (tools/gate/slice.demand; 1 where unnamed). What one slice makes and another lays stays in one share:
+# (tools/gate/slice.demand; 1 where unnamed). What one slice makes, another lays once its share ended:
 # cost-answers with every slice that lays its answers, cost-answers-gen2 with the matrix's laid parts. A
 # slice of a LANE holds a measuring directory one run at a time (tools/cost.sh): `core0`, a counted part
 # or the answers it lays, at /tmp/avra-cost and on core 0 (`taskset -c 0`); `gen2`, generation 2's
@@ -356,7 +356,8 @@ shares() {
     laying=$(slices | awk '{ print $1 }' | while read -r s; do ! lays_answers "$s" || printf '%s ' "$s"; done)
     storing=$(slices | awk '{ print $1 }' | while read -r s; do ! stores "$s" || printf '%s ' "$s"; done)
     makers=$(slices | awk '{ print $1 }' | while read -r s; do ! answers_maker "$s" || printf ' %s' "$s"; done)
-    [ -z "$makers" ] || echo "share-0$makers"
+    # each answers maker on a runner of its own, every core its own: share-0, share-00
+    z=0; for m in $makers; do echo "share-$z $m"; z="${z}0"; done
     slices | awk '{ print $1 }' | while read -r s; do answers_maker "$s" || echo "$s"; done | awk -v n="$n" -v target="$target" -v waiting=" $waiting" -v laying=" $laying" -v storing=" $storing" '
         FILENAME == ARGV[1] { if ($0 !~ /^#/ && NF == 2) secs[$1] = $2; next }
         FILENAME == ARGV[2] { if ($0 !~ /^#/ && NF == 3) cores[$1] = $2; next }
