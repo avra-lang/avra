@@ -5,7 +5,8 @@
 # compiler cache both ask it, so "did the compiler change" has one answer.
 #
 #   sh tools/compiler_paths.sh [<root>]          # one path per line
-#   sh tools/compiler_paths.sh --key [<root>]    # a hash of the compiler source as it stands there
+#   sh tools/compiler_paths.sh --key [<root>]    # a hash of the compiler source as it stands there; 3 where it
+#                                                # holds none, 1 where its listing failed
 #
 # A package's tests/ are never the compiler's: a build never reads them, and
 # the key leaves them out. So the walk reads no test source, and an edge is a
@@ -60,18 +61,21 @@ if [ "$key" = 1 ]; then
     # A listing that failed or came back empty names no tree: refuse, never
     # hash nothing into a key every tree would share.
     files=$(git ls-files -s -- $listed | awk -F'\t' '$2 !~ /(^|\/)tests\//')
-    [ -n "$files" ] || { echo "compiler_paths: git lists no compiler source here" >&2; exit 1; }
+    [ -n "$files" ] || { echo "compiler_paths: git lists no compiler source here" >&2; exit 3; }
     # EACH FILE AS IT STANDS: its blob hashed from the tree (one `hash-object` for all), written in the
     # index's own line, so a clean tree keys exactly as its commit does and an edit moves the key; a file
     # git tracks and the tree no longer holds is left out, as a build would find it
     lines=$(printf '%s\n' "$files" | while IFS= read -r l; do [ ! -f "${l#*	}" ] || printf '%s\n' "$l"; done)
-    [ -n "$lines" ] || { echo "compiler_paths: no compiler source stands here" >&2; exit 1; }
-    scratch=$(mktemp -d "${TMPDIR:-/tmp}/compiler_paths.XXXXXX")
-    printf '%s\n' "$lines" | cut -d' ' -f1 > "$scratch/modes"
-    printf '%s\n' "$lines" | cut -f2 > "$scratch/paths"
-    git hash-object --stdin-paths < "$scratch/paths" > "$scratch/blobs"
-    paste "$scratch/modes" "$scratch/blobs" "$scratch/paths" | awk -F'\t' '{ printf "%s %s 0\t%s\n", $1, $2, $3 }' | git hash-object --stdin
-    rm -rf "$scratch"
+    [ -n "$lines" ] || { echo "compiler_paths: no compiler source stands here" >&2; exit 3; }
+    # one stream, no scratch: the index's lines, a line `--`, then each file's blob in the same order
+    {
+        printf '%s\n' "$lines"
+        echo --
+        printf '%s\n' "$lines" | cut -f2 | git hash-object --stdin-paths
+    } | awk -F'\t' '
+        !sep && $0 == "--" { sep = 1; next }
+        !sep { split($1, m, " "); mode[++n] = m[1]; path[n] = $2; next }
+        { i++; printf "%s %s 0\t%s\n", mode[i], $0, path[i] }' | git hash-object --stdin
 else
     paths
 fi
