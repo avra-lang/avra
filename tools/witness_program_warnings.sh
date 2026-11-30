@@ -16,12 +16,7 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
 avra=${1:-build/avra-try}
 [ -x "$avra" ] || { echo "witness_program_warnings: no compiler at $avra" >&2; exit 1; }
-# THE CASES STAND OUTSIDE EVERY TREE, as a program's own package does: a slice's TMPDIR lies inside its
-# checkout, where the tree's tools/program_traps.baseline would stand above each copied case
-kept_tmpdir=${TMPDIR-}
-TMPDIR=/tmp
 scratch_dir tmp
-TMPDIR=$kept_tmpdir
 file=packages/cli/src/commands/fmt.av
 line='type FmtCmd = {}'
 becomes='type FmtCmd = {}\nenum Quarter { North, East, South, West }\nfn quartered(q: Quarter) -> int { match q { .North -> 1, .East -> 2, _ -> 0 } }'
