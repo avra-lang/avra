@@ -778,8 +778,9 @@ failed=0
 failures=""
 
 # one row: `$1` its name, the rest its command, bounded; its words at $out/<name>.log. A row
-# tools/gate/rows.owed names is owed: it runs as any row, its words kept, and red is its line's debt —
-# green fails until the line is struck, and a line with no owner or reason fails as it stands
+# tools/gate/rows.owed names is owed: it runs as any row, its words kept, and red is its line's debt; green
+# is told, never failed — a row owed for a timing bound can pass on a fast runner and prove no fix — and its
+# owner strikes the line with the fix. A line with no owner or reason fails as it stands
 row() {
     name=$1; shift
     rows=$((rows + 1))
@@ -794,10 +795,8 @@ row() {
     fi
     if sh tools/bounded.sh "$ROW_SECS" "$@" >"$out/$name.log" 2>&1; then
         if [ -n "$owed" ]; then
-            failed=$((failed + 1))
-            failures="$failures $name"
-            echo "row $name FAIL $(( $(date +%s) - t0 ))s (passes, and tools/gate/rows.owed still owes it — strike its line)" >>"$out/rows"
-            return 1
+            echo "row $name pass $(( $(date +%s) - t0 ))s (owed by tools/gate/rows.owed: ${owed#* } — its owner strikes the line with the fix)" >>"$out/rows"
+            return 0
         fi
         echo "row $name pass $(( $(date +%s) - t0 ))s" >>"$out/rows"
         return 0
