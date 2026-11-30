@@ -118,6 +118,35 @@ fn generated_filed(engine: QueryEngine, package: string, name: string, file: Sou
     library.concat(impls_in(package_tests_generated_impls_part(engine, package, name), file))
 }
 
+/// The written impls `package` files for the type `file` declares as `name`, as code of the package
+/// `reader` sees them: its tests' as well where `package` is the reader's own, since a package's tests
+/// are its own and never its dependents'.
+fn written_seen(
+    engine: QueryEngine,
+    package: string,
+    name: string,
+    file: SourceFileAddress,
+    reader: string,
+) -> List<FiledImpl> {
+    if package != reader || declared_in_tests(file) { return written_filed(engine, package, name, file) }
+    written_filed(engine, package, name, file)
+        .concat(impls_in(package_tests_impls_part(engine, package, name), file))
+}
+
+/// The generated impls `package` files for the type `file` declares as `name`, as `written_seen`
+/// reads the written ones.
+fn generated_seen(
+    engine: QueryEngine,
+    package: string,
+    name: string,
+    file: SourceFileAddress,
+    reader: string,
+) -> List<FiledImpl> {
+    if package != reader || declared_in_tests(file) { return generated_filed(engine, package, name, file) }
+    generated_filed(engine, package, name, file)
+        .concat(impls_in(package_tests_generated_impls_part(engine, package, name), file))
+}
+
 /// Whether `file` stands in a module's tests.
 fn declared_in_tests(file: SourceFileAddress) -> bool { module_segments(file).contains(TESTS_DIR) }
 
@@ -338,8 +367,8 @@ fn impl_key(engine: QueryEngine, i: FiledImpl) -> string {
 }
 
 /// The impls of the type `file` declares as `name` that write `method`, as code of the package
-/// `reader` sees them: its own package's, and where none does, those of `reader` itself or the first
-/// package it reaches that writes one — a trait's package, where an impl of its trait for another
+/// `reader` sees them: its own package's, and where none does, those of `reader` itself — its tests'
+/// among them — or the first package its library reaches that writes one — a trait's package, where an impl of its trait for another
 /// package's type stands, or for one of the language's own.
 export fn impls_given(
     engine: QueryEngine,
@@ -353,8 +382,8 @@ export fn impls_given(
     let package? = reader else { return own }
     if !own.is_empty() { return own }
     let reached = library_reach(engine, package).packages
-    let others = [p for p in if reached.contains(package) { reached } else { [package].concat(reached) } if p != file.package_name]
-    [ats for p in others for ats in [foreign_impls(engine, p, file, name, method, statics)] if !ats.is_empty()]
+    let others = [p for p in if reached.contains(package) { reached } else { [package].concat(reached) } if p != file.package_name || p == package]
+    [ats for p in others for ats in [foreign_impls(engine, p, file, name, method, statics, package)] if !ats.is_empty()]
         .first() ?? []
 }
 
@@ -379,7 +408,7 @@ export fn methods_given(engine: QueryEngine, file: SourceFileAddress, name: stri
 }
 
 /// The written impls the package `package` holds of the type `file` declares as `name` that write
-/// `method`, impls written alike once, as `impls_with` keeps its own.
+/// `method`, as code of `reader` sees them, impls written alike once, as `impls_with` keeps its own.
 fn foreign_impls(
     engine: QueryEngine,
     package: string,
@@ -387,10 +416,11 @@ fn foreign_impls(
     name: string,
     method: string,
     statics: bool,
+    reader: string,
 ) -> List<ImplAt> {
     copies_once(
         engine,
-        [i for i in written_filed(engine, package, name, file) if gives(i, method, statics)],
+        [i for i in written_seen(engine, package, name, file, reader) if gives(i, method, statics)],
     )
 }
 
@@ -1006,8 +1036,8 @@ export fn implements(engine: QueryEngine, reader: string, ty: SignedType, bound:
         i.implements!.name == held.name &&
         i.implements!.file == held.file &&
         applied_alike(impl_trait_args(engine, i.at), bound.args)
-    if packages.any((p) -> written_filed(engine, p, d.name, d.file).any(answers)) { return true }
-    packages.any((p) -> generated_filed(engine, p, d.name, d.file).any(answers))
+    if packages.any((p) -> written_seen(engine, p, d.name, d.file, reader).any(answers)) { return true }
+    packages.any((p) -> generated_seen(engine, p, d.name, d.file, reader).any(answers))
 }
 
 /// Whether an impl applying its trait to `written` answers a bound applying it to `asked`: each
