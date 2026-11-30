@@ -1232,6 +1232,138 @@ static inline size_t slab_block(const void* b) { (void)b; return 0; }
 static inline void slab_relieve(void) {}
 #endif
 
+#ifdef AVRA_CENSUS
+// THE QUIET MARK (`avra_census_quiet`): a box made while it is open, or cloned or moved from a
+// quiet box, is quiet for its whole life. A slab box's mark is one bit per sixteen bytes of the
+// range; a box past the slabs is filed in a table of its own.
+int64_t g_census_quiet_depth = 0;
+int64_t g_census_quiet_boxes = 0;
+static uint64_t* g_quiet_bits = NULL;
+#define QUIET_FAR (1 << 16)
+static const Header* g_quiet_far[QUIET_FAR];
+static int64_t g_quiet_far_n = 0;
+
+static uint64_t quiet_far_slot(const Header* h) {
+    return (((uint64_t)(uintptr_t)h >> 4) * 0x9E3779B97F4A7C15ull >> 48) & (QUIET_FAR - 1);
+}
+
+static int64_t quiet_far_find(const Header* h) {
+    for (uint64_t i = quiet_far_slot(h), step = 0; step < QUIET_FAR; i = (i + 1) & (QUIET_FAR - 1), step++) {
+        if (g_quiet_far[i] == h) return (int64_t)i;
+        if (g_quiet_far[i] == NULL) return -1;
+    }
+    return -1;
+}
+
+static int quiet_of(const Header* h) {
+#if AVRA_SLABS
+    if (is_slab(h)) {
+        if (g_quiet_bits == NULL) return 0;
+        uint64_t at = (uint64_t)((const char*)h - g_slab_base) >> 4;
+        return (int)((g_quiet_bits[at >> 6] >> (at & 63)) & 1);
+    }
+#endif
+    return quiet_far_find(h) >= 0;
+}
+
+int avra_census_quiet_box(const void* payload) {
+    const Header* h = avra_hdr((void*)payload);
+    return h != NULL && quiet_of(h);
+}
+
+static void quiet_far_put(const Header* h) {
+    if (g_quiet_far_n >= QUIET_FAR / 2) avra_trap(WORDS("the census's quiet table is full"));
+    uint64_t i = quiet_far_slot(h);
+    while (g_quiet_far[i] != NULL) i = (i + 1) & (QUIET_FAR - 1);
+    g_quiet_far[i] = h;
+    g_quiet_far_n++;
+}
+
+// Linear probing's deletion: each later entry of the run moves back into the hole it may fill.
+static void quiet_far_drop(int64_t at) {
+    uint64_t hole = (uint64_t)at;
+    g_quiet_far[hole] = NULL;
+    for (uint64_t i = (hole + 1) & (QUIET_FAR - 1); g_quiet_far[i] != NULL; i = (i + 1) & (QUIET_FAR - 1)) {
+        uint64_t home = quiet_far_slot(g_quiet_far[i]);
+        if (((i - home) & (QUIET_FAR - 1)) >= ((i - hole) & (QUIET_FAR - 1))) {
+            g_quiet_far[hole] = g_quiet_far[i];
+            g_quiet_far[i] = NULL;
+            hole = i;
+        }
+    }
+}
+
+static void quiet_born(const Header* h) {
+#if AVRA_SLABS
+    if (is_slab(h)) {
+        if (g_quiet_bits == NULL) {
+            void* r = mmap(NULL, (size_t)(g_slab_end - g_slab_base) / 16 / 8, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+            if (r == MAP_FAILED) avra_trap(WORDS("the census's quiet marks have no memory"));
+            g_quiet_bits = (uint64_t*)r;
+        }
+        uint64_t at = (uint64_t)((const char*)h - g_slab_base) >> 4;
+        g_quiet_bits[at >> 6] |= (uint64_t)1 << (at & 63);
+        g_census_quiet_boxes++;
+        return;
+    }
+#endif
+    quiet_far_put(h);
+    g_census_quiet_boxes++;
+}
+
+// A box's mark ends with it; answers whether it was quiet.
+static int quiet_died(const Header* h) {
+#if AVRA_SLABS
+    if (is_slab(h)) {
+        if (g_quiet_bits == NULL) return 0;
+        uint64_t at = (uint64_t)((const char*)h - g_slab_base) >> 4;
+        uint64_t bit = (uint64_t)1 << (at & 63);
+        if (!(g_quiet_bits[at >> 6] & bit)) return 0;
+        g_quiet_bits[at >> 6] &= ~bit;
+        g_census_quiet_boxes--;
+        return 1;
+    }
+#endif
+    int64_t at = quiet_far_find(h);
+    if (at < 0) return 0;
+    quiet_far_drop(at);
+    g_quiet_far_n--;
+    g_census_quiet_boxes--;
+    return 1;
+}
+
+// A box made from `from` is quiet when `from` is: the mark is held open while it is made.
+static int quiet_inherited(const void* from) {
+    int held = g_census_quiet_boxes > 0 && avra_census_quiet_box(from);
+    g_census_quiet_depth += held;
+    return held;
+}
+
+static void quiet_restored(int held) { g_census_quiet_depth -= held; }
+
+// Whether bytes moved for `box` reach the report: never a quiet box's, never under the mark.
+static int quiet_bytes(const void* box) {
+    return g_census_quiet_depth > 0 || (box != NULL && g_census_quiet_boxes > 0 && quiet_of((const Header*)box - 1));
+}
+#endif
+
+#ifdef AVRA_CENSUS
+#define BYTES_QUIET(owner) quiet_bytes(owner)
+#else
+#define BYTES_QUIET(owner) 0
+#endif
+
+// The quiet mark opened (`on` 1) or closed (`on` 0); marks nest. A runtime without the census has
+// no counts to keep quiet.
+void avra_census_quiet(int64_t on) {
+#ifdef AVRA_CENSUS
+    g_census_quiet_depth += on ? 1 : -1;
+    if (g_census_quiet_depth < 0) avra_trap(WORDS("the census's quiet mark closed more often than it opened"));
+#else
+    (void)on;
+#endif
+}
+
 // THE MORTAL LEDGER: every byte a box or buffer holds that a normal
 // release path would eventually free. What a `once` cache holds never
 // reaches that path again by design, so the leak line reads the ledger
@@ -1242,9 +1374,11 @@ static inline void slab_relieve(void) {}
 // a cache or a compile-time constant reading as one.
 static int64_t g_mortal_live = 0;
 
-// The report's own tables, kept only while it is on.
+// The report's own tables, kept only while it is on; `owner` is the box the bytes are held for.
 __attribute__((noinline, cold))
-static void acc_note(int k, int64_t bytes) {
+static void acc_note(int k, int64_t bytes, const void* owner) {
+    CENSUS(if (quiet_bytes(owner)) return);
+    (void)owner;
     g_acc_live[k] += bytes;
     g_acc_total_live += bytes;
     if (g_acc_live[k] > g_acc_peak[k]) g_acc_peak[k] = g_acc_live[k];
@@ -1256,10 +1390,10 @@ static void acc_note(int k, int64_t bytes) {
     }
 }
 
-static inline void acc_add(int k, int64_t bytes) {
+static inline void acc_add(int k, int64_t bytes, const void* owner) {
     g_live_bytes += bytes;
     g_mortal_live += bytes;
-    if (__builtin_expect(accounting(), 0)) acc_note(k, bytes);
+    if (__builtin_expect(accounting(), 0)) acc_note(k, bytes, owner);
 }
 
 static int acc_kind_of(int32_t kind);
@@ -1270,10 +1404,10 @@ static int acc_kind_of(int32_t kind);
 // excludes them from retain/release (`kind < 0`) — a `once` answer's
 // OWN box is minted mortal and counted here; what a cache holds is
 // credited at the end (`avra_mem_owed`).
-static inline void acc_box(int32_t kind, int64_t bytes) {
+static inline void acc_box(int32_t kind, int64_t bytes, const void* owner) {
     g_live_bytes += bytes;
     if (kind >= 0) g_mortal_live += bytes;
-    if (__builtin_expect(accounting(), 0)) acc_note(acc_kind_of(kind), bytes);
+    if (__builtin_expect(accounting(), 0)) acc_note(acc_kind_of(kind), bytes, owner);
 }
 
 // EVERY KIND NAMED, so a new one is visible here rather than filed
@@ -1478,14 +1612,17 @@ __attribute__((noinline))
 static void* box_alloc(size_t size, int32_t kind) {
     size_t bytes = size > 0 ? size : 1;
     size_t cls = class_of(bytes);
-    CENSUS(g_boxes_made++);
 #ifdef AVRA_CENSUS
+    int quiet = g_census_quiet_depth > 0;
+    if (!quiet) {
+        g_boxes_made++;
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wframe-address"
-    note_made(__builtin_return_address(1), __builtin_return_address(2), (int64_t)(sizeof(Header) + bytes));
+        note_made(__builtin_return_address(1), __builtin_return_address(2), (int64_t)(sizeof(Header) + bytes));
 #pragma clang diagnostic pop
+        g_made_by_kind[acc_kind_of(kind)]++;
+    }
 #endif
-    CENSUS(g_made_by_kind[acc_kind_of(kind)]++);
 #if AVRA_SLABS
     Header* h = (Header*)(cls ? slab_alloc(sizeof(Header) + cls * CLASS_BYTES) : fresh(sizeof(Header) + bytes));
 #else
@@ -1501,8 +1638,9 @@ static void* box_alloc(size_t size, int32_t kind) {
     h->kind_word = (int32_t)((uint32_t)kind & 0xFFu);
     h->rc = 1;
     h->len = (uint32_t)bytes;
-    acc_box(kind, (int64_t)(sizeof(Header) + bytes));
-    CENSUS(death_born(h));
+    CENSUS(if (quiet) quiet_born(h));
+    acc_box(kind, (int64_t)(sizeof(Header) + bytes), h + 1);
+    CENSUS(if (!quiet) death_born(h));
     return (void*)(h + 1);
 }
 
@@ -1551,8 +1689,8 @@ static void box_free(void* p) {
     Header* h = (Header*)p - 1;
     size_t bytes = box_bytes(h);
     size_t cls = class_of(bytes);
-    acc_box(avra_kind(h), -(int64_t)(sizeof(Header) + bytes));
-    CENSUS(death_noted(h, (int64_t)(sizeof(Header) + bytes)));
+    acc_box(avra_kind(h), -(int64_t)(sizeof(Header) + bytes), p);
+    CENSUS(if (!quiet_died(h) && g_census_quiet_depth == 0) death_noted(h, (int64_t)(sizeof(Header) + bytes)));
     h->tag = 0;
 #if AVRA_SLABS
     (void)cls;
@@ -1706,7 +1844,8 @@ void avra_release_guarded(void* p, Header* h) {
 
 __attribute__((noinline))
 void avra_release_dead(void* p, int32_t kind) {
-    CENSUS(cascade_opened(__builtin_return_address(0)));
+    CENSUS(int loud = !avra_census_quieted(p));
+    CENSUS(if (loud) cascade_opened(__builtin_return_address(0)));
     if (kind == KIND_ARRAY) {
         array_reclaim(p);
     } else if (kind == KIND_MAP) {
@@ -1716,7 +1855,7 @@ void avra_release_dead(void* p, int32_t kind) {
     } else {
         box_free(p);
     }
-    CENSUS(cascade_closed());
+    CENSUS(if (loud) cascade_closed());
 }
 
 
@@ -1772,7 +1911,7 @@ static int in_place_fits(Header* h, size_t need) {
 // A sized box's length moved to `n`, its terminator written.
 // Accounting follows the LENGTH, as `box_free` does.
 static void sized_resized(Header* h, size_t n) {
-    acc_box(avra_kind(h), (int64_t)n - (int64_t)h->len);
+    acc_box(avra_kind(h), (int64_t)n - (int64_t)h->len, h + 1);
     h->len = (uint32_t)n;
     ((char*)(h + 1))[n] = '\0';
 }
@@ -1799,9 +1938,11 @@ static char* sized_moved(char* p, size_t need) {
         // a classed box moves to a fresh one; under the guard every move
         // is fresh, and the old box is kept, marked dead and poisoned, so
         // a stale reader finds garbage rather than the text it expected
+        CENSUS(int held = quiet_inherited(p));
         char* out = (char*)box_alloc(room + 1, avra_kind(h));
+        CENSUS(quiet_restored(held));
         Header* oh = (Header*)out - 1;
-        acc_box(avra_kind(oh), -(int64_t)(room - n));
+        acc_box(avra_kind(oh), -(int64_t)(room - n), out);
         oh->len = (uint32_t)n;
         memcpy(out, p, n);
         if (rc_guarded()) {
@@ -1813,8 +1954,10 @@ static char* sized_moved(char* p, size_t need) {
         return out;
     }
     mem_ceiling_check((int64_t)(sizeof(Header) + room + 1));
+    CENSUS(int was = quiet_died(h));
     Header* moved = (Header*)realloc(h, sizeof(Header) + room + 1);
     if (moved == NULL) avra_trap(WORDS("out of memory growing a value in place"));
+    CENSUS(if (was) quiet_born(moved));
     return (char*)(moved + 1);
 }
 
@@ -2016,9 +2159,10 @@ void avra_puts(const char* s) {
 // first: unequal lengths are unequal text in O(1), where `strcmp`
 // scanned to the first difference.
 int64_t avra_streq(const char* a, const char* b) {
-    CENSUS(g_streqs++);
 #ifdef AVRA_CENSUS
-    if (g_sites_census) {
+    int loud = !avra_census_quieted(a) && !avra_census_quieted(b);
+    if (loud) g_streqs++;
+    if (loud && g_sites_census) {
         Site* s = site_in(g_streq_sites, &g_streq_slots, AVRA_CALLER());
         if (s) s->made++;
 #pragma clang diagnostic push
@@ -2258,12 +2402,12 @@ static int buf_class(int64_t cap, int words) {
     return -1;
 }
 
-static int64_t* buf_alloc(int64_t cap, int words) {
+// A buffer for the list `owner`.
+static int64_t* buf_alloc(int64_t cap, int words, const void* owner) {
     size_t bytes = buf_bytes(cap, words);
-    acc_add(ACC_BUF, (int64_t)bytes);
-    if (g_acc_on > 0) acc_buf(cap, (int64_t)bytes, 1);
-    CENSUS(g_bufs_made++);
-    CENSUS(note_block((int64_t)bytes));
+    acc_add(ACC_BUF, (int64_t)bytes, owner);
+    if (g_acc_on > 0 && !BYTES_QUIET(owner)) acc_buf(cap, (int64_t)bytes, 1);
+    COUNTED(owner, g_bufs_made++; note_block((int64_t)bytes));
 #if AVRA_SLABS
     if (bytes <= SLAB_MAX) return (int64_t*)slab_alloc(bytes);
     return (int64_t*)fresh(bytes);
@@ -2278,9 +2422,9 @@ static int64_t* buf_alloc(int64_t cap, int words) {
     return (int64_t*)fresh(bytes);
 }
 
-static void buf_free(int64_t* buf, int64_t cap, int words) {
-    acc_add(ACC_BUF, -(int64_t)buf_bytes(cap, words));
-    if (g_acc_on > 0) acc_buf(cap, -(int64_t)buf_bytes(cap, words), -1);
+static void buf_free(int64_t* buf, int64_t cap, int words, const void* owner) {
+    acc_add(ACC_BUF, -(int64_t)buf_bytes(cap, words), owner);
+    if (g_acc_on > 0 && !BYTES_QUIET(owner)) acc_buf(cap, -(int64_t)buf_bytes(cap, words), -1);
 #if AVRA_SLABS
     if (is_slab(buf)) slab_free(buf); else mem_freed(buf);
     return;
@@ -2347,8 +2491,8 @@ static AvraArray* array_made(int64_t cap, void* ra, int words) {
     array_marks(a, words);
     if (!words) memset(a->marks, 0, (size_t)a->cap);
     a->site = NULL;
-    CENSUS(if (cap == 0) note_empty(g_empty_sites, &g_empty_slots, ra, &g_empty_made));
-    if (__builtin_expect(g_acc_on > 0, 0)) sized_noted(a, ra);
+    COUNTED(NULL, if (cap == 0) note_empty(g_empty_sites, &g_empty_slots, ra, &g_empty_made));
+    if (__builtin_expect(g_acc_on > 0, 0) && !BYTES_QUIET(a)) sized_noted(a, ra);
     return a;
 }
 
@@ -2381,13 +2525,13 @@ static void* array_reserved(int64_t n, void* ra, int words) {
     if (n <= 0) return array_made(0, ra, words);
     if (n >= CELL_CEILING) avra_trap(WORDS("a list grew past any possible size — a corrupted box")); // LICENSED traps.defect: no list holds more cells than this
     AvraArray* a = (AvraArray*)box_alloc(sizeof(AvraArray), KIND_ARRAY);
-    a->data = buf_alloc(n, words);
+    a->data = buf_alloc(n, words, a);
     a->cap = n;
     a->len = 0;
     array_marks(a, words);
     if (!words) memset(a->marks, 0, (size_t)n);
     a->site = NULL;
-    if (__builtin_expect(g_acc_on > 0, 0)) sized_noted(a, ra);
+    if (__builtin_expect(g_acc_on > 0, 0) && !BYTES_QUIET(a)) sized_noted(a, ra);
     return a;
 }
 
@@ -2410,13 +2554,13 @@ void avra_array_fit(void* p) {
         a->data = (int64_t*)(a + 1);
         a->cap = 0;
     } else {
-        int64_t* buf = buf_alloc(a->len, words);
+        int64_t* buf = buf_alloc(a->len, words, a);
         memcpy(buf, old, (size_t)a->len * sizeof(int64_t));
         if (!words) memcpy((uint8_t*)(buf + a->len), a->marks, (size_t)a->len);
         a->data = buf;
         a->cap = a->len;
     }
-    buf_free(old, old_cap, words);
+    buf_free(old, old_cap, words, a);
     array_marks(a, words);
     if (a->site) acc_site(a->site, array_bytes(a) - before, 0);
 }
@@ -2441,11 +2585,11 @@ static void guard_kept(void* p, Header* h) {
     if (avra_kind(h) == KIND_ARRAY) {
         AvraArray* a = (AvraArray*)p;
         if (a->site) acc_site(a->site, -array_bytes(a), -1);
-        if (!laid_out(a)) acc_add(ACC_BUF, -(int64_t)array_buf_bytes(a));
+        if (!laid_out(a)) acc_add(ACC_BUF, -(int64_t)array_buf_bytes(a), p);
     } else if (avra_kind(h) == KIND_MAP) {
-        acc_add(ACC_INDEX, -index_bytes((AvraMap*)p));
+        acc_add(ACC_INDEX, -index_bytes((AvraMap*)p), p);
     }
-    acc_box(avra_kind(h), -(int64_t)(sizeof(Header) + box_bytes(h)));
+    acc_box(avra_kind(h), -(int64_t)(sizeof(Header) + box_bytes(h)), p);
     avra_set_kind(h, KIND_DEAD);
     h->rc = 0;
 }
@@ -2482,8 +2626,8 @@ __attribute__((noinline, cold))
 static void array_box_counted_freed(AvraArray* a) {
     Header* h = (Header*)a - 1;
     int64_t bytes = (int64_t)(sizeof(Header) + h->len);
-    acc_box(KIND_ARRAY, -bytes);
-    CENSUS(death_noted(h, bytes));
+    acc_box(KIND_ARRAY, -bytes, a);
+    CENSUS(if (!quiet_died(h) && g_census_quiet_depth == 0) death_noted(h, bytes));
     h->tag = 0;
 #if AVRA_SLABS
     if (is_slab(h)) slab_free(h); else mem_freed(h);
@@ -2517,7 +2661,7 @@ static inline void array_box_freed(AvraArray* a) {
 __attribute__((noinline))
 static void array_storage_apart_freed(AvraArray* a) {
     if (a->site != NULL) acc_site(a->site, -array_bytes(a), -1);
-    if (!laid_out(a)) buf_free(a->data, a->cap, avra_packed(a));
+    if (!laid_out(a)) buf_free(a->data, a->cap, avra_packed(a), a);
     array_box_freed(a);
 }
 
@@ -2546,7 +2690,7 @@ static void array_cells_released(AvraArray* a, int64_t i) {
 // Releases every owned slot, then the array itself.
 static void array_reclaim(void* p) {
     AvraArray* a = (AvraArray*)p;
-    CENSUS(if (g_deaths_on) { g_list_deaths++; if (a->cap == 0) g_empty_list_deaths++; list_death_noted(a); });
+    COUNTED(a, if (g_deaths_on) { g_list_deaths++; if (a->cap == 0) g_empty_list_deaths++; list_death_noted(a); });
     int64_t first = avra_packed(a) ? a->len : next_owned(a->marks, 0, a->len);
     if (first < a->len) {
         array_cells_released(a, first);
@@ -2604,23 +2748,23 @@ static int laid_out(AvraArray* a) {
 static void array_grow(AvraArray* a, void* pusher) {
     if (box_is_static((Header*)a - 1)) avra_wrote_static();
     int64_t old_cap = a->cap;
-    CENSUS(if (old_cap == 0) note_empty(g_empty_grown_sites, &g_empty_grown_slots, pusher, &g_empty_grown));
+    COUNTED(a, if (old_cap == 0) note_empty(g_empty_grown_sites, &g_empty_grown_slots, pusher, &g_empty_grown));
     int64_t cap = old_cap < ARRAY_FIRST ? ARRAY_FIRST : old_cap * 2;
     int64_t* buf;
     int fixed = laid_out(a);
     int words = avra_packed(a);
     int64_t before = a->site ? array_bytes(a) : 0;
     if (fixed || buf_class(old_cap, words) >= 0 || is_slab(a->data) || buf_bytes(cap, words) <= SLAB_MAX) {
-        buf = buf_alloc(cap, words);
+        buf = buf_alloc(cap, words, a);
         memcpy(buf, a->data, (size_t)old_cap * sizeof(int64_t));
         if (!words) memcpy((uint8_t*)(buf + cap), a->marks, (size_t)old_cap);
-        if (!fixed) buf_free(a->data, old_cap, words);
+        if (!fixed) buf_free(a->data, old_cap, words, a);
     } else {
         mem_ceiling_check((int64_t)buf_bytes(cap, words));
-        CENSUS(note_block((int64_t)buf_bytes(cap, words)));
+        COUNTED(a, note_block((int64_t)buf_bytes(cap, words)));
         buf = (int64_t*)realloc(a->data, buf_bytes(cap, words));
-        acc_add(ACC_BUF, (int64_t)(buf_bytes(cap, words) - buf_bytes(old_cap, words)));
-        if (g_acc_on > 0) { acc_buf(old_cap, -(int64_t)buf_bytes(old_cap, words), -1); acc_buf(cap, (int64_t)buf_bytes(cap, words), 1); }
+        acc_add(ACC_BUF, (int64_t)(buf_bytes(cap, words) - buf_bytes(old_cap, words)), a);
+        if (g_acc_on > 0 && !BYTES_QUIET(a)) { acc_buf(old_cap, -(int64_t)buf_bytes(old_cap, words), -1); acc_buf(cap, (int64_t)buf_bytes(cap, words), 1); }
         if (!words) memmove((uint8_t*)(buf + cap), (uint8_t*)(buf + old_cap), (size_t)old_cap);
     }
     a->data = buf;
@@ -2628,7 +2772,7 @@ static void array_grow(AvraArray* a, void* pusher) {
     array_marks(a, words);
     if (!words) memset(a->marks + a->len, 0, (size_t)(cap - a->len));
     if (a->site) acc_site(a->site, array_bytes(a) - before, 0);
-    if (g_acc_on > 0) note_wide(a, cap, pusher);
+    if (g_acc_on > 0 && !BYTES_QUIET(a)) note_wide(a, cap, pusher);
 }
 
 // A FULL LIST'S WRITE, whole and out of line, so the common write
@@ -2690,7 +2834,7 @@ void avra_array_reserve(void* arr, int64_t spare) {
 // that escapes through `!` must survive its subject's release.
 void* avra_insist(void* p) {
     if (!p) { avra_trap(WORDS("unwrapped an absent value")); }
-    CENSUS(note_insist(__builtin_return_address(0)));
+    COUNTED(NULL, note_insist(__builtin_return_address(0)));
     avra_rc_retain(p);
     return p;
 }
@@ -2706,7 +2850,7 @@ void* avra_unwrap(void* p) {
 // `v!` whose answer outlives its subject: the same box, its own +1.
 void* avra_unwrap_owned(void* p) {
     if (!p) { avra_trap(WORDS("unwrapped an absent value")); }
-    CENSUS(note_insist(__builtin_return_address(0)));
+    COUNTED(NULL, note_insist(__builtin_return_address(0)));
     avra_rc_retain(p);
     return p;
 }
@@ -2778,7 +2922,7 @@ static int once_at(const char* key) {
     if (g_once_ix_cap == 0) { return -1; }
     int i = once_slot(key);
     for (int step = 0; step < g_once_ix_cap; step++) {
-        CENSUS(g_once_steps++);
+        COUNTED(NULL, g_once_steps++);
         int at = g_once_ix[i];
         if (at == 0) break;
         if (g_once[at - 1].key == (void*)key) return at - 1;
@@ -2797,7 +2941,7 @@ static int once_at(const char* key) {
 // for its callee — so the cache takes its OWN reference to each
 // thing it keeps, and gives one away with every answer.
 void* avra_once_get(void* key) {
-    CENSUS(g_once_reads++);
+    COUNTED(NULL, g_once_reads++);
     int at = once_at((const char*)key);
     void* held = at < 0 ? NULL : g_once[at].value;
     avra_rc_retain(held);
@@ -3809,7 +3953,7 @@ static inline int64_t index_bytes(AvraMap* m) {
 }
 
 static void index_free(AvraMap* m) {
-    acc_add(ACC_INDEX, -index_bytes(m));
+    acc_add(ACC_INDEX, -index_bytes(m), m);
     if (m->index) index_block_freed(index_head(m), m->icap);
     m->index = NULL;
     m->icap = 0;
@@ -3832,7 +3976,7 @@ static void index_made(AvraMap* m, int64_t icap, int keyed) {
     h->holes = holes;
     m->index = (int64_t*)((char*)block + head_bytes(icap));
     m->icap = icap;
-    acc_add(ACC_INDEX, index_bytes(m));
+    acc_add(ACC_INDEX, index_bytes(m), m);
     mem_ceiling_check(0);
 }
 
@@ -3910,7 +4054,7 @@ static void index_refiled(AvraMap* m, int64_t icap, uint32_t h32, int64_t s, Key
     int keyed = (int)(old->meta & 1);
     Chunk* chunks = index_chunks(m);
     // detached, so index_made leaves the old block to be read
-    acc_add(ACC_INDEX, -index_bytes(m));
+    acc_add(ACC_INDEX, -index_bytes(m), m);
     m->index = NULL;
     m->icap = 0;
     index_made(m, icap, keyed);
@@ -4690,7 +4834,7 @@ static void* map_clone(AvraMap* m) {
         if (m->icap > 0) h->meta = (gen_minted() << 1) | (h->meta & 1);
         c->index = (int64_t*)((char*)block + head_bytes(m->icap));
         c->icap = m->icap;
-        acc_add(ACC_INDEX, bytes);
+        acc_add(ACC_INDEX, bytes, c);
         mem_ceiling_check(0);
     }
     return c;
@@ -4710,8 +4854,11 @@ static void* box_clone(void* p) {
     Header* h = hdr(p);
     if (h && KIND_SHAPE(avra_kind(h)) == KIND_HANDLE) handle_cloned();
     CENSUS(void* site = g_clone_site ? g_clone_site : AVRA_CALLER());
-    CENSUS(if (empty_literal(p, h)) note_empty_open(site); else note_copy(site));
-    return (h && KIND_SHAPE(avra_kind(h)) == KIND_MAP) ? map_clone((AvraMap*)p) : array_clone((AvraArray*)p);
+    COUNTED(p, if (empty_literal(p, h)) note_empty_open(site); else note_copy(site));
+    CENSUS(int held = quiet_inherited(p));
+    void* out = (h && KIND_SHAPE(avra_kind(h)) == KIND_MAP) ? map_clone((AvraMap*)p) : array_clone((AvraArray*)p);
+    CENSUS(quiet_restored(held));
+    return out;
 }
 
 // ── Text building ───────────────────────────────────────────────
@@ -4808,7 +4955,7 @@ void* avra_array_pop_owned(void* arr) {
 // retained — a copy holds its own references. A packed source's cells
 // are words alone, copied as words.
 static void array_append(void* out, AvraArray* src, int64_t lo, int64_t hi) {
-    CENSUS(note_appended(hi - lo));
+    COUNTED(out, note_appended(hi - lo));
     if (avra_packed(src)) {
         for (int64_t i = lo; i < hi; i++) avra_array_push(out, src->data[i]);
         return;
@@ -4838,7 +4985,7 @@ void* avra_array_concat(void* a, void* b) {
     if (((AvraArray*)b)->len == 0) { avra_rc_retain(a); return a; }
     if (((AvraArray*)a)->len == 0) { avra_rc_retain(b); return b; }
     CENSUS(g_append_site = g_clone_site ? g_clone_site : AVRA_CALLER());
-    CENSUS(note_copy(AVRA_CALLER()));
+    COUNTED(NULL, note_copy(AVRA_CALLER()));
     void* site = g_clone_site ? g_clone_site : AVRA_CALLER();
     g_clone_site = site;
     void* out = array_made(0, site, words_of((AvraArray*)a, (AvraArray*)b));
