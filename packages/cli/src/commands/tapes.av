@@ -2157,10 +2157,17 @@ fn ran_in(
     apart: LayeredStore? = null,
 ) -> RanTally {
     let packaged = linking(engine, disk)
-    let libraries = linked_libraries(engine, disk)
     let asking = Cell.new(engine)
     let worked = (i: int) -> {
-        let r = ran_test(asking.get(), disk, spell, tests[i], libraries, packaged, agreeing)
+        let r = ran_test(
+            asking.get(),
+            disk,
+            spell,
+            tests[i],
+            linked_libraries(asking.get(), disk, test_entry(disk, tests[i])),
+            packaged,
+            agreeing,
+        )
         if r is .Trapped { asking.set(engine_afresh(disk)) }
         r
     }
@@ -2400,7 +2407,7 @@ fn engine_afresh(disk: Disk) -> QueryEngine {
 /// nothing else judges it; absent where no agreement is kept.
 fn agreement(engine: QueryEngine, disk: Disk, p: ProgramTest, agreeing: string?) -> string? {
     let compiler? = agreeing else { return null }
-    let file = disk.file_at(p.path.substring(disk.root.length + 1, p.path.length))
+    let file = test_entry(disk, p)
     let expected = "${p.path.substring(0, p.path.length - 3)}.expected"
     let reads = distinct(
         [p.path, expected]
@@ -3112,13 +3119,28 @@ fn linked_words(
 fn reached_packages(engine: QueryEngine, disk: Disk) -> List<string> { program_packages(engine, disk.name) }
 
 /// The libraries the packages a program on `disk` reaches build for the evaluator to open, the
-/// packages in name order; for the program `entry`, each beside the externs that program reaches its
-/// C for.
+/// packages in name order (`reached_by`); for the program `entry`, each beside the externs that program
+/// reaches its C for.
 fn linked_libraries(engine: QueryEngine, disk: Disk, entry: SourceFileAddress? = null) -> List<
     LinkedPackage,
 > {
-    [l! for p in reached_packages(engine, disk) for l in [manifest_library(manifest_at(disk.package_root(p)), externs_of(engine, entry, p))] if l != null]
+    [l! for p in reached_by(engine, disk, entry) for l in [manifest_library(manifest_at(disk.package_root(p)), externs_of(engine, entry, p))] if l != null]
 }
+
+/// The packages a program on `disk` reaches, in name order: what its package reaches, and for the
+/// program `entry` every package its own files stand in too — a program test may import a package its
+/// package's library never does, and the evaluator opens that package's C as a native link carries it.
+fn reached_by(engine: QueryEngine, disk: Disk, entry: SourceFileAddress?) -> List<string> {
+    let e? = entry else { return reached_packages(engine, disk) }
+    sorted_texts(
+        distinct(
+            reached_packages(engine, disk).concat([f.package_name for f in entry_files(engine, e)]),
+        ),
+    )
+}
+
+/// The entry of the program test `p` on `disk`: its own file.
+fn test_entry(disk: Disk, p: ProgramTest) -> SourceFileAddress { disk.file_at(p.path.substring(disk.root.length + 1, p.path.length)) }
 
 /// The externs the program `entry` reaches the C of the package `package` for; none where no program
 /// is named.
