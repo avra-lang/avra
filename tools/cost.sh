@@ -162,23 +162,36 @@ fi
 # THE SNAPSHOT IS MEASURED WHERE NO CHECKOUT DECIDES: its sources, its stores and its HOME stand
 # under one absolute directory, whatever path this tree was cloned to. Paths are text the compiler
 # keeps and splits, so a checkout at another depth (a runner's /__w/avra/avra beside a sandbox's
-# /work/x) moves the counts. One run holds a directory at a time; a second WAITS while the first
-# lives, so laid runs side by side on one runner take their turn. Every run that lays the snapshot's
-# answers, and the run that makes them, measures at /tmp/avra-cost, since what they lay is keyed by
-# where it was made; a bare matrix part, which counts pass rows alone and lays nothing, measures in its
-# own tree's build/, so any number of them measure side by side.
-place=/tmp/avra-cost
+# /work/x) moves the counts, and the places are four of one length, each held to a core of its own: a
+# run takes the first that is free and WAITS while every one it may take lives. Every run that lays the
+# snapshot's answers or the warm store, and the run that makes them, measures at /tmp/avra-cost, since
+# what they lay is keyed by where it was made, on core 0; a cold part lays nothing, so it takes any of the
+# four, /tmp/avra-cost last, where the runs that must measure there wait for it;
+# a bare matrix part, which counts pass rows alone and lays nothing, measures in its own tree's build/,
+# so any number of them measure side by side.
+places=/tmp/avra-cost
+apart=1
+for p in ${COST_PART:-all}; do case $p in cold-a | cold-b | warm | proofs | agree) ;; *) apart= ;; esac; done
+[ -z "$apart" ] || [ -n "$uncounted" ] || places="/tmp/avra-cos1 /tmp/avra-cos2 /tmp/avra-cos3 /tmp/avra-cost"
 if [ -n "$uncounted" ]; then
     case " ${COST_PART:-all} " in
         *laid* | *" answers "*) ;;
-        *) place="$root/build/cost-place" ;;
+        *) places="$root/build/cost-place" ;;
     esac
 fi
-while ! mkdir "$place.held" 2> /dev/null; do
-    holder=$(cat "$place.held/pid" 2> /dev/null || :)
-    [ -n "$holder" ] && kill -0 "$holder" 2> /dev/null || break
-    sleep 2
+# a place's core: the digit its name ends in, core 0 for /tmp/avra-cost and a tree's own
+place_core() { case $1 in /tmp/avra-cos[0-9]) echo "${1#/tmp/avra-cos}" ;; *) echo 0 ;; esac; }
+place=
+while [ -z "$place" ]; do
+    for p in $places; do
+        if mkdir "$p.held" 2> /dev/null; then place=$p; break; fi
+        holder=$(cat "$p.held/pid" 2> /dev/null || :)
+        if [ -n "$holder" ] && ! kill -0 "$holder" 2> /dev/null; then place=$p; break; fi
+    done
+    [ -n "$place" ] || sleep 2
 done
+core=$(( $(place_core "$place") % $(nproc 2> /dev/null || echo 1) ))
+echo "cost: measured at $place on core $core"
 echo $$ > "$place.held/pid"
 scratch_also 'find "$place.held" -delete 2> /dev/null || :'
 [ ! -e "$place" ] || find "$place" -delete
@@ -216,7 +229,7 @@ counted() {
         { [ "${census:-deaths}" = deaths ] || unset AVRA_CENSUS_DEATHS; } && \
         { [ "${census:-deaths}" != none ] || unset AVRA_CENSUS_SITES; } && \
         HOME="$cache/home" AVRA_MACHINE_STORE=$machine AVRA_MEM_STATS=1 AVRA_CENSUS_TOP=1000000 AVRA_WORK_AHEAD_OFF=1 AVRA_PROGRAM_NET=0 AVRA_CACHE_DIR="$cache" AVRA_STORE_KEPT_HERE=1 \
-        sh "$root/tools/memcap.sh" "${COST_CAP_MB:-8000}" taskset -c 0 build/avra "$@" \
+        sh "$root/tools/memcap.sh" "${COST_CAP_MB:-8000}" taskset -c "$core" build/avra "$@" \
         > "$root/$out/$name.stdout" 2> "$root/$out/$name.out") || {
         tail -20 "$out/$name.out"; echo "cost: $name failed ($*)"; exit 1; }
     if [ -n "${read_lists:-}" ]; then
@@ -245,7 +258,7 @@ plain() {
     # shellcheck disable=SC2086
     (cd "$src" && unset AVRA_MACHINE_STORE_DIR && \
         env HOME="$cache/home" AVRA_MACHINE_STORE=0 AVRA_WORK_AHEAD_OFF=1 AVRA_PROGRAM_NET=0 AVRA_CACHE_DIR="$cache" AVRA_STORE_KEPT_HERE=1 $adds \
-        sh "$root/tools/memcap.sh" "${COST_CAP_MB:-8000}" taskset -c 0 build/avra "$@" \
+        sh "$root/tools/memcap.sh" "${COST_CAP_MB:-8000}" taskset -c "$core" build/avra "$@" \
         > "$root/$out/$name.stdout" 2> "$root/$out/$name.out") || {
         tail -20 "$out/$name.out"; echo "cost: $name failed ($*)"; exit 1; }
     echo "cost: $name $(($(date +%s) - started)) s"
@@ -306,7 +319,7 @@ ledgered() {
     started=$(date +%s)
     (cd "$src" && unset AVRA_MACHINE_STORE_DIR && \
         HOME="$cache/home" AVRA_MACHINE_STORE=$machine AVRA_WORK_AHEAD_OFF=1 AVRA_PROGRAM_NET=0 AVRA_CACHE_DIR="$cache" AVRA_STORE_KEPT_HERE=1 \
-        taskset -c 0 build/avra "$sub" --passes --passes-rows "$@" > /dev/null 2> "$root/$out/$ran.ledger") || {
+        taskset -c "$core" build/avra "$sub" --passes --passes-rows "$@" > /dev/null 2> "$root/$out/$ran.ledger") || {
         tail -20 "$out/$ran.ledger"; echo "cost: $ran's ledger run failed"; exit 1; }
     # its pass rows, and the work it did — the queries it computed, the answers an edit worked out again
     # — which its counted twin did too, to the one (`wisp cost`, `same_work`)
@@ -495,7 +508,7 @@ cell() {
     st=0
     (cd "$src" && unset AVRA_MACHINE_STORE_DIR && \
         HOME="$cache/home" AVRA_MACHINE_STORE=$machine AVRA_WORK_AHEAD_OFF=1 AVRA_PROGRAM_NET=0 AVRA_CACHE_DIR="$cache" AVRA_STORE_KEPT_HERE=1 \
-        taskset -c 0 build/avra "$@" > /dev/null 2> "$root/$out/$ran.ledger") || st=$?
+        taskset -c "$core" build/avra "$@" > /dev/null 2> "$root/$out/$ran.ledger") || st=$?
     cell_ms=$((($(date +%s%N) - t0) / 1000000))
     if grep '^pass-row' "$out/$ran.ledger" > "$out/$ran.out"; then echo "$ran" >> "$out/workloads"; else rm -f "${out:?}/${ran:?}.out"; fi
     [ "$st" = 0 ] || cell_said=" (refused, exit $st)"
@@ -598,7 +611,8 @@ edits_inline() { [ "$1" = ledgered ] || [ "$2" = all ]; }
 
 # THE WARM STORE, made once and laid by every `warm-edits` part: the cli's cold check and the settle after
 # it, each run as `plain` runs one — the census quiet, which moves nothing a store holds — and every store
-# they left packed at $warm_store whole, at the absolute place every counted run measures in
+# they left packed at $warm_store whole, by their paths under the place they were made in, so a part lays
+# them under its own
 warm_store=$root/build/cost-store.tar.gz
 warm_stored() {
     bare
@@ -606,8 +620,8 @@ warm_stored() {
     store=off
     plain store-check - check --counts packages/cli
     plain store-settle - tapes --findings packages/cli
-    (cd / && find "${src#/}" -path '*/.avra-cache' -type d -prune; echo "${cache#/}") > "$out/stores"
-    tar -czf "$warm_store" -C / -T "$out/stores" || { echo "cost: the warm store was not packed"; exit 1; }
+    (cd "$place" && find src -path '*/.avra-cache' -type d -prune; echo cache) > "$out/stores"
+    tar -czf "$warm_store" -C "$place" -T "$out/stores" || { echo "cost: the warm store was not packed"; exit 1; }
     find "$out/stores" "$out/store-check.out" "$out/store-check.stdout" "$out/store-settle.out" "$out/store-settle.stdout" -delete
     echo "cost: the warm store $(du -k "$warm_store" | cut -f1) KB"
 }
@@ -620,7 +634,7 @@ warm_edits_laid() {
     bare
     unlaid
     store=off
-    tar -xzf "$warm_store" -C / || { echo "cost: the warm store did not lay"; exit 1; }
+    tar -xzf "$warm_store" -C "$place" || { echo "cost: the warm store did not lay"; exit 1; }
     shared_edits | while IFS='|' read -r kind _ _; do echo "edit-$kind"; done >> "$out/workloads"
     cp "$src/$edited" "$out/edited.orig"
     last=$(shared_edits | tail -1 | cut -d'|' -f1)
