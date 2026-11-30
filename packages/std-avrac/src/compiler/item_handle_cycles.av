@@ -1,0 +1,126 @@
+//! A HANDLE NEVER STANDS IN A CYCLE. Counting frees a value at its last reference and never frees a
+//! cycle, so a type that holds a `Handle<R>` — in a field, a payload, an element, a map's value or a
+//! cell, at any depth — may not be a type that can reach itself: through a cell whose content reaches
+//! it again, or through a fn, whose captures its type does not show and which may hold anything.
+use core.{OwnType, Shapes, SignedType, StmtId, TypeHead, cell_of, headed_type, some_list}
+use compiler.laws.{Found, law}
+use diagnostics.{Voice}
+
+/// A part a value holds: its type, and the field or variant of the declaration being judged that
+/// holds it.
+type Held = { ty: SignedType, through: string }
+
+/// How a type can reach itself: the part of it that does, and what that part reaches.
+type Looped = { through: string, by: string }
+
+/// Each type the written item `view` declares that holds a handle and can reach itself.
+fn handles_in_cycles(view: ItemView) -> List<Found> {
+    let shapes = declared_shapes(view.engine)
+    [f for s in view.item.stmts for f in some_list(cycle_found(view, s, shapes))]
+}
+
+/// What the law finds of the type the statement `s` declares, where it holds a handle and can reach
+/// itself.
+fn cycle_found(view: ItemView, s: StmtId, shapes: Shapes) -> Found? {
+    let name? = view.item.store.declared_name(s) else { return null }
+    let root = headed_type(TypeHead.Declared(view.file, name))
+    let parts = held_parts(shapes, root, name)
+    let handle? = parts.find((p) -> reached(shapes, p.ty, is_handle, [name]) != null) else { return null }
+    let looped? = loop_of(shapes, root, name, parts) else { return null }
+    Found {
+        at: view.item.store.stmt_span(s),
+        args: [
+            name,
+            reached(shapes, handle.ty, is_handle, [name])!.unwrapped().spelled(),
+            handle.through,
+            looped.through,
+            looped.by,
+        ],
+    }
+}
+
+/// How `root`, the type named `name` whose parts are `parts`, can reach itself: through a part that
+/// reaches a fn, or one that reaches a cell whose content reaches `root` again.
+fn loop_of(shapes: Shapes, root: SignedType, name: string, parts: List<Held>) -> Looped? {
+    let by_fn = parts.find((p) -> reached(shapes, p.ty, is_fn, [name]) != null)
+    if by_fn != null { return Looped { through: by_fn!.through, by: "a fn" } }
+    let back = (t: SignedType) -> t.owns(OwnType.Cell) &&
+        t.args.length == 1 &&
+        reached(shapes, t.args[0], (u: SignedType) -> u.unwrapped().spelled() == root.spelled(), []) != null
+    let by_cell? = parts.find((p) -> reached(shapes, p.ty, back, [name]) != null) else { return null }
+    Looped { through: by_cell.through, by: "a `Cell` that holds it again" }
+}
+
+/// The first type `t` reaches, itself first, that `want` says is one, part by part; `seen` the
+/// declared types already walked, each walked once.
+fn reached(shapes: Shapes, t: SignedType, want: fn(SignedType) -> bool, seen: List<string>) -> SignedType? {
+    if want(t) { return t }
+    let name = t.unwrapped().spelled()
+    if is_declared(t) && seen.contains(name) { return null }
+    let walked = if is_declared(t) { seen.concat([name]) } else { seen }
+    for p in held_parts(shapes, t, "") {
+        let found = reached(shapes, p.ty, want, walked)
+        if found != null { return found }
+    }
+    null
+}
+
+/// The parts a value of `t` holds, each beside what holds it: a nullable's value, a name's shape, a
+/// type's arguments, a union's members, a record's fields — a `state` field a cell — and a variant's
+/// payloads. `whole` names what holds a part that no field or variant does.
+fn held_parts(shapes: Shapes, t: SignedType, whole: string) -> List<Held> {
+    let ty = t.unwrapped()
+    if ty.dynamic { return [] }
+    let shape = (shapes.named_of)(ty)
+    if shape != null && shape!.spelled() != ty.spelled() { return [Held { ty: shape!, through: whole }] }
+    let record = (shapes.record_of)(ty)
+    if record != null {
+        return [Held {
+            ty: if f.state { cell_of(f.ty!.bound(ty.args)) } else { f.ty!.bound(ty.args) },
+            through: f.name,
+        } for f in record!.fields if f.ty != null]
+    }
+    let variants = (shapes.enum_of)(ty)?.variants ?? []
+    if !variants.is_empty() {
+        return [Held { ty: p.ty!.bound(ty.args), through: v.name } for v in variants for p in v.payloads if p.ty != null]
+    }
+    [Held { ty: a, through: whole } for a in ty.args.concat(ty.alternatives)]
+}
+
+/// Whether `t` names a type the program declares.
+fn is_declared(t: SignedType) -> bool {
+    match t.unwrapped().head {
+        .Declared(_, _) -> true,
+        .Owned(_) or .Parameter(_, _) or .Unnamed(_) or .Inferred or .Function or .Union or .Never or .Meta -> false,
+    }
+}
+
+/// Whether `t` is a handle.
+fn is_handle(t: SignedType) -> bool { t.unwrapped().owns(OwnType.Handle) }
+
+/// Whether `t` is a fn, which may capture anything.
+fn is_fn(t: SignedType) -> bool {
+    match t.unwrapped().head {
+        .Function -> true,
+        .Owned(_) or .Declared(_, _) or .Parameter(_, _) or .Unnamed(_) or .Inferred or .Union or .Never or .Meta -> false,
+    }
+}
+
+/// A type that holds a handle and can reach itself.
+export law handle_in_cycle {
+    kind: "type.handle_cycle"
+    reads_view: handles_in_cycles
+    voice: cycle_words
+    witness: "type Mapping = { }\n\ntype Store = { mapping: Handle<Mapping>, verify: fn() -> bool }\n"
+}
+
+fn cycle_words(a: List<string>) -> Voice { handle_cycled(a[0], a[1], a[2], a[3], a[4]) }
+
+/// `owner` holds `handle` through `held`, and can reach itself through `looped`, which is `by`.
+fn handle_cycled(owner: string, handle: string, held: string, looped: string, by: string) -> Voice {
+    Voice {
+        message: "`${owner}` holds `${handle}` through `${held}`, and can reach itself through `${looped}`, ${by}",
+        label: "declared here",
+        help: "counting never frees a cycle, so the handle would never close — hold it in a type that holds no fn and no cell reaching back",
+    }
+}
