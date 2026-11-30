@@ -187,6 +187,7 @@ slices() {
 splits() {
     cat <<'EOF'
 avrac|18|test packages/std-avrac — every test-holding dir and file of src/ (avrac_units), dealt by what their spec files cost in the suite pack's last landing (dealt_by_costs)
+avrac-heavy|4|test packages/std-avrac's program tests that import the whole compiler (heavy_programs), one a part, alone on a runner's memory
 cli|8|test packages/cli, a row a test, dealt by their measured seconds (tools/gate/path.seconds), failing names held to tools/gate/cli.names
 program|6|the rows of program_rows — std-program, std-relation, rt-header and each runtime test (runtime/tests/*.c) — dealt in turn
 refusal|8|witness_program_refusal over its cases, dealt in turn
@@ -871,13 +872,35 @@ nested_tested() {
     suite_share=$whole_held
 }
 # THE UNITS std-avrac's parts deal: each dir of src/compiler/tests, each other dir of src/compiler,
-# each dir of src/features, src/features' own files, and each dir of src/ but compiler and features
+# each dir of src/features, src/features' own files, and each dir of src/ but compiler and features —
+# a unit holding a heavy program opened to its entries, so the heavy program is avrac-heavy's alone
 avrac_units() {
     {
         find packages/std-avrac/src/compiler/tests packages/std-avrac/src/features -mindepth 1 -maxdepth 1 ! -name '.*'
         find packages/std-avrac/src/compiler -mindepth 1 -maxdepth 1 ! -name tests ! -name '.*'
         find packages/std-avrac/src -mindepth 1 -maxdepth 1 ! -name compiler ! -name features ! -name '.*'
-    } | LC_ALL=C sort
+    } | LC_ALL=C sort | heavy_apart
+}
+# std-avrac's program tests that import the whole compiler: each a program of the compiler's size, whose
+# child holds a runner's share of memory
+heavy_programs() {
+    printf '%s\n' \
+        packages/std-avrac/src/compiler/memory/tests/borrow_across_quiet_call \
+        packages/std-avrac/src/compiler/memory/tests/borrowed_cell_read \
+        packages/std-avrac/src/features/quote/tests/open_shape \
+        packages/std-avrac/src/features/quote/tests/whole_binder
+}
+# the paths on stdin with every heavy program left out: a path holding one stands as its entries instead
+heavy_apart() {
+    while read -r u; do
+        if heavy_programs | grep -qxF "$u"; then
+            :
+        elif heavy_programs | grep -qF "$u/"; then
+            find "$u" -mindepth 1 -maxdepth 1 ! -name '.*' | LC_ALL=C sort | heavy_apart
+        else
+            echo "$u"
+        fi
+    done
 }
 
 # the words on its lines that `dealt k n` keeps: every n-th, starting at the k-th (from 0), so a
@@ -1466,6 +1489,7 @@ part_of() {
     case $1 in
         idioms) idioms_part "$2" "$3" ;;
         avrac) avrac $(avrac_units | dealt_by_costs "$(($2 - 1))" "$3") ;;
+        avrac-heavy) avrac $(heavy_programs | dealt "$(($2 - 1))" "$3") ;;
         pkgs) pkgs_part "$2" "$3" "${4:-}" ;;
         cli) slice_cli $(find packages/cli/src/tests packages/cli/src/commands/tests -mindepth 1 -maxdepth 1 ! -name '.*' | sort | dealt_by_seconds "$(($2 - 1))" "$3") ;;
         program)
