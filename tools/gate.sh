@@ -377,12 +377,11 @@ shares() {
             if (!(g in gcpu)) gcpu[g] += 0
         }
         END {
-            # THE POOLS: what lays the answers, a share each, then what lays the warm store, what waits for the
-            # census or the suites and what waits for nothing, each its part of the shares left by its part of
-            # the work, at least one
+            # ONE POOL: the build runner made everything a slice lays before any share starts, so every
+            # slice is dealt across the same shares
             for (i = 1; i <= ng; i++) {
                 g = gname[i]; weight[i] = gzero[g] + ggen[g] + galone[g] + gcpu[g] / 4
-                pool[g] = (g in last) ? 3 : (g in stored) ? 4 : (g in late) ? 2 : 1; pw[pool[g]] += weight[i]; groups[pool[g]]++
+                pool[g] = 1; pw[1] += weight[i]; groups[1]++
             }
             # THE TARGET LENGTH (`$2`, seconds; 0 for none) is the dial: each pool takes the shares its work
             # needs at that length, and the count `$1` caps the runners; a cap that leaves a share past the
