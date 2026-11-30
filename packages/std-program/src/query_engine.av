@@ -298,7 +298,14 @@ type OpenFrontier = {
     cleared: Cell<List<bool>>,
     /// By place, whether it is stale.
     stale: List<bool>,
+    /// Where a walk in rank order stands while the frontier opens: absent for any other walk, and
+    /// once the suspects are known.
+    walk: WalkMarks? = null,
 }
+
+/// A walk in rank order, as it stands: the rank it decides places at now, and by place whether it
+/// decided the place reached. A place it hasn't decided below that rank is one it never will.
+type WalkMarks = { floor: Cell<int>, reached: Cell<List<bool>> }
 
 /// A query and the reads one of its computed questions made.
 export type QueryReads = { query_name: string, reads: int }
@@ -379,6 +386,9 @@ export type QueryEngine = {
     reads_checked: Cell<int>,
     /// How many times a change asked whether it meets a reader, and how many readers' records those
     /// asks read.
+    /// How many times opening the frontier walked every place a change could reach, where a walk in
+    /// rank order from what moved couldn't be taken: no ranks, or a chain that lost them.
+    walks_settled: Cell<int>,
     meets_asked: Cell<int>,
     reader_records_read: Cell<int>,
     sets: NameSets,
@@ -463,6 +473,7 @@ export fn query_engine(
         held: held,
         proved: proved,
         reads_checked: reads_checked,
+        walks_settled: Cell.new(0),
         meets_asked: Cell.new(0),
         reader_records_read: Cell.new(0),
         sets: name_sets(),
@@ -752,9 +763,32 @@ impl QueryEngine {
         let inputs = f.standing_inputs()
         let holds = [self.input_holds(f, at) for at in inputs]
         let changed = [at for i, at in inputs if !holds[i]]
+        let stale = f.stale_places()
+        if !changed.is_empty() && f.ranked() {
+            let cleared: Cell<List<bool>> = Cell.new([false for _i in 0..f.length()])
+            let walk = WalkMarks { floor: Cell.new(0), reached: Cell.new([false for _i in 0..f.length()]) }
+            self
+                .frontier
+                .set(
+                    FrontierState
+                        .Open(
+                            OpenFrontier {
+                                frontier: f,
+                                changed: changed,
+                                suspects: [],
+                                cleared: cleared,
+                                stale: stale,
+                                walk: walk,
+                            },
+                        ),
+                )
+            for i, at in inputs { if holds[i] { let _ = self.stood(f, at) } }
+            let walked? = self.walked_suspects(f, changed, cleared, walk) else { return self.frontier.set(FrontierState.Unusable) }
+            return self.opened_with(f, changed, walked, cleared, stale)
+        }
+        if !changed.is_empty() { self.walks_settled.set(self.walks_settled.get() + 1) }
         let reach? = f.reach_of(changed) else { return self.frontier.set(FrontierState.Unusable) }
         let all? = f.settled(reach, (_at) -> NOT_CUT, (_reader, _by) -> true, (_at) -> 0) else { return self.frontier.set(FrontierState.Unusable) }
-        let stale = f.stale_places()
         let cleared: Cell<List<bool>> = Cell.new([false for _i in 0..all.length])
         self
             .frontier
@@ -772,6 +806,11 @@ impl QueryEngine {
             )
         for i, at in inputs { if holds[i] { let _ = self.stood(f, at) } }
         let suspects? = self.suspects_of(f, reach, cleared) else { return self.frontier.set(FrontierState.Unusable) }
+        self.opened_with(f, changed, suspects, cleared, stale)
+    }
+
+    /// The frontier `f` open over what `changed` reaches, its suspects known.
+    fn opened_with(f: Frontier, changed: List<int>, suspects: List<bool>, cleared: Cell<List<bool>>, stale: List<bool>) {
         self.reached.set(suspects.filter(it).length)
         self.held.set(f.length())
         self
@@ -787,6 +826,21 @@ impl QueryEngine {
                             stale: stale,
                         },
                     ),
+            )
+    }
+
+    /// The places `changed` reaches in `f`, walked in rank order from what moved, each decided place
+    /// marked in `cleared` or `walk` as it is decided; absent where `f` can't be walked so.
+    fn walked_suspects(f: Frontier, changed: List<int>, cleared: Cell<List<bool>>, walk: WalkMarks) -> List<bool>? {
+        let decided: HashKeyedTable<int> = hash_keyed_table()
+        let readers: HashKeyedTable<ReaderRecord> = hash_keyed_table()
+        f
+            .walked(
+                changed,
+                (at) -> self.cut_at(f, at, decided),
+                (reader, by) -> self.meets(f, reader, by, readers),
+                (at, reached) -> walk_decided(cleared, walk, at, reached),
+                (rank) -> walk_at(walk, rank),
             )
     }
 
@@ -1053,6 +1107,9 @@ impl QueryEngine {
 
     /// How many times opening the frontier asked whether a change meets a reader.
     fn meets_asked_count() -> int { self.meets_asked.get() }
+
+    /// How many times opening the frontier couldn't walk in rank order from what moved.
+    fn walks_settled_count() -> int { self.walks_settled.get() }
 
     /// How many readers' records opening the frontier read to answer those asks.
     fn reader_records_read_count() -> int { self.reader_records_read.get() }
@@ -2048,8 +2105,25 @@ fn spilled_record_gone(question: ContentHash) -> string {
 }
 
 /// Whether the answer at `at` of `open` may no longer stand: a place the change can reach that the
-/// walk deciding the suspects has not cleared.
-fn suspect(open: OpenFrontier, at: int) -> bool { open.suspects[at] && !open.cleared.get()[at] }
+/// walk deciding the suspects has not cleared; while a walk in rank order stands, one it decided
+/// reached, or one at or past the rank it decides at now that it hasn't cleared.
+fn suspect(open: OpenFrontier, at: int) -> bool {
+    let walk? = open.walk else { return open.suspects[at] && !open.cleared.get()[at] }
+    if walk.reached.get()[at] { return true }
+    !open.cleared.get()[at] && open.frontier.rank_at(at) >= walk.floor.get()
+}
+
+/// The place `at` decided by a walk in rank order: marked reached in `walk`, else cleared.
+fn walk_decided(cleared: Cell<List<bool>>, walk: WalkMarks, at: int, reached: bool) -> int {
+    if reached { walk.reached.set_at(at, true) } else { cleared.set_at(at, true) }
+    0
+}
+
+/// A walk in rank order deciding places at `rank` now.
+fn walk_at(walk: WalkMarks, rank: int) -> int {
+    walk.floor.set(rank)
+    0
+}
 
 /// `at` cleared in `cleared`: the walk decided the change doesn't reach it.
 fn cleared_at(cleared: Cell<List<bool>>, at: int) -> int {
