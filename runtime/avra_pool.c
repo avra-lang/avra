@@ -24,11 +24,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdatomic.h>
 #include <sys/file.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 #if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#include <mach/mach.h>
 #include <sys/sysctl.h>
 #endif
 #include "avra_door.h"
@@ -56,6 +61,35 @@ static int g_held[MOST_SLOTS];
 static int g_held_count = 0;
 static char g_dir[PATH_BYTES];
 
+// THE FLOOR: what this process holds the pool for whatever its allocator counts — the peak its
+// compile was measured at, LLVM's memory and its forks' among it. 0 for a process never admitted.
+static int64_t g_floor = 0;
+// The compile this process was admitted as, its peak recorded under it at exit; empty for none.
+static char g_key[PATH_BYTES];
+// Whether this process is a fork of an admitted one, its peak recorded as that compile's child's.
+static int g_child = 0;
+// Whether this process has forked a group of cores.
+static int64_t g_cores = 0;
+// What a fork owned as it began: what it shares of its parent, which its own peak never
+// counts as its own.
+static int64_t g_forked_at = 0;
+
+// AN ADMITTED COMPILE'S TREE, shared by the compile and every fork of it: what the group forked
+// last has grown past its forks, each fork adding its own growth as it ends. A group's peak is the
+// compile's own bytes as it forked the group beside its forks' growth, and the tree's is the
+// heaviest group's — never one process's peak beside another's from another moment.
+typedef struct {
+    _Atomic int64_t group_grown;
+} Tree;
+static Tree* g_tree = NULL;
+// What the compile owned as it forked the group now standing; -1 before any group.
+static int64_t g_group_at = -1;
+// The heaviest group this compile has forked: what it owned then beside its forks' growth.
+static int64_t g_groups_peak = 0;
+// Whether this process is inside an admitted compile — forked from it, or started by a compile
+// holding its slot: its memory is among that compile's, held by it, so it asks the pool nothing.
+static int g_inside = 0;
+
 static int64_t machine_bytes(void) {
 #if defined(__APPLE__)
     int64_t bytes = 0;
@@ -70,9 +104,50 @@ static int64_t machine_bytes(void) {
 // A forked child holds none of its parent's slots: its memory is its own, and the parent's copy
 // of each descriptor keeps the parent's lock. The child asks this itself, first, while the
 // numbers are still the slots'.
+static int64_t peak_of(int who);
+
+// The bytes this process owns now — its anonymous memory, never the clean file pages it maps,
+// which the system takes back at will; 0 where they can't be read.
+static int64_t owned_now(void) {
+#if defined(__APPLE__)
+    task_vm_info_data_t info;
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count) != KERN_SUCCESS) return 0;
+    return (int64_t)info.phys_footprint;
+#else
+    int fd = open("/proc/self/statm", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    char text[96] = {0};
+    ssize_t got = read(fd, text, sizeof text - 1);
+    close(fd);
+    if (got <= 0) return 0;
+    long long pages = 0, resident = 0, shared = 0;
+    if (sscanf(text, "%lld %lld %lld", &pages, &resident, &shared) != 3 || resident < shared) return 0;
+    return (int64_t)(resident - shared) * sysconf(_SC_PAGESIZE);
+#endif
+}
+
+// The most this process has owned at any moment it was asked.
+static int64_t g_owned_peak = 0;
+
+// What this process owns now, kept as its peak where it is the most yet.
+static int64_t owned_sampled(void) {
+    int64_t now = owned_now();
+    if (now > g_owned_peak) g_owned_peak = now;
+    return now;
+}
+
 static void pool_forked(void) {
     for (int i = 0; i < g_held_count; i++) close(g_held[i]);
     g_held_count = 0;
+    if (g_floor > 0) g_inside = 1;
+    g_floor = 0;
+    g_child = 1;
+    g_cores = 0;
+    g_group_at = -1;
+    g_groups_peak = 0;
+    g_owned_peak = 0;
+    g_forked_at = owned_now();
 }
 
 // The pool's size and directory, settled on first use. No pool when it's turned off, sized to
@@ -211,7 +286,9 @@ static void napped(int64_t ms) {
 // ends a deadlock. With no pool, everything.
 int64_t avra_pool_allowed(int64_t in_use) {
     pool_settled();
-    if (g_slot_count <= 0) return INT64_MAX;
+    owned_sampled();
+    if (g_slot_count <= 0 || g_inside) return INT64_MAX;
+    if (in_use < g_floor) in_use = g_floor;
     int64_t covered = FREE_BYTES + (int64_t)g_held_count * SLOT_BYTES;
     int64_t short_by = in_use + SLOT_BYTES / 2 - covered;
     if (short_by <= 0) return covered;
@@ -244,16 +321,21 @@ int64_t avra_pool_allowed(int64_t in_use) {
 
 // The use at or under which this process holds a slot it does not fill: one slot gone still
 // leaves a whole slot of room, twice the half `avra_pool_allowed` asks for, so a run hovering at
-// a boundary neither takes nor gives back on every look. INT64_MIN while it holds none.
+// a boundary neither takes nor gives back on every look. INT64_MIN while it holds none, or while
+// the floor it was admitted at fills the slot: no use under the floor gives a slot back.
 int64_t avra_pool_spare_at(void) {
-    return g_held_count > 0 ? FREE_BYTES + (int64_t)(g_held_count - 2) * SLOT_BYTES : INT64_MIN;
+    if (g_held_count <= 0) return INT64_MIN;
+    int64_t spare = FREE_BYTES + (int64_t)(g_held_count - 2) * SLOT_BYTES;
+    return spare < g_floor ? INT64_MIN : spare;
 }
 
 // The slots this process holds that `in_use` does not fill, given back to the machine; what it
 // may use before it asks again.
 int64_t avra_pool_let_go(int64_t in_use) {
     pool_settled();
-    if (g_slot_count <= 0) return INT64_MAX;
+    owned_sampled();
+    if (g_slot_count <= 0 || g_inside) return INT64_MAX;
+    if (in_use < g_floor) in_use = g_floor;
     while (in_use <= avra_pool_spare_at()) close(g_held[--g_held_count]);
     return FREE_BYTES + (int64_t)g_held_count * SLOT_BYTES;
 }
@@ -263,6 +345,139 @@ int64_t avra_pool_held(void) { return g_held_count; }
 
 // What a process may use before it first asks the pool.
 int64_t avra_pool_free_bytes(void) { return FREE_BYTES; }
+
+// A compile is admitted by the peak it was measured at, held before it starts: what its allocator
+// counts as it grows misses every fork's memory, and what each process owns — its anonymous
+// memory, never a clean file page it maps — holds it. Each compile's peak is a file under the
+// pool's directory, named by its key's hash: its tree's heaviest moment, as its heaviest group
+// measured it. A file keeps the heaviest it was measured at, so a warm run never shrinks what a
+// cold one needs.
+
+// The FNV-1a hash of `key`, as the file name its peaks stand under.
+static void peak_name(char* out, size_t room, const char* key, const char* suffix) {
+    uint64_t h = 14695981039346656037ull;
+    for (const char* c = key; *c; c++) h = (h ^ (uint8_t)*c) * 1099511628211ull;
+    snprintf(out, room, "%s/peaks/%016llx%s", g_dir, (unsigned long long)h, suffix);
+}
+
+// The bytes a peak file holds; 0 where none stands.
+static int64_t peak_read(const char* path) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    char text[32] = {0};
+    ssize_t got = pread(fd, text, sizeof text - 1, 0);
+    close(fd);
+    return got > 0 ? (int64_t)atoll(text) : 0;
+}
+
+// `bytes` kept at `path` where it is heavier than what stands there: written beside it, then
+// renamed on, so a reader meets the old peak or the new one.
+static void peak_kept(const char* path, int64_t bytes) {
+    if (bytes <= peak_read(path)) return;
+    char staged[PATH_BYTES + 32];
+    snprintf(staged, sizeof staged, "%s.%d.tmp", path, (int)getpid());
+    int fd = open(staged, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) return;
+    char text[32];
+    int n = snprintf(text, sizeof text, "%lld\n", (long long)bytes);
+    int whole = write(fd, text, (size_t)n) == n;
+    close(fd);
+    if (!whole || rename(staged, path) != 0) unlink(staged);
+}
+
+// The resident high-water mark of `who` (`RUSAGE_SELF`, or `RUSAGE_CHILDREN`: the largest child
+// waited for, a tool it ran among them), in bytes.
+static int64_t peak_of(int who) {
+    struct rusage u;
+    if (getrusage(who, &u) != 0) return 0;
+#if defined(__APPLE__)
+    return (int64_t)u.ru_maxrss;
+#else
+    return (int64_t)u.ru_maxrss * 1024;
+#endif
+}
+
+// The group standing, if any, folded into the heaviest: what the compile owned as it forked
+// the group beside every fork's growth, which each fork added as it ended.
+static void group_folded(void) {
+    if (!g_tree || g_group_at < 0) return;
+    int64_t group = g_group_at + atomic_exchange(&g_tree->group_grown, 0);
+    if (group > g_groups_peak) g_groups_peak = group;
+    g_group_at = -1;
+}
+
+// The peak this process reached, kept under its compile's key: a fork's growth past what it shared
+// of its parent added to its group's, a compile's as its tree — the most it owned when asked or its
+// heaviest group, whichever is heavier, and where it forked no group, its own beside the largest
+// tool it ran.
+static void peak_recorded(void) {
+    if (!g_key[0]) return;
+    if (g_child) {
+        owned_sampled();
+        int64_t grown = g_owned_peak - g_forked_at;
+        if (g_tree && grown > 0) atomic_fetch_add(&g_tree->group_grown, grown);
+        return;
+    }
+    group_folded();
+    char path[PATH_BYTES + 64];
+    peak_name(path, sizeof path, g_key, "");
+    owned_sampled();
+    int64_t own = g_owned_peak;
+    int64_t tree = own > g_groups_peak ? own : g_groups_peak;
+    int64_t tools = g_cores > 0 ? 0 : own + peak_of(RUSAGE_CHILDREN);
+    peak_kept(path, tree > tools ? tree : tools);
+}
+
+int64_t avra_selfhost_argc(void);
+const char* avra_selfhost_get_arg_cstr(int64_t i);
+
+// Admitted as the compile its command word and `where` name, by this compiler: the floor set at its
+// measured tree peak — or, never measured, at half the pool — never past the pool, and the slots
+// that cover it taken, waiting in turn while the pool cannot give them. What it holds. A compiler is
+// named by its own binary's size and time, so a new one measures afresh.
+static int64_t pool_admitted(const char* where) {
+    pool_settled();
+    if (g_inside || g_slot_count <= 0 || !where || !*where) return 0;
+    if (g_key[0]) return FREE_BYTES + (int64_t)g_held_count * SLOT_BYTES;
+    const char* word = avra_selfhost_argc() > 1 ? avra_selfhost_get_arg_cstr(1) : "";
+    char exe[PATH_BYTES] = "/proc/self/exe";
+#if defined(__APPLE__)
+    uint32_t room = sizeof exe;
+    if (_NSGetExecutablePath(exe, &room) != 0) exe[0] = 0;
+#endif
+    struct stat self;
+    long long size = 0, at = 0;
+    if (exe[0] && stat(exe, &self) == 0) { size = (long long)self.st_size; at = (long long)self.st_mtime; }
+    char key[PATH_BYTES];
+    snprintf(key, sizeof key, "%s %s %lld-%lld", word ? word : "", where, size, at);
+    char dir[PATH_BYTES + 8];
+    snprintf(dir, sizeof dir, "%s/peaks", g_dir);
+    if (mkdir(dir, 0700) != 0 && errno != EEXIST) return 0;
+    snprintf(g_key, sizeof g_key, "%s", key);
+    atexit(peak_recorded);
+    void* tree = mmap(NULL, sizeof(Tree), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
+    if (tree != MAP_FAILED) g_tree = (Tree*)tree;
+    char path[PATH_BYTES + 64];
+    peak_name(path, sizeof path, key, "");
+    int64_t pool_bytes = (int64_t)g_slot_count * SLOT_BYTES;
+    int64_t peak = peak_read(path);
+    if (peak <= 0) peak = pool_bytes / 2;
+    g_floor = peak < pool_bytes ? peak : pool_bytes - SLOT_BYTES;
+    int64_t held = avra_pool_allowed(0);
+    const char* slot = getenv(AVRA_SET_COMPILE_SLOT);
+    if (!slot || !*slot) setenv(AVRA_SET_COMPILE_SLOT, "admitted", 1);
+    return held < 0 ? 0 : held;
+}
+
+// A group of `n` cores about to be forked. In the compile itself the group before it is folded
+// into the heaviest and this one stands from what the compile owns now; a fork's own groups
+// grow its group.
+static void pool_cores(int64_t n) {
+    if (n > g_cores) g_cores = n;
+    if (g_child) return;
+    group_folded();
+    g_group_at = owned_sampled();
+}
 
 static const char* pool_refused(int64_t code) {
     if (code == -1) return "this run needs more than the machine's whole memory pool: %lld MB in use (AVRA_MEM_POOL_MB)";
@@ -277,11 +492,17 @@ static const AvraPool pool = {
     .held = avra_pool_held,
     .free_bytes = avra_pool_free_bytes,
     .forked = pool_forked,
+    .admitted = pool_admitted,
+    .cores = pool_cores,
     .refused = pool_refused,
 };
 
 __attribute__((constructor))
-static void pool_installed(void) { avra_pool_install(&pool); }
+static void pool_installed(void) {
+    const char* slot = getenv(AVRA_SET_COMPILE_SLOT);
+    g_inside = slot && *slot;
+    avra_pool_install(&pool);
+}
 
 #endif
 
