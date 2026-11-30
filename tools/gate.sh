@@ -1497,7 +1497,8 @@ part_of() {
             # the witnesses this gate runs by rows of its own (the edit witness: edit)
             export TOOL_WITNESS_ELSEWHERE="witness_compiler_key.sh witness_program_doors.sh witness_program_fixes.sh witness_program_ledger.sh witness_program_needs.sh witness_program_refusal.sh witness_program_runs.sh witness_program_suites.sh witness_program_waits.sh witness_program_warnings.sh witness_program_edit.sh witness_place_kill.sh witness_machine_store.sh"
             keeper_share=$TOOL_WITNESS_SHARD keepers_run tool-witnesses
-            planted_row tool-witnesses
+            # the plant proves the keeper, one program in every part: the first part plants it
+            [ "$2" != 1 ] || planted_row tool-witnesses
             ;;
         keepers-alone)
             names=$(keepers_of KEEPERS_ALONE)
@@ -1512,7 +1513,8 @@ part_of() {
             [ -n "$names" ] || return 0
             export MUTATION_SHARD="$(($2 - 1))/$3"
             keeper_share=$MUTATION_SHARD keeper_via="sh tools/memcap.sh 6000" keepers_run $names
-            planted_row runtime-mutations
+            # the plant proves the keeper, one program in every part: the first part plants it
+            [ "$2" != 1 ] || planted_row runtime-mutations
             ;;
     esac
 }
