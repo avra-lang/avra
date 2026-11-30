@@ -20,7 +20,9 @@ src=${1:?usage: sh tools/census_types.sh <program.av> [args...]}
 shift
 [ -x build/avra ] || { echo "census-types: no build/avra — run \`make avra\` first"; exit 1; }
 stores=.avra-cache.census-types-saved
-flags="CFLAGS_avra_runtime=-DAVRA_CENSUS CFLAGS_avra_hot=-DAVRA_CENSUS"
+# A MADE BOX IS NAMED BY ITS CALLER'S CALLER, two frames up, which only frame pointers reach: macOS keeps
+# them always, Linux only when asked, in the runtime and in every emitted fn (tools/census_compiler.sh).
+counted="-DAVRA_CENSUS -fno-omit-frame-pointer"
 restore() {
     make --no-print-directory build/libavra_runtime.a > /dev/null 2>&1 || \
         echo "census-types: the shipping runtime did NOT rebuild — run \`make build/libavra_runtime.a\`"
@@ -28,11 +30,10 @@ restore() {
 }
 scratch_also restore
 
-# shellcheck disable=SC2086
-make --no-print-directory $flags build/libavra_runtime.a > /dev/null
+make --no-print-directory CFLAGS_avra_runtime="$counted" CFLAGS_avra_hot="$counted" build/libavra_runtime.a > /dev/null
 rm -rf "$stores"
 [ -d .avra-cache ] && mv .avra-cache "$stores"
-AVRA_CENSUS_TYPES=1 AVRA_INLINE_RUNTIME=0 AVRA_PROGRAM_MODE=release,instruments=on build/avra build "$src" > build/census-types-build.out 2>&1 || {
+AVRA_FRAME_POINTERS=1 AVRA_CENSUS_TYPES=1 AVRA_INLINE_RUNTIME=0 AVRA_PROGRAM_MODE=release,instruments=on build/avra build "$src" > build/census-types-build.out 2>&1 || {
     tail -20 build/census-types-build.out; echo "census-types: the program did not build"; exit 1; }
 rm -rf .avra-cache
 # the program's own output is not the census's; its counts arrive on stderr
