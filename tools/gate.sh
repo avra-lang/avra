@@ -56,8 +56,6 @@ DOORS_B="std-ui std-http"
 every_slice() {
     cat <<'EOF'
 build      make try; make avra twice, the second cold, the two binaries one; cli build cold+warm
-avrac-g    test packages/std-avrac — the other half of src/compiler/tests, and src/compiler/soundness
-avrac-f    test packages/std-avrac — src/features' own files, and every dir of src/ but compiler and features
 idioms-avrac  check --baseline tools/idioms.baseline on std-avrac, as tools/gate_changed.sh checks a lane's
 idioms-cli    the same on cli
 store-fuzz the store fuzzer's model self-test, then seeds 1-8 of 12 edits each over build/avra: warm == cold byte for byte, the store clean (`cache check`), the walk held, a fresh copy over the same machine store as the tree, nothing worked where nothing moved, and every regression patch still lays on the tree
@@ -162,11 +160,7 @@ slices() {
 # part runs its share; a row, a case or a path added joins its family's list, never one part's.
 splits() {
     cat <<'EOF'
-avrac-a|2|test packages/std-avrac — half of src/compiler/tests, and every dir of src/compiler but tests and soundness, dealt in turn
-avrac-b|4|test packages/std-avrac — src/features/[a-e]*, its dirs dealt in turn
-avrac-d|4|test packages/std-avrac — src/features/[n-r]*, its dirs dealt in turn
-avrac-c|4|test packages/std-avrac — src/features/[f-m]*, its dirs dealt in turn
-avrac-e|3|test packages/std-avrac — src/features/[s-z]*, its dirs dealt in turn
+avrac|18|test packages/std-avrac — every test-holding dir and file of src/ (avrac_units), dealt by what their spec files cost in the suite pack's last landing (dealt_by_costs)
 cli|8|test packages/cli, a row a test, dealt by their measured seconds (tools/gate/path.seconds), failing names held to tools/gate/cli.names
 program|6|the rows of program_rows — std-program, std-relation, rt-header, rt-ns and each runtime test (runtime/tests/*.c) — dealt in turn
 refusal|8|witness_program_refusal over its cases, dealt in turn
@@ -836,28 +830,47 @@ nested_tested() {
     tested "std-avrac-$(basename "$1")" "$1"
     suite_share=$whole_held
 }
-# half of std-avrac's src/compiler/tests, the `$1`-th (from 0), dealt in turn
-compiler_tests_half() { find packages/std-avrac/src/compiler/tests -mindepth 1 -maxdepth 1 ! -name '.*' | sort | dealt "$1" 2; }
-# avrac-a's list: half of src/compiler/tests and every dir of src/compiler but tests and soundness
-avrac_a_list() {
+# THE UNITS std-avrac's parts deal: each dir of src/compiler/tests, each other dir of src/compiler,
+# each dir of src/features, src/features' own files, and each dir of src/ but compiler and features
+avrac_units() {
     {
-        compiler_tests_half 0
-        find packages/std-avrac/src/compiler -mindepth 1 -maxdepth 1 ! -name tests ! -name soundness ! -name '.*'
-    } | sort
-}
-slice_avrac_g() { avrac $({ compiler_tests_half 1; echo packages/std-avrac/src/compiler/soundness; } | sort); }
-slice_avrac_f() {
-    avrac $(
-        {
-            find packages/std-avrac/src/features -mindepth 1 -maxdepth 1 -name '*.av'
-            find packages/std-avrac/src -mindepth 1 -maxdepth 1 ! -name compiler ! -name features ! -name '.*'
-        } | sort
-    )
+        find packages/std-avrac/src/compiler/tests packages/std-avrac/src/features -mindepth 1 -maxdepth 1 ! -name '.*'
+        find packages/std-avrac/src/compiler -mindepth 1 -maxdepth 1 ! -name tests ! -name '.*'
+        find packages/std-avrac/src -mindepth 1 -maxdepth 1 ! -name compiler ! -name features ! -name '.*'
+    } | LC_ALL=C sort
 }
 
 # the words on its lines that `dealt k n` keeps: every n-th, starting at the k-th (from 0), so a
 # list's parts share its weight in turn
 dealt() { awk -v k="$1" -v n="$2" '(NR - 1) % n == k'; }
+
+# the `$1`-th (from 0) of `$2` shares of std-avrac's units on stdin, dealt by what their spec files cost
+# (the path-costs the suite pack carries from the last landing, each unit the sum of the files under it; a
+# dir it names nothing under weighs the median of those it does, or 1, and such a file nothing): heaviest
+# first, each into the lightest share so far, ties by path, so every part of one tree deals one way
+dealt_by_costs() {
+    units=$(while read -r u; do if [ -d "$u" ]; then echo "$u"; else echo "$u ."; fi; done)
+    { tar -xzOf "build/gate/suites-std-avrac-$sha8.tar.gz" "packages/std-avrac/$BY_FILE_DIR/path-costs" 2>/dev/null || :; } |
+        awk -v k="$1" -v n="$2" -v units="$units" '
+        { cost["packages/std-avrac/" $1] = $2 }
+        END {
+            c = split(units, p, "\n")
+            for (i = 1; i <= c; i++) { file[i] = sub(/ \.$/, "", p[i]); for (f in cost) if (f == p[i] || index(f, p[i] "/") == 1) w[i] += cost[f] }
+            m = 0; for (i = 1; i <= c; i++) if (w[i] > 0) known[++m] = w[i]
+            for (i = 1; i <= m; i++) for (j = i + 1; j <= m; j++) if (known[j] < known[i]) { t = known[i]; known[i] = known[j]; known[j] = t }
+            dflt = m ? known[int((m + 1) / 2)] : 1
+            for (i = 1; i <= c; i++) if (!(w[i] > 0)) w[i] = file[i] ? 0 : dflt
+            for (i = 1; i <= c; i++) for (j = i + 1; j <= c; j++)
+                if (w[j] > w[i] || (w[j] == w[i] && p[j] < p[i])) { t = w[i]; w[i] = w[j]; w[j] = t; t = p[i]; p[i] = p[j]; p[j] = t }
+            for (b = 0; b < n; b++) load[b] = 0
+            for (i = 1; i <= c; i++) {
+                best = 0
+                for (b = 1; b < n; b++) if (load[b] < load[best]) best = b
+                load[best] += w[i]
+                if (best == k) print p[i]
+            }
+        }'
+}
 
 # the `$1`-th (from 0) of `$2` shares of the paths on stdin, dealt by their measured seconds
 # (tools/gate/path.seconds; a path it does not name weighs the median of those it does, or 60): heaviest
@@ -1290,7 +1303,6 @@ rows_dealt() {
 }
 
 # std-avrac's feature dirs whose names match `$1`, sorted
-features() { find packages/std-avrac/src/features -mindepth 1 -maxdepth 1 -type d -name "$1" | sort; }
 
 # THE KEEPERS ON THE GATE: every keeper the registry's KEEPERS names, each a row `keeper-<name>` run as
 # checks.yml runs it (`make -s -o avra <name>`), in the slice of its own list. Those another slice
@@ -1426,11 +1438,7 @@ part_of() {
     [ -n "$3" ] && [ "$2" -ge 1 ] && [ "$2" -le "$3" ] || { judged "part-$slice" 1; return; }
     case $1 in
         idioms) idioms_part "$2" "$3" ;;
-        avrac-a) avrac $(avrac_a_list | dealt "$(($2 - 1))" "$3") ;;
-        avrac-b) avrac $(features '[a-e]*' | dealt "$(($2 - 1))" "$3") ;;
-        avrac-c) avrac $(features '[f-m]*' | dealt "$(($2 - 1))" "$3") ;;
-        avrac-d) avrac $(features '[n-r]*' | dealt "$(($2 - 1))" "$3") ;;
-        avrac-e) avrac $(features '[s-z]*' | dealt "$(($2 - 1))" "$3") ;;
+        avrac) avrac $(avrac_units | dealt_by_costs "$(($2 - 1))" "$3") ;;
         pkgs) pkgs_part "$2" "$3" "${4:-}" ;;
         cli) slice_cli $(find packages/cli/src/tests packages/cli/src/commands/tests -mindepth 1 -maxdepth 1 ! -name '.*' | sort | dealt_by_seconds "$(($2 - 1))" "$3") ;;
         program)
@@ -1562,8 +1570,6 @@ if compiler; then
             row census-pack tar -czf "build/gate/census-$sha8.tar.gz" build/avra.census build/.avra.census-built-from
             ;;
         build) slice_build ;;
-        avrac-g) slice_avrac_g ;;
-        avrac-f) slice_avrac_f ;;
         idioms-avrac) idioms_on std-avrac ;;
         idioms-cli) idioms_on cli ;;
         fmt) fmt_on "${1:-}" ;;
