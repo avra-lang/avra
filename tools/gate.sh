@@ -644,6 +644,10 @@ export AVRA_CACHE_DIR="$out/machine"
 # answers; the build slice's timing rows alone leave the save to an heir, as a user's build does
 export AVRA_STORE_KEPT_HERE=1
 mkdir -p "$AVRA_CACHE_DIR"
+# A SLICE'S SCRATCH STANDS ON ITS TREE'S VOLUME: a store a row makes in it takes the std answers' packs
+# by a second name, where across volumes every store copies every pack
+export TMPDIR="$out/tmp"
+mkdir -p "$TMPDIR"
 # THE SEED'S GENERATION 1 READS THE BUILDER'S OWN STORES where the landing kept them (gate.yml lays them at
 # build/gate/builder-store): the cli's in place, the machine's into this run's
 if [ "$slice" = pack ] && [ -d build/gate/builder-store ]; then
@@ -1684,7 +1688,7 @@ if compiler; then
     esac
 fi
 
-find "$AVRA_CACHE_DIR" -delete
+find "$AVRA_CACHE_DIR" "$TMPDIR" -delete
 verdict=PASS
 [ "$failed" = 0 ] || verdict=FAIL
 [ -z "$failures" ] || echo "gate: failed:$failures — their words under build/gate/$slice/"
