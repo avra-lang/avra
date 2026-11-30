@@ -361,6 +361,8 @@ static int64_t g_empty_made, g_empty_grown;
 static int64_t g_once_reads, g_once_steps;
 static int64_t g_copies, g_streqs, g_empty_opens;
 static int64_t g_boxes_made, g_bufs_made;
+// boxes made under the quiet mark it could not mark, counted as any box is; closes past every open
+static int64_t g_quiet_unmarked, g_quiet_unbalanced;
 static int64_t g_made_by_kind[8];
 
 // The per-caller tables (AVRA_CENSUS_SITES=1). A list write is the
@@ -709,6 +711,9 @@ static void acc_report(void) {
             (long long)g_boxes_made, (long long)g_bufs_made);
     avra_say("rc: %lld copies, %lld string compares\n", (long long)g_copies, (long long)g_streqs);
     avra_say("rc: %lld opens of an empty literal\n", (long long)g_empty_opens);
+    if (g_quiet_unmarked || g_quiet_unbalanced)
+        avra_say("census: %lld box(es) made under the quiet mark could not be marked and are counted; %lld close(s) past every open\n",
+                (long long)g_quiet_unmarked, (long long)g_quiet_unbalanced);
     for (int k = 0; k < ACC_KINDS; k++) {
         if (g_made_by_kind[k]) avra_say("alloc:   %-13s %lld\n", g_acc_name[k], (long long)g_made_by_kind[k]);
     }
@@ -1271,12 +1276,13 @@ int avra_census_quiet_box(const void* payload) {
     return h != NULL && quiet_of(h);
 }
 
-static void quiet_far_put(const Header* h) {
-    if (g_quiet_far_n >= QUIET_FAR / 2) avra_trap(WORDS("the census's quiet table is full"));
+static int quiet_far_put(const Header* h) {
+    if (g_quiet_far_n >= QUIET_FAR / 2) return 0;
     uint64_t i = quiet_far_slot(h);
     while (g_quiet_far[i] != NULL) i = (i + 1) & (QUIET_FAR - 1);
     g_quiet_far[i] = h;
     g_quiet_far_n++;
+    return 1;
 }
 
 // Linear probing's deletion: each later entry of the run moves back into the hole it may fill.
@@ -1293,22 +1299,25 @@ static void quiet_far_drop(int64_t at) {
     }
 }
 
-static void quiet_born(const Header* h) {
+// A box made under the mark, marked quiet; answers whether it could be, and one that could not is
+// counted as any box is, and said at the report.
+static int quiet_born(const Header* h) {
 #if AVRA_SLABS
     if (is_slab(h)) {
         if (g_quiet_bits == NULL) {
             void* r = mmap(NULL, (size_t)(g_slab_end - g_slab_base) / 16 / 8, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-            if (r == MAP_FAILED) avra_trap(WORDS("the census's quiet marks have no memory"));
+            if (r == MAP_FAILED) { g_quiet_unmarked++; return 0; }
             g_quiet_bits = (uint64_t*)r;
         }
         uint64_t at = (uint64_t)((const char*)h - g_slab_base) >> 4;
         g_quiet_bits[at >> 6] |= (uint64_t)1 << (at & 63);
         g_census_quiet_boxes++;
-        return;
+        return 1;
     }
 #endif
-    quiet_far_put(h);
+    if (!quiet_far_put(h)) { g_quiet_unmarked++; return 0; }
     g_census_quiet_boxes++;
+    return 1;
 }
 
 // A box's mark ends with it; answers whether it was quiet.
@@ -1347,18 +1356,22 @@ static int quiet_bytes(const void* box) {
 }
 #endif
 
+// Whether bytes moved for `owner` stay out of the report; never, without the census.
+static inline int bytes_quiet(const void* owner) {
 #ifdef AVRA_CENSUS
-#define BYTES_QUIET(owner) quiet_bytes(owner)
+    return quiet_bytes(owner);
 #else
-#define BYTES_QUIET(owner) 0
+    (void)owner;
+    return 0;
 #endif
+}
 
 // The quiet mark opened (`on` 1) or closed (`on` 0); marks nest. A runtime without the census has
 // no counts to keep quiet.
 void avra_census_quiet(int64_t on) {
 #ifdef AVRA_CENSUS
     g_census_quiet_depth += on ? 1 : -1;
-    if (g_census_quiet_depth < 0) avra_trap(WORDS("the census's quiet mark closed more often than it opened"));
+    if (g_census_quiet_depth < 0) { g_census_quiet_depth = 0; g_quiet_unbalanced++; }
 #else
     (void)on;
 #endif
@@ -1612,17 +1625,6 @@ __attribute__((noinline))
 static void* box_alloc(size_t size, int32_t kind) {
     size_t bytes = size > 0 ? size : 1;
     size_t cls = class_of(bytes);
-#ifdef AVRA_CENSUS
-    int quiet = g_census_quiet_depth > 0;
-    if (!quiet) {
-        g_boxes_made++;
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wframe-address"
-        note_made(__builtin_return_address(1), __builtin_return_address(2), (int64_t)(sizeof(Header) + bytes));
-#pragma clang diagnostic pop
-        g_made_by_kind[acc_kind_of(kind)]++;
-    }
-#endif
 #if AVRA_SLABS
     Header* h = (Header*)(cls ? slab_alloc(sizeof(Header) + cls * CLASS_BYTES) : fresh(sizeof(Header) + bytes));
 #else
@@ -1638,7 +1640,17 @@ static void* box_alloc(size_t size, int32_t kind) {
     h->kind_word = (int32_t)((uint32_t)kind & 0xFFu);
     h->rc = 1;
     h->len = (uint32_t)bytes;
-    CENSUS(if (quiet) quiet_born(h));
+#ifdef AVRA_CENSUS
+    int quiet = g_census_quiet_depth > 0 && quiet_born(h);
+    if (!quiet) {
+        g_boxes_made++;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wframe-address"
+        note_made(__builtin_return_address(1), __builtin_return_address(2), (int64_t)(sizeof(Header) + bytes));
+#pragma clang diagnostic pop
+        g_made_by_kind[acc_kind_of(kind)]++;
+    }
+#endif
     acc_box(kind, (int64_t)(sizeof(Header) + bytes), h + 1);
     CENSUS(if (!quiet) death_born(h));
     return (void*)(h + 1);
@@ -2406,7 +2418,7 @@ static int buf_class(int64_t cap, int words) {
 static int64_t* buf_alloc(int64_t cap, int words, const void* owner) {
     size_t bytes = buf_bytes(cap, words);
     acc_add(ACC_BUF, (int64_t)bytes, owner);
-    if (g_acc_on > 0 && !BYTES_QUIET(owner)) acc_buf(cap, (int64_t)bytes, 1);
+    if (g_acc_on > 0 && !bytes_quiet(owner)) acc_buf(cap, (int64_t)bytes, 1);
     COUNTED(owner, g_bufs_made++; note_block((int64_t)bytes));
 #if AVRA_SLABS
     if (bytes <= SLAB_MAX) return (int64_t*)slab_alloc(bytes);
@@ -2424,7 +2436,7 @@ static int64_t* buf_alloc(int64_t cap, int words, const void* owner) {
 
 static void buf_free(int64_t* buf, int64_t cap, int words, const void* owner) {
     acc_add(ACC_BUF, -(int64_t)buf_bytes(cap, words), owner);
-    if (g_acc_on > 0 && !BYTES_QUIET(owner)) acc_buf(cap, -(int64_t)buf_bytes(cap, words), -1);
+    if (g_acc_on > 0 && !bytes_quiet(owner)) acc_buf(cap, -(int64_t)buf_bytes(cap, words), -1);
 #if AVRA_SLABS
     if (is_slab(buf)) slab_free(buf); else mem_freed(buf);
     return;
@@ -2492,7 +2504,7 @@ static AvraArray* array_made(int64_t cap, void* ra, int words) {
     if (!words) memset(a->marks, 0, (size_t)a->cap);
     a->site = NULL;
     COUNTED(NULL, if (cap == 0) note_empty(g_empty_sites, &g_empty_slots, ra, &g_empty_made));
-    if (__builtin_expect(g_acc_on > 0, 0) && !BYTES_QUIET(a)) sized_noted(a, ra);
+    if (__builtin_expect(g_acc_on > 0, 0) && !bytes_quiet(a)) sized_noted(a, ra);
     return a;
 }
 
@@ -2531,7 +2543,7 @@ static void* array_reserved(int64_t n, void* ra, int words) {
     array_marks(a, words);
     if (!words) memset(a->marks, 0, (size_t)n);
     a->site = NULL;
-    if (__builtin_expect(g_acc_on > 0, 0) && !BYTES_QUIET(a)) sized_noted(a, ra);
+    if (__builtin_expect(g_acc_on > 0, 0) && !bytes_quiet(a)) sized_noted(a, ra);
     return a;
 }
 
@@ -2764,7 +2776,7 @@ static void array_grow(AvraArray* a, void* pusher) {
         COUNTED(a, note_block((int64_t)buf_bytes(cap, words)));
         buf = (int64_t*)realloc(a->data, buf_bytes(cap, words));
         acc_add(ACC_BUF, (int64_t)(buf_bytes(cap, words) - buf_bytes(old_cap, words)), a);
-        if (g_acc_on > 0 && !BYTES_QUIET(a)) { acc_buf(old_cap, -(int64_t)buf_bytes(old_cap, words), -1); acc_buf(cap, (int64_t)buf_bytes(cap, words), 1); }
+        if (g_acc_on > 0 && !bytes_quiet(a)) { acc_buf(old_cap, -(int64_t)buf_bytes(old_cap, words), -1); acc_buf(cap, (int64_t)buf_bytes(cap, words), 1); }
         if (!words) memmove((uint8_t*)(buf + cap), (uint8_t*)(buf + old_cap), (size_t)old_cap);
     }
     a->data = buf;
@@ -2772,7 +2784,7 @@ static void array_grow(AvraArray* a, void* pusher) {
     array_marks(a, words);
     if (!words) memset(a->marks + a->len, 0, (size_t)(cap - a->len));
     if (a->site) acc_site(a->site, array_bytes(a) - before, 0);
-    if (g_acc_on > 0 && !BYTES_QUIET(a)) note_wide(a, cap, pusher);
+    if (g_acc_on > 0 && !bytes_quiet(a)) note_wide(a, cap, pusher);
 }
 
 // A FULL LIST'S WRITE, whole and out of line, so the common write
