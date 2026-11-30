@@ -98,6 +98,8 @@ void avra_array_push_owned(void* arr, void* v);
 int64_t avra_mem_live(void);
 // Every mortal byte not held by a `once` cache: what the program still owes.
 int64_t avra_mem_owed(void);
+// The census's quiet mark opened (1) or closed (0); marks nest.
+void avra_census_quiet(int64_t on);
 
 // THE CLOCK, ONE FOR THE PROCESS: every reader asks here. FLOWING it is
 // the monotonic clock plus a skew; FROZEN it is one reading. VIRTUAL, it
