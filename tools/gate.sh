@@ -186,23 +186,23 @@ slices() {
 # part runs its share; a row, a case or a path added joins its family's list, never one part's.
 splits() {
     cat <<'EOF'
-avrac|18|test packages/std-avrac — every test-holding dir and file of src/ (avrac_units), dealt by what their spec files cost in the suite pack's last landing (dealt_by_costs)
+avrac|30|test packages/std-avrac — every test-holding dir and file of src/ (avrac_units), dealt by what their spec files cost in the suite pack's last landing (dealt_by_costs)
 avrac-heavy|4|test packages/std-avrac's program tests that import the whole compiler (heavy_programs), one a part, alone on a runner's memory
-cli|8|test packages/cli, a row a test, dealt by their measured seconds (tools/gate/path.seconds), failing names held to tools/gate/cli.names
-pkgs-dev|2|test packages/dev, a row a test, the dev server built first in each part, dealt by their measured seconds (tools/gate/path.seconds), failing names held to tools/gate/dev.names — where the diff from <base> reaches dev, as the pkgs family would run it, else said
+cli|10|test packages/cli, a row a test, dealt by their measured seconds (tools/gate/path.seconds), failing names held to tools/gate/cli.names
+pkgs-dev|5|test packages/dev, a row a test, the dev server built first in each part, dealt by their measured seconds (tools/gate/path.seconds), failing names held to tools/gate/dev.names — where the diff from <base> reaches dev, as the pkgs family would run it, else said
 program|6|the rows of program_rows — std-program, std-relation, rt-header and each runtime test (runtime/tests/*.c) — dealt in turn
-refusal|8|witness_program_refusal over its cases, dealt in turn
-needs|6|witness_program_needs over every package, dealt in turn (a refusal witness's needs verdict rides its build in `refusal`)
-witness-b|5|the witnesses and attacks of witness_b_rows, dealt in turn
+refusal|17|witness_program_refusal over its cases, dealt in turn
+needs|9|witness_program_needs over every package, dealt in turn (a refusal witness's needs verdict rides its build in `refusal`)
+witness-b|7|the witnesses and attacks of witness_b_rows, dealt in turn
 idioms|4|check --baseline tools/idioms.baseline on every package root the manifests name but std-avrac and cli, dealt in turn; a root tools/gate/checks.owed names is judged by its line
 pkgs|2|test every package's suite no slice above names, of the packages the diff from <base> reaches (tools/affected_packages.sh; every one where there is no <base>), dealt by their measured seconds; an owed one (tools/gate/suites.owed) judged by its line
 cost-warm-edits|2|make cost, COST_PART=warm-edits: the warm edits dealt in turn, each part over the warm store the gate made once (`cost-store`, COST_PART=warm-store), each edit meeting the store the one before it in its part left
 cost-matrix-build-bare|3|cost.sh --uncounted, COST_PART=matrix-build-bare: the warm-edit matrix met by a warm build — each part the cold build, then its edits dealt in turn, each over the store the one before it left
 cost-matrix-check-laid|1|cost.sh --uncounted, COST_PART=matrix-check-laid: the warm-edit matrix met by a warm check, the snapshot's std answers (cost-answers) laid beside it — the cold check once, then every edit
 cost-matrix-build-laid|3|cost.sh --uncounted, COST_PART=matrix-build-laid: the same met by a warm build, generation 2's std answers laid — each part the cold build, then its edits dealt in turn
-keepers-b|5|every keeper of KEEPERS_B no other slice runs, a row each, a planted one first in each part and the rest dealt by their measured seconds (tools/gate/keeper.seconds), the browser's libraries beside it
-keepers-tw|4|tool-witnesses, its witnesses dealt by their measured seconds (tools/gate/path.seconds), every witness its seconds
-keepers-determinism|2|determinism, the cli checked cold and warm as legs that must agree to the line: the first leg and a block of the rest (`--part`), alone
+keepers-b|7|every keeper of KEEPERS_B no other slice runs, a row each, a planted one first in each part and the rest dealt by their measured seconds (tools/gate/keeper.seconds), the browser's libraries beside it
+keepers-tw|7|tool-witnesses, its witnesses dealt by their measured seconds (tools/gate/path.seconds), every witness its seconds
+keepers-determinism|5|determinism, the cli checked cold and warm as legs that must agree to the line: the first leg and a block of the rest (`--part`), alone
 keepers-alone|8|KEEPERS_ALONE, held to a clock and alone on its runner: runtime-mutations' part (MUTATION_SHARD); the runtime tests are program's rows
 EOF
 }
