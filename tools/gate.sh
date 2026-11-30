@@ -509,7 +509,7 @@ if [ "$slice" = unpack ]; then unpacked "$@"; fi
 ladder_cache=
 if [ "$slice" = seed ] && [ "${1:-}" = --ladder-cache ]; then ladder_cache=$(cd "${2:?gate: --ladder-cache names a directory}" && pwd); shift 2; fi
 [ "$slice" = seed ] && slice=pack
-[ "$slice" = pack ] || [ "$slice" = census ] || [ "$slice" = suites ] || every_slice | awk '{ print $1 }' | grep -qx "$slice" || { echo "gate: no slice \`$slice\` — \`sh tools/gate.sh list\` names them" >&2; exit 2; }
+[ "$slice" = pack ] || [ "$slice" = census ] || [ "$slice" = suites ] || [ "$slice" = gen2 ] || every_slice | awk '{ print $1 }' | grep -qx "$slice" || { echo "gate: no slice \`$slice\` — \`sh tools/gate.sh list\` names them" >&2; exit 2; }
 
 sha8=$(git rev-parse --short=8 HEAD)
 # THE WALL BUDGET: the slice runs again inside it, under tools/bounded.sh; past it, the slice is named.
@@ -1472,24 +1472,12 @@ facts() {
 if compiler; then
     case $slice in
         pack)
-            # THE SEED ENDS AT GENERATION 2: every slice runs this tree's own compiler of its fixed point.
-            # The census compiler is the cost slices' alone, built in each of them beside the others,
-            # never before every slice starts and never in the pack every slice unpacks
-            # WHETHER GENERATION 2 IS GENERATION 1'S BYTES, said beside the rows: where it is, a slice run on
-            # generation 1 judged the very binary generation 2 is
-            read -r _h _a seed_gen _ < build/.avra-built-from 2> /dev/null || seed_gen=1
-            [ "${seed_gen:-1}" -ge 2 ] || cp build/avra "$out/avra-gen1"
-            gen2_made || { echo "GATE $slice $sha8 FAIL rows=$rows failed=$failed $(( $(date +%s) - began ))s"; exit 1; }
-            if [ -f "$out/avra-gen1" ]; then
-                if cmp -s build/avra "$out/avra-gen1"; then same=yes; else same=no; fi
-                echo "fact gen2-is-gen1 $same $(wc -c < "$out/avra-gen1" | tr -d ' ') $(wc -c < build/avra | tr -d ' ')" >>"$out/rows"
-                # WHERE THEY DIFFER: how many bytes, the first, and the ELF section it falls in — a stamp or one
-                # constant reads otherwise than a lowering that moved
-                [ "$same" = yes ] || echo "fact gen2-differs $(differs_at "$out/avra-gen1" build/avra)" >>"$out/rows"
-                find "$out/avra-gen1" -delete
-            else
-                echo "fact gen2-is-gen1 - (the seed stood at generation 2)" >>"$out/rows"
-            fi
+            # THE SEED ENDS AT GENERATION 1, AND EVERY SLICE RUNS IT: its stamp is held to generation 2 —
+            # the `gen2` slice builds that generation beside the slices and passes only where its bytes are
+            # generation 1's, so a verdict that stands judged the very binary the fixed point is. The census
+            # compiler and the suites are their own jobs, beside the slices, never before them
+            read -r s_hash s_at seed_gen _ < build/.avra-built-from 2> /dev/null || seed_gen=1
+            [ "${seed_gen:-1}" -ge 2 ] || echo "$s_hash $s_at 2 held" > build/.avra-built-from
             # the package libraries as this tree's sources make them: nothing rebuilt where none moved
             row compiler-libs env AVRA_PROGRAM_NET=0 make -o avra libs
             row wisp ./wisp --path
@@ -1498,6 +1486,24 @@ if compiler; then
             row pack tar -czf "$tarball" -T "$out/files" && echo "pack: $tarball, $(wc -l <"$out/files" | tr -d ' ') files, $(du -k "$tarball" | cut -f1) KB" >>"$out/rows"
             ;;
         suites) slice_suites ;;
+        gen2)
+            # GENERATION 2 IS GENERATION 1'S BYTES, or no verdict of this gate stands: the slices ran the
+            # seed's generation 1 under a stamp held to generation 2, and this row is what holds it
+            read -r _h _a _g held < build/.avra-built-from 2> /dev/null || held=
+            if [ "$held" != held ]; then
+                echo "fact gen2-is-gen1 - (the seed stood at generation 2)" >>"$out/rows"
+            else
+                cp build/avra "$out/avra-gen1"
+                row compiler-gen2 env AVRA_PROGRAM_NET=0 AVRA_STD_ANSWERS=0 make avra
+                if cmp -s build/avra "$out/avra-gen1"; then same=yes; else same=no; fi
+                echo "fact gen2-is-gen1 $same $(wc -c < "$out/avra-gen1" | tr -d ' ') $(wc -c < build/avra | tr -d ' ')" >>"$out/rows"
+                # WHERE THEY DIFFER: how many bytes, the first, and the ELF section it falls in — a stamp or one
+                # constant reads otherwise than a lowering that moved
+                [ "$same" = yes ] || echo "fact gen2-differs $(differs_at "$out/avra-gen1" build/avra)" >>"$out/rows"
+                judged gen2-is-gen1 "$([ "$same" = yes ] && echo 0 || echo 1)"
+                find "$out/avra-gen1" -delete
+            fi
+            ;;
         census)
             # THE CENSUS COMPILER IS ONE BUILD A GATE: every cost slice counts with the same binary, so
             # it is made here once and each cost slice unpacks it, held by census_stands as a built one is

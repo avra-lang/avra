@@ -75,13 +75,15 @@ record() {
           else "none" end'
 }
 
-# slices_green <jobs json>: whether the run's seed and every `slice (…)` and share job succeeded — the verdicts a
-# cost-only commit after it may stand on; a run with no slice job ran none, and is no such run
+# slices_green <jobs json>: whether the run's seed, its generation 2 where it built one, and every `slice (…)` and
+# share job succeeded — the verdicts a cost-only commit after it may stand on; a run with no slice job ran none,
+# and is no such run
 slices_green() {
     printf '%s' "$1" | jq -e '
         ([.jobs[] | select(.name | startswith("slice (") or startswith("share (") or test("^share-[0-9]+$"))] as $s
          | ($s | length) > 0 and all($s[]; .conclusion == "success"))
-        and any(.jobs[]; .name == "seed" and .conclusion == "success")' > /dev/null
+        and any(.jobs[]; .name == "seed" and .conclusion == "success")
+        and all(.jobs[] | select(.name == "gen2"); .conclusion == "success")' > /dev/null
 }
 
 # gate_runs <runs json>: the completed gate runs among them, newest first

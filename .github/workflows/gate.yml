@@ -55,7 +55,7 @@ jobs:
       measured: ${{ steps.slices.outputs.measured }}
       shares: ${{ steps.slices.outputs.shares }}
       browser_shares: ${{ steps.slices.outputs.browser_shares }}
-      suites: ${{ steps.suites.outputs.made }}
+      pack_key: ${{ steps.keyed.outputs.key }}
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 2 }
@@ -236,23 +236,73 @@ jobs:
           path: build/gate/compiler-*.tar.gz
           retention-days: 3
           if-no-files-found: error
-      # THE SAME PACK UNDER ITS COMPILER SOURCE'S HASH, for the next seed of this source (`keyed pack`)
-      - if: steps.keyed.outputs.key != ''
+
+  # GENERATION 2, BUILT BESIDE THE SLICES: the seed's generation 1 runs every slice under a stamp held to
+  # generation 2, and this job builds that generation and holds it to generation 1's bytes (tools/gate.sh
+  # `gen2`) — its verdict is one of the table's. Only a pack it held is kept under its compiler source's hash
+  gen2:
+    needs: [seed]
+    if: needs.seed.outputs.reuse == ''
+    runs-on: ubuntu-latest
+    container: *gate-image
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 2 }
+      - name: safe directory
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - uses: actions/download-artifact@v4
+        with: { name: gate-pack, path: pack }
+      - name: unpack
+        run: sh tools/gate.sh unpack pack/compiler-${{ needs.seed.outputs.sha8 }}.tar.gz
+      - name: generation 2
+        id: gen2
+        run: |
+          mkdir -p gate-kept/verdict
+          st=0
+          sh tools/gate.sh gen2 > gen2.out 2>&1 || st=$?
+          cat gen2.out
+          grep '^GATE gen2 ' gen2.out | tail -1 > gate-kept/verdict/gen2
+          [ "$st" = 0 ] || { find build/gate/gen2 -type f -exec sh -c 'echo "== $1"; tail -80 "$1"' _ {} \; ; exit 1; }
+      - if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: gate-pack-${{ steps.keyed.outputs.key }}
-          path: build/gate/compiler-*.tar.gz
+          name: gate-verdict-gen2
+          path: gate-kept/verdict/
+          retention-days: 7
+      # THE SAME PACK UNDER ITS COMPILER SOURCE'S HASH, for the next seed of this source (`keyed pack`), once
+      # generation 2 held it
+      - if: needs.seed.outputs.pack_key != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: gate-pack-${{ needs.seed.outputs.pack_key }}
+          path: pack/compiler-*.tar.gz
           retention-days: 7
           if-no-files-found: ignore
 
-      # THE CENSUS COMPILER, BUILT IN THE SEED once the pack is up: every share that counts unpacks it
-      - if: steps.reuse.outputs.whole == '' && steps.slices.outputs.measured == '1' && steps.reuse.outputs.run != ''
+  # THE CENSUS COMPILER, BUILT ONCE A GATE beside the slices: every share that counts unpacks it
+  census:
+    needs: [seed]
+    if: needs.seed.outputs.whole == '' && needs.seed.outputs.measured == '1'
+    runs-on: ubuntu-latest
+    container: *gate-image
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 2 }
+      - name: safe directory
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - uses: actions/download-artifact@v4
+        with: { name: gate-pack, path: pack }
+      - name: unpack
+        run: sh tools/gate.sh unpack pack/compiler-${{ needs.seed.outputs.sha8 }}.tar.gz
+      - if: needs.seed.outputs.whole == '' && needs.seed.outputs.measured == '1' && needs.seed.outputs.reuse != ''
         uses: actions/download-artifact@v4
-        with: { name: gate-census, path: reused-census, run-id: "${{ steps.reuse.outputs.run }}", github-token: "${{ secrets.GITHUB_TOKEN }}" }
+        with: { name: gate-census, path: reused-census, run-id: "${{ needs.seed.outputs.reuse }}", github-token: "${{ secrets.GITHUB_TOKEN }}" }
       # A CENSUS COMPILER OF THIS KEY, WHOEVER MADE IT: the compiler source's hash and census_compiler.sh's,
       # what `census_stands` holds a census to. One any run kept is taken, its own stamp read against the tree
       # first; a census of another key is refused, and this job builds it as before
-      - if: steps.reuse.outputs.whole == '' && steps.slices.outputs.measured == '1'
+      - if: needs.seed.outputs.whole == '' && needs.seed.outputs.measured == '1'
         name: keyed census
         id: keyed_census
         env:
@@ -260,22 +310,22 @@ jobs:
         run: |
           key="$(sh tools/work built-from . | cut -d' ' -f1)-$(sha256sum tools/census_compiler.sh | cut -c1-16)"
           echo "key=$key" >> "$GITHUB_OUTPUT"
-          [ -z '${{ steps.reuse.outputs.run }}' ] || exit 0
+          [ -z '${{ needs.seed.outputs.reuse }}' ] || exit 0
           run=$(curl -fsS --retry 3 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
             "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts?name=gate-census-$key&per_page=10" |
             jq -r '[.artifacts[] | select(.expired == false)] | first | .workflow_run.id // empty') || run=
           [ -n "$run" ] && echo "census: run $run kept one of key $(printf '%.20s' "$key")" || echo "census: no run kept one of key $(printf '%.20s' "$key") — built here"
           echo "run=$run" >> "$GITHUB_OUTPUT"
-      - if: steps.reuse.outputs.whole == '' && steps.slices.outputs.measured == '1' && steps.keyed_census.outputs.run != ''
+      - if: needs.seed.outputs.whole == '' && needs.seed.outputs.measured == '1' && steps.keyed_census.outputs.run != ''
         uses: actions/download-artifact@v4
         with: { name: "gate-census-${{ steps.keyed_census.outputs.key }}", path: keyed-census, run-id: "${{ steps.keyed_census.outputs.run }}", github-token: "${{ secrets.GITHUB_TOKEN }}" }
-      - if: steps.reuse.outputs.whole == '' && steps.slices.outputs.measured == '1'
+      - if: needs.seed.outputs.whole == '' && needs.seed.outputs.measured == '1'
         name: census
         timeout-minutes: 16
         run: |
           mkdir -p build/gate
-          if [ -n '${{ steps.reuse.outputs.run }}' ]; then
-            mv reused-census/census-*.tar.gz "build/gate/census-${{ steps.slices.outputs.sha8 }}.tar.gz" && echo "census: run ${{ steps.reuse.outputs.run }}'s, this tree's compiler" && exit 0
+          if [ -n '${{ needs.seed.outputs.reuse }}' ]; then
+            mv reused-census/census-*.tar.gz "build/gate/census-${{ needs.seed.outputs.sha8 }}.tar.gz" && echo "census: run ${{ needs.seed.outputs.reuse }}'s, this tree's compiler" && exit 0
           fi
           # a kept census stands only where its stamp names this tree's key: the source's hash, generation 2
           # or later, this census script
@@ -284,21 +334,21 @@ jobs:
             stamp=$(tar -xzOf "$t" build/.avra.census-built-from 2> /dev/null) || stamp=
             set -- $stamp
             if [ "${1:-}" = "$(sh tools/work built-from . | cut -d' ' -f1)" ] && [ "${3:-1}" -ge 2 ] && [ "${4:-}" = "$(sha256sum tools/census_compiler.sh | cut -d' ' -f1)" ]; then
-              mv "$t" "build/gate/census-${{ steps.slices.outputs.sha8 }}.tar.gz" && echo "census: run ${{ steps.keyed_census.outputs.run }}'s, its stamp this tree's key" && exit 0
+              mv "$t" "build/gate/census-${{ needs.seed.outputs.sha8 }}.tar.gz" && echo "census: run ${{ steps.keyed_census.outputs.run }}'s, its stamp this tree's key" && exit 0
             fi
             echo "census: run ${{ steps.keyed_census.outputs.run }}'s stamp names another key — built here"
           done
           sh tools/gate.sh census && exit 0
           find build/gate/census -type f -exec sh -c 'echo "== $1"; tail -80 "$1"' _ {} \;
           exit 1
-      - if: steps.reuse.outputs.whole == '' && steps.slices.outputs.measured == '1'
+      - if: needs.seed.outputs.whole == '' && needs.seed.outputs.measured == '1'
         uses: actions/upload-artifact@v4
         with:
           name: gate-census
           path: build/gate/census-*.tar.gz
           retention-days: 3
           if-no-files-found: error
-      - if: steps.reuse.outputs.whole == '' && steps.slices.outputs.measured == '1'
+      - if: needs.seed.outputs.whole == '' && needs.seed.outputs.measured == '1'
         uses: actions/upload-artifact@v4
         with:
           name: gate-census-${{ steps.keyed_census.outputs.key }}
@@ -306,10 +356,28 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
+
+  suites:
+    needs: [seed]
+    if: needs.seed.outputs.reuse == ''
+    runs-on: ubuntu-latest
+    container: *gate-image
+    timeout-minutes: 25
+    outputs:
+      made: ${{ steps.suites.outputs.made }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 2 }
+      - name: safe directory
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - uses: actions/download-artifact@v4
+        with: { name: gate-pack, path: pack }
+      - name: unpack
+        run: sh tools/gate.sh unpack pack/compiler-${{ needs.seed.outputs.sha8 }}.tar.gz
       # THE SUITES, MADE ONCE A GATE (tools/gate.sh `suites`): std-avrac's and the cli's whole suites, each
       # beside the costs and peaks by spec file the last landing kept (`by-file.tar.gz` beside the builder,
       # laid at build/gate/by-file), packed for every share; a run whose slices' verdicts are reused makes none
-      - if: steps.reuse.outputs.run == ''
+      - if: needs.seed.outputs.reuse == ''
         name: suites
         id: suites
         timeout-minutes: 20
@@ -340,8 +408,8 @@ jobs:
   # the tool witnesses runs on avra-ci:llvm22-browser.
   share:
     name: ${{ matrix.share.name }}
-    needs: [seed]
-    if: needs.seed.outputs.shares != '[]'
+    needs: [seed, census, suites]
+    if: ${{ !cancelled() && needs.seed.result == 'success' && needs.seed.outputs.shares != '[]' && (needs.census.result == 'success' || needs.census.result == 'skipped') && (needs.suites.result == 'success' || needs.suites.result == 'skipped') }}
     runs-on: ubuntu-latest
     container:
       image: ${{ contains(fromJSON(needs.seed.outputs.browser_shares), matrix.share.name) && 'ghcr.io/avra-lang/avra-ci:llvm22-browser' || 'ghcr.io/avra-lang/avra-ci:llvm22' }}
@@ -365,7 +433,7 @@ jobs:
         run: sh tools/gate.sh unpack pack/compiler-${{ needs.seed.outputs.sha8 }}.tar.gz
       # THE SUITES THE SEED MADE, laid where every slice's tree copy finds them (`suites_laid`): a part runs
       # its share of each package's whole suite and makes none
-      - if: needs.seed.outputs.suites == '1'
+      - if: needs.suites.outputs.made == '1'
         uses: actions/download-artifact@v4
         with: { name: gate-suites, path: build/gate }
       # WHAT THE SHARE HOLDS decides what it lays before its slices run: the census compiler for a counted
@@ -549,7 +617,7 @@ jobs:
           if-no-files-found: ignore
 
   verdict:
-    needs: [seed, share]
+    needs: [seed, gen2, census, suites, share]
     if: always()
     runs-on: ubuntu-latest
     # an accept is a commit the verdict pushes, so this job alone writes
@@ -591,7 +659,7 @@ jobs:
           whole='${{ needs.seed.outputs.whole }}'
           if [ -n "$whole" ]; then echo "gate: every verdict is run $reuse's — it passed this very tree"
           elif [ -n "$reuse" ]; then echo "gate: the slices' verdicts are run $reuse's — it passed this tree's key, its cost record aside"; fi
-          for s in $(echo '${{ needs.seed.outputs.slices }}' | tr -d '[]",' ); do
+          for s in $(echo '${{ needs.seed.outputs.slices }}' | tr -d '[]",' ) $([ -n "$reuse" ] || echo gen2); do
             case $s in cost-*) [ -z "$whole" ] ;; *) [ -z "$reuse" ] ;; esac || [ -f "verdicts/$s" ] || cp "reused/$s" "verdicts/$s" 2> /dev/null || :
             line=$(cat "verdicts/$s" 2>/dev/null || echo "GATE $s - FAIL rows=0 failed=0 0s (no verdict)")
             verdict=$(echo "$line" | awk '{ print $4 }')
