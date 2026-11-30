@@ -20,8 +20,6 @@ use answer_record.{
     HASH_WORDS,
     hash_in,
     hashes_in,
-    packed_part,
-    parts_packed,
     place_keyed_by,
     runs_hash,
     sorted_by_hash,
@@ -44,7 +42,7 @@ use package_sets.{KeptNameSet}
 use sorted.{sorted_by}
 
 /// What ends every frontier file: a torn one never reads as one.
-export const FRONTIER_SEAL: string = "avrafront6"
+export const FRONTIER_SEAL: string = "avrafront5"
 
 /// THE CHAIN IS BOUNDED BY WHAT IT MOVED, NEVER BY THE BASE: it holds at most this many deltas, and
 /// the write after them rebases the chain and itself into one delta over the base, holding every
@@ -80,16 +78,8 @@ export fn chain_takes(base: int, links: int, chain: int, change: int) -> bool {
 export type FrontierEntry = { question: ContentHash, answer: ContentHash, reads: List<int>, input: bool, root: bool }
 
 /// An answer a process will keep: its question, its answer, the questions it read as their words,
-/// whether it's an input and whether a root, and the part each read was of, one for one with the
-/// reads and packed (`parts_packed`; none known reads as every read whole).
-export type HeldEntry = {
-    question: ContentHash,
-    answer: ContentHash,
-    reads: List<int>,
-    input: bool,
-    root: bool,
-    read_parts: List<int> = [],
-}
+/// whether it's an input and whether a root.
+export type HeldEntry = { question: ContentHash, answer: ContentHash, reads: List<int>, input: bool, root: bool }
 
 impl HeldEntry {
     /// The entry, asked as a root.
@@ -146,12 +136,6 @@ type FrontierColumns = {
     reads: List<int>,
     reader_starts: List<int> = [],
     readers: List<int> = [],
-    /// Each answer's rank in reading order: past the rank of every place it read. None where they
-    /// read round.
-    ranks: List<int> = [],
-    /// The part each read is of, one for one with `reads` and packed across them (`parts_packed`);
-    /// none where no part is known, and every read is then whole.
-    read_parts: List<int> = [],
 }
 
 /// A base as written: its answers, each at its own place, the places that are stale, the generation
@@ -179,9 +163,6 @@ type FrontierDelta = {
     extent: int,
     generation: int,
     name_sets: List<KeptNameSet>,
-    /// Whether every read across the chain, its own places' included, still goes from a lower rank
-    /// to a higher: what a walk in rank order stands on.
-    ranks_sound: bool = false,
 }
 
 /// A file's columns where they lie, and the bytes they lie in.
@@ -197,8 +178,6 @@ type LaidColumns = {
     reads: SavedList,
     reader_starts: SavedList,
     readers: SavedList,
-    ranks: SavedList,
-    read_parts: SavedList,
 }
 
 impl LaidColumns {
@@ -264,37 +243,12 @@ impl LaidColumns {
             places_below(self.source, self.reads, extent)
     }
 
-    /// The part of each read of the answer at `index` that names `place`, read where they lie: 0, a
-    /// whole read, where the columns keep no parts.
-    fn parts_reading(index: int, place: int) -> List<int> {
-        [self.part_at(at) for at in self.reads_from(index)..self.reads_to(index) if self.reads.number_at(self.source, at) == place]
-    }
-
-    /// The part each read of the answer at `index` is of, one for one with its reads and packed
-    /// (`parts_packed`).
-    fn read_parts_at(index: int) -> List<int> {
-        parts_packed([self.part_at(at) for at in self.reads_from(index)..self.reads_to(index)])
-    }
-
-    /// The part the read at `at` is of, its word four to an int (`parts_packed`): 0, a whole read,
-    /// where the columns keep no parts.
-    fn part_at(at: int) -> int {
-        if self.read_parts.length != (self.reads.length + 3) / 4 { return 0 }
-        (self.read_parts.number_at(self.source, at / 4) >> 16 * (at % 4)) % 65536
-    }
-
     /// The places that read the place at `index`, as the base turned its reads round.
     fn readers_at(index: int) -> List<int> {
         let from = self.reader_starts.number_at(self.source, index)
         let to = if index + 1 < self.length() { self.reader_starts.number_at(self.source, index + 1) } else { self.readers.length }
         [self.readers.number_at(self.source, at) for at in from..to]
     }
-
-    /// Whether it holds each place's rank.
-    fn ranked() -> bool { self.ranks.length == self.length() }
-
-    /// The rank of the answer at `index`.
-    fn rank_at(index: int) -> int { self.ranks.number_at(self.source, index) }
 
     /// Whether it holds each place's readers.
     fn turned_round() -> bool { self.reader_starts.length == self.length() }
@@ -326,8 +280,6 @@ fn laid_columns(source: SavedSource, held: SavedRecord, end: int) -> LaidColumns
     let reads? = FrontierColumns.reads_within(source, held, end) else { return null }
     let reader_starts? = FrontierColumns.reader_starts_within(source, held, end) else { return null }
     let readers? = FrontierColumns.readers_within(source, held, end) else { return null }
-    let ranks? = FrontierColumns.ranks_within(source, held, end) else { return null }
-    let read_parts? = FrontierColumns.read_parts_within(source, held, end) else { return null }
     let columns = LaidColumns {
         source: source,
         question_highs: question_highs,
@@ -340,8 +292,6 @@ fn laid_columns(source: SavedSource, held: SavedRecord, end: int) -> LaidColumns
         reads: reads,
         reader_starts: reader_starts,
         readers: readers,
-        ranks: ranks,
-        read_parts: read_parts,
     }
     if columns.of_one_length() { columns } else { null }
 }
@@ -371,7 +321,6 @@ type DeltaLayer = {
     extent: int,
     generation: int,
     name_sets: SavedList,
-    ranks_sound: bool,
 }
 
 /// The sets of package names laid out at `list` in `source`.
@@ -428,7 +377,6 @@ fn delta_read(file: FrontierFile) -> DeltaLayer? {
         extent: extent,
         generation: FrontierDelta.generation_in(file.source, root),
         name_sets: sets,
-        ranks_sound: FrontierDelta.ranks_sound_in(file.source, root) && columns.ranked(),
     }
 }
 
@@ -457,12 +405,6 @@ impl EntryAt {
 
     /// How many places it read.
     fn read_count() -> int { self.columns.read_count_at(self.index) }
-
-    /// The part each of its reads is of, one for one with `reads`.
-    fn read_parts() -> List<int> { self.columns.read_parts_at(self.index) }
-
-    /// The part of each of its reads that names `place`.
-    fn parts_reading(place: int) -> List<int> { self.columns.parts_reading(self.index, place) }
 }
 
 /// How a walk of what a change reaches decides a place: a cutting answer that stands, which the walk
@@ -560,16 +502,6 @@ impl Frontier {
 
     /// How many places the answer at `at` read.
     fn read_count_at(at: int) -> int { self.entry_at(at).read_count() }
-
-    /// Whether every place carries a rank a walk in rank order stands on: the base's and every
-    /// delta's, each delta's reads into its own places still rising.
-    fn ranked() -> bool { self.base.columns.ranked() && self.chain.all(it.ranks_sound) }
-
-    /// The rank of the answer at `at`; only where it is `ranked`.
-    fn rank_at(at: int) -> int {
-        let entry = self.entry_at(at)
-        entry.columns.rank_at(entry.index)
-    }
 
     /// Each place's staleness, as the chain left it: one pass over the places a delta wrote or found
     /// stale, so a reader asks no table per place.
@@ -699,71 +631,6 @@ impl Frontier {
         reached
     }
 
-    /// THE PLACES A CHANGE REACHES, WALKED IN RANK ORDER FROM WHAT MOVED: the changed inputs first,
-    /// then each reader of a place reached that `meets` says its read meets, least rank first, so a
-    /// place is decided only once every place it reads that the change could reach is — as `settled`
-    /// decides it, at the cost of what moved and the readers it meets, never of every place the
-    /// change could reach. Each place is handed to `decided_as` as it is decided, with whether it is
-    /// reached, and `walking` is told the rank it is decided at. Absent where it isn't `ranked`; a
-    /// reader ranked no higher than a place it read is a defect, as `ranked` says every read rises,
-    /// and so is a place it starts from that holds no input.
-    fn walked(
-        changed: List<int>,
-        decide: fn(int) -> int,
-        meets: fn(int, int) -> bool,
-        decided_as: fn(int, bool) -> int,
-        walking: fn(int) -> int,
-    ) -> List<bool>? {
-        if !self.ranked() { return null }
-        let written? = self.written_readers() else { return null }
-        let extent = self.extent
-        mut reached = [false for _i in 0..extent]
-        mut decided = [false for _i in 0..extent]
-        mut pushed = [false for _i in 0..extent]
-        mut met = [false for _i in 0..extent]
-        mut origin = [false for _i in 0..extent]
-        mut heap: List<int> = []
-        for c in changed {
-            if !self.input_at(c) { defect(walk_from_no_input(c)) }
-            origin.set(c, true)
-            if !pushed[c] {
-                pushed.set(c, true)
-                heap_pushed(heap, self.rank_at(c) * extent + c)
-            }
-        }
-        while !heap.is_empty() {
-            let at = heap_popped(heap) % extent
-            if decided[at] { continue }
-            decided.set(at, true)
-            let rank = self.rank_at(at)
-            let _ = walking(rank)
-            if !(origin[at] || met[at] && decide(at) != CUT_STANDS) {
-                let _ = decided_as(at, false)
-                continue
-            }
-            reached.set(at, true)
-            let _ = decided_as(at, true)
-            for r in self.readers_now(at, written) {
-                if decided[r] || met[r] || !self.reader_now(r, at, rank) || !meets(r, at) { continue }
-                met.set(r, true)
-                if !pushed[r] {
-                    pushed.set(r, true)
-                    heap_pushed(heap, self.rank_at(r) * extent + r)
-                }
-            }
-        }
-        reached
-    }
-
-    /// Whether `r`, listed among the readers of `at` of rank `rank`, reads it now: a place a delta
-    /// wrote is listed under every place it once read, and one that no longer reads `at` may rank
-    /// under it. One that still reads it ranks past it.
-    fn reader_now(r: int, at: int, rank: int) -> bool {
-        if self.rank_at(r) > rank { return true }
-        if (self.reads_at(r) ?? []).contains(at) { defect(rank_not_rising(at, r)) }
-        false
-    }
-
     /// The readers of `at` now: the base's, and each place a delta wrote whose reads name it.
     fn readers_now(at: int, written: WrittenReaders) -> List<int> {
         let own = [written.readers[i] for i in written.starts[at]..written.starts[at + 1]]
@@ -859,7 +726,6 @@ impl Frontier {
             reads: words_of([self.question_at(r) for r in reads]),
             input: self.input_at(at),
             root: self.root_at(at),
-            read_parts: self.entry_at(at).read_parts(),
         }
     }
 
@@ -1208,12 +1074,6 @@ impl FrontierChange {
     fn reads_at(at: int) -> List<int>? {
         let index = self.written_at[at]
         if index == 0 { self.state?.reads_at(at) } else { self.written_reads[index - 1] }
-    }
-
-    /// The part each read of the answer at `at` is of, one for one with its reads where known.
-    fn read_parts_at(at: int) -> List<int> {
-        let index = self.written_at[at]
-        if index == 0 { self.state?.entry_at(at)?.read_parts() ?? [] } else { self.written[index - 1].read_parts }
     }
 
     /// Whether the place `at` stands once it's laid over the state, before it marks anything stale.
@@ -1674,11 +1534,9 @@ fn reached_in_order(change: FrontierChange) -> List<int>? {
 fn delta_written(change: FrontierChange, sets: List<KeptNameSet>, generation: int) -> FrontierWrite {
     let state = change.state!
     let places = change.in_question_order(change.places)
-    let ranked = change_ranks(change, places)
     delta_file_of(
         state.id(),
-        columns_at(change, places, (r) -> r) with { ranks: ranked?.ranks ?? [] },
-        ranked?.sound ?? false,
+        columns_at(change, places, (r) -> r),
         places,
         change.stale,
         change.extent,
@@ -1686,66 +1544,6 @@ fn delta_written(change: FrontierChange, sets: List<KeptNameSet>, generation: in
         sets,
     )
 }
-
-/// The ranks of the answers a change writes, each at its place in `places`, and whether every read
-/// into them still rises: a reader the change leaves as it was must rank past what it reads.
-type ChangeRanks = { ranks: List<int>, sound: bool }
-
-/// THE RANKS A DELTA WRITES: each answer it writes one past the highest rank among what it reads —
-/// the state's rank of a place it leaves, the new rank of one it writes — worked out down its own
-/// places first. Absent where the state carries no ranks, or what it writes reads round. Unsound,
-/// and so walked in no rank order, where a reader the change leaves ranks no higher than an answer
-/// the change moved up under it.
-fn change_ranks(change: FrontierChange, places: List<int>) -> ChangeRanks? {
-    let state? = change.state else { return null }
-    if !state.ranked() { return null }
-    mut ranks = [-1 for _i in 0..change.extent]
-    mut on_way = [false for _i in 0..change.extent]
-    for p in places {
-        mut way = [p]
-        while !way.is_empty() {
-            let at = way.last()!
-            if ranks[at] >= 0 {
-                let _ = way.pop()
-                continue
-            }
-            on_way.set(at, true)
-            let reads? = change.reads_at(at) else { return null }
-            let owed = reads.find((r) -> change.written_at[r] != 0 && ranks[r] < 0)
-            if owed != null {
-                if on_way[owed!] { return null }
-                way.push(owed!)
-                continue
-            }
-            ranks
-                .set(
-                    at,
-                    reads
-                            .fold(-1, (most, r) -> max_of(most, written_rank(change, state, ranks, r))) +
-                        1,
-                )
-            on_way.set(at, false)
-            let _ = way.pop()
-        }
-    }
-    let readers? = state.written_readers() else { return ChangeRanks { ranks: [ranks[p] for p in places], sound: false } }
-    let sound = places
-        .all(
-            (p) -> p >= change.before() ||
-                state
-                    .readers_now(p, readers)
-                    .all(
-                        (r) -> change.written_at[r] != 0 ||
-                            state.rank_at(r) > ranks[p] ||
-                            !(state.reads_at(r) ?? []).contains(p),
-                    ),
-        )
-    ChangeRanks { ranks: [ranks[p] for p in places], sound: sound }
-}
-
-/// The rank of the place `r` once `change` is laid over `state`: its new rank where the change writes
-/// it, else the state's.
-fn written_rank(change: FrontierChange, state: Frontier, ranks: List<int>, r: int) -> int { if change.written_at[r] != 0 { ranks[r] } else { state.rank_at(r) } }
 
 /// The generation a base folded from `state` is written in: past the state's, so it's chosen over it.
 fn next_generation(state: Frontier?, generation: int) -> int {
@@ -1763,7 +1561,6 @@ type ColumnSource = {
     root: fn(int) -> bool,
     read_count: fn(int) -> int,
     reads: fn(int) -> List<int>,
-    read_parts: fn(int) -> List<int>,
 }
 
 /// The answers `source` reads, as columns.
@@ -1779,9 +1576,6 @@ fn columns_from(source: ColumnSource) -> FrontierColumns {
         roots: [(source.root)(at) for at in 0..source.count],
         read_starts: starts_of([(source.read_count)(at) for at in 0..source.count]),
         reads: [r for at in 0..source.count for r in (source.reads)(at)],
-        read_parts: parts_packed(
-            [p for at in 0..source.count for p in parts_unpacked((source.read_parts)(at), (source.read_count)(at))],
-        ),
     }
 }
 
@@ -1796,7 +1590,6 @@ fn columns_of(entries: List<FrontierEntry>) -> FrontierColumns {
             root: (at: int) -> entries[at].root,
             read_count: (at: int) -> entries[at].reads.length,
             reads: (at: int) -> entries[at].reads,
-            read_parts: (_at: int) -> [],
         },
     )
 }
@@ -1813,7 +1606,6 @@ fn columns_at(change: FrontierChange, places: List<int>, numbered: fn(int) -> in
             root: (at: int) -> change.root_at(places[at]),
             read_count: (at: int) -> change.read_count_at(places[at]),
             reads: (at: int) -> [numbered(r) for r in change.reads_at(places[at])!],
-            read_parts: (at: int) -> change.read_parts_at(places[at]),
         },
     )
 }
@@ -1853,35 +1645,7 @@ fn turned_round(columns: FrontierColumns) -> FrontierColumns {
             }
         }
     }
-    columns with { reader_starts: starts, readers: readers, ranks: ranks_of(columns, starts, readers) }
-}
-
-/// EACH ANSWER'S RANK IN READING ORDER: one past the highest rank among the places it read, an answer
-/// reading none ranked 0, worked out in one pass from the answers that read nothing up through their
-/// readers. None where the reads go round: a walk in rank order is then not taken.
-fn ranks_of(columns: FrontierColumns, starts: List<int>, readers: List<int>) -> List<int> {
-    let count = columns.question_highs.length
-    mut left = [0 for _i in 0..count]
-    for at in 0..count {
-        for k in columns.read_starts[at]..run_end(columns, at) {
-            if place_below(columns.reads[k], count) { left.set(at, left[at] + 1) }
-        }
-    }
-    mut ranks = [0 for _i in 0..count]
-    mut ready = [at for at in 0..count if left[at] == 0]
-    mut done = 0
-    while !ready.is_empty() {
-        let at = ready.pop()
-        done = done + 1
-        let to = if at + 1 < count { starts[at + 1] } else { readers.length }
-        for k in starts[at]..to {
-            let r = readers[k]
-            if ranks[r] <= ranks[at] { ranks.set(r, ranks[at] + 1) }
-            left.set(r, left[r] - 1)
-            if left[r] == 0 { ready.push(r) }
-        }
-    }
-    if done == count { ranks } else { [] }
+    columns with { reader_starts: starts, readers: readers }
 }
 
 /// Where the run of reads of the answer at `at` ends among `columns`' reads.
@@ -1905,7 +1669,7 @@ export fn delta_file(
     extent: int,
     generation: int,
 ) -> FrontierWrite {
-    delta_file_of(parent, columns_of(entries), false, places, stale, extent, generation, [])
+    delta_file_of(parent, columns_of(entries), places, stale, extent, generation, [])
 }
 
 /// A delta over the state `parent` names, writing the answers `columns` holds, each at its place
@@ -1913,7 +1677,6 @@ export fn delta_file(
 fn delta_file_of(
     parent: ContentHash,
     columns: FrontierColumns,
-    ranks_sound: bool,
     places: List<int>,
     stale: List<int>,
     extent: int,
@@ -1923,7 +1686,6 @@ fn delta_file_of(
     let delta = FrontierDelta {
         parent: parent,
         columns: columns,
-        ranks_sound: ranks_sound,
         places: places,
         stale: stale,
         extent: extent,
@@ -2005,49 +1767,4 @@ export fn frontier_folded(f: Frontier) -> Frontier? {
             },
         ],
     )
-}
-
-/// `key` laid into the least-first heap `heap`.
-fn heap_pushed(mut heap: List<int>, key: int) {
-    heap.push(key)
-    mut at = heap.length - 1
-    while at > 0 {
-        let up = (at - 1) / 2
-        if heap[up] <= heap[at] { return }
-        let held = heap[up]
-        heap.set(up, heap[at])
-        heap.set(at, held)
-        at = up
-    }
-}
-
-/// The least key of the heap `heap`, taken out of it.
-fn heap_popped(mut heap: List<int>) -> int {
-    let least = heap[0]
-    let last = heap.pop()
-    if heap.is_empty() { return least }
-    heap.set(0, last)
-    mut at = 0
-    while true {
-        let left = at * 2 + 1
-        if left >= heap.length { return least }
-        let right = left + 1
-        let child = if right < heap.length && heap[right] < heap[left] { right } else { left }
-        if heap[at] <= heap[child] { return least }
-        let held = heap[child]
-        heap.set(child, heap[at])
-        heap.set(at, held)
-        at = child
-    }
-    least
-}
-
-fn walk_from_no_input(at: int) -> string { "a walk of what moved starts at the place ${at}, which holds no input" }
-
-fn rank_not_rising(at: int, reader: int) -> string { "the place ${reader} reads the place ${at} and ranks no higher, in a frontier said to be ranked" }
-
-/// The `count` words `packed` holds (`parts_packed`), where it holds them; else every read whole.
-fn parts_unpacked(packed: List<int>, count: int) -> List<int> {
-    let aligned = packed.length == (count + 3) / 4
-    [if aligned { packed_part(packed, at) } else { 0 } for at in 0..count]
 }
