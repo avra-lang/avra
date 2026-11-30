@@ -2544,17 +2544,25 @@ export enum SuiteShape {
     Whole
     /// The package's whole suite, made and kept, nothing run.
     MadeOnly
+    /// Every program test's native objects made and kept where its build keeps them, nothing linked
+    /// past its build and nothing run: what a share that lays them links and runs alone.
+    ProgramsMade
 }
 
 impl SuiteShape {
     /// Whether the suite is the package's whole one.
     fn whole() -> bool {
-        match self { .Scoped -> false, .Whole or .MadeOnly -> true }
+        match self { .Scoped or .ProgramsMade -> false, .Whole or .MadeOnly -> true }
     }
 
     /// Whether the run proves anything once its suite is made.
     fn runs() -> bool {
-        match self { .Scoped or .Whole -> true, .MadeOnly -> false }
+        match self { .Scoped or .Whole -> true, .MadeOnly or .ProgramsMade -> false }
+    }
+
+    /// Whether the run makes the program tests' objects and nothing else.
+    fn programs_only() -> bool {
+        match self { .ProgramsMade -> true, .Scoped or .Whole or .MadeOnly -> false }
     }
 }
 
@@ -2572,7 +2580,7 @@ export fn program_tested(
     let first = rooted(paths[0])
     let root = if is_a_dir(first) { package_root(first) ?? first } else { file_home(first) ?? dir_of(first) }
     let scope = if paths.length == 1 && rooted(paths[0]) == root { [] } else { [p for p in paths] }
-    let tests = if shape.runs() { [t for t in program_tests(root, root, "") if in_scope(scope, t.path)] } else { [] }
+    let tests = if shape.runs() || shape.programs_only() { [t for t in program_tests(root, root, "") if in_scope(scope, t.path)] } else { [] }
     let roots = [r for r in suite_roots(root) if r == root || in_scope(scope, r) || scope.any(under_dir(it, r))]
     mut suites: List<SuiteRead> = []
     for r in roots {
@@ -2632,6 +2640,18 @@ export fn program_tested(
     mut handed: List<string> = []
     for s in suites {
         let printing = s.tests.filter(it.expected != null)
+        if shape.programs_only() {
+            s.disk.entered()
+            let unbuilt = programs_built(s.engine, s.disk, spell, printing)
+            for u in unbuilt { eprintln(u) }
+            println(
+                "built: ${printing.length - unbuilt.length} of ${counted(printing.length, "program test")}, nothing run",
+            )
+            s.engine.frontier_kept()
+            let _ = s.store.saved()
+            if !unbuilt.is_empty() { return 1 }
+            continue
+        }
         // a share that owns none of a whole suite's cases runs none of it
         let specs = if s.claims || !shape.runs() { s.specs } else { [] }
         if printing.is_empty() && specs.is_empty() { continue }
@@ -3431,6 +3451,38 @@ type Ran = { engine: string, differs: string? }
 
 /// The symbol a made program's top level is known by.
 const ENTRY_SYMBOL: string = "main"
+
+/// WHY EACH OF THE PROGRAM TESTS `tests` WASN'T BUILT, each built natively as its suite's runner
+/// builds it and nothing run, its objects kept where its build keeps them (`case_asked`) for a share
+/// that lays them to link and run alone. Each is said by its label as `spell` names it.
+fn programs_built(
+    engine: QueryEngine,
+    disk: Disk,
+    spell: fn(string) -> string,
+    tests: List<ProgramTest>,
+) -> List<string> {
+    let packaged = linking(engine, disk)
+    [said! for p in tests for said in [program_unbuilt(engine, disk, spell(p.path), p, packaged)] if said != null]
+}
+
+/// Why the program test `p` labelled `label` wasn't built natively as its suite's runner builds it;
+/// absent where it linked.
+fn program_unbuilt(
+    engine: QueryEngine,
+    disk: Disk,
+    label: string,
+    p: ProgramTest,
+    packaged: Linking,
+) -> string? {
+    let path = p.path.substring(disk.root.length + 1, p.path.length)
+    let kept = joined_path(disk.root, ".avra-cache/tapes-ran/${path.replace("/", "_")}")
+    let case = ProgramCase { label: label, expected: p.expected ?? "" }
+    match binary_made(engine, case_asked(disk, path, case, staged_beside(kept), packaged)) {
+        .Linked(_, _) -> null,
+        .Unmade(why, at) -> "unbuilt: ${label}: ${why}, at ${at}",
+        .Unlinked(why) -> "unbuilt: ${label}: ${why}",
+    }
+}
 
 /// THE PROGRAM TEST AT `path` BUILT NATIVELY AS `case` RUNS IT, and run: absent when it printed what
 /// it must under every schedule, else what the runner said or why it didn't run. It is built as a build
