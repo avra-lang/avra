@@ -10,6 +10,8 @@
 #   sh tools/witness_program_suites.sh [compiler]   (default build/avra-try)
 . "$(dirname "$0")/lib/scratch.sh"
 set -u
+# each build is one case and its words are compared, so it takes no compile slot: a slot's queue notice is no word of the case's
+export AVRA_MAX_COMPILES=0
 # a store is copied, counted or emptied here between builds, so each build saves its own before it answers
 export AVRA_STORE_KEPT_HERE=1
 # the runner's words on a failing case depend on whether every suite runs on past it: every one does,

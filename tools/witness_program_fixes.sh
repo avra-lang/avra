@@ -9,6 +9,8 @@
 #   sh tools/witness_program_fixes.sh [compiler] [case…]   (default build/avra, every case)
 . "$(dirname "$0")/lib/scratch.sh"
 set -u
+# each build is one case and its words are compared, so it takes no compile slot: a slot's queue notice is no word of the case's
+export AVRA_MAX_COMPILES=0
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/tools/lib/cases.sh"
 cases_dir="$root/tools/program-fixes"
