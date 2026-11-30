@@ -1,0 +1,101 @@
+//! `avra externs [--json] <file…>` — every `extern fn` each file declares, as the parser reads it: its
+//! name, its line, each seat's type and whether it is `mut`, its answer, and whether it is a host fn
+//! (an extern with a body, which defines its symbol rather than naming one). Each file is parsed alone,
+//! never checked, so a tool that holds externs to their C reads them here, never from their text.
+use @std.cli.{CliResult, Runnable, command, flag, arg}
+use @std.io.{read_text}
+use @std.json.{Json, field, to_text}
+use @std.avrac.compiler.{parse_source, Parsed}
+use @std.avrac.core.{ExternParts, Param, StmtId, TypeRef}
+
+type ExternsCmd = {}
+
+impl Runnable for ExternsCmd {
+    fn run(args: CliResult) -> int {
+        mut found: List<Declared> = []
+        for path in args.args_of("file") {
+            let text = read_text(rooted(path)) catch {
+                eprintln(unreadable_voice(path))
+                return 1
+            }
+            found = found.concat(externs_in(path, text))
+        }
+        if args.has_flag("json") {
+            println(to_text(Json.Arr([declared_json(d) for d in found])))
+        } else {
+            for d in found { println(declared_line(d)) }
+        }
+        0
+    }
+}
+
+/// One extern as a file declares it.
+export type Declared = { file: string, line: int, parts: ExternParts, hosted: bool }
+
+/// Every extern the source `text` of `file` declares, in source order.
+export fn externs_in(file: string, text: string) -> List<Declared> { declared_in(file, parse_source(text)) }
+
+/// Every extern `parsed` declares, in source order.
+fn declared_in(file: string, parsed: Parsed) -> List<Declared> {
+    [Declared { file: file, line: line_of(parsed, s), parts: p!, hosted: parsed.store.is_host_fn(s) } for s in parsed.stmts for p in [parsed.store.extern_parts(s)] if p != null]
+}
+
+/// The 1-based line a statement starts on; 0 where it carries no span.
+fn line_of(parsed: Parsed, s: StmtId) -> int {
+    let at? = parsed.store.stmt_span(s) else { return 0 }
+    parsed.source.linecol(at.lo).line
+}
+
+/// A written type's word: its name, `fn` for a callback, `void` where nothing is written.
+fn type_word(t: TypeRef?) -> string {
+    let written? = t else { return "void" }
+    if written.arrow { return "fn" }
+    written.name
+}
+
+/// Whether a written type is nullable.
+fn type_optional(t: TypeRef?) -> bool { t?.optional ?? false }
+
+export fn declared_json(d: Declared) -> Json {
+    Json
+        .Obj(
+            [
+                field("file", Json.Str(d.file)),
+                field("line", Json.Int(d.line)),
+                field("name", Json.Str(d.parts.name)),
+                field("seats", Json.Arr([seat_json(p) for p in d.parts.params])),
+                field("answer", Json.Str(type_word(d.parts.ret))),
+                field("answer_optional", Json.Bool(type_optional(d.parts.ret))),
+                field("hosted", Json.Bool(d.hosted)),
+            ],
+        )
+}
+
+fn seat_json(p: Param) -> Json {
+    Json
+        .Obj(
+            [
+                field("name", Json.Str(p.name.text())),
+                field("type", Json.Str(type_word(p.ty))),
+                field("optional", Json.Bool(type_optional(p.ty))),
+                field("mutable", Json.Bool(p.promises.mutable)),
+            ],
+        )
+}
+
+/// One extern as a line: `file:line name(seat types) answer`.
+fn declared_line(d: Declared) -> string {
+    "${d.file}:${d.line} ${d.parts.name}(${[type_word(p.ty) for p in d.parts.params].join(", ")}) ${type_word(d.parts.ret)}"
+}
+
+fn unreadable_voice(path: string) -> string { "externs: `${path}` could not be read" }
+
+export command externs {
+    description: "Print every extern fn the files declare"
+    flag json { description: "one JSON array of {file, line, name, seats: [{name, type, optional, mutable}], answer, answer_optional, hosted}" }
+    arg file {
+        description: "the `.av` files to read"
+        variadic: true
+    }
+    run: ExternsCmd {}
+}
