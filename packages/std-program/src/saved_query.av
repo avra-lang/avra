@@ -74,6 +74,7 @@ use answer_record.{Question, content_hash}
 use read_memo.{AskedMemo, asked_memo}
 use pass.{Pass, pass_code, pass_named, pass_words}
 use hash_keyed_table.{HashKeyedTable, hash_keyed_table}
+use held_values.{HeldValues, held_values}
 use saved_derive.{
     FOLDED,
     FOLD_LANE,
@@ -311,7 +312,7 @@ fn answer_held(f: Fn) -> bool { !holds_a_cell(saved_shape(f.answers)!) }
 fn held_answers(f: Fn) -> List<Directive> {
     if !answer_held(f) { return [] }
     let source = quote {
-        once fn ${held_door(f)}() -> HashKeyedTable<HeldAnswer<${f.answer}>> { hash_keyed_table() }
+        once fn ${held_door(f)}() -> HeldValues<HeldAnswer<${f.answer}>> { held_values() }
     }
     let fresh = quote {
         once fn ${fresh_door(f)}() -> Cell<List<FreshAnswer<${f.answer}>>> {
@@ -355,12 +356,13 @@ fn asking_wrapper(f: Fn) -> Decls {
             let fresh = ${fresh_door(f)}().get().first()
             if fresh != null && fresh!.arguments == asked.arguments {
                 ${fresh_door(f)}().set([])
-                ${held_door(f)}().put(answer, HeldAnswer { value: fresh!.value })
+                ${held_door(f)}().put(answer, HeldAnswer { value: fresh!.value }, fresh!.bytes)
                 return fresh!.value
             }
             answers_decoded().set(answers_decoded().get() + 1)
-            let value = ${answer_read_door(f)}(${engine_of(f)}.answer_bytes_of(asked, answer))
-            if answers_held() { ${held_door(f)}().put(answer, HeldAnswer { value: value }) }
+            let saved = ${engine_of(f)}.answer_bytes_of(asked, answer)
+            let value = ${answer_read_door(f)}(saved)
+            if answers_held() { ${held_door(f)}().put(answer, HeldAnswer { value: value }, saved.to - saved.from) }
             value
         }
     }
@@ -401,8 +403,8 @@ fn computing_door(f: Fn) -> Decls {
         fn ${compute_door(f)}(..${seats}) -> Bytes {
             ${arguments_opened(f, name("arguments"))}
             let answer = ${wrapped(f)}(..${call_arguments})
-            ${fresh_kept(f)}
             let saved = ${encoded_door(f)}(answer)
+            ${fresh_kept(f)}
             ${round_trip_checked(f)}
             saved
         }
@@ -474,8 +476,8 @@ fn folding_door(f: Fn, step: Fn) -> Decls {
             ${arguments_opened(f, quote { arguments })}
             let was = ${answer_read_door(f)}(last)
             let answer? = ${step.name}(..${call_arguments}) else { return null }
-            ${fold_kept(f)}
             let saved = ${encoded_door(f)}(answer)
+            ${fold_kept(f)}
             ${round_trip_checked(f)}
             saved
         }
@@ -533,14 +535,14 @@ fn key_read(shape: ValueShape) -> Code {
 /// The computed answer handed to the ask waiting on it, where answers are held.
 fn fresh_kept(f: Fn) -> Stmts {
     if !answer_held(f) { return quote { } }
-    quote { if answers_held() { ${fresh_door(f)}().set([FreshAnswer { arguments: ${name("arguments")}, value: answer }]) } }
+    quote { if answers_held() { ${fresh_door(f)}().set([FreshAnswer { arguments: ${name("arguments")}, value: answer, bytes: saved.length }]) } }
 }
 
 /// The folded answer handed to the ask waiting on it, where answers are held: the fold door's own
 /// `arguments`, which a name written in this quote reaches as the door's seat does.
 fn fold_kept(f: Fn) -> Stmts {
     if !answer_held(f) { return quote { } }
-    quote { if answers_held() { ${fresh_door(f)}().set([FreshAnswer { arguments: arguments, value: answer }]) } }
+    quote { if answers_held() { ${fresh_door(f)}().set([FreshAnswer { arguments: arguments, value: answer, bytes: saved.length }]) } }
 }
 
 fn definition_of(f: Fn, is_input: bool, folds: bool, cuts: bool, pass: Pass) -> Decls {
@@ -622,7 +624,7 @@ fn part_door(f: Fn) -> List<Directive> {
             let fresh = ${fresh_door(f)}().get().first()
             if fresh != null && fresh!.arguments == held.question.arguments {
                 ${fresh_door(f)}().set([])
-                ${held_door(f)}().put(answer, HeldAnswer { value: fresh!.value })
+                ${held_door(f)}().put(answer, HeldAnswer { value: fresh!.value }, fresh!.bytes)
                 return ${engine_of(f)}.part_of_answer_settled(held, answer, ${name("part_name")}, fresh!.value)
             }
             ${engine_of(f)}.part_of_answer_settled(held, answer, ${name("part_name")}, null)
