@@ -28,7 +28,7 @@ wasm_ready || skip "the wasm runtime archive did not build"
 # A COPY is built, so the tree's own object cache never holds a wasm object.
 mkdir -p "$work/tools"
 cp -R "$tree/tools/ui-board" "$work/tools/ui-board"
-"$avra" build --time --target "$target" --wasm_reactor "$work/tools/ui-board" >"$work/build.out" 2>"$work/build.err" || built=$?
+"$avra" build --time --release --target "$target" --wasm_reactor "$work/tools/ui-board" >"$work/build.out" 2>"$work/build.err" || built=$?
 [ "${built:-0}" -ne 2 ] || skip "$(sed 's/^avra: //' "$work/build.err" | head -1)"
 if [ "${built:-0}" -ne 0 ]; then
     echo "ui-board: the board did not build for $target"; cat "$work/build.err"; tail -20 "$work/build.out"; exit 1
@@ -51,7 +51,7 @@ mkdir -p "$work/edited"
 cp -R "$tree/tools/ui-board" "$work/edited/ui-board"
 sed 's/fn title() -> string { "Tasks" }/fn title() -> string { "Tasks today" }/' "$tree/tools/ui-board/src/board.av" > "$work/edited/ui-board/src/board.av"
 cmp -s "$tree/tools/ui-board/src/board.av" "$work/edited/ui-board/src/board.av" && { echo "ui-board: the edit found no heading to change"; exit 1; }
-"$avra" build --target "$target" --wasm_reactor "$work/edited/ui-board" >"$work/edited.out" 2>"$work/edited.err" || { cat "$work/edited.err"; echo "ui-board: the edited board did not build"; exit 1; }
+"$avra" build --release --target "$target" --wasm_reactor "$work/edited/ui-board" >"$work/edited.out" 2>"$work/edited.err" || { cat "$work/edited.err"; echo "ui-board: the edited board did not build"; exit 1; }
 edited=$(tail -1 "$work/edited.out")
 
 # THE SERVER'S FIRST PAGE, drawn natively from the same view: the print the

@@ -705,6 +705,7 @@ fn binary_asked(
         linker: t.linker,
         wasm_opt: t.wasm_opt,
         fallback: t.fallback && t.wasm_opt != "",
+        shrunk: mode.shrunk,
         tools: tools_marked([t.linker, t.wasm_opt].concat([s.path for s in t.tools])),
     }
 }
@@ -837,6 +838,7 @@ fn binary_question(engine: QueryEngine, asked: BinaryAsked) -> Question {
         asked.linker,
         asked.wasm_opt,
         asked.fallback,
+        asked.shrunk,
         asked.placed,
         asked.tools,
     )
@@ -964,6 +966,8 @@ type BinaryAsked = {
     wasm_opt: string = "",
     /// Whether a module that runs tasks ships an asyncified twin beside it.
     fallback: bool = false,
+    /// Whether a wasm module ships shrunk by the optimizer: a release's, never a dev build's.
+    shrunk: bool = false,
     /// The directory the binary is placed in, from `dir`: where a layered binary finds its layers
     /// from when it's run there.
     placed: string = "",
@@ -976,7 +980,7 @@ type BinaryAsked = {
 /// LLVM as its one shared library where it stands; and the program as two shared objects — the
 /// world, and the overlay of what moved since the world was linked — under a small executable, so
 /// an edit relinks the overlay alone.
-export type BuildMode = { opt: string, shared: bool, layered: bool, instruments: bool = false }
+export type BuildMode = { opt: string, shared: bool, layered: bool, instruments: bool = false, shrunk: bool = false }
 
 /// The mode a build makes its binary in by default: unoptimised, LLVM shared, linked in layers, with
 /// the runtime's instruments and the machine's memory pool, since diagnosis happens here.
@@ -984,17 +988,23 @@ fn dev_mode() -> BuildMode { BuildMode { opt: "-O0", shared: true, layered: true
 
 /// The mode `--release` makes its binary in: `-O1`, one static binary, with no instrument and no
 /// pool unless its package asks (`[build] instruments`).
-fn release_mode() -> BuildMode { BuildMode { opt: "-O1", shared: false, layered: false } }
+fn release_mode() -> BuildMode { BuildMode { opt: "-O1", shared: false, layered: false, shrunk: true } }
 
 /// THE MODE A BUILD MAKES ITS BINARY IN: for the host, `dev` (`-O0`, shared and layered) unless
 /// `release` (`--release`: `-O1`, one static binary); for another `target`, the level both paths
-/// emit it at (`default_opt`) and one static binary. Then `AVRA_PROGRAM_MODE`, as `spelled`, overrides
+/// emit it at (`default_opt`) and one static binary, its module shrunk by the optimizer under
+/// `release` alone. Then `AVRA_PROGRAM_MODE`, as `spelled`, overrides
 /// it: a comma list of a preset — `dev` or `release` — then fields: `opt=-O<n>`,
 /// `llvm=shared|static`, `link=layered|whole` and `instruments=on|off`. A word it doesn't know is
 /// refused.
 export fn build_mode(spelled: string, target: string, release: bool) -> Result<BuildMode, string> {
     mut mode = when {
-        target != "" -> BuildMode { opt: default_opt(target), shared: false, layered: false }
+        target != "" -> BuildMode {
+            opt: default_opt(target),
+            shared: false,
+            layered: false,
+            shrunk: release,
+        }
         release -> release_mode()
         _ -> dev_mode()
     }
@@ -1054,6 +1064,7 @@ fn program_binary(
     linker: string,
     wasm_opt: string,
     fallback: bool,
+    shrunk: bool,
     placed: string,
     tools: List<string>,
 ) -> BuiltBinary {
@@ -1074,6 +1085,7 @@ fn program_binary(
             linker: linker,
             wasm_opt: wasm_opt,
             fallback: fallback,
+            shrunk: shrunk,
             placed: placed,
             tools: tools,
         },
@@ -1209,6 +1221,7 @@ fn standing_binary(engine: QueryEngine, asked: BinaryAsked) -> BuiltBinary {
         asked.linker,
         asked.wasm_opt,
         asked.fallback,
+        asked.shrunk,
         asked.placed,
         asked.tools,
     )
@@ -3248,6 +3261,7 @@ fn bucket_kept(
         .concat(asked.linked)
         .concat(if asked.layered { [LAYERED] } else { [] })
         .concat(if asked.fallback { [FALLBACK] } else { [] })
+        .concat(if asked.shrunk { [SHRUNK] } else { [] })
     let kept = joined_path(asked.dir, "${digest_of(linking.join("\n"))}.bin")
     if exists_at(kept) && file_placed(kept, held_beside(kept)) { return BuiltBinary.Linked(kept, shape.unlowered()) }
     let owed = [o for o in made if !exists_at(o.obj)]
@@ -3361,6 +3375,9 @@ const OBJECT_BYTES_KEPT: int = 2147483648
 
 /// The word a build that ships a fallback adds to its binary's key.
 const FALLBACK: string = "fallback"
+
+/// The word a build that ships its module shrunk adds to its binary's key.
+const SHRUNK: string = "shrunk"
 
 /// Where the asyncified twin of the binary kept at `kept` is kept: beside it.
 fn fallback_kept(kept: string) -> string { "${kept.substring(0, kept.length - 4)}.asyncify.bin" }
@@ -3586,7 +3603,7 @@ fn shipping_tools(asked: BinaryAsked) -> Toolchain {
         linker: asked.linker,
         tools: [],
         target: asked.target,
-        wasm_opt: asked.wasm_opt,
+        wasm_opt: if asked.shrunk { asked.wasm_opt } else { "" },
     }
 }
 

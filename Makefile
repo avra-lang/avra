@@ -449,7 +449,7 @@ wasm-archive:
 # `$(shell)` runs on every make, `try` included.
 SUITES = $(shell ./wisp suites 2>/dev/null)
 
-.PHONY: determinism ui-board-native compiler-key pool-check ready dev-server dev cost cost-accept cost-snapshot trap-marks llvm-libs libs-self-test db-corpus try edit-loop footprint footprint-accept tick-object no-threads flow-gate flow-gate-accept ui-host ui-host-test ui-fuzz exact-patches ui-board ui-browser ui-browser-skip host-events layout-oracle wasm-host-check wasm-tasks-mutations h2spec objects census census-types sizes traps compile-slots runtime-tests hash-door cache-attacks cache-attacks-b cache-attacks-b1 cache-attacks-b2 store-attacks code-hash-attacks test tested clean seed-check gate externs idioms fuzz-http soak-http dogfooding-rules rule-examples idioms-accept bench bench-collections bench-build fuzz scaffold-check vocab stems runtime-mutations sweep seed recover bootstrap rt-header rt-ns parser witnesses libs libscope layers pre-commit-hook inputs inputs-accept store-fuzz-regressions read-cost \
+.PHONY: determinism ui-board-native compiler-key pool-check ready fetch fetch-witness dev-server dev cost cost-accept cost-snapshot trap-marks llvm-libs libs-self-test db-corpus try edit-loop footprint footprint-accept tick-object no-threads flow-gate flow-gate-accept ui-host ui-host-test ui-fuzz exact-patches ui-board ui-browser ui-browser-skip host-events layout-oracle wasm-host-check wasm-tasks-mutations h2spec objects census census-types sizes traps compile-slots runtime-tests hash-door cache-attacks cache-attacks-b cache-attacks-b1 cache-attacks-b2 store-attacks code-hash-attacks test tested clean seed-check gate externs idioms fuzz-http soak-http dogfooding-rules rule-examples idioms-accept bench bench-collections bench-build fuzz scaffold-check vocab stems runtime-mutations sweep seed recover bootstrap rt-header rt-ns parser witnesses libs libscope layers pre-commit-hook inputs inputs-accept store-fuzz-regressions read-cost \
         check run ir emit build-native native-check avra suites install sprite sprite-check codecs-static keepers voices voices-accept defects tool-witnesses ci-invariants wasm-runtime wasm-packages wasm-check wasm-seam wasm-archive wasm-refuses wasm-cache wasm-size wasm-body wasm-size-guard wasm-size-accept wasm-routes-size speed-ratchet speed-accept wall-ratchet wall-accept warm-edit warm-accept work-accept
 # THE COMPILER, BUILT BY ITSELF: the binary in build/ compiles the
 # tree into the next one. `./avra` prefers it and bootstraps a cold
@@ -546,6 +546,47 @@ ready: $(PACKAGE_OBJS)
 	else \
 	    echo "ready: no WASI libc for $(WASM_CC) — a page build needs one (README.md); native programs are ready"; \
 	fi
+
+# THE FAST TWIN OF `make bootstrap`: the compiler the `gate-builder` release built from this tree's own
+# compiler source, laid down by the verified unpack (tools/gate.sh), then `make ready`. Linux takes the pack
+# named by the tree's compiler key, macOS the release's one Mac pack, and `unpack` refuses either where its
+# stamp is another source's. Then the release's newest compiler is laid down as the builder, and the tree's
+# compiler built from it (`make compiler`), loudly.
+GATE_BUILDER_URL := https://github.com/avra-lang/avra/releases/download/gate-builder
+fetch:
+	@mkdir -p build/fetch
+	@key=$$(sh tools/compiler_paths.sh --key . | cut -c1-16); \
+	if [ "$$(uname -s)" = Darwin ]; then asset=compiler-macos.tar.gz; else asset=compiler-$$key.tar.gz; fi; \
+	pack=build/fetch/$$asset; \
+	if curl -fsSL --retry 2 -m 600 -o "$$pack" "$(GATE_BUILDER_URL)/$$asset" && sh tools/gate.sh unpack "$$pack"; then \
+	    echo "fetch: build/avra is the gate-builder release's $$asset — this tree's compiler source ($$key)"; \
+	else \
+	    if [ "$$(uname -s)" != Darwin ]; then \
+	        asset=compiler.tar.gz; pack=build/fetch/$$asset; \
+	        curl -fsSL --retry 2 -m 600 -o "$$pack" "$(GATE_BUILDER_URL)/$$asset" || { echo "fetch: $(GATE_BUILDER_URL)/$$asset did not download — \`make bootstrap\` builds from source"; exit 1; }; \
+	    fi; \
+	    echo "fetch: ********************************************************************************"; \
+	    echo "fetch: NO PUBLISHED COMPILER FOR THIS TREE'S SOURCE ($$key) — the release's newest, $$asset,"; \
+	    echo "fetch: is laid down as the builder, and this tree's compiler is BUILT FROM IT (\`make compiler\`)"; \
+	    echo "fetch: ********************************************************************************"; \
+	    tar -xzf "$$pack" build/avra build/.avra-built-from || { echo "fetch: $$asset holds no build/avra"; exit 1; }; \
+	    $(MAKE) -s compiler || exit 1; \
+	fi
+	@find build/fetch -delete
+	@$(MAKE) -s ready
+
+# `make fetch`'s proof: a fresh clone of HEAD fetches, then builds a hello program and runs it.
+fetch-witness:
+	@[ ! -d build/fetch-witness ] || find build/fetch-witness -delete
+	@mkdir -p build/fetch-witness/hello/src
+	@git clone -q --depth 1 file://$(CURDIR) build/fetch-witness/tree
+	@$(MAKE) -s -C build/fetch-witness/tree fetch
+	@printf '[package]\nname = "hello"\nversion = "0.1.0"\n' > build/fetch-witness/hello/avra.toml
+	@printf 'println("hello from a fetched compiler")\n' > build/fetch-witness/hello/src/main.av
+	@bin=$$(cd build/fetch-witness/tree && ./avra build $(CURDIR)/build/fetch-witness/hello | tail -1) && \
+	  [ "$$("$$bin")" = "hello from a fetched compiler" ] || { echo "fetch-witness: the fetched tree did not build and run hello"; exit 1; }
+	@find build/fetch-witness -delete
+	@echo "fetch-witness: a fresh clone fetched its compiler and built hello"
 
 # A REFUSAL MUST SPEAK: the build's own words went to /dev/null, so a compiler
 # that refused its own source reported only "make: *** Error 2" and the next

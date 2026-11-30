@@ -49,7 +49,7 @@ fails=0
 attacks=0
 held() { attacks=$((attacks+1)); if "$@"; then echo "ok    $what"; else fails=$((fails+1)); echo "FAIL  $what"; fi; }
 native() { "$avra" build "$pkg" > "$work/native.out" 2> "$work/native.err"; }
-module() { "$avra" build --target "$target" "$@" "$pkg" > "$work/wasm.out" 2> "$work/wasm.err"; }
+module() { "$avra" build --release --target "$target" "$@" "$pkg" > "$work/wasm.out" 2> "$work/wasm.err"; }
 is_wasm() { [ "$(head -c 4 "$wasm" | od -An -c | tr -d ' ')" = '\0asm' ]; }
 # the stand-in's byte ends a shrunk module, and only one
 shrunk() { [ "$(tail -c 1 "$wasm")" = X ]; }
