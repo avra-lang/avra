@@ -468,7 +468,6 @@ fn emit_mode(l: Lowered, ix: EmitIndex, path: string, which: Owned, form: Writte
     let refs: Refs = if which is .Whole || which.shares_statics() { every_name() } else { refs_of(scanned, l.statics, ix) }
     mut mine: Map<string, bool> = {}
     for bd in own { mine.set(bd.name, true) }
-    declare_runtime(lc, m)
     declare_externs(lc, m, l.externs, refs, ix.hosted, wasm)
     let named_at = if refs.whole { [i for i in 0..l.fns.length] } else { ix.body_positions(refs.bodies.keys()) }
     for p in named_at { declare_user(lc, m, l.fns[p]) }
@@ -840,10 +839,6 @@ fn wreck(m: ptr, path: string, failure: string) -> string {
     "${failure} (module at ${path}.wreck)"
 }
 
-/// The runtime surface, declared straight from the registry —
-/// runtime_api.av is the one definition, runtime/avra_runtime.c
-/// its implementation twin. A split module declares the rows it
-/// calls; a whole-program module declares every row.
 /// RUNTIME ROWS A NON-HOST HOST READS DIRECTLY. The browser glue reads a
 /// frame's LENGTH through this row rather than a second copy of avra_box.h's
 /// header offsets, so the layout stays one definition. It is EXPORTED BY THE
@@ -860,19 +855,15 @@ export fn host_export_words() -> List<string> { ["-Wl,--export=${n}" for n in HO
 /// table roots no fn: only an address some reachable fn takes is in it.
 export fn table_export_words() -> List<string> { ["-Wl,--export-table"] }
 
-fn declare_runtime(lc: ptr, m: ptr) {
-    // EVERY RUNTIME ROW, in every module, and NOT filtered to the names the
-    // program's instructions mention. `emit_body` emits runtime calls of its own
-    // — retains, releases, boxing, the trap — that are NOT instructions a
-    // reference walk can see, so a filtered declaration list leaves those calls
-    // aiming at nothing (the split's first run died in `fn_type_of` on a null
-    // function). The rows are a few dozen and their declarations are a small
-    // part of a module's text; the USER declarations and the STATICS are where
-    // the duplication actually lives, and those are still filtered.
-    for s in rt_sigs() {
+/// The runtime row `s` in `m`, declared straight from the registry (runtime_api.av is the one
+/// definition, runtime/avra_runtime.c its implementation twin) where a call first reaches it, with
+/// its promise not to unwind where it makes one: a module declares the rows it calls and no other.
+fn row_fn(lc: ptr, m: ptr, s: RtSig) -> ptr {
+    if avra_llvm_has_named_function(m, s.name) == 0 {
         declare(m, s.name, ll_rt_kind(lc, s.ret), [ll_rt_kind(lc, k) for k in s.params], false)
         if !s.traps { avra_llvm_set_nounwind(avra_llvm_get_named_function(m, s.name)) }
     }
+    avra_llvm_get_named_function(m, s.name)
 }
 
 /// Whether a symbol the program declares bodiless is a HOST IMPORT. A runtime
