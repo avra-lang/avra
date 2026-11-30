@@ -63,6 +63,7 @@ jobs:
       pack_key: ${{ steps.keyed.outputs.key }}
       answers_key: ${{ steps.answers_keyed.outputs.key }}
       answers_run: ${{ steps.answers_keyed.outputs.run }}
+      makers: ${{ steps.slices.outputs.makers }}
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 2 }
@@ -216,6 +217,21 @@ jobs:
         with:
           path: ladder-cache
           key: ladder-${{ github.ref_name }}-${{ github.run_id }}
+      # THE STD ANSWERS UNDER THEIR KEY (tools/gate.sh std-answers-key: the pack's compiler, their writer, std's
+      # sources): where an earlier run kept answers of this key, every share lays those and the shares make no part of them
+      - name: keyed std answers
+        id: answers_keyed
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          key=$(sh tools/gate.sh std-answers-key) || key=
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+          [ -n "$key" ] || { echo "std answers: no compiler to key them by — the shares make them in parts"; exit 0; }
+          run=$(curl -fsS --retry 3 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts?name=gate-std-answers-$key&per_page=10" |
+            jq -r '[.artifacts[] | select(.expired == false)] | first | .workflow_run.id // empty') || run=
+          [ -n "$run" ] && echo "std answers: run $run kept answers of key $key — every share lays those" || echo "std answers: no run kept answers of key $key — the shares make them in parts"
+          echo "run=$run" >> "$GITHUB_OUTPUT"
       - name: slices
         id: slices
         run: |
@@ -245,9 +261,12 @@ jobs:
           if [ -n '${{ steps.reuse.outputs.whole }}' ]; then dealt=
           elif [ -n '${{ steps.reuse.outputs.run }}' ]; then dealt=$(sh tools/gate.sh shares "$GATE_SHARES" "$GATE_SHARE_SECONDS" | awk '{ l = $1; for (i = 2; i <= NF; i++) if ($i ~ /^cost-/) l = l " " $i; if (l != $1) print l }')
           else dealt=$(sh tools/gate.sh shares "$GATE_SHARES" "$GATE_SHARE_SECONDS"); fi
-          # ONE POOL: R1 made everything a share lays before any share starts, so every slice but the answers'
-          # makers (run on R1 itself) is dealt across the five shares
+          # the snapshot answers' maker runs on the build runner, so it is no share's
           dealt=$(printf '%s\n' "$dealt" | grep -vE '^share-0+ ' || :)
+          # THE MAKERS lead the shares: a part of the std answers each, where no run kept them, and the suites and
+          # the dev server where a slice wants them (tools/gate.sh `with_makers`)
+          dealt=$(printf '%s\n' "$dealt" | sh tools/gate.sh with-makers '${{ steps.answers_keyed.outputs.run }}')
+          echo "makers=$(printf '%s\n' "$dealt" | tr ' ' '\n' | grep -E '^(std-answers-[0-9]+of[0-9]+|make-[a-z-]+)$' | json)" >> "$GITHUB_OUTPUT"
           echo "shares=$(printf '%s\n' "$dealt" | lines)" >> "$GITHUB_OUTPUT"
           ! printf '%s\n' "$dealt" | grep -qE ' (ui-board|ui-browser|storyboard|pkgs-dev-[0-9]+)( |$)' || echo "dev=1" >> "$GITHUB_OUTPUT"
           echo "browser_shares=$(printf '%s\n' "$dealt" | { grep -E ' keepers-(b|wasm|tw)( |-|$)' || :; } | lines | jq -c 'map(.name)')" >> "$GITHUB_OUTPUT"
@@ -262,25 +281,9 @@ jobs:
           path: build/gate/compiler-*.tar.gz
           retention-days: 3
           if-no-files-found: error
-      # THE STD ANSWERS UNDER THEIR KEY (tools/gate.sh std-answers-key: the pack's compiler, their writer, std's
-      # sources): where an earlier run kept answers of this key, every share lays those and std-answers makes none
-      - name: keyed std answers
-        id: answers_keyed
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          key=$(sh tools/gate.sh std-answers-key) || key=
-          echo "key=$key" >> "$GITHUB_OUTPUT"
-          [ -n "$key" ] || { echo "std answers: no compiler to key them by — the std-answers job makes them"; exit 0; }
-          run=$(curl -fsS --retry 3 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
-            "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts?name=gate-std-answers-$key&per_page=10" |
-            jq -r '[.artifacts[] | select(.expired == false)] | first | .workflow_run.id // empty') || run=
-          [ -n "$run" ] && echo "std answers: run $run kept answers of key $key — every share lays those" || echo "std answers: no run kept answers of key $key — the std-answers job makes them"
-          echo "run=$run" >> "$GITHUB_OUTPUT"
-
-  # THE BUILD RUNNER: what the shares lay, made once after the seed packed generation 1 — HEAD's std
-  # answers, the suites and the dev server first, then generation 2 held to generation 1, the census
-  # compiler, the snapshot's answers and the warm store. Each share waits for what its own slices lay.
+  # THE BUILD RUNNER: what the cost slices lay, made once after the seed packed generation 1 — generation 2
+  # held to generation 1, the census compiler, the snapshot's answers and the warm store. The std answers,
+  # the suites and the dev server are the shares' own makers, and a slice waits for what it lays alone.
   build:
     needs: [seed]
     if: needs.seed.result == 'success' && needs.seed.outputs.whole == ''
@@ -296,47 +299,8 @@ jobs:
         with: { name: gate-pack, path: pack }
       - name: unpack
         run: sh tools/gate.sh unpack pack/compiler-${{ needs.seed.outputs.sha8 }}.tar.gz
-      # HEAD'S STD ANSWERS, made once by generation 1 where no run kept them under their key
-      - if: needs.seed.outputs.whole == '' && needs.seed.outputs.answers_run == ''
-        name: std answers
-        run: sh tools/gate.sh std-answers
-      - if: needs.seed.outputs.whole == '' && needs.seed.outputs.answers_run == ''
-        uses: actions/upload-artifact@v4
-        with: { name: gate-std-answers, path: build/gate/std-answers-*.tar.gz, retention-days: 3, if-no-files-found: error }
-      - if: needs.seed.outputs.whole == '' && needs.seed.outputs.answers_run == '' && needs.seed.outputs.answers_key != ''
-        uses: actions/upload-artifact@v4
-        with: { name: "gate-std-answers-${{ needs.seed.outputs.answers_key }}", path: build/gate/std-answers-*.tar.gz, retention-days: 7, if-no-files-found: ignore }
-      # THE SUITES, std-avrac's and the cli's, made once for every share
-      - if: needs.seed.outputs.reuse == ''
-        name: suites
-        id: suites
-        timeout-minutes: 30
-        run: |
-          if curl -fsSL --retry 3 -o by-file.tar.gz https://github.com/avra-lang/avra/releases/download/gate-builder/by-file.tar.gz \
-              && tar -tzf by-file.tar.gz | awk '$0 !~ /^[a-z0-9-]+\.path-(costs|peaks)$/ { bad = 1 } END { exit bad }'; then
-            mkdir -p build/gate/by-file && tar -xzf by-file.tar.gz -C build/gate/by-file
-          fi
-          rm -f by-file.tar.gz
-          for p in std-avrac cli; do
-            sh tools/gate.sh suites $p || { find build/gate/suites -type f -exec sh -c 'echo "== $1"; tail -60 "$1"' _ {} \; ; exit 1; }
-          done
-          echo "made=1" >> "$GITHUB_OUTPUT"
-      - if: steps.suites.outputs.made == '1'
-        uses: actions/upload-artifact@v4
-        with: { name: gate-suites-all, path: build/gate/suites-*.tar.gz, retention-days: 3, if-no-files-found: error }
-      # THE DEV SERVER, built once for every share that serves a page
-      - if: needs.seed.outputs.dev == '1'
-        name: dev server
-        run: |
-          sh tools/gate.sh dev && exit 0
-          find build/gate/dev -type f -exec sh -c 'echo "== $1"; tail -60 "$1"' _ {} \;
-          exit 1
-      - if: needs.seed.outputs.dev == '1'
-        uses: actions/upload-artifact@v4
-        with: { name: gate-dev, path: build/gate/dev-*.tar.gz, retention-days: 3, if-no-files-found: error }
-      # R1, THE ONE BUILD RUNNER: generation 2 held to generation 1, the census compiler and both sets of the
-      # snapshot's answers, the warm store, HEAD's std answers, the suites and the dev server, each made once on
-      # this runner after generation 1, so the five shares start with everything they lay
+      # R1, THE ONE BUILD RUNNER: generation 2 held to generation 1, the census compiler, the snapshot's
+      # answers and the warm store, each made once on this runner after generation 1
       - name: generation 2
         id: gen2
         if: needs.seed.outputs.reuse == ''
@@ -577,16 +541,13 @@ jobs:
         with: { name: gate-pack, path: pack }
       - name: unpack
         run: sh tools/gate.sh unpack pack/compiler-${{ needs.seed.outputs.sha8 }}.tar.gz
-      # THE STD ANSWERS the std-answers job made, or an earlier run of their key kept, laid by `share` into the tree
-      # every slice copies; the answers' shares start beside the job that makes them and read none
+      # THE STD ANSWERS an earlier run of their key kept, laid by `share` into the tree every slice copies; where
+      # none did, every share makes a part and joins them all
       - if: needs.seed.outputs.answers_run != ''
         uses: actions/download-artifact@v4
         with: { name: "gate-std-answers-${{ needs.seed.outputs.answers_key }}", path: build/gate, run-id: "${{ needs.seed.outputs.answers_run }}", github-token: "${{ secrets.GITHUB_TOKEN }}" }
-      # THE SUITES THE SEED MADE, laid where every slice's tree copy finds them (`suites_laid`): a part runs
-      # its share of each package's whole suite and makes none
-      # WHAT THE SHARE HOLDS decides what it lays before its slices run: the census compiler for a counted
-      # cost part or the answers, the landing's cost runs for any cost slice, the browser's machine for a
-      # browser keeper, and each set of std answers a slice of it makes
+      # WHAT THE SHARE HOLDS: the landing's cost runs for any cost slice, the browser's machine for a browser
+      # keeper, and what its makers make and its slices wait for (tools/gate.sh `holds`)
       - name: holds
         id: holds
         run: |
@@ -596,56 +557,9 @@ jobs:
           held=$(for s in "$@"; do printf '%s\n' "$s"; done)
           holds() { printf '%s\n' "$held" | grep -qE "$1"; }
           ! holds '^cost-' || echo "cost=1" >> "$GITHUB_OUTPUT"
-          [ -z "$(printf '%s\n' "$held" | grep -E '^cost-' | grep -vE '^cost-matrix-.*$')" ] || echo "census=1" >> "$GITHUB_OUTPUT"
           ! holds '^keepers-(b|wasm|tw)(-|$)' || echo "browser=1" >> "$GITHUB_OUTPUT"
-          ! holds '^(ui-board|ui-browser|storyboard|pkgs-dev-[0-9]+)$' || echo "dev=1" >> "$GITHUB_OUTPUT"
-          ! holds '^cost-warm-edits-' || echo "store=1" >> "$GITHUB_OUTPUT"
-          ! holds '^cost-answers$' || echo "answers=1" >> "$GITHUB_OUTPUT"
-          ! holds '^(avrac|cli)-' || echo "suites=1" >> "$GITHUB_OUTPUT"
-          [ "$(sh tools/gate.sh tier "$@")" != answers ] || echo "lays=1" >> "$GITHUB_OUTPUT"
+          sh tools/gate.sh holds "$@" | tee -a "$GITHUB_OUTPUT"
           echo "gate: ${{ matrix.share.name }} ${{ matrix.share.slices }}"
-      # WHAT THE BUILD RUNNER MAKES, waited for by name in this run: each share starts once the seed packed,
-      # and waits only for what its own slices lay
-      - name: wait for the build runner
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          want() {
-            i=0
-            until [ "$(curl -fsS --retry 3 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
-                "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?name=$1" | jq -r '.total_count // 0')" -gt 0 ]; do
-              state=$(curl -fsS --retry 3 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
-                "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" | jq -r '[.jobs[] | select(.name == "build")][0].status // "none"')
-              [ "$state" != completed ] || { echo "wait: the build runner ended without making $1"; exit 1; }
-              i=$((i + 1)); [ "$i" -lt 600 ] || { echo "wait: $1 not made in 150 min"; exit 1; }
-              sleep 15
-            done
-            echo "wait: $1 made, after $((i * 15)) s"
-          }
-          [ -n '${{ needs.seed.outputs.answers_run }}' ] || want gate-std-answers
-          [ '${{ steps.holds.outputs.suites }}' != 1 ] || want gate-suites-all
-          [ '${{ steps.holds.outputs.dev }}' != 1 ] || want gate-dev
-          [ '${{ steps.holds.outputs.census }}' != 1 ] || want gate-census
-          [ '${{ steps.holds.outputs.store }}' != 1 ] || want gate-cost-store
-          [ '${{ steps.holds.outputs.lays }}' != 1 ] || want gate-cost-answers-made
-      - if: needs.seed.outputs.answers_run == ''
-        uses: actions/download-artifact@v4
-        with: { name: gate-std-answers, path: build/gate }
-      - if: steps.holds.outputs.suites == '1'
-        uses: actions/download-artifact@v4
-        with: { pattern: gate-suites-*, path: build/gate, merge-multiple: true }
-      - if: steps.holds.outputs.census == '1'
-        uses: actions/download-artifact@v4
-        with: { name: gate-census, path: census }
-      - if: steps.holds.outputs.dev == '1'
-        uses: actions/download-artifact@v4
-        with: { name: gate-dev, path: build/gate }
-      - if: steps.holds.outputs.store == '1'
-        uses: actions/download-artifact@v4
-        with: { name: gate-cost-store, path: build }
-      - name: census compiler
-        if: steps.holds.outputs.census == '1'
-        run: tar -xzf census/census-${{ needs.seed.outputs.sha8 }}.tar.gz
       # THE LANDING'S COST RUNS, each carrying the key it was measured under (tools/gate.sh `measure_key`):
       # a part whose key this tree holds too is judged over the landed run instead of measured again. They
       # come from the `gate-builder` release alone, which only a landing writes, never another gate's run
@@ -677,58 +591,178 @@ jobs:
         with:
           path: build/playwright
           key: playwright-${{ steps.browser.outputs.playwright }}-webkit-browsers
-      # THE ANSWERS THE ANSWERS' SHARE MADE, laid where the slices that lay them read them
-      - if: steps.holds.outputs.lays == '1'
-        uses: actions/download-artifact@v4
-        continue-on-error: true
-        with: { pattern: "gate-cost-answers-made*", path: made-answers, merge-multiple: true }
-      - if: steps.holds.outputs.lays == '1'
-        name: the answers made
+      # THE SLICES, run in the background from here on (tools/gate.sh `share`), each starting the moment what it
+      # waits for stands; the steps below hand it what this share makes to the others, and what the others make
+      # to it, in an order no wait of one share can close on another's: the std answers' parts first, then the
+      # makers' suites and dev server, then what the build runner makes
+      # THE SUITES' MAKERS carry the costs and peaks the last landing kept by spec file
+      - if: steps.holds.outputs.make_suites_std_avrac == '1' || steps.holds.outputs.make_suites_cli == '1'
+        name: the landing's suite costs
         run: |
-          for t in made-answers/*.tar.gz; do
-            [ -f "$t" ] || { echo "answers: the answers' share made none — each slice that lays them makes its own"; continue; }
-            tar -tzf "$t" | awk '$0 !~ /^cost-answers(-gen2)?(\/|$)/ { bad = 1 } END { exit bad }' || { echo "answers: $t holds a path outside the answers — not laid"; continue; }
-            mkdir -p build && tar -xzf "$t" -C build && echo "answers: $t laid down"
-          done
-      # THE SNAPSHOT'S STD ANSWERS, for the share that makes them: first any run's of this key, else the
-      # landed run's beside the builder; laid down, `std_answers.sh` judges them by their own content key
-      - name: keyed answers
-        id: answers
-        if: steps.holds.outputs.answers == '1'
+          if curl -fsSL --retry 3 -o by-file.tar.gz https://github.com/avra-lang/avra/releases/download/gate-builder/by-file.tar.gz \
+              && tar -tzf by-file.tar.gz | awk '$0 !~ /^[a-z0-9-]+\.path-(costs|peaks)$/ { bad = 1 } END { exit bad }'; then
+            mkdir -p build/gate/by-file && tar -xzf by-file.tar.gz -C build/gate/by-file
+          fi
+          rm -f by-file.tar.gz
+      - name: start
+        run: |
+          mkdir -p gate-kept build/gate/in
+          setsid sh -c 'echo $$ > gate-kept/share.pid; sh tools/gate.sh share "$@" > gate-kept/share.log 2>&1; echo $? > gate-kept/share.status' share ${{ matrix.share.name }} ${{ matrix.share.slices }} < /dev/null > /dev/null 2>&1 &
+          echo "gate: ${{ matrix.share.name }} runs its slices beside this job's fetches and uploads"
+      - if: ${{ !cancelled() && steps.holds.outputs.make_answers == '1' }}
+        id: made_answers
+        continue-on-error: true
+        run: sh tools/gate.sh made-waited answers
+      - if: ${{ !cancelled() && steps.made_answers.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with: { name: "gate-std-answers-part-${{ steps.holds.outputs.part }}", path: "gate-kept/made/answers/*.tar.gz", retention-days: 3, if-no-files-found: error }
+      - if: ${{ !cancelled() && steps.made_answers.outcome == 'failure' }}
+        run: mkdir -p never && echo answers > never/answers
+      - if: ${{ !cancelled() && steps.made_answers.outcome == 'failure' }}
+        uses: actions/upload-artifact@v4
+        with: { name: "gate-never-answers-${{ matrix.share.name }}", path: never/, retention-days: 3 }
+      - if: ${{ !cancelled() && steps.holds.outputs.need_answers == '1' }}
+        id: wait_answers
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          name="gate-cost-answers-$(sh tools/work built-from . | cut -d' ' -f1)-$(sha256sum tools/census_compiler.sh | cut -c1-16)"
-          echo "name=$name" >> "$GITHUB_OUTPUT"
-          run=$(curl -fsS --retry 3 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
-            "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts?name=$name&per_page=10" |
-            jq -r '[.artifacts[] | select(.expired == false)] | first | .workflow_run.id // empty') || run=
-          [ -n "$run" ] && echo "answers: run $run kept $name" || echo "answers: no run kept $name"
-          echo "run=$run" >> "$GITHUB_OUTPUT"
-      - if: steps.answers.outputs.run != ''
+        run: sh tools/gate.sh awaited 'gate-std-answers-part-*' ${{ steps.holds.outputs.parts }} answers
+      - if: ${{ !cancelled() && steps.wait_answers.outcome == 'success' }}
+        id: get_answers
+        continue-on-error: true
         uses: actions/download-artifact@v4
-        with: { name: "${{ steps.answers.outputs.name }}", path: keyed-answers, run-id: "${{ steps.answers.outputs.run }}", github-token: "${{ secrets.GITHUB_TOKEN }}" }
-      - name: cost answers
-        if: steps.holds.outputs.answers == '1' && steps.answers.outputs.run == ''
-        run: |
-          # under program's key, never replaced; where that key has none, the release's cost-answers.tar.gz, said
-          landed='${{ needs.seed.outputs.landed }}'
-          asset="cost-answers-$landed.tar.gz"
-          if [ -z "$landed" ] || ! curl -fsSL --retry 3 -o cost-answers.tar.gz "https://github.com/avra-lang/avra/releases/download/gate-builder/$asset"; then
-            echo "cost answers: program's key ${landed:-unread} has none of its own yet — the release's cost-answers.tar.gz, which a landing may be replacing"
-            asset=cost-answers.tar.gz
-            curl -fsSL --retry 3 -o cost-answers.tar.gz "https://github.com/avra-lang/avra/releases/download/gate-builder/$asset" || rm -f cost-answers.tar.gz
-          fi
-          if [ -f cost-answers.tar.gz ] \
-              && tar -tzf cost-answers.tar.gz | awk '$0 !~ /^cost-answers(\/|$)/ { bad = 1 } END { exit bad }'; then
-            mkdir -p build && tar -xzf cost-answers.tar.gz -C build && echo "cost answers: the release's $asset, laid down"
-          else
-            echo "cost answers: the release holds none this gate can read — the slice writes them"
-          fi
-          rm -f cost-answers.tar.gz
+        with: { pattern: gate-std-answers-part-*, path: build/gate/in/answers, merge-multiple: true }
+      - if: ${{ !cancelled() && steps.holds.outputs.need_answers == '1' }}
+        run: mkdir -p build/gate/in && if [ '${{ steps.get_answers.outcome }}' = success ]; then touch build/gate/in/answers.done; else touch build/gate/in/answers.never; fi
+      - if: ${{ !cancelled() && steps.holds.outputs.make_dev == '1' }}
+        id: made_dev
+        continue-on-error: true
+        run: sh tools/gate.sh made-waited dev
+      - if: ${{ !cancelled() && steps.made_dev.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with: { name: "gate-dev", path: "gate-kept/made/dev/*.tar.gz", retention-days: 3, if-no-files-found: error }
+      - if: ${{ !cancelled() && steps.made_dev.outcome == 'failure' }}
+        run: mkdir -p never && echo dev > never/dev
+      - if: ${{ !cancelled() && steps.made_dev.outcome == 'failure' }}
+        uses: actions/upload-artifact@v4
+        with: { name: "gate-never-dev-${{ matrix.share.name }}", path: never/, retention-days: 3 }
+      - if: ${{ !cancelled() && steps.holds.outputs.make_suites_cli == '1' }}
+        id: made_suites_cli
+        continue-on-error: true
+        run: sh tools/gate.sh made-waited suites-cli
+      - if: ${{ !cancelled() && steps.made_suites_cli.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with: { name: "gate-suites-cli", path: "gate-kept/made/suites-cli/*.tar.gz", retention-days: 3, if-no-files-found: error }
+      - if: ${{ !cancelled() && steps.made_suites_cli.outcome == 'failure' }}
+        run: mkdir -p never && echo suites-cli > never/suites-cli
+      - if: ${{ !cancelled() && steps.made_suites_cli.outcome == 'failure' }}
+        uses: actions/upload-artifact@v4
+        with: { name: "gate-never-suites-cli-${{ matrix.share.name }}", path: never/, retention-days: 3 }
+      - if: ${{ !cancelled() && steps.holds.outputs.make_suites_std_avrac == '1' }}
+        id: made_suites_std_avrac
+        continue-on-error: true
+        run: sh tools/gate.sh made-waited suites-std-avrac
+      - if: ${{ !cancelled() && steps.made_suites_std_avrac.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with: { name: "gate-suites-std-avrac", path: "gate-kept/made/suites-std-avrac/*.tar.gz", retention-days: 3, if-no-files-found: error }
+      - if: ${{ !cancelled() && steps.made_suites_std_avrac.outcome == 'failure' }}
+        run: mkdir -p never && echo suites-std-avrac > never/suites-std-avrac
+      - if: ${{ !cancelled() && steps.made_suites_std_avrac.outcome == 'failure' }}
+        uses: actions/upload-artifact@v4
+        with: { name: "gate-never-suites-std-avrac-${{ matrix.share.name }}", path: never/, retention-days: 3 }
+      - if: ${{ !cancelled() && steps.holds.outputs.need_dev == '1' }}
+        id: wait_dev
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: sh tools/gate.sh awaited 'gate-dev' 1 dev
+      - if: ${{ !cancelled() && steps.wait_dev.outcome == 'success' }}
+        id: get_dev
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with: { name: gate-dev, path: build/gate/in/dev }
+      - if: ${{ !cancelled() && steps.holds.outputs.need_dev == '1' }}
+        run: mkdir -p build/gate/in && if [ '${{ steps.get_dev.outcome }}' = success ]; then touch build/gate/in/dev.done; else touch build/gate/in/dev.never; fi
+      - if: ${{ !cancelled() && steps.holds.outputs.need_suites_cli == '1' }}
+        id: wait_suites_cli
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: sh tools/gate.sh awaited 'gate-suites-cli' 1 suites-cli
+      - if: ${{ !cancelled() && steps.wait_suites_cli.outcome == 'success' }}
+        id: get_suites_cli
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with: { name: gate-suites-cli, path: build/gate/in/suites-cli }
+      - if: ${{ !cancelled() && steps.holds.outputs.need_suites_cli == '1' }}
+        run: mkdir -p build/gate/in && if [ '${{ steps.get_suites_cli.outcome }}' = success ]; then touch build/gate/in/suites-cli.done; else touch build/gate/in/suites-cli.never; fi
+      - if: ${{ !cancelled() && steps.holds.outputs.need_suites_std_avrac == '1' }}
+        id: wait_suites_std_avrac
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: sh tools/gate.sh awaited 'gate-suites-std-avrac' 1 suites-std-avrac
+      - if: ${{ !cancelled() && steps.wait_suites_std_avrac.outcome == 'success' }}
+        id: get_suites_std_avrac
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with: { name: gate-suites-std-avrac, path: build/gate/in/suites-std-avrac }
+      - if: ${{ !cancelled() && steps.holds.outputs.need_suites_std_avrac == '1' }}
+        run: mkdir -p build/gate/in && if [ '${{ steps.get_suites_std_avrac.outcome }}' = success ]; then touch build/gate/in/suites-std-avrac.done; else touch build/gate/in/suites-std-avrac.never; fi
+      - if: ${{ !cancelled() && steps.holds.outputs.need_census == '1' }}
+        id: wait_census
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: sh tools/gate.sh awaited 'gate-census' 1 census build
+      - if: ${{ !cancelled() && steps.wait_census.outcome == 'success' }}
+        id: get_census
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with: { name: gate-census, path: build/gate/in/census }
+      - if: ${{ !cancelled() && steps.holds.outputs.need_census == '1' }}
+        run: mkdir -p build/gate/in && if [ '${{ steps.get_census.outcome }}' = success ]; then touch build/gate/in/census.done; else touch build/gate/in/census.never; fi
+      - if: ${{ !cancelled() && steps.holds.outputs.need_store == '1' }}
+        id: wait_store
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: sh tools/gate.sh awaited 'gate-cost-store' 1 store build
+      - if: ${{ !cancelled() && steps.wait_store.outcome == 'success' }}
+        id: get_store
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with: { name: gate-cost-store, path: build/gate/in/store }
+      - if: ${{ !cancelled() && steps.holds.outputs.need_store == '1' }}
+        run: mkdir -p build/gate/in && if [ '${{ steps.get_store.outcome }}' = success ]; then touch build/gate/in/store.done; else touch build/gate/in/store.never; fi
+      - if: ${{ !cancelled() && steps.holds.outputs.need_cost_answers == '1' }}
+        id: wait_cost_answers
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: sh tools/gate.sh awaited 'gate-cost-answers-made' 1 cost-answers build
+      - if: ${{ !cancelled() && steps.wait_cost_answers.outcome == 'success' }}
+        id: get_cost_answers
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with: { name: gate-cost-answers-made, path: build/gate/in/cost-answers }
+      - if: ${{ !cancelled() && steps.holds.outputs.need_cost_answers == '1' }}
+        run: mkdir -p build/gate/in && if [ '${{ steps.get_cost_answers.outcome }}' = success ]; then touch build/gate/in/cost-answers.done; else touch build/gate/in/cost-answers.never; fi
       - name: ${{ steps.holds.outputs.name }}
+        if: ${{ !cancelled() }}
         timeout-minutes: 85
-        run: sh tools/gate.sh share ${{ matrix.share.name }} ${{ matrix.share.slices }}
+        run: |
+          touch build/gate/in/.all
+          while [ ! -e gate-kept/share.status ]; do
+            kill -0 "$(cat gate-kept/share.pid 2> /dev/null)" 2> /dev/null || { sleep 2; [ -e gate-kept/share.status ] && break; cat gate-kept/share.log; echo "gate: the share's slices ended with no status — its runner was stopped"; exit 1; }
+            sleep 5
+          done
+          cat gate-kept/share.log
+          exit "$(cat gate-kept/share.status)"
+      # THE STD ANSWERS JOINED, under their key for the next run of it: the first part's share keeps them
+      - if: always() && steps.holds.outputs.part == '1' && needs.seed.outputs.answers_key != ''
+        uses: actions/upload-artifact@v4
+        with: { name: "gate-std-answers-${{ needs.seed.outputs.answers_key }}", path: build/gate/std-answers-*.tar.gz, retention-days: 7, if-no-files-found: ignore }
       # WHAT THE SHARE MADE FOR A LANDING TO PUBLISH, judged by the making slice's own verdict, never by the
       # job's: a share whose cost slices moved fails, and the verdict accepts those moves and lands the run
       - name: made
@@ -737,37 +771,11 @@ jobs:
         run: |
           made() { grep -qs " PASS " "gate-kept/verdict/$2" && echo "$1=1" >> "$GITHUB_OUTPUT" || :; }
           made build build
-          made answers cost-answers
       - if: always() && steps.made.outputs.build == '1' && hashFiles('gate-kept/builder-store.tar.gz') != ''
         uses: actions/upload-artifact@v4
         with:
           name: gate-builder-store
           path: gate-kept/builder-store.tar.gz
-          retention-days: 7
-          if-no-files-found: ignore
-      # THE ANSWERS THIS RUN STANDS ON, for a landing to publish beside the builder as cost-answers.tar.gz,
-      # and each under its key for the next run of that key
-      - if: always() && steps.made.outputs.answers == '1'
-        run: tar -czf cost-answers.tar.gz -C build cost-answers
-      - if: always() && steps.made.outputs.answers == '1'
-        uses: actions/upload-artifact@v4
-        with:
-          name: gate-cost-answers-made
-          path: cost-answers.tar.gz
-          retention-days: 3
-          if-no-files-found: ignore
-      - if: always() && steps.made.outputs.answers == '1'
-        uses: actions/upload-artifact@v4
-        with:
-          name: gate-cost-answers
-          path: cost-answers.tar.gz
-          retention-days: 7
-          if-no-files-found: ignore
-      - if: always() && steps.made.outputs.answers == '1' && steps.answers.outputs.name != ''
-        uses: actions/upload-artifact@v4
-        with:
-          name: ${{ steps.answers.outputs.name }}
-          path: cost-answers.tar.gz
           retention-days: 7
           if-no-files-found: ignore
       - if: always()
@@ -845,7 +853,8 @@ jobs:
           # the seed's slices, read as the JSON array they are; a list that is none, or names nothing, is no table
           slices=$(echo '${{ needs.seed.outputs.slices }}' | jq -r '.[]') || { echo "gate: the seed's slice list is no JSON array"; exit 1; }
           [ -n "$slices" ] || { echo "gate: the seed named no slice, so no verdict was read"; exit 1; }
-          for s in $slices $([ -n "$reuse" ] || echo gen2) macos-link; do
+          makers=$(echo '${{ needs.seed.outputs.makers }}' | jq -r '.[]?' 2> /dev/null) || makers=
+          for s in $slices $makers $([ -n "$reuse" ] || echo gen2) macos-link; do
             case $s in cost-*) [ -z "$whole" ] ;; *) [ -z "$reuse" ] ;; esac || [ -f "verdicts/$s" ] || cp "reused/$s" "verdicts/$s" 2> /dev/null || :
             line=$(cat "verdicts/$s" 2>/dev/null || echo "GATE $s - FAIL rows=0 failed=0 0s (no verdict)")
             verdict=$(echo "$line" | awk '{ print $4 }')

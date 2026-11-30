@@ -37,6 +37,7 @@ export AVRA_WORK_AHEAD_OFF=1
 if [ "${1:-}" = --one ]; then
     avra=$2; p=$3; out=$4; job="$5/$(basename "$3")"
     mkdir -p "$job/verdict"
+    took_from=$(date +%s)
     # THE WAVE'S HEAVIEST JOB WORKS AHEAD: it outlasts the rest, and works alone once they're done, so it
     # takes the cores its memory admits beside them, and works out its answers beside its verdict — the
     # check keeps what it shares in a machine store of its own, never in `out`, so what the answers lay
@@ -62,6 +63,7 @@ if [ "${1:-}" = --one ]; then
     case " ${STD_ANSWERS_COMPACT_AFTER:-} " in
         *" $(basename "$p") "*) (cd "$job" && AVRA_CACHE_DIR="$job" AVRA_MACHINE_STORE_DIR="$out" "$avra" cache clean >/dev/null 2>&1) ;;
     esac
+    echo "std_answers: $(basename "$p") took $(( $(date +%s) - took_from ))s" >&2
     exit 0
 fi
 [ $# -ge 3 ] || { sed -n 2,10p "$0"; exit 2; }
