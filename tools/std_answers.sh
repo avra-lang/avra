@@ -11,7 +11,8 @@
 # fuzz, soak and gallery packages are its harnesses, never a program's import — but in a checkout the
 # compiler is a program's import (cli's), so STD_ANSWERS_COMPILER=1 judges std-avrac too. Prints one
 # line: how many packages, how many packs, how many kilobytes.
-# THE ANSWERS ARE KEYED BY WHAT MADE THEM: the compiler's bytes, this writer's, where std and `out`
+# THE ANSWERS ARE KEYED BY WHAT MADE THEM: the compiler's queries (`avra cache print`, the print its own
+# store keys answers by, so a twin built otherwise keeps them), this writer's bytes, where std and `out`
 # stand, and every file of the packages judged. Where `out` holds answers of that key, they stand as they are and
 # nothing is worked out; any of it moved, and every package is judged again, since a package's
 # verdict reads the packages it uses.
@@ -77,12 +78,13 @@ judged() {
 # `$1` as it stands beside std: under std's parent, its path from there (`build/answers` in a checkout, `answers` in an
 # install); anywhere else, as written
 beside_std() { case $1 in "$(dirname "$std")"/*) echo "${1#"$(dirname "$std")"/}" ;; *) echo "$1" ;; esac; }
-# the key of what the answers are made from: the compiler's bytes, this writer's, where `out` stands beside std, and
+# the key of what the answers are made from: the compiler's queries' print (its bytes, where it prints none), this
+# writer's bytes, where `out` stands beside std, and
 # every judged file by its path in std — never where the tree stands, so a tree copied to another path keeps its
 # answers, as the reader holds each answer to what it read wherever it was kept
 keyed() {
     {
-        sha256sum < "$avra"
+        "$avra" cache print 2> /dev/null || sha256sum < "$avra"
         sha256sum < "$0"
         echo "$(basename "$std") $(beside_std "$out")"
         (cd "$std" && for p in $(judged); do find "$(basename "$p")/" -name .avra-cache -prune -o -type f -print; done | LC_ALL=C sort | xargs sha256sum)
