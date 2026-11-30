@@ -64,14 +64,14 @@ if [ "$key" = 1 ]; then
     # EACH FILE AS IT STANDS: its blob hashed from the tree (one `hash-object` for all), written in the
     # index's own line, so a clean tree keys exactly as its commit does and an edit moves the key; a file
     # git tracks and the tree no longer holds is left out, as a build would find it
-    present=$(printf '%s\n' "$files" | cut -f2 | while IFS= read -r p; do [ ! -f "$p" ] || printf '%s\n' "$p"; done)
-    [ -n "$present" ] || { echo "compiler_paths: no compiler source stands here" >&2; exit 1; }
-    blobs=$(printf '%s\n' "$present" | git hash-object --stdin-paths)
-    awk -v P="$present" -v B="$blobs" -v F="$files" 'BEGIN {
-        n = split(P, p, "\n"); split(B, b, "\n"); for (i = 1; i <= n; i++) sha[p[i]] = b[i]
-        n = split(F, f, "\n")
-        for (i = 1; i <= n; i++) { split(f[i], t, "\t"); if (!(t[2] in sha)) continue; split(t[1], m, " "); printf "%s %s 0\t%s\n", m[1], sha[t[2]], t[2] }
-    }' | git hash-object --stdin
+    lines=$(printf '%s\n' "$files" | while IFS= read -r l; do [ ! -f "${l#*	}" ] || printf '%s\n' "$l"; done)
+    [ -n "$lines" ] || { echo "compiler_paths: no compiler source stands here" >&2; exit 1; }
+    scratch=$(mktemp -d "${TMPDIR:-/tmp}/compiler_paths.XXXXXX")
+    printf '%s\n' "$lines" | cut -d' ' -f1 > "$scratch/modes"
+    printf '%s\n' "$lines" | cut -f2 > "$scratch/paths"
+    git hash-object --stdin-paths < "$scratch/paths" > "$scratch/blobs"
+    paste "$scratch/modes" "$scratch/blobs" "$scratch/paths" | awk -F'\t' '{ printf "%s %s 0\t%s\n", $1, $2, $3 }' | git hash-object --stdin
+    rm -rf "$scratch"
 else
     paths
 fi
