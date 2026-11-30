@@ -273,6 +273,7 @@ use @std.process.{
     exit,
     inherited,
     minimal,
+    status_of,
     tool as process_tool,
     tool_at,
 }
@@ -978,9 +979,13 @@ type BinaryAsked = {
     tools: List<string> = [],
     /// The program test it is built as, as the case runner runs one; absent for the program itself.
     case: CaseHeard? = null,
+    /// Where its buckets are planned for a fresh image of this compiler to make, each handed to it as
+    /// octets; empty where they are made by processes forked here.
+    plan: string = "",
 }
 
 /// A program test as the case runner holds it: the name it is said by, and what it must print.
+@codec
 type CaseHeard = { label: string, expected: string }
 
 /// HOW THE PROGRAM LAYER MAKES A BINARY: the level its objects are emitted at, as clang spells it;
@@ -3375,6 +3380,8 @@ fn case_native_differs(
     let own = staged_beside(stem)
     let words = packaged.words.concat(pool_words(true))
     let runtime = native_runtime(true)
+    let plan = "${stem}.built/plan"
+    let _ = removed_tree(plan)
     let asked = BinaryAsked {
         entry: file,
         compiler: compiler_identity(),
@@ -3388,8 +3395,11 @@ fn case_native_differs(
         runtime: runtime,
         tools: tools_marked([link_compiler()]),
         case: case,
+        plan: plan,
     }
-    let differs = match binary_made(engine, asked) {
+    let made = binary_made(engine, asked)
+    let _ = removed_tree(plan)
+    let differs = match made {
         .Linked(kept, _stood) -> if file_placed(kept, own) { ran_natively(own) } else { didnt_run(unplaced()) },
         .Unmade(why, at) -> didnt_run("${why}, at ${at}"),
         .Unlinked(why) -> didnt_run(why),
@@ -3403,6 +3413,12 @@ fn didnt_run(why: string) -> string { "didn't run: ${why}" }
 
 /// Why a built binary never ran: it could not be placed where it runs.
 fn unplaced() -> string { "the binary could not be placed" }
+
+/// The fresh image handed `count` objects to make ended before it made them all.
+fn plan_unmade(count: int) -> string { "the process started to make ${count} objects did not make them all" }
+
+/// A process making a plan found no bucket where the plan names one.
+fn bucket_unplanned(i: int) -> string { "bucket ${i} of a plan could not be read where the plan names it" }
 
 /// Why the program didn't build at `stem`, absent when it did: emitted as an object, then linked
 /// as `packaged` links it, with the runtime.
@@ -3449,14 +3465,7 @@ fn bucket_kept(
             engine,
             "emit",
             Pass.Codegen,
-            () -> written_across(
-                (i: int) -> bucket_made_whole(engine, asked, shape, hashes, owed[i], seen),
-                owed,
-                bucket_weights(shape, owed),
-                opt_level(asked.opt),
-                asked.target,
-                most: ahead_count(),
-            ),
+            () -> owed_written(engine, asked, shape, hashes, owed, seen),
         )
         if emitted != null {
             if owed.any((o) -> !owed_lowers(engine, asked, shape, hashes, o, seen)) { return BuiltBinary.Unmade(lowering_moved(), spelled_file(asked.entry)) }
@@ -3598,6 +3607,133 @@ fn bucket_made_whole(
             asked.case,
         ),
     }
+}
+
+/// The objects `owed`, written: where `asked` names a plan, its buckets by a fresh image of this
+/// compiler, each handed to it as octets, and the frames here; else all of them by processes forked
+/// here. The first refusal, or null.
+fn owed_written(
+    engine: QueryEngine,
+    asked: BinaryAsked,
+    shape: ShapeAt,
+    hashes: List<HashAnswer>,
+    owed: List<Made>,
+    seen: SeenBodies,
+) -> string? {
+    let here = (made: List<Made>) -> written_across(
+        (i: int) -> bucket_made_whole(engine, asked, shape, hashes, made[i], seen),
+        made,
+        bucket_weights(shape, made),
+        opt_level(asked.opt),
+        asked.target,
+        most: ahead_count(),
+    )
+    if asked.plan.is_empty() { return here(owed) }
+    let frames = [o for o in owed if o.which is .Frames]
+    let buckets = [o for o in owed if !(o.which is .Frames)]
+    if !planned(engine, asked, shape, hashes, buckets, seen) { return here(owed) }
+    if !plan_made(asked.plan) { return plan_unmade(buckets.length) }
+    if frames.is_empty() { null } else { here(frames) }
+}
+
+/// The buckets `owed` planned under `asked.plan` for a fresh image to make: each bucket's ask as octets, then
+/// the index that names them; whether every one was written.
+fn planned(
+    engine: QueryEngine,
+    asked: BinaryAsked,
+    shape: ShapeAt,
+    hashes: List<HashAnswer>,
+    owed: List<Made>,
+    seen: SeenBodies,
+) -> bool {
+    let _ = make_dirs(asked.plan)
+    for i, o in owed {
+        let a = BucketPlan {
+            asked: bucket_asked(engine, asked.entry, shape, hashes, bucket_of(o), seen)!,
+            case: asked.case,
+        }
+        if write_bytes(bucket_plan_at(asked.plan, i), a.encoded_in(indexed_scope())) is .Err { return false }
+    }
+    let index = PlanIndex {
+        owed: owed,
+        weights: bucket_weights(shape, owed),
+        opt: opt_level(asked.opt),
+        target: asked.target,
+    }
+    write_bytes(plan_index_at(asked.plan), index.encoded_in(indexed_scope())) is .Ok
+}
+
+/// WHAT A PLAN HANDS ON OF ONE BUCKET: what the bucket asks, and the program test it runs as.
+@codec
+type BucketPlan = { asked: BucketAsked, case: CaseHeard? }
+
+/// The objects a plan hands on to make, the weight of each, and how each is emitted.
+@codec
+type PlanIndex = { owed: List<Made>, weights: List<int>, opt: int, target: string }
+
+/// Where bucket `i` of the plan under `dir` stands.
+fn bucket_plan_at(dir: string, i: int) -> string { joined_path(dir, "bucket-${i}") }
+
+/// Where the index of the plan under `dir` stands.
+fn plan_index_at(dir: string) -> string { joined_path(dir, "index") }
+
+/// The hand-off word a fresh image of this compiler makes a plan under.
+const PLAN_WORD: string = "@make-plan"
+
+/// The words that hand a fresh image the plan under `dir`.
+fn plan_words(dir: string) -> List<string> { [PLAN_WORD, dir] }
+
+/// The plan a hand-off's words name, absent where they name none.
+export fn plan_handed(words: List<string>) -> string? {
+    if words.length == 2 && words[0] == PLAN_WORD { words[1] } else { null }
+}
+
+/// The plan under `dir`, made by a fresh image of this compiler, which shares nothing this process
+/// grew: whether it made every object.
+fn plan_made(dir: string) -> bool {
+    let own? = own_binary() else { return false }
+    let t = match tool(own) { .Ok(t) -> t, .Err(_) -> { return false } }
+    // LICENSED input.live_process: a fresh image makes the objects this process planned, and no compile answer reads it
+    match (cmd(t, plan_words(dir)) with { env: inherited() }).outcome() {
+        .Ok(o) -> status_of(o.exit) == 0,
+        .Err(_) -> false,
+    }
+}
+
+/// The objects planned under `dir`, made by processes forked here, each decoding its own bucket:
+/// whether every one was written. With no plan there is nothing to make.
+export fn planned_written(dir: string) -> bool {
+    // LICENSED input.work_ahead: the plan this process's asker wrote for it, never an input of what is built
+    let octets = match read_bytes(plan_index_at(dir)) { .Ok(b) -> b, .Err(_) -> { return true } }
+    let index = match PlanIndex.decoded_in(indexed_scope(), octets) {
+        .Ok(p) -> p,
+        .Err(_) -> { return false },
+    }
+    written_across(
+        (i: int) -> bucket_planned(dir, i),
+        index.owed,
+        index.weights,
+        index.opt,
+        index.target,
+        most: ahead_count(),
+    ) == null
+}
+
+/// Bucket `i` of the plan under `dir`, decoded and made.
+fn bucket_planned(dir: string, i: int) -> Lowered {
+    let p = plan_read(dir, i)
+    if p == null { defect(bucket_unplanned(i)) }
+    bucket_cased(p!.asked, p!.case)
+}
+
+/// Bucket `i` of the plan under `dir`, decoded; absent where it could not be read.
+fn plan_read(dir: string, i: int) -> BucketPlan? {
+    // LICENSED input.work_ahead: the plan this process's asker wrote for it, never an input of what is built
+    let octets = match read_bytes(bucket_plan_at(dir, i)) {
+        .Ok(b) -> b,
+        .Err(_) -> { return null },
+    }
+    match BucketPlan.decoded_in(indexed_scope(), octets) { .Ok(p) -> p, .Err(_) -> null }
 }
 
 /// The bucket `a` asks for, made as `case` runs it where it is a program test's; else the program's own.
