@@ -65,6 +65,8 @@ jobs:
       last_shares: ${{ steps.slices.outputs.last_shares }}
       browser_shares: ${{ steps.slices.outputs.browser_shares }}
       pack_key: ${{ steps.keyed.outputs.key }}
+      answers_key: ${{ steps.answers_keyed.outputs.key }}
+      answers_run: ${{ steps.answers_keyed.outputs.run }}
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 2 }
@@ -253,6 +255,21 @@ jobs:
           path: build/gate/compiler-*.tar.gz
           retention-days: 3
           if-no-files-found: error
+      # THE STD ANSWERS UNDER THEIR KEY (tools/gate.sh std-answers-key: the pack's compiler, their writer, std's
+      # sources): where an earlier run kept answers of this key, every share lays those and std-answers makes none
+      - name: keyed std answers
+        id: answers_keyed
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          key=$(sh tools/gate.sh std-answers-key) || key=
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+          [ -n "$key" ] || { echo "std answers: no compiler to key them by — the std-answers job makes them"; exit 0; }
+          run=$(curl -fsS --retry 3 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/artifacts?name=gate-std-answers-$key&per_page=10" |
+            jq -r '[.artifacts[] | select(.expired == false)] | first | .workflow_run.id // empty') || run=
+          [ -n "$run" ] && echo "std answers: run $run kept answers of key $key — every share lays those" || echo "std answers: no run kept answers of key $key — the std-answers job makes them"
+          echo "run=$run" >> "$GITHUB_OUTPUT"
 
   # GENERATION 2, BUILT BESIDE THE SLICES: the seed's generation 1 runs every slice under a stamp held to
   # generation 2, and this job builds that generation and holds it to generation 1's bytes (tools/gate.sh
@@ -454,7 +471,7 @@ jobs:
   # compiler, but the slices that stand cold and the cold sample's twin (tools/gate.sh `stands_cold`)
   std-answers:
     needs: [seed]
-    if: needs.seed.outputs.shares != '[]'
+    if: needs.seed.outputs.shares != '[]' && needs.seed.outputs.answers_run == ''
     runs-on: ubuntu-latest
     container: *gate-image
     timeout-minutes: 30
@@ -475,6 +492,14 @@ jobs:
           path: build/gate/std-answers-*.tar.gz
           retention-days: 3
           if-no-files-found: error
+      # the same answers under their key, for every later gate of this compiler and this std
+      - if: needs.seed.outputs.answers_key != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: gate-std-answers-${{ needs.seed.outputs.answers_key }}
+          path: build/gate/std-answers-*.tar.gz
+          retention-days: 7
+          if-no-files-found: ignore
 
   suites:
     needs: [seed]
@@ -533,7 +558,7 @@ jobs:
   share:
     name: ${{ matrix.share.name }}
     needs: [seed, std-answers]
-    if: needs.seed.outputs.shares != '[]'
+    if: ${{ !cancelled() && needs.seed.result == 'success' && needs.seed.outputs.shares != '[]' && (needs['std-answers'].result == 'success' || needs['std-answers'].result == 'skipped') }}
     runs-on: ubuntu-latest
     container:
       image: ${{ contains(fromJSON(needs.seed.outputs.browser_shares), matrix.share.name) && 'ghcr.io/avra-lang/avra-ci:llvm22-browser' || 'ghcr.io/avra-lang/avra-ci:llvm22' }}
@@ -555,9 +580,14 @@ jobs:
         with: { name: gate-pack, path: pack }
       - name: unpack
         run: sh tools/gate.sh unpack pack/compiler-${{ needs.seed.outputs.sha8 }}.tar.gz
-      # THE STD ANSWERS the std-answers job made, laid by `share` into the tree every slice copies
-      - uses: actions/download-artifact@v4
+      # THE STD ANSWERS the std-answers job made, or an earlier run of their key kept, laid by `share` into the tree
+      # every slice copies
+      - if: needs.seed.outputs.answers_run == ''
+        uses: actions/download-artifact@v4
         with: { name: gate-std-answers, path: build/gate }
+      - if: needs.seed.outputs.answers_run != ''
+        uses: actions/download-artifact@v4
+        with: { name: "gate-std-answers-${{ needs.seed.outputs.answers_key }}", path: build/gate, run-id: "${{ needs.seed.outputs.answers_run }}", github-token: "${{ secrets.GITHUB_TOKEN }}" }
       # THE SUITES THE SEED MADE, laid where every slice's tree copy finds them (`suites_laid`): a part runs
       # its share of each package's whole suite and makes none
       - if: needs.suites.outputs.made == '1'
@@ -782,7 +812,7 @@ jobs:
   share-late:
     name: ${{ matrix.share.name }}
     needs: [seed, census, suites, dev, std-answers]
-    if: ${{ !cancelled() && needs.seed.result == 'success' && needs['std-answers'].result == 'success' && needs.seed.outputs.late_shares != '[]' && (needs.census.result == 'success' || needs.census.result == 'skipped') && (needs.suites.result == 'success' || needs.suites.result == 'skipped') && (needs.dev.result == 'success' || needs.dev.result == 'skipped') }}
+    if: ${{ !cancelled() && needs.seed.result == 'success' && (needs['std-answers'].result == 'success' || needs['std-answers'].result == 'skipped') && needs.seed.outputs.late_shares != '[]' && (needs.census.result == 'success' || needs.census.result == 'skipped') && (needs.suites.result == 'success' || needs.suites.result == 'skipped') && (needs.dev.result == 'success' || needs.dev.result == 'skipped') }}
     runs-on: ubuntu-latest
     container:
       image: ${{ contains(fromJSON(needs.seed.outputs.browser_shares), matrix.share.name) && 'ghcr.io/avra-lang/avra-ci:llvm22-browser' || 'ghcr.io/avra-lang/avra-ci:llvm22' }}
@@ -799,7 +829,7 @@ jobs:
   share-stored:
     name: ${{ matrix.share.name }}
     needs: [seed, census, cost-store, std-answers]
-    if: ${{ !cancelled() && needs.seed.result == 'success' && needs['std-answers'].result == 'success' && needs.seed.outputs.stored_shares != '[]' && needs['cost-store'].result == 'success' }}
+    if: ${{ !cancelled() && needs.seed.result == 'success' && (needs['std-answers'].result == 'success' || needs['std-answers'].result == 'skipped') && needs.seed.outputs.stored_shares != '[]' && needs['cost-store'].result == 'success' }}
     runs-on: ubuntu-latest
     container: *gate-image
     timeout-minutes: 90
@@ -813,7 +843,7 @@ jobs:
   share-answers:
     name: ${{ matrix.share.name }}
     needs: [seed, census, std-answers]
-    if: ${{ !cancelled() && needs.seed.result == 'success' && needs['std-answers'].result == 'success' && needs.seed.outputs.answers_shares != '[]' && (needs.census.result == 'success' || needs.census.result == 'skipped') }}
+    if: ${{ !cancelled() && needs.seed.result == 'success' && (needs['std-answers'].result == 'success' || needs['std-answers'].result == 'skipped') && needs.seed.outputs.answers_shares != '[]' && (needs.census.result == 'success' || needs.census.result == 'skipped') }}
     runs-on: ubuntu-latest
     container: *gate-image
     timeout-minutes: 90
@@ -827,7 +857,7 @@ jobs:
   share-last:
     name: ${{ matrix.share.name }}
     needs: [seed, census, suites, share-answers, std-answers]
-    if: ${{ !cancelled() && needs.seed.result == 'success' && needs['std-answers'].result == 'success' && needs.seed.outputs.last_shares != '[]' && needs['share-answers'].result != 'cancelled' }}
+    if: ${{ !cancelled() && needs.seed.result == 'success' && (needs['std-answers'].result == 'success' || needs['std-answers'].result == 'skipped') && needs.seed.outputs.last_shares != '[]' && needs['share-answers'].result != 'cancelled' }}
     runs-on: ubuntu-latest
     container: *gate-image
     timeout-minutes: 90
