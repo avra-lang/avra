@@ -1649,6 +1649,7 @@ if compiler; then
         keepers-wasm) keepers_list KEEPERS_WASM; planted_row wasm-refuses ;;
         keepers-heavy-1) [ -x build/avra-try ] || cp build/avra build/avra-try; row witness-place-kill env AVRA_NO_SUPERVISOR_TESTS=1 sh tools/witness_place_kill.sh; planted_row witness-place-kill ;;
         keepers-heavy-2) [ -x build/avra-try ] || cp build/avra build/avra-try; row witness-machine-store env AVRA_NO_SUPERVISOR_TESTS=1 sh tools/witness_machine_store.sh; planted_row witness-machine-store ;;
+        keepers-determinism) keeper_make="PART=$2/$3" keepers_run determinism ;;
         keepers-work-moved) keepers_run work-moved ;;
         keepers-clock)
             keepers_run clock-holds
