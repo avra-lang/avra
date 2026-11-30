@@ -1,17 +1,19 @@
-//! `wisp warm_cold [--avra <compiler>] [--edits <kind,…>] [--kept <dir>]` — A WARM CHECK WORKS OUT
-//! EXACTLY WHAT ITS EDIT REACHED (docs/2026_11_28_WARM_COLD.md). One compiler checks the cli cold in
-//! a fresh export of this tree's HEAD, held to one process, and keeps its frontier F0. For each of the
-//! cost harness's warm edits, the tree is edited and checked warm over F0's store (`--worked`, W), then
-//! checked cold again (F1). What the edit reached, R, is every question F1's record of differs from
-//! F0's, inputs aside; W must equal R as sets, the warm check's words and exit the cold one's byte for
-//! byte, and the frontier it keeps F1 — the noop edit, first, holds an unchanged tree so. A question on
-//! one side only is named with its query. Exit 0 every edit holds, 1 one does not, 2 usage or a check
-//! that said nothing to hold — which finds nothing.
+//! `wisp warm_cold [--avra <compiler>] [--edits <kind,…>] [--part <k/n>] [--kept <dir>]` — A WARM
+//! CHECK WORKS OUT EXACTLY WHAT ITS EDIT REACHED (docs/2026_11_28_WARM_COLD.md). One compiler checks
+//! the cli cold in a fresh export of this tree's HEAD, held to one process, and keeps its frontier F0.
+//! For each of the cost harness's warm edits — or of one share of them, `--part` — the tree is edited
+//! and checked warm over F0's store (`--worked`, W), then checked cold again (F1). What the edit
+//! reached, R, is every question F1's record of differs from F0's, inputs aside; W must equal R as
+//! sets, the warm check's words and exit the cold one's byte for byte, and the frontier it keeps F1 —
+//! the noop edit, first, holds an unchanged tree so. A question on one side only is named with its
+//! query. Exit 0 every edit holds, 1 one does not, 2 usage or a check that said nothing to hold —
+//! which finds nothing.
 use @std.cli.{CliResult, Runnable, command, option}
 use @std.io.{exists, make_dirs, read_text, write_text}
 use @std.path.{joined_path}
 use @std.process.{cmd, tool_at}
 use @std.time.{mins}
+use @std.text.{parse_int}
 
 /// Where every check stands, apart from the determinism keeper's.
 const WARM_PLACE: string = "/tmp/avra-warm-cold"
@@ -37,7 +39,8 @@ impl Runnable for WarmColdCmd {
     fn run(args: CliResult) -> int {
         let avra = args.option("avra")
         if !exists(avra) { return no_warm_compiler(avra) }
-        let kinds? = edits_named(args.option("edits")) else { return edits_unnamed(args.option("edits")) }
+        let named? = edits_named(args.option("edits")) else { return edits_unnamed(args.option("edits")) }
+        let kinds? = part_dealt(named, args.option("part")) else { return part_unnamed(args.option("part")) }
         let src = joined_path(WARM_PLACE, "src")
         let readied = tree_readied(avra, WARM_PLACE, src, false)
         if !readied.is_empty() { return said_nothing("the tree", readied) }
@@ -71,6 +74,9 @@ export command warm_cold {
     option edits {
         description: "the warm edits to make, comma-separated kinds of `wisp cost edits`; every one where none is named"
     }
+    option part {
+        description: "`k/n`: the kth of n shares of the edits, dealt in turn, each share over a cold check of its own"
+    }
     option kept {
         description: "a directory each edit's frontiers and worked questions are written to, to read a disagreement whole"
     }
@@ -84,6 +90,18 @@ fn edits_named(word: string) -> List<WarmEdit>? {
     let named = [warm_edit(w.trim()) for w in word.split(",")]
     if named.any(it == null) { return null }
     [e! for e in named]
+}
+
+/// The share `word` names of `edits`, `k/n` the kth of n dealt in turn; every edit for an empty word,
+/// absent where the word is no share.
+export fn part_dealt(edits: List<WarmEdit>, word: string) -> List<WarmEdit>? {
+    if word.is_empty() { return edits }
+    let halves = word.split("/")
+    if halves.length != 2 { return null }
+    let k? = parse_int(halves[0]) else { return null }
+    let n? = parse_int(halves[1]) else { return null }
+    if n < 1 || k < 1 || k > n { return null }
+    [e for i, e in edits if i % n == k - 1]
 }
 
 /// What edit `e` said of the tree at `src`, whose edited file read `original` and whose cold frontier
@@ -251,6 +269,11 @@ fn edits_unnamed(word: string) -> int {
     eprintln(
         "warm_cold: `--edits` names kinds of `wisp cost edits`, comma-separated, not `${word}`",
     )
+    2
+}
+
+fn part_unnamed(word: string) -> int {
+    eprintln("warm_cold: `--part` names the kth of n shares as `k/n`, 1 <= k <= n, not `${word}`")
     2
 }
 
