@@ -1,0 +1,70 @@
+# A settlement's reads scale with the files it reaches
+
+A const settled at compile time, or anything else that makes a program through `made_reaching`,
+walks every body its value reaches (`walked`), takes each body it met (`taken_walk`), and grows the
+program lazily as the run calls a deferred fn (`made_late`). Every per-body step of that walk is
+made in the asker's frame: `facts_lying` reads `body_facts`, `body_asked`/`declared_asked` read the
+impl lookups (`impls_given`, `impl_given`, `lowered_trait_static`), and `reached_body` reads the
+lowering query the step names. So the asker's read list grows with the BODIES it reaches.
+
+Settling `AVRA_ASSEMBLY` reached ~3.6k bodies in ~640 files: 20,069 distinct reads (197k recorded),
+past the reads cap of 3,000. `language_features()` alone settles on 16,079. Per query:
+`body_facts` 3,576, `method_body_typed` 2,786, `resolved` 2,694, `impls_with` 1,974, `item_held`
+1,831, `item_under` 1,818, `item_tape` 1,615, `written_typed` 1,413, then a tail. The assembly is a
+`once fn` again until this lands (docs/2026_11_30_STATIC_GRAMMAR.md).
+
+## Why one query per file does not fit
+
+A body's step is a function of its CALL, not of its file. `BodyAsked` carries the call's generic
+layouts (`under`), its framed lambdas, the program a gathering collect is read as, the impl it was
+given in, its statics. A per-file query can't precompute its file's steps without guessing every
+instantiation. It also can't step every body of the file without lowering bodies nobody reaches,
+which the cost gate refuses.
+
+## The design: the walk asks in waves, one step query per file per wave
+
+1. **`walk_steps(file, calls)`**, a query in pass `lower`. `calls` are the distinct calls into
+   `file` that one wave of a walk met, sorted by symbol. For each call it answers the call's step:
+   its `BodyAsked`, its `UnitFacts` (or why it has none), the question that lowers its body and
+   that answer's hash, and the extern row it names, if any. Every per-body read the walk makes today
+   is made inside this query, so it is this query's read, not the asker's.
+2. **The walk goes by waves.** `walked` keeps its breadth-first order but takes the queue a wave at a
+   time: wave 0 is the start calls, wave k+1 every call the bodies met in wave k name that is not
+   yet seen. A wave groups its calls by file and asks `walk_steps` once per file. What the walk
+   decides per call (seen, external, deferred, held as a value, missed) is unchanged; it reads the
+   step from the wave's answer instead of asking per body.
+3. **Taking reads a body by the hash its step vouched for.** `taken_walk` and `made_late` read each
+   met body through `unrecorded_begun`/`recorded_again`. The body's answer hash is already part of
+   the `walk_steps` answer the asker recorded, so a body that changes moves that answer and the
+   asker re-asks. This is the face law the engine already holds for declarations.
+4. **What the asker reads**: the survey and root reads it makes today, plus Σ over waves of the
+   files each wave touches. The walk's depth bounds the waves. A file whose calls span several waves
+   is read once per wave, so the worst case is files × waves; the shape of a deep call tree reached
+   through few files keeps it near #files. Measured target: `AVRA_ASSEMBLY` under 3,000; probed
+   before the build, with the wave and file counts printed.
+
+## Warm cutoffs are no coarser
+
+An edit to one body moves that body's per-body answers. The one `walk_steps(file, calls)` question
+that asked them re-asks and reuses every other call's answer. The asker re-asks only where that
+answer's hash moved, which is exactly when today's per-body read would have moved. A step query's
+calls are fixed by the wave that asked them, so an edit that changes a body's CALLS changes the next
+wave's keys. Those are new questions, asked once, as today's per-body questions for new callees are.
+Warm (cse_01F8zAGbwfE5X4Bhnysoo7f1) compares the frontier's re-asks on the edit matrix before and
+after; the slice is READY only where they don't grow.
+
+## What it costs
+
+- No body is stepped or lowered that the walk did not reach: a step query steps only the calls it
+  was asked.
+- New: one `walk_steps` answer per (file, wave), each a list of steps. The asker's read list shrinks
+  from per body to per (file, wave); the step answers duplicate nothing the per-body queries keep.
+- The cold `check-cli` and `build-cli` rows (boxes, retains, `queries_computed`, peak) are measured
+  before and after on the smallest slice that shows them. A rise beyond noise stops the slice.
+
+## Proof
+
+- Cold `check packages/cli --read-lists`: `const_settlement` under 3,000 with `AVRA_ASSEMBLY`
+  settled again, and no new query past the cap.
+- The std-avrac and cli slices; the matrix and edit cost rows with a `Cost:` cause.
+- Warm's re-ask comparison.
