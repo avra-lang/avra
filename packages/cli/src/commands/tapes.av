@@ -134,6 +134,7 @@ use @std.avrac.compiler.{
     keyed_objects,
     bucket_asked,
     bucket_lowered,
+    BucketAsked,
     seen_bodies,
     SeenBodies,
     frames_lowered,
@@ -219,7 +220,7 @@ use @std.avrac.compiler.{
     task_survey,
     BodyKind,
     ReachedBody,
-    heard_as_case,
+    case_bucket_lowered,
     quarrel,
     ProgramCall,
     made_generator,
@@ -975,7 +976,12 @@ type BinaryAsked = {
     /// Each tool the link runs, by its identity (`tools_marked`): a kept binary is a function of the
     /// tools that linked it, so one that moved is linked again.
     tools: List<string> = [],
+    /// The program test it is built as, as the case runner runs one; absent for the program itself.
+    case: CaseHeard? = null,
 }
+
+/// A program test as the case runner holds it: the name it is said by, and what it must print.
+type CaseHeard = { label: string, expected: string }
 
 /// HOW THE PROGRAM LAYER MAKES A BINARY: the level its objects are emitted at, as clang spells it;
 /// LLVM as its one shared library where it stands; and the program as two shared objects — the
@@ -1192,6 +1198,14 @@ fn salted_by(asked: BinaryAsked, code_hash: string) -> List<string> {
     ]
         .concat(asked.linked)
         .concat(asked.tools)
+        .concat(case_salt(asked.case))
+}
+
+/// What a case adds to the salt of the objects it is built in: its label and what it must print, so
+/// its first bucket is never another case's or the program's own.
+fn case_salt(case: CaseHeard?) -> List<string> {
+    let c? = case else { return [] }
+    ["case", c.label, c.expected]
 }
 
 /// The build `asked` names, as its answer stands where its kept binary still does; else made again
@@ -2330,7 +2344,13 @@ fn ran_test(
     agreement_kept(proof, reads, heard)
     let native = Ran {
         engine: "native",
-        differs: native_differs(heard_as_case(lowered, label, expected), kept, packaged),
+        differs: case_native_differs(
+            engine,
+            disk.file_at(path),
+            CaseHeard { label: label, expected: expected },
+            kept,
+            packaged,
+        ),
     }
     TestRan.Made(p.evaluated && !agreed, owed_ns, p.evaluated && agreed, heard.concat([native]))
 }
@@ -3339,16 +3359,47 @@ type Ran = { engine: string, differs: string? }
 /// The symbol a made program's top level is known by.
 const ENTRY_SYMBOL: string = "main"
 
-/// A program test built natively at `stem` under the case runner, linked with its packages' objects
-/// as `packaged` links it, and run: absent when it printed what it must under every schedule, else what
-/// the runner said or why it didn't run. The binary is gone once it has run: each run links it anew.
-fn native_differs(l: Lowered, stem: string, packaged: Linking) -> string? {
+/// What the program test at `file` printed natively that its case does not hold, built as the case
+/// runner runs it: the program's buckets made, kept and linked as a build's are, so no process holds
+/// every body it reaches at once, and a bucket kept from an earlier build is never made again.
+fn case_native_differs(
+    engine: QueryEngine,
+    file: SourceFileAddress,
+    case: CaseHeard,
+    stem: string,
+    packaged: Linking,
+) -> string? {
     let own = staged_beside(stem)
-    let why = unbuilt(l, own, packaged)
-    let differs = if why == null { ran_natively(own) } else { "didn't run: ${why!}" }
-    for f in [own, "${own}.o"] { let _ = remove(f) }
+    let words = packaged.words.concat(pool_words(true))
+    let runtime = native_runtime(true)
+    let asked = BinaryAsked {
+        entry: file,
+        compiler: compiler_identity(),
+        head: native_link_head(packaged.names_symbols, "", [], own),
+        words: words,
+        linked: linked_digests(words, runtime),
+        dir: "${stem}.built",
+        opt: "-O0",
+        layered: false,
+        inlined: inlines_runtime(),
+        runtime: runtime,
+        tools: tools_marked([link_compiler()]),
+        case: case,
+    }
+    let differs = match binary_made(engine, asked) {
+        .Linked(kept, _stood) -> if file_placed(kept, own) { ran_natively(own) } else { didnt_run(unplaced()) },
+        .Unmade(why, at) -> didnt_run("${why}, at ${at}"),
+        .Unlinked(why) -> didnt_run(why),
+    }
+    let _ = remove(own)
     differs
 }
+
+/// A native run that never started, and why.
+fn didnt_run(why: string) -> string { "didn't run: ${why}" }
+
+/// Why a built binary never ran: it could not be placed where it runs.
+fn unplaced() -> string { "the binary could not be placed" }
 
 /// Why the program didn't build at `stem`, absent when it did: emitted as an object, then linked
 /// as `packaged` links it, with the runtime.
@@ -3538,8 +3589,17 @@ fn bucket_made_whole(
 ) -> Lowered {
     match o.which {
         .Frames(at) -> frames_lowered(engine, shape, at)!,
-        rest -> bucket_lowered(bucket_asked(engine, asked.entry, shape, hashes, bucket_of(o), seen)!),
+        rest -> bucket_cased(
+            bucket_asked(engine, asked.entry, shape, hashes, bucket_of(o), seen)!,
+            asked.case,
+        ),
     }
+}
+
+/// The bucket `a` asks for, made as `case` runs it where it is a program test's; else the program's own.
+fn bucket_cased(a: BucketAsked, case: CaseHeard?) -> Lowered {
+    let c? = case else { return bucket_lowered(a) }
+    case_bucket_lowered(a, c.label, c.expected)
 }
 
 /// Whether the object `o` holds is still made of bodies that lower.

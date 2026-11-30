@@ -3506,8 +3506,14 @@ fn unanswered(l: Lowered) -> MadeProgram? {
 /// entry under a case's schedules and clock, what it prints held to `expected` under each, and the
 /// process leaving 0 when every schedule printed it, else 1, the runtime saying what printed otherwise.
 export fn heard_as_case(l: Lowered, label: string, expected: string) -> Lowered {
+    case_entered(l with { fns: l.fns.concat([case_program(l.entry)]) }, label, expected)
+}
+
+/// `l` entered as the case runner enters a program test: its entry the case runner's, which calls
+/// `CASE_BODY`, and the runner's rows among its externs.
+fn case_entered(l: Lowered, label: string, expected: string) -> Lowered {
     let rows = ["avra_program_verdict", "avra_process_exit"]
-    l with { fns: l.fns.concat([l.entry with { name: CASE_BODY }]), entry: unit_body(
+    l with { entry: unit_body(
         ENTRY,
         [],
         Layout.Word,
@@ -3528,6 +3534,31 @@ export fn heard_as_case(l: Lowered, label: string, expected: string) -> Lowered 
 
 /// The symbol a program test's top level is known by under the case runner.
 const CASE_BODY: string = "avra_case_program"
+
+/// The program's own top level, as the case runner calls it: homed where the entry is and of no file, so
+/// a build in buckets emits it beside the entry's own bodies.
+fn case_program(entry: Body) -> Body { entry with { name: CASE_BODY, home: ENTRY, file: null } }
+
+/// Bucket `a` of a program made as a program test's case runner runs it: the entry's home defines the
+/// program's own top level, lowered beside the bodies it calls; the first bucket carries the case
+/// runner's entry and declares that top level where another bucket defines it; every other bucket is
+/// the program's.
+export fn case_bucket_lowered(a: BucketAsked, label: string, expected: string) -> Lowered {
+    let home = a.b == symbol_chunk(ENTRY)
+    let made = bucket_lowered(
+        a with { own: a.own.concat(if home { [case_program(a.entry)] } else { [] }) },
+    )
+    if a.b != 0 { return made }
+    case_entered(
+        made with { fns: made.fns.concat(if home { [] } else { [case_declared(a.entry)] }) },
+        label,
+        expected,
+    )
+}
+
+/// The program's own top level declared and defined elsewhere: a body of the program-wide bucket's,
+/// so a bucket that only calls it never defines it.
+fn case_declared(entry: Body) -> Body { unit_body(CASE_BODY, entry.seats, entry.answer ?? Layout.Void, [], []) with { program_wide: true } }
 
 /// The case runner's entry: the verdict on `CASE_BODY`, and the status `1 - held`.
 fn case_entry(label: string, expected: string) -> List<Ins> {
