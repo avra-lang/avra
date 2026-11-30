@@ -4,8 +4,11 @@
 //! `use` lines and the surfaces of the modules they name, in the old reader's order: the path first,
 //! then each item.
 use core.{ModulePath, Span, distinct, flatten, module_path, some_list}
-use compiler.laws.{Found, Unread, law, no_findings}
-use diagnostics.{Voice}
+use compiler.host.{Dependency, read_manifest}
+use @std.path.{joined_path, normalized}
+use @std.program.source_facts.{source_text}
+use compiler.laws.{Found, FoundFix, Unread, law, no_findings}
+use diagnostics.{Voice, new_source_file}
 use features.{import_clashed}
 use compiler.{
     undeclared_dependency,
@@ -16,7 +19,7 @@ use compiler.{
     packageless,
     unexported,
 }
-use @std.program.address.{SourceFileAddress}
+use @std.program.address.{SourceFileAddress, source_file}
 use @std.program.query_engine.{QueryEngine}
 
 /// What a `use` line names that isn't there.
@@ -301,10 +304,63 @@ fn packageless_uses(view: ItemView) -> List<Found> {
 }
 
 fn undeclared_uses(view: ItemView) -> List<Found> {
-    [found with { local: [2] } for found in faults_said_viewed(
+    [found with { local: [2], fixes: dependency_row(view.engine, view.file, found.args[1], found.args[2]) } for found in faults_said_viewed(
         view,
         (f: UseFault) -> match f { .Undeclared(key, manifest) -> [key, manifest], rest -> [] },
     )]
+}
+
+/// THE ROW `file`'s MANIFEST (at `manifest`, from the file) LACKS for the package `key`: the directory
+/// a dependency's own row names `key` at, from the package's root, written after the manifest's last
+/// dependency. None where no dependency names it, since no directory is known to write, and none
+/// where the manifest names no dependency to write after.
+fn dependency_row(engine: QueryEngine, file: SourceFileAddress, key: string, manifest: string) -> List<
+    FoundFix,
+> {
+    let text = source_text(engine, source_file(file.package_name, "avra.toml")) ?? ""
+    let deps = read_manifest(new_source_file("avra.toml", text)).deps
+    let dir? = dir_named(engine, deps, "", key, [file.package_name]) else { return [] }
+    let last? = deps.last()?.at else { return [] }
+    let newline = text.substring(last.lo, text.length).index_of("\n")
+    let line_end = if newline < 0 { text.length } else { last.lo + newline }
+    [
+        FoundFix {
+            description: row_declared(key),
+            at: Span { lo: line_end, hi: line_end },
+            replacement: "\n\"${key}\" = { path = \"${dir}\" }",
+            elsewhere: manifest,
+        },
+    ]
+}
+
+/// Where the package `key` stands, from the root, as the first row naming it says among `deps` —
+/// rows of the package at `base` from the root — or, depth first, among their own rows; `seen` are
+/// the packages already read.
+fn dir_named(
+    engine: QueryEngine,
+    deps: List<Dependency>,
+    base: string,
+    key: string,
+    seen: List<string>,
+) -> string? {
+    for d in deps {
+        let p? = d.path else { continue }
+        if d.key == key { return normalized(joined_path(base, p)) }
+    }
+    for d in deps {
+        let p? = d.path else { continue }
+        if seen.contains(d.key) { continue }
+        let text = source_text(engine, source_file(d.key, "avra.toml")) ?? ""
+        let found = dir_named(
+            engine,
+            read_manifest(new_source_file("avra.toml", text)).deps,
+            normalized(joined_path(base, p)),
+            key,
+            seen.concat([d.key]),
+        )
+        if found != null { return found }
+    }
+    null
 }
 
 fn twofold_uses(view: ItemView) -> List<Found> {
@@ -487,3 +543,5 @@ fn listed_words(a: List<string>) -> Voice { listed_again(a[1]) }
 fn unexported_words(a: List<string>) -> Voice { unexported(module_path(a[0].split(".")), a[1], a.drop(3), a[2] == "test") }
 
 fn apart_words(a: List<string>) -> Voice { apart_to_test(module_path(a[0].split(".")), a[1], a.drop(2)) }
+
+fn row_declared(key: string) -> string { "declare `${key}` under `[dependencies]`, at the directory a dependency names it at" }
