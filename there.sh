@@ -134,6 +134,7 @@ cd "$LANES/$2/$4" || exit 2
 bash "$r/line"; s=\$?
 grep -qs "^oom_kill [1-9]" "/sys/fs/cgroup\$(cut -d: -f3 /proc/self/cgroup 2>/dev/null)/memory.events" && echo "remote: stopped for passing the memory a lane may hold; --whole gives it a runner of its own" >&2
 [ \$s = 0 ] || [ "\$(df -Pm . | awk 'NR == 2 { print \$4 }')" -ge 256 ] || echo "remote: this runner's disk is full, which may be why" >&2
+[ ! -e "$W/torn" ] || echo "remote: this runner's disk lost a write, so what this run read or made may be wrong: run it again, another runner takes it" >&2
 exit \$s
 B
     # what the lane's runs before this made was asked for as they ended

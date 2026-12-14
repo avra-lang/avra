@@ -43,6 +43,7 @@ pruned() {
 MOST=12288
 # /w put by as the next pack
 saved() {
+  [ ! -e "$W/torn" ] || { said "save: this disk lost a write: the one before it stands"; return 1; }
   u=$(df -Pm /w | awk 'NR == 2 { print $3 }'); [ "$u" -le $MOST ] || { said "save: the disk holds $u MB, more than the $MOST a start may lay: the one before it stands"; return 1; }
   v=$(date +%Y%m%d%H%M%S); bash "$W/disk.sh" cut /pack/parts || { said "save: the disk was not cut"; return 1; }
   find /pack/parts -name list -delete
@@ -71,6 +72,14 @@ linking() {
     "${CC:-clang}++" -shared -o lib/liblldCommon.so $(all liblldCommon) $with && "${CC:-clang}++" -shared -o lib/liblldELF.so $(all liblldELF) -Llib -llldCommon -lz -lzstd '-Wl,-rpath,$ORIGIN' $with || exit 1
     find . -mindepth 1 ! -path ./lib ! -path './lib/*' -delete; chmod 755 "$d"; mv -T "$d" $LLD ) > "$W/lld.log" 2>&1 && said lld
 }
+# A write of /w is made by the kernel for the run that asked for it. Charged to that run, one at the memory it may hold loses the
+# write: the file keeps zeros there, and only the kernel's log says so. Where no limit of a run reaches its disk's writes, none does.
+uncharged() { echo -io | sudo tee /sys/fs/cgroup/system.slice/cgroup.subtree_control > /dev/null || said "a run's memory limit still reaches its disk's writes"; }
+uncharged
+# The kernel heard as it speaks, since its log keeps only its newest lines: a disk that lost a write holds what no one can tell
+# from an answer, so no lane is given a place here again, its store is never saved, and the runner ends with its last run.
+heard() { grep -q -m1 "error.*loop7" < <(sudo dmesg --follow) && { said "its disk lost a write"; touch "$W/torn" "$W/leaving"; }; }
+heard &
 sshd_up & s=$!; pipe_up & t=$!; pack_laid & p=$!
 wait $s $t $p
 said "all up"
@@ -90,6 +99,7 @@ date +%s > "$W/began"; while :; do
   # under GitHub's six hours, with the time a save takes: from the fifth no lane is given a place, so each goes to another
   # runner at its next run; what still runs has until the bound
   a=$(( $(date +%s) - $(cat "$W/began") )); [ "$a" -gt 18000 ] && touch "$W/leaving"
+  [ ! -e "$W/torn" ] || [ -n "$(ls "$W"/live 2>/dev/null)" ] || { said "ended: its disk lost a write"; break; }
   [ "$a" -gt 18060 ] && { [ -z "$(ls "$W"/live 2>/dev/null)" ] || [ "$a" -gt 20400 ]; } && { said "ended: its six hours"; break; }
 done
 # Ending: no command is taken from here on. Its ref is let go of first, by it alone and once, since the next of this name may
