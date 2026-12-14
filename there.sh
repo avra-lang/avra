@@ -16,7 +16,7 @@ laid() { while [ ! -f "$W/ready" ]; do sleep 0.02; done; }
 # A take cut short leaves files that may be neither the old nor the new: they are struck from the list, so are sent again.
 mended() {
   [ ! -f .warm-was ] || { { [ -f .warm-change ] && cut -c2- .warm-change | cut -d' ' -f2- || :; } | sort -u > .warm-paths
-    awk 'NR == FNR { d[$0]; next } { p = $0; sub(/^[^ ]* /, "", p) } !(p in d)' .warm-paths .warm-was > .warm-list && find . -maxdepth 1 -name .warm-was -delete; }
+    awk 'FILENAME == ARGV[1] { d[$0]; next } { p = $0; sub(/^[^ ]* /, "", p) } !(p in d)' .warm-paths .warm-was > .warm-list && find . -maxdepth 1 -name .warm-was -delete; }
 }
 case $1 in
   up) [ ! -e "$W/ending" ] ;;
