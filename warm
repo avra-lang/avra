@@ -3,6 +3,7 @@
 #   warm up [name]            a runner up (one is started when none stands); answers when a command can run
 #   warm run <shell line>     this worktree's files up, then the line run there; answers its status
 #   warm sh <shell line>      the line run there, nothing sent
+#   warm split <n> <package> [spec...]   a package's specs over n runners at once (p1..pn); 0 when every one is green
 #   warm get <path> [to]      a path of the worktree back
 #   warm save                 what stands there (/w: compilers, kept answers) put by, and laid at every later start
 #   warm ls | log | down      the runners that stand; this one's boot times; end it
@@ -104,15 +105,32 @@ sent() {
 # there <dir> <line>: run by held.sh, which keeps the runner's idle clock from ending it meanwhile
 there() { ssh $opts w "sh ~/warm/held.sh $1 $(printf %s "$2" | base64 | tr -d '\n')"; }
 
+# a package's specs dealt over n runners, the largest first so no runner is left with the long one
+split_() {
+  n=$1 p=$2; shift 2; cd "$(root)/packages/$p" || return 2; t=$(now)
+  [ $# -gt 0 ] || set -- $(find src -name '*_spec.av' -exec stat -f '%z %N' {} + | sort -rn | cut -d' ' -f2)
+  [ $# -gt 0 ] || { echo "warm: no spec in $p" >&2; return 2; }
+  all=$#; i=0; pids=; outs=$(mktemp -d "$H/split.XXXXXX")
+  for f in "$@"; do k=$((i % n + 1)); echo "$f" >> "$outs/p$k"; i=$((i + 1)); done
+  for l in "$outs"/p*; do
+    k=${l##*/}
+    ( named "$k"; up && sent && there "$(place)/packages/$p" "bad=0; for f in $(tr '\n' ' ' < "$l"); do s=\$(date +%s); timeout 900 ../../build/avra2 test \$f > /tmp/spec.log 2>&1; r=\$?; echo \"\$f rc \$r, \$((\$(date +%s) - s)) s: \$(grep -oE '[0-9]+ failed, [0-9]+ passed' /tmp/spec.log | tail -1)\"; [ \$r = 0 ] || { bad=1; grep -E '^FAIL|error' /tmp/spec.log | head -8; }; done; exit \$bad" ) 2>&1 | tee "$l.out" &
+  done
+  wait
+  # counted from what each said, so a spec no runner reached is a failure, never a silence
+  green=$(cat "$outs"/*.out | grep -c ' rc 0, '); echo "warm: $green of $all specs green, $(($(now) - t)) ms, logs in $outs" >&2; [ "$green" = "$all" ]
+}
+
 v=${1:-help}; [ $# -gt 0 ] && shift
 case $v in
   up) [ $# -gt 0 ] && named "$1"; up ;;
   run) sent && there "$(place)" "$*" ;;
   sh) up && there "$(place)" "$*" ;;
+  split) split_ "$@" ;;
   get) up && rsync -a -e "ssh $opts" "w:$(place)/$1" "${2:-$(root)/$1}" ;;
   save) up && ssh $opts w 'touch ~/warm/save; tail -n 0 -f ~/warm/boot.log & while [ -f ~/warm/save ]; do sleep 0.5; done; kill $!' && git -C "$(dirname "$(readlink -f "$0")")" fetch -q ;;
   log) ssh $opts w 'cat ~/warm/boot.log' ;;
   ls) gh api "repos/$R/git/matching-refs/heads/warm/" --jq '.[].ref|split("/")[3]' ;;
   down) ssh $opts w 'touch ~/warm/down'; ssh $opts -O exit w 2>/dev/null ;;
-  *) sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  *) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac
