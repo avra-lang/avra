@@ -13,14 +13,14 @@ sshd_up() {
   command -v /usr/sbin/sshd >/dev/null || sudo apt-get install -y -qq openssh-server >/dev/null
   sudo mkdir -p /run/sshd; /usr/sbin/sshd -f "$W/sshd.conf" -E "$W/sshd.log"; said sshd
 }
-tunnel_up() {
-  curl -fsSL --retry 3 https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-arm64 -o "$W/cloudflared" && chmod +x "$W/cloudflared"
-  w=$(basename "$NAME" | tr -- '-_' '+/'); while [ $(( ${#w} % 4 )) -ne 0 ]; do w="$w="; done
-  read -r id account secret < <(echo "$w" | base64 -d | openssl enc -d -aes-256-ctr -pbkdf2 -iter 1000 -pass env:WARM_PACK_KEY)
-  (umask 077; echo "{\"AccountTag\":\"$account\",\"TunnelSecret\":\"$secret\",\"TunnelID\":\"$id\"}" > "$W/tunnel.json")
-  said "cloudflared here"
-  "$W/cloudflared" tunnel --no-autoupdate --credentials-file "$W/tunnel.json" --url ssh://127.0.0.1:2222 run "$id" > "$W/tunnel.log" 2>&1 &
-  until grep -q 'Registered tunnel connection' "$W/tunnel.log"; do sleep 0.02; done; said tunnel
+# THE WAY IN: a peer-to-peer pipe whose address is a key both sides work out from the pack's and this runner's name,
+# so nothing is registered, and none runs out. What passes is ssh's, sealed by the host's own key.
+PIPE=0.40.4; PIPE_SUM=71da64f13fec9f429626ea42df36d91fbed3b3b8e8dedd4038f41661d0eed9d7
+pipe_up() {
+  curl -fsSL --retry 3 "https://github.com/n0-computer/dumbpipe/releases/download/v$PIPE/dumbpipe-v$PIPE-linux-aarch64.tar.gz" -o "$W/pipe.tar.gz" &&
+    echo "$PIPE_SUM  $W/pipe.tar.gz" | sha256sum -c --quiet && tar xzf "$W/pipe.tar.gz" -C "$W" || { said "no pipe: its program did not come whole"; return 1; }
+  IROH_SECRET=$(printf '%s\n%s' "$WARM_PACK_KEY" "$(echo "$NAME" | cut -d/ -f2)" | sha256sum | cut -d' ' -f1) "$W/dumbpipe" listen-tcp --host 127.0.0.1:2222 > "$W/pipe.log" 2>&1 & echo $! > "$W/pipe.pid"
+  said pipe
 }
 # THE PACK: /w's own disk as a runner left it, in parts under the pack's key (disk.sh); a command waits for `ready`
 enc() { openssl enc "$@" -aes-256-ctr -pbkdf2 -iter 1000 -pass env:WARM_PACK_KEY; }
@@ -33,7 +33,7 @@ pack_laid() {
 saved() {
   v=$(date +%Y%m%d%H%M%S); bash "$W/disk.sh" cut /pack/parts || { said "save: the disk was not cut"; return 1; }
   find /pack/parts -name list -delete
-  id=$(api "https://api.github.com/repos/$REPO/releases/tags/warm-pack" | jq .id); [ -n "$id" ] || id=$(api "https://api.github.com/repos/$REPO/releases" -d '{"tag_name":"warm-pack","target_commitish":"warm-runner","prerelease":true,"name":"warm-pack","body":"What ./warm lays on a held runner: encrypted, of no use elsewhere."}' | jq .id)
+  id=$(api "https://api.github.com/repos/$REPO/releases/tags/warm-pack" | jq .id); [ -n "$id" ] || id=$(api "https://api.github.com/repos/$REPO/releases" -d '{"tag_name":"warm-pack","target_commitish":"warm-runner","prerelease":true,"name":"warm-pack","body":"What wisp2 remote lays on a held runner: encrypted, of no use elsewhere."}' | jq .id)
   case $id in "" | null) said "save: no release to put it in"; return 1 ;; esac
   # eight at a time; the token is read from a file, never a word another process here could list
   (umask 077; echo "Authorization: Bearer $GH_TOKEN" > "$W/auth"); export WARM_PACK_KEY REPO W id v; n=$(ls /pack/parts | wc -l)
@@ -41,36 +41,14 @@ saved() {
     { said "save: a part did not go up, the pack before it stands"; return 1; }
   # the pointer moves last, so a start reads a whole pack or the one before
   f=$(api "https://api.github.com/repos/$REPO/contents/PACK?ref=warm-runner" | jq -r .sha)
-  api -X PUT "https://api.github.com/repos/$REPO/contents/PACK" -d "{\"message\":\"warm: pack $v (avra-2xxs)\",\"branch\":\"warm-runner\",\"content\":\"$(echo "$v $n" | base64 -w0)\"$([ "$f" = null ] || [ -z "$f" ] || echo ",\"sha\":\"$f\"")}" >/dev/null || { said "save: the pointer did not move"; return 1; }
+  api -X PUT "https://api.github.com/repos/$REPO/contents/PACK" -d "{\"message\":\"warm: pack $v (avra-1dab)\",\"branch\":\"warm-runner\",\"content\":\"$(echo "$v $n" | base64 -w0)\"$([ "$f" = null ] || [ -z "$f" ] || echo ",\"sha\":\"$f\"")}" >/dev/null || { said "save: the pointer did not move"; return 1; }
   touch "$W/saved"
   # the last five saves stand, for a start may hold an older pointer
   api "https://api.github.com/repos/$REPO/releases/$id/assets?per_page=100" | jq -r '[.[] | {id, v: (.name | split(".")[0])}] | (map(.v) | unique | .[-5:]) as $k | .[] | select(.v as $v | $k | index($v) | not) | .id' |
     xargs -r -P 4 -I{} curl -fsS -X DELETE -H @"$W/auth" "https://api.github.com/repos/$REPO/releases/assets/{}"
   said "saved $v, $n parts, $(du -sm /pack/parts | cut -f1) MB"
 }
-# held.sh <dir> <line in base64>: one command; while it runs a file in live/ names it, so the idle clock waits
-cat > "$W/held.sh" <<'H'
-while [ ! -f ~/warm/ready ]; do sleep 0.05; done
-W=$HOME/warm; l=$W/live/$$; mkdir -p "$W/live" "$1"; : > "$l"
-trap 'mv "$l" "$W/last"; touch "$W/used"' EXIT
-cd "$1" || exit 2; AVRA_STD=$(echo "$1" | cut -d/ -f1-3)/packages; export AVRA_STD
-[ ! -f /w/env ] || . /w/env
-echo "$2" | base64 -d > "$W/line.$$" && bash "$W/line.$$"
-H
-# level.sh start|gone|done <tree>: a worktree there made level with the client's (./warm's `sent`)
-cat > "$W/level.sh" <<'H'
-while [ ! -f ~/warm/ready ]; do sleep 0.05; done
-d=$2; export LC_ALL=C
-case $1 in
-  start) [ -d "$d" ] || { mkdir -p "$d"; [ ! -f /w/avra/.warm-list ] || { (cd /w/avra && cut -d' ' -f2- .warm-list | tar cf - -T - 2>/dev/null) | tar xf - -C "$d"; cp /w/avra/.warm-list "$d/"; }; }
-    touch "$d/.warm-list"; gzip -1 < "$d/.warm-list" ;;
-  # until `done` the list names only what surely stands, so a send cut short is made whole by the next
-  gone) cd "$d" && gunzip > .warm-next && cut -d' ' -f2- .warm-next | sort > .warm-a && cut -d' ' -f2- .warm-list | sort > .warm-b && comm -13 .warm-a .warm-b | tr '\n' '\0' | xargs -0 -r -I{} find ./{} -maxdepth 0 -delete
-    comm -12 .warm-list .warm-next > .warm-a && mv .warm-a .warm-list ;;
-  done) cd "$d" && mv .warm-next .warm-list ;;
-esac
-H
-sshd_up & s=$!; tunnel_up & t=$!; pack_laid & p=$!
+sshd_up & s=$!; pipe_up & t=$!; pack_laid & p=$!
 wait $s $t $p
 said "all up"
 # a compiler built cold may pass the machine's memory; made after the disk is laid, since making it holds up every write
@@ -88,8 +66,9 @@ B=$(date +%s); while :; do
   # under GitHub's six hours, with the time a save takes; a command still running has 10 minutes more
   a=$(( $(date +%s) - B )); [ "$a" -gt 19800 ] && { [ -z "$(ls "$W"/live 2>/dev/null)" ] || [ "$a" -gt 20400 ]; } && { said "ended: its six hours"; break; }
 done
+# Ending: no command is taken from here on, and every connection is let go of at once, so a client asks for another runner
+# and is never answered by this one, gone.
+touch "$W/ending"; kill "$(cat "$W/sshd.pid")"; pkill -u "$(id -u)" sshd; sleep 0.3; kill -INT "$(cat "$W/pipe.pid")"
 # the runner named main keeps what it learned, where a command ran since the last save
 case $NAME in warm/main/*) [ -d /w/store ] && [ "$W/last" -nt "$W/saved" ] && saved ;; esac
-# the tunnel is let go of, or the next start of this name is answered by this runner, gone
-pkill -INT -f "cloudflared tunnel"; sleep 3
-api -X DELETE "https://api.github.com/repos/$REPO/git/refs/heads/$NAME" || :
+exit 0
