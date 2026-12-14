@@ -16,7 +16,8 @@
 #   follow <run> out|err <octets>       what it says past <octets>, until it ends: its status
 #   ended <run>                         `Running`, `Ended` and its status, or `Never` where it never began
 #   cancel <lane>                       its run and all that started stopped, and its place given up
-#   save <lane>                         the lane's tree made the one a new lane starts as, and the disk put by
+#   save <lane>                         the lane's tree made the one a new lane starts as, with what it built over what was built
+#                                       before, and the disk put by
 #   stop                                the runner ends, its save made after; answered once its name is free
 W=$HOME/warm; export LC_ALL=C
 LANES=${WARM_LANES:-/w/lanes}; FIRST=${WARM_FIRST:-/w/avra}
@@ -97,5 +98,5 @@ B
   leave) read -r room token at < "$W/claims/$2"; [ "$token" != "$3" ] || kept "$2" share - ;;
   cancel) kept "$2" share -; for f in "$W"/live/*; do [ ! -f "$f" ] || [ "$(cut -d' ' -f1 "$f")" != "$2" ] || ended "${f##*/}"; done ;;
   stop) touch "$W/ending" "$W/down"; while kill -0 "$(cat "$W/sshd.pid")" 2>/dev/null; do sleep 0.1; done ;;
-  save) laid; rsync -a --delete "$LANES/$2/" "$FIRST/" || exit 1; touch "$W/asked"; sleep 0.01; touch "$W/save"; tail -n 0 -f "$W/boot.log" & while [ -f "$W/save" ]; do sleep 0.2; done; kill $!; [ "$W/saved" -nt "$W/asked" ] ;;
+  save) laid; rsync -a --delete --filter="P build" "$LANES/$2/" "$FIRST/" || exit 1; touch "$W/asked"; sleep 0.01; touch "$W/save"; tail -n 0 -f "$W/boot.log" & while [ -f "$W/save" ]; do sleep 0.2; done; kill $!; [ "$W/saved" -nt "$W/asked" ] ;;
 esac
