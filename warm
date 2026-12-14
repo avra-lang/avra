@@ -1,0 +1,91 @@
+#!/bin/sh
+# warm: a GitHub runner held warm, as a place this worktree also stands.
+#   warm up [name]            a runner up (one is started when none stands); answers when a command can run
+#   warm run <shell line>     this worktree's files up, then the line run there; answers its status
+#   warm sh <shell line>      the line run there, nothing sent
+#   warm get <path> [to]      a path of the worktree back
+#   warm ls | log | down      the runners that stand; this one's boot times; end it
+# WARM=<name> names the runner (default: main). Each worktree stands at /w/<its name> there.
+set -u
+R=avra-lang/avra; N=${WARM:-main}; H=$HOME/.avra/warm
+now() { perl -MTime::HiRes=time -e 'printf "%d", time*1000'; }
+named() { N=$1; S=$H/$N; opts="-F $S.conf"; }
+named "$N"
+
+conf() { # <tunnel host> <host key>
+  echo "warm-$N $2" > "$S.known"
+  cat > "$S.conf" <<C
+Host w
+  HostName $1
+  HostKeyAlias warm-$N
+  User runner
+  IdentityFile $H/key
+  IdentitiesOnly yes
+  BatchMode yes
+  UserKnownHostsFile $S.known
+  StrictHostKeyChecking yes
+  ProxyCommand cloudflared access ssh --hostname $1
+  ControlMaster auto
+  ControlPath $H/%C
+  ControlPersist 3600
+  ServerAliveInterval 15
+  ServerAliveCountMax 4
+  LogLevel ERROR
+C
+}
+stands() { [ -f "$S.conf" ] && ssh $opts -o ConnectTimeout=8 w true 2>/dev/null; }
+
+up() {
+  stands && return 0
+  t=$(now); sha=$(gh api repos/$R/git/ref/heads/warm-runner --jq .object.sha) || return 74
+  gh api -X DELETE "repos/$R/git/refs/heads/warm/$N" >/dev/null 2>&1
+  [ ! -f "$S.conf" ] || ssh $opts -O exit w 2>/dev/null
+  # what an earlier runner of this name told is older than this one's start
+  was=$(gh api "repos/$R/commits/$sha/statuses?per_page=100" --jq "[.[]|select(.context==\"warm/$N\")][0].id // 0")
+  gh api "repos/$R/git/refs" -f ref="refs/heads/warm/$N" -f sha="$sha" >/dev/null || return 74
+  echo "warm: $N asked for, $(($(now) - t)) ms" >&2
+  i=0; got=
+  while [ $i -lt 240 ]; do
+    got=$(gh api "repos/$R/commits/$sha/statuses?per_page=30" --jq "[.[]|select(.context==\"warm/$N\" and .state==\"success\" and .id>$was)][0]|select(.)|.target_url+\" \"+.description" 2>/dev/null)
+    [ -n "$got" ] && break
+    i=$((i + 1)); sleep 0.3
+  done
+  [ -n "$got" ] || { echo "warm: CONNECTION: no runner told its address" >&2; return 74; }
+  echo "warm: told after $(($(now) - t)) ms" >&2
+  url=${got%% *}; conf "${url#https://}" "${got#* }"
+  i=0
+  until stands; do
+    i=$((i + 1)); [ $i -lt 40 ] || { echo "warm: CONNECTION: $url does not answer" >&2; return 74; }
+    sleep 0.3
+  done
+  echo "warm: $N ready after $(($(now) - t)) ms" >&2
+}
+
+root() { git rev-parse --show-toplevel; }
+place() { echo "/w/$(basename "$(root 2>/dev/null || echo any)")"; }
+
+# the worktree's files up: what git tracks or would track, as it stands, never the lead's notes or a database;
+# a file that went here goes there, told by the list the send before left
+sent() {
+  r=$(root) || return 2; t=$(now); d=$(place); list=$S.files
+  (cd "$r" && git ls-files -co --exclude-standard | grep -vE '^(\.lead|\.tasks|\.claude|\.avra)/|\.db(-shm|-wal)?$' |
+    perl -ne 'chomp; print "$_\n" if -f $_ && !-l $_ || -l $_') | LC_ALL=C sort > "$list"
+  ssh $opts w "mkdir -p $d" && rsync -a --files-from="$list" -e "ssh $opts" "$r/" "w:$d/" || return 74
+  ssh $opts w "cd $d && cat > .warm-files.new && { [ ! -f .warm-files ] || LC_ALL=C comm -23 .warm-files .warm-files.new | while IFS= read -r f; do find \"./\$f\" -maxdepth 0 -type f -delete 2>/dev/null; done; }; mv .warm-files.new .warm-files" < "$list"
+  echo "warm: $(wc -l < "$list" | tr -d ' ') files level, $(($(now) - t)) ms" >&2
+}
+
+# there <dir> <line>: run by held.sh, which keeps the runner's idle clock from ending it meanwhile
+there() { ssh $opts w "sh ~/warm/held.sh $1 $(printf %s "$2" | base64 | tr -d '\n')"; }
+
+v=${1:-help}; [ $# -gt 0 ] && shift
+case $v in
+  up) [ $# -gt 0 ] && named "$1"; up ;;
+  run) up && sent && there "$(place)" "$*" ;;
+  sh) up && there "$(place)" "$*" ;;
+  get) up && rsync -a -e "ssh $opts" "w:$(place)/$1" "${2:-$(root)/$1}" ;;
+  log) ssh $opts w 'cat ~/warm/boot.log' ;;
+  ls) gh api "repos/$R/git/matching-refs/heads/warm/" --jq '.[].ref|sub("refs/heads/warm/";"")' ;;
+  down) ssh $opts w 'touch ~/warm/down'; ssh $opts -O exit w 2>/dev/null ;;
+  *) sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac

@@ -35,6 +35,13 @@ pack_laid() {
     sudo chown "$(id -un)" /w && touch /w/.packed
   said "pack laid"
 }
+# held.sh <dir> <line in base64>: one command; while it runs a file in live/ names it, so the idle clock waits
+cat > "$W/held.sh" <<'H'
+W=$HOME/warm; l=$W/live/$$; mkdir -p "$W/live" "$1"; : > "$l"
+trap 'mv "$l" "$W/last"; touch "$W/used"' EXIT
+[ ! -f /w/env ] || . /w/env
+cd "$1" && echo "$2" | base64 -d > "$W/line.$$" && bash "$W/line.$$"
+H
 sshd_up & s=$!; tunnel_up & t=$!; pack_laid & p=$!
 wait $s $t $p
 told success "$(cat "$W/url")" "$(cut -d' ' -f1,2 "$W/host.pub")"; said "told"
