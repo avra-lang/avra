@@ -24,7 +24,8 @@ LANES=${WARM_LANES:-/w/lanes}; FIRST=${WARM_FIRST:-/w/avra}
 ROOM=2; KEPT=120
 # An answer by its name, as `remote/wire.av` reads it.
 said() { echo "{\"tag\":\"$1\"}"; }
-laid() { while [ ! -f "$W/ready" ]; do sleep 0.02; done; }
+# The disk is there; a runner without one after a minute is as good as gone.
+laid() { i=0; while [ ! -f "$W/ready" ]; do sleep 0.02; i=$((i + 1)); [ $i -lt 3000 ] || exit 255; done; }
 # The run <id> stopped with all it started: asked to end, then made to.
 ended() {
   sudo -n systemctl kill --signal=TERM "run-$1.scope"; i=0; while [ ! -f "$W/runs/$1/status" ] && [ $i -lt 40 ]; do sleep 0.05; i=$((i + 1)); done
