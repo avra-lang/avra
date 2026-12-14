@@ -29,6 +29,16 @@ pack_laid() {
   touch "$W/ready"
   said "disk laid, $(du -sm /pack/disk.img | cut -f1) MB"
 }
+# Of `<asset> <save>.<part>` lines, the assets no start will read: all but those of the save PACK names, <1>, and the four
+# before it. One newer than PACK's never went up whole.
+past() { awk -v cur="$1" '{ split($2, p, "."); id[NR] = $1; v[NR] = p[1]; if (p[1] <= cur && !seen[p[1]]++) at[++n] = p[1] }
+  END { for (i = 1; i <= n; i++) { newer = 0; for (j = 1; j <= n; j++) newer += at[j] > at[i]; if (newer < 5) keep[at[i]] = 1 }
+    if (keep[cur]) for (i = 1; i <= NR; i++) if (!keep[v[i]]) print id[i] }'; }
+# Those assets gone, before a save adds its own: a release holds 1000.
+pruned() {
+  for p in 1 2 3 4 5 6 7 8 9 10; do api "https://api.github.com/repos/$REPO/releases/$1/assets?per_page=100&page=$p" | jq -r '.[] | "\(.id) \(.name)"'; done | past "$2" |
+    xargs -r -P 4 -I{} curl -fsS --retry 3 -X DELETE -H @"$W/auth" "https://api.github.com/repos/$REPO/releases/assets/{}" || said "save: an old part stands still"
+}
 # The most MB a saved disk holds: every later start waits for what it lays.
 MOST=12288
 # /w put by as the next pack
@@ -40,15 +50,13 @@ saved() {
   case $id in "" | null) said "save: no release to put it in"; return 1 ;; esac
   # eight at a time; the token is read from a file, never a word another process here could list
   (umask 077; echo "Authorization: Bearer $GH_TOKEN" > "$W/auth"); export WARM_PACK_KEY REPO W id v; n=$(ls /pack/parts | wc -l)
-  ls /pack/parts | xargs -P 8 -L 1 bash -c 'curl -fsS --retry 3 --retry-all-errors --max-time 120 -H @"$W/auth" -H "Content-Type: application/octet-stream" --data-binary "@/pack/parts/$0" "https://uploads.github.com/repos/$REPO/releases/$id/assets?name=$v.$0" >/dev/null' ||
+  pruned "$id" "$(api "https://api.github.com/repos/$REPO/contents/PACK?ref=warm-runner" | jq -r .content | base64 -d | cut -d' ' -f1)"
+  ls /pack/parts | xargs -P 8 -L 1 bash -c 'curl -fsS --retry 3 --retry-all-errors --max-time 120 -H @"$W/auth" -H "Content-Type: application/octet-stream" --data-binary "@/pack/parts/$0" "https://uploads.github.com/repos/$REPO/releases/$id/assets?name=$v.$0" >/dev/null' 2>> "$W/save.log" ||
     { said "save: a part did not go up, the pack before it stands"; return 1; }
   # the pointer moves last, so a start reads a whole pack or the one before
   f=$(api "https://api.github.com/repos/$REPO/contents/PACK?ref=warm-runner" | jq -r .sha)
   api -X PUT "https://api.github.com/repos/$REPO/contents/PACK" -d "{\"message\":\"warm: pack $v (avra-1dab)\",\"branch\":\"warm-runner\",\"content\":\"$(echo "$v $n" | base64 -w0)\"$([ "$f" = null ] || [ -z "$f" ] || echo ",\"sha\":\"$f\"")}" >/dev/null || { said "save: the pointer did not move"; return 1; }
   touch "$W/saved"
-  # the last five saves stand, for a start may hold an older pointer
-  api "https://api.github.com/repos/$REPO/releases/$id/assets?per_page=100" | jq -r '[.[] | {id, v: (.name | split(".")[0])}] | (map(.v) | unique | .[-5:]) as $k | .[] | select(.v as $v | $k | index($v) | not) | .id' |
-    xargs -r -P 4 -I{} curl -fsS -X DELETE -H @"$W/auth" "https://api.github.com/repos/$REPO/releases/assets/{}"
   said "saved $v, $n parts, $(du -sm /pack/parts | cut -f1) MB"
 }
 # lld as the compiler loads it, beside the LLVM `/w/env` names: the system carries its archives alone, so its two shared
