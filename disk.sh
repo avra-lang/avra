@@ -8,13 +8,16 @@ set -u; T=$(date +%s%N); mark() { echo "  disk: $(( ($(date +%s%N) - T) / 100000
 IMG=/pack/disk.img; GB=40; RAW=$((160 << 20)); LOOP=/dev/loop7
 enc() { openssl enc -aes-256-ctr -pbkdf2 -iter 1000 -pass env:WARM_PACK_KEY "$@"; }
 export -f enc; export IMG
-mounted() { sudo losetup $LOOP $IMG && sudo mount -o noatime,discard $LOOP /w && sudo chown "$(id -un)" /w; }
+# never flushed to the machine's own disk (nobarrier): the machine ends with its job, and a flush waits for all of it
+mounted() { sudo mount -o noatime,discard,nobarrier $LOOP /w && sudo chown "$(id -un)" /w; }
 case $1 in
   lay)
     sudo mkdir -p /w /pack && sudo chown "$(id -un)" /pack
     # the disk is held in memory until the kernel finds time to write it, never waited for
     sudo sysctl -qw vm.dirty_ratio=80 vm.dirty_background_ratio=60 vm.dirty_expire_centisecs=12000
     truncate -s ${GB}G $IMG; [ -e $LOOP ] || sudo mknod $LOOP b 7 7
+    # attached while empty, since attaching flushes what the file holds; nothing has it open when its parts are written
+    sudo losetup $LOOP $IMG || exit 1; sudo udevadm settle
     mark "a file for it"
     if read -r v n < "$2"; then
       export v; seq 0 $((n - 1)) | xargs -P 10 -I{} bash -o pipefail -c 'curl -fsSL --retry 3 "https://github.com/$REPO/releases/download/warm-pack/$v.{}" | enc -d | zstd -dcq | perl -e '\''
