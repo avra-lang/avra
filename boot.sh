@@ -63,8 +63,9 @@ saved() {
 cat > "$W/held.sh" <<'H'
 W=$HOME/warm; l=$W/live/$$; mkdir -p "$W/live" "$1"; : > "$l"
 trap 'mv "$l" "$W/last"; touch "$W/used"' EXIT
+cd "$1" || exit 2; AVRA_STD=$(echo "$1" | cut -d/ -f1-3)/packages; export AVRA_STD
 [ ! -f /w/env ] || . /w/env
-cd "$1" && echo "$2" | base64 -d > "$W/line.$$" && bash "$W/line.$$"
+echo "$2" | base64 -d > "$W/line.$$" && bash "$W/line.$$"
 H
 # level.sh start|gone|done <tree>: a worktree there made level with the client's (./warm's `sent`)
 cat > "$W/level.sh" <<'H'
