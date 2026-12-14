@@ -56,7 +56,7 @@ placed() { # <lane> <token> <room>
 case $1 in
   up) [ ! -e "$W/ending" ] ;;
   status)
-    echo "{\"lanes\":[$(held | awk '{ printf "%s{\"lane\":\"%s\",\"room\":\"%s\",\"run\":\"%s\"}", (NR > 1 ? "," : ""), $1, $2, $3 }')],\"free_mb\":$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo),\"load\":\"$(cut -d' ' -f1 /proc/loadavg)\",\"left_s\":$((19800 - $(date +%s) + $(cat "$W/began"))),\"leaving\":$([ -e "$W/leaving" ] && echo true || echo false)}" ;;
+    echo "{\"lanes\":[$(held | awk '!s[$1]++ { printf "%s{\"lane\":\"%s\",\"room\":\"%s\",\"run\":\"%s\"}", (n++ ? "," : ""), $1, $2, $3 }')],\"free_mb\":$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo),\"load\":\"$(cut -d' ' -f1 /proc/loadavg)\",\"left_s\":$((19800 - $(date +%s) + $(cat "$W/began"))),\"leaving\":$([ -e "$W/leaving" ] && echo true || echo false)}" ;;
   level) [ ! -e "$W/ending" ] || exit 255; laid; claimed "$2" "$4" "$5" || exit 0; d=$LANES/$2; touch "$W/used"
     # a lane new here starts as a copy of the tree the saved disk holds
     [ -d "$d" ] || { mkdir -p "$d"; [ ! -f "$FIRST/.warm-list" ] || { (cd "$FIRST" && cut -d' ' -f2- .warm-list | tar cf - -T - 2>/dev/null) | tar xf - -C "$d"; cp "$FIRST/.warm-list" "$d/"; }; }
