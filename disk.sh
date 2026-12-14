@@ -4,7 +4,8 @@
 #   disk.sh lay              the saved disk laid at /w, or an empty one
 #   disk.sh cut <dir>        what the disk holds, as parts in <dir>; /w takes no write meanwhile
 # A part is zstd, then the pack's key: lines `<offset> <length>`, an empty line, then those bytes.
-set -u; IMG=/pack/disk.img; GB=40; RAW=$((160 << 20)); LOOP=/dev/loop7
+set -u; T=$(date +%s%N); mark() { echo "  disk: $(( ($(date +%s%N) - T) / 1000000 )) ms $*" >> "$HOME/warm/boot.log"; }
+IMG=/pack/disk.img; GB=40; RAW=$((160 << 20)); LOOP=/dev/loop7
 enc() { openssl enc -aes-256-ctr -pbkdf2 -iter 1000 -pass env:WARM_PACK_KEY "$@"; }
 export -f enc; export IMG
 mounted() { sudo losetup $LOOP $IMG && sudo mount -o noatime,discard $LOOP /w && sudo chown "$(id -un)" /w; }
@@ -14,12 +15,13 @@ case $1 in
     # the disk is held in memory until the kernel finds time to write it, never waited for
     sudo sysctl -qw vm.dirty_ratio=80 vm.dirty_background_ratio=60 vm.dirty_expire_centisecs=12000
     truncate -s ${GB}G $IMG; [ -e $LOOP ] || sudo mknod $LOOP b 7 7
+    mark "a file for it"
     if read -r v n < "$2"; then
       export v; seq 0 $((n - 1)) | xargs -P 10 -I{} bash -o pipefail -c 'curl -fsSL --retry 3 "https://github.com/$REPO/releases/download/warm-pack/$v.{}" | enc -d | zstd -dcq | perl -e '\''
         binmode STDIN; open my $o, "+<", $ENV{IMG} or die; binmode $o; my @at; while (<STDIN>) { last if $_ eq "\n"; push @at, [split] }
         for (@at) { my ($p, $l) = @$_; sysseek $o, $p, 0; while ($l) { my $k = read STDIN, my $b, $l < 1048576 ? $l : 1048576; die "short" unless $k; syswrite($o, $b) == $k or die; $l -= $k } }'\''' || exit 1
     else mkfs.ext4 -q -F -m 0 -E lazy_itable_init=1,lazy_journal_init=1 $IMG; fi
-    mounted ;;
+    mark "its parts written"; mounted; mark mounted ;;
   cut)
     mkdir -p "$2"; find "$2" -type f -delete; sudo fstrim /w; sudo fsfreeze -f /w || exit 1; trap 'sudo fsfreeze -u /w' EXIT; sync $IMG
     perl -e 'open my $f, "<", $ENV{IMG} or die; my ($raw, $at, $n, $end) = ($ARGV[0], 0, 0, -s $f); my (@p, $sum); $sum = 0;

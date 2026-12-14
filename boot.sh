@@ -70,11 +70,11 @@ case $1 in
   done) cd "$d" && mv .warm-next .warm-list ;;
 esac
 H
-# a compiler built cold may pass the machine's memory
-{ sudo fallocate -l 24G /swap.warm && sudo chmod 600 /swap.warm && sudo mkswap -q /swap.warm && sudo swapon /swap.warm; } >/dev/null 2>&1 &
 sshd_up & s=$!; tunnel_up & t=$!; pack_laid & p=$!
 wait $s $t $p
 said "all up"
+# a compiler built cold may pass the machine's memory; made after the disk is laid, since making it holds up every write
+{ sudo fallocate -l 24G /swap.warm && sudo chmod 600 /swap.warm && sudo mkswap -q /swap.warm && sudo swapon /swap.warm; } >/dev/null 2>&1 &
 touch "$W/used"
 # held while a command runs or one ran within IDLE seconds
 B=$(date +%s); while :; do
