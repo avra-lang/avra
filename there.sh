@@ -9,9 +9,10 @@
 #                                       `Busy` while the lane has a run or another's token; `Full` where there is no room
 #   take <lane> <id>                    a tar on stdin, its first member `.warm-change`: lines `-<hash> <path>` and
 #                                       `+<hash> <path>`; the tree is then the one called <id>
-#   go <lane> <run> <dir> <room> <line> <token>
+#   go <lane> <run> <dir> <room> <line> <token> <store>
 #                                       the line, in base64, begun in <dir> of the tree as <run>, then `follow <run> out 0`;
 #                                       the place is the lane's under <token> when it ends too, or given up where that is `-`
+#                                       <store> is `shared`, or `own`: an empty one made for this run alone and gone with it
 #   leave <lane> <token>                a place held so given up
 #   follow <run> out|err <octets>       what it says past <octets>, until it ends: its status
 #   made <run>                          once it ends, what it changed of the tree, as JSON: the tree's id before and since, how much comes, and
@@ -63,6 +64,13 @@ equipped() {
     if [ -x "$f" ] && { [ ! -e "$t" ] || [ "$f" -nt "$t" ] || [ "$f" -ot "$t" ]; }; then cp -p "$f" "$t.next" && mv "$t.next" "$t"; fi
   done
 }
+# The store <run> had of its own gone, and first whatever it left running, which may be writing there. It stands apart from /w,
+# which a save puts by whole.
+disowned() {
+  [ -d "$W/runs/$1/own" ] || return 0
+  sudo -n systemctl kill --signal=KILL "run-$1.scope" 2>/dev/null; i=0
+  while ! find "$W/runs/$1/own" -delete 2>/dev/null && [ -d "$W/runs/$1/own" ] && [ $i -lt 100 ]; do sleep 0.05; i=$((i + 1)); done
+}
 # The run <id> is begun, or it never was.
 begun() { i=0; until [ -s "$W/runs/$1/pid" ]; do sleep 0.02; i=$((i + 1)); [ $i -lt 500 ] || exit 255; done; }
 # A take cut short leaves files that may be neither the old nor the new: they are struck from the list, so are sent again.
@@ -107,6 +115,7 @@ case $1 in
     cat > "$r/begin" <<B
 export HOME=$HOME TMPDIR=${LANES%/*}/tmp/$2 AVRA_STD=$LANES/$2/packages USER=$(id -un); mkdir -p "\$TMPDIR"
 [ ! -f /w/env ] || . /w/env
+$([ "$8" != own ] || printf 'export AVRA_MACHINE_STORE_DIR="%s" AVRA_CACHE_DIR="%s"; mkdir -p "%s" "%s"' "$r/own/store" "$r/own/cache" "$r/own/store" "$r/own/cache")
 # the compilers the disk holds, behind the ones this lane built
 export PATH="$LANES/$2/build:$LANES/$2/.warm-bin:\$PATH"
 cd "$LANES/$2/$4" || exit 2
@@ -121,7 +130,7 @@ B
     exec bash "$0" follow "$3" out 0 ;;
   body) r=$W/runs/$2; m="MemoryMax=7G"; s="MemorySwapMax=3G"; [ "$3" = share ] || { m="MemoryMax=15G"; s="MemorySwapMax=24G"; }
     if [ -d /run/systemd/system ]; then sudo -n systemd-run --quiet --scope --collect --unit="run-$2" --uid="$(id -u)" --gid="$(id -g)" -p "$m" -p "$s" -p OOMPolicy=continue bash "$r/begin" > "$r/out" 2> "$r/err" < "$r/in"; else bash "$r/begin" > "$r/out" 2> "$r/err" < "$r/in"; fi
-    echo $? > "$r/status.next"; (cd "$LANES/$4" && changed "$2") || echo fault > "$r/fault"
+    echo $? > "$r/status.next"; disowned "$2"; (cd "$LANES/$4" && changed "$2") || echo fault > "$r/fault"
     [ "$5" = - ] || kept "$4" "$3" "$5"; mv "$W/live/$2" "$W/last"; mv "$r/status.next" "$r/status"; touch "$W/used" ;;
   follow) r=$W/runs/$2; begun "$2"
     # looked at often while it speaks or is young, less often as it falls quiet; whether it ended is asked before what it said
