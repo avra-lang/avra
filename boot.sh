@@ -91,4 +91,6 @@ while :; do
   [ -n "$(ls "$W"/live 2>/dev/null)" ] && touch "$W/used"
   [ $(( $(date +%s) - $(stat -c %Y "$W/used") )) -gt "$IDLE" ] && { said "ended: idle"; break; }
 done
+# the tunnel is let go of, or the next start of this name is answered by this runner, gone
+pkill -INT -f "cloudflared tunnel"; sleep 3
 api -X DELETE "https://api.github.com/repos/$REPO/git/refs/heads/$NAME" || :
