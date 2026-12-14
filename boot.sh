@@ -55,7 +55,7 @@ said "all up"
 { sudo fallocate -l 24G /swap.warm && sudo chmod 600 /swap.warm && sudo mkswap -q /swap.warm && sudo swapon /swap.warm; } >/dev/null 2>&1 &
 touch "$W/used"
 # held while a command runs or one ran within IDLE seconds
-B=$(date +%s); echo "$B" > "$W/began"; while :; do
+date +%s > "$W/began"; while :; do
   sleep 2
   [ ! -f "$W/save" ] || { saved; find "$W/save" -delete; }
   [ -f "$W/down" ] && { said "ended: asked"; break; }
@@ -65,7 +65,7 @@ B=$(date +%s); echo "$B" > "$W/began"; while :; do
   [ $(( $(date +%s) - $(stat -c %Y "$W/used") )) -gt "$IDLE" ] && { said "ended: idle"; break; }
   # under GitHub's six hours, with the time a save takes: from the fifth no lane is given a place, so each goes to another
   # runner at its next run; what still runs has until the bound
-  a=$(( $(date +%s) - B )); [ "$a" -gt 18000 ] && touch "$W/leaving"
+  a=$(( $(date +%s) - $(cat "$W/began") )); [ "$a" -gt 18000 ] && touch "$W/leaving"
   [ "$a" -gt 18060 ] && { [ -z "$(ls "$W"/live 2>/dev/null)" ] || [ "$a" -gt 20400 ]; } && { said "ended: its six hours"; break; }
 done
 # Ending: no command is taken from here on. Its ref is let go of first, by it alone and once, since the next of this name may
