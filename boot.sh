@@ -29,8 +29,11 @@ pack_laid() {
   touch "$W/ready"
   said "disk laid, $(du -sm /pack/disk.img | cut -f1) MB"
 }
+# The most MB a saved disk holds: every later start waits for what it lays.
+MOST=12288
 # /w put by as the next pack
 saved() {
+  u=$(df -Pm /w | awk 'NR == 2 { print $3 }'); [ "$u" -le $MOST ] || { said "save: the disk holds $u MB, more than the $MOST a start may lay: the one before it stands"; return 1; }
   v=$(date +%Y%m%d%H%M%S); bash "$W/disk.sh" cut /pack/parts || { said "save: the disk was not cut"; return 1; }
   find /pack/parts -name list -delete
   id=$(api "https://api.github.com/repos/$REPO/releases/tags/warm-pack" | jq .id); [ -n "$id" ] || id=$(api "https://api.github.com/repos/$REPO/releases" -d '{"tag_name":"warm-pack","target_commitish":"warm-runner","prerelease":true,"name":"warm-pack","body":"What wisp2 remote lays on a held runner: encrypted, of no use elsewhere."}' | jq .id)
