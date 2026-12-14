@@ -74,8 +74,8 @@ disowned() {
   sudo -n systemctl kill --signal=KILL "run-$1.scope" 2>/dev/null; i=0
   while ! find "$W/runs/$1/own" -delete 2>/dev/null && [ -d "$W/runs/$1/own" ] && [ $i -lt 100 ]; do sleep 0.05; i=$((i + 1)); done
 }
-# How many MB of the disk stand free.
-free_mb() { df -Pm "$LANES" | awk 'NR == 2 { print $4 }'; }
+# How many MB of the disk stand free: asked of the disk itself, since a runner just started holds no lane's directory.
+free_mb() { df -Pm "${LANES%/*}" | awk 'NR == 2 { print $4 }'; }
 # What <dir> holds gone, and it; what still runs may write there as it goes, so it is tried again, and at last left to `swept`.
 emptied() { i=0; while [ -d "$1" ] && ! find "$1" -delete 2>/dev/null && [ $i -lt 20 ]; do sleep 0.05; i=$((i + 1)); done; }
 # The temporary files of every run that is not live gone: one whose end was itself cut short left them.
