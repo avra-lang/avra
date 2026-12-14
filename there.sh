@@ -67,17 +67,6 @@ equipped() {
     if [ -x "$f" ] && { [ ! -e "$t" ] || [ "$f" -nt "$t" ] || [ "$f" -ot "$t" ]; }; then cp -p "$f" "$t.next" && mv "$t.next" "$t"; fi
   done
 }
-# lld as the compiler loads it, beside the LLVM `/w/env` names: the system carries its archives alone, so its two shared
-# libraries are made of them, once, and kept on the disk a save puts by. Where that fails the compiler links by `ld` and says so.
-LLD=/w/lld
-linking() {
-  [ -f /w/env ] && [ ! -d $LLD ] || return 0
-  ( . /w/env; d=$(mktemp -d /w/lld.XXXXXX) && trap 'find "$d" -delete 2>/dev/null' EXIT && cd "$d" && mkdir lib && apt-get download "liblld-${LLVM_PREFIX##*-}" && dpkg-deb -x ./*.deb x || exit 1
-    a=x$LLVM_PREFIX/lib; all() { echo "-Wl,--whole-archive $a/$1.a -Wl,--no-whole-archive"; }
-    with="-L$LLVM_PREFIX/lib -lLLVM-${LLVM_PREFIX##*-} -Wl,-z,defs"
-    "${CC:-clang}++" -shared -o lib/liblldCommon.so $(all liblldCommon) $with && "${CC:-clang}++" -shared -o lib/liblldELF.so $(all liblldELF) -Llib -llldCommon -lz -lzstd '-Wl,-rpath,$ORIGIN' $with || exit 1
-    find . -mindepth 1 ! -path ./lib ! -path './lib/*' -delete; chmod 755 "$d"; mv -T "$d" $LLD ) >> "$W/boot.log" 2>&1
-}
 # The store <run> had of its own gone, and first whatever it left running, which may be writing there. It stands apart from /w,
 # which a save puts by whole.
 disowned() {
@@ -132,11 +121,11 @@ case $1 in
     { sort .warm-was | comm -23 - .warm-gone; cat .warm-new; } > .warm-next && mv .warm-next .warm-list && echo "$3" > .warm-id && find . -maxdepth 1 -name .warm-was -delete ;;
   go) [ ! -e "$W/ending" ] || exit 255
     r=$W/runs/$3; mkdir -p "$r" "$W/live" "$LANES/$2/$4"; cat > "$r/in"; : > "$r/out"; : > "$r/err"; echo "$6" | base64 -d > "$r/line"
-    equipped "$2"; linking
+    equipped "$2"
     cat > "$r/begin" <<B
 export HOME=$HOME TMPDIR=$TEMP/$3 AVRA_STD=$LANES/$2/packages USER=$(id -un); mkdir -p "\$TMPDIR"
 [ ! -f /w/env ] || . /w/env
-[ ! -d $LLD ] || export LLD_PREFIX=$LLD
+[ ! -d /w/lld ] || export LLD_PREFIX=/w/lld
 [ ! -f "$LANES/$2/tools/toolchain.env" ] || . "$LANES/$2/tools/toolchain.env"
 $([ "$8" != own ] || printf 'export AVRA_MACHINE_STORE_DIR="%s" AVRA_CACHE_DIR="%s"; mkdir -p "%s" "%s"' "$r/own/store" "$r/own/cache" "$r/own/store" "$r/own/cache")
 # the compilers the disk holds, behind the ones this lane built

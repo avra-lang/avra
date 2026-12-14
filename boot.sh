@@ -48,9 +48,22 @@ saved() {
     xargs -r -P 4 -I{} curl -fsS -X DELETE -H @"$W/auth" "https://api.github.com/repos/$REPO/releases/assets/{}"
   said "saved $v, $n parts, $(du -sm /pack/parts | cut -f1) MB"
 }
+# lld as the compiler loads it, beside the LLVM `/w/env` names: the system carries its archives alone, so its two shared
+# libraries are made of them, once, and kept on the disk a save puts by. No run waits for it: without it the compiler links by
+# `ld` and says so.
+LLD=/w/lld
+linking() {
+  [ -f /w/env ] && [ ! -d $LLD ] || return 0
+  ( . /w/env; d=$(mktemp -d /w/lld.XXXXXX) && trap 'find "$d" -delete 2>/dev/null' EXIT && cd "$d" && mkdir lib && apt-get download "liblld-${LLVM_PREFIX##*-}" && dpkg-deb -x ./*.deb x || exit 1
+    a=x$LLVM_PREFIX/lib; all() { echo "-Wl,--whole-archive $a/$1.a -Wl,--no-whole-archive"; }
+    with="-L$LLVM_PREFIX/lib -lLLVM-${LLVM_PREFIX##*-} -Wl,-z,defs"
+    "${CC:-clang}++" -shared -o lib/liblldCommon.so $(all liblldCommon) $with && "${CC:-clang}++" -shared -o lib/liblldELF.so $(all liblldELF) -Llib -llldCommon -lz -lzstd '-Wl,-rpath,$ORIGIN' $with || exit 1
+    find . -mindepth 1 ! -path ./lib ! -path './lib/*' -delete; chmod 755 "$d"; mv -T "$d" $LLD ) > "$W/lld.log" 2>&1 && said lld
+}
 sshd_up & s=$!; pipe_up & t=$!; pack_laid & p=$!
 wait $s $t $p
 said "all up"
+linking &
 # a compiler built cold may pass the machine's memory; made after the disk is laid, since making it holds up every write
 { sudo fallocate -l 24G /swap.warm && sudo chmod 600 /swap.warm && sudo mkswap -q /swap.warm && sudo swapon /swap.warm; } >/dev/null 2>&1 &
 touch "$W/used"
