@@ -15,7 +15,7 @@
 #   leave <lane> <token>                a place held so given up
 #   follow <run> out|err <octets>       what it says past <octets>, until it ends: its status
 #   ended <run>                         `Running`, `Ended` and its status, or `Never` where it never began
-#   cancel <run>                        it and all it started stopped
+#   cancel <lane>                       its run and all that started stopped, and its place given up
 #   save <lane>                         the lane's tree made the one a new lane starts as, and the disk put by
 #   stop                                the runner ends, once its save is made
 W=$HOME/warm; export LC_ALL=C
@@ -25,6 +25,11 @@ ROOM=2; KEPT=120
 # An answer by its name, as `remote/wire.av` reads it.
 said() { echo "{\"tag\":\"$1\"}"; }
 laid() { while [ ! -f "$W/ready" ]; do sleep 0.02; done; }
+# The run <id> stopped with all it started: asked to end, then made to.
+ended() {
+  sudo -n systemctl kill --signal=TERM "run-$1.scope"; i=0; while [ ! -f "$W/runs/$1/status" ] && [ $i -lt 40 ]; do sleep 0.05; i=$((i + 1)); done
+  [ -f "$W/runs/$1/status" ] || sudo -n systemctl kill --signal=KILL "run-$1.scope"
+}
 # A take cut short leaves files that may be neither the old nor the new: they are struck from the list, so are sent again.
 mended() {
   [ ! -f .warm-was ] || { { [ -f .warm-change ] && cut -c2- .warm-change | cut -d' ' -f2- || :; } | sort -u > .warm-paths
@@ -38,14 +43,10 @@ held() {
 }
 # The place of <lane> held from now under <token>, or given up where that is `-`.
 kept() { if [ "$3" = - ]; then find "$W/claims/$1" -delete 2>/dev/null; else mkdir -p "$W/claims"; echo "$2 $3 $(date +%s)" > "$W/claims/$1"; fi; }
-# One client at a time decides who has a place; mkdir is what only one of them can do, and one that died inside is passed.
-alone() { until mkdir "$W/deciding" 2>/dev/null; do sleep 0.01; i=$((${i:-0} + 1)); [ "$i" -lt 500 ] || break; done; }
-decided() { find "$W/deciding" -maxdepth 0 -type d -delete; }
-claimed() { # <lane> <token> <room>
+# One client at a time decides who has a place: the lock is the kernel's, so it is let go of however its holder ends.
+claimed() { perl -MFcntl=:flock -e '$^F = 9; open my $f, ">>", shift or die; flock $f, LOCK_EX; exec "bash", @ARGV' "$W/deciding.lock" "$0" place "$@"; }
+placed() { # <lane> <token> <room>
   [ ! -e "$W/leaving" ] || { said Full; return 1; }
-  alone; placed "$@"; r=$?; decided; return $r
-}
-placed() {
   all=$(held)
   echo "$all" | awk -v l="$1" -v t="$2" '$1 == l && $3 != t { f = 1 } END { exit !f }' && { said Busy; return 1; }
   echo "$all" | awk -v l="$1" -v w="$3" -v n=$ROOM 'NF && $1 != l { s[$1]; if ($2 == "whole") x = 1 } END { for (k in s) c++; exit !(x || (w == "whole" ? c > 0 : c >= n)) }' && { said Full; return 1; }
@@ -60,6 +61,7 @@ case $1 in
     [ -d "$d" ] || { mkdir -p "$d"; [ ! -f "$FIRST/.warm-list" ] || { (cd "$FIRST" && cut -d' ' -f2- .warm-list | tar cf - -T - 2>/dev/null) | tar xf - -C "$d"; cp "$FIRST/.warm-list" "$d/"; }; }
     cd "$d" && mended && touch .warm-list
     if [ "$(cat .warm-id 2>/dev/null)" = "$3" ]; then said Same; else jq -Rnc '{tag:"Differs",files:[inputs]}' .warm-list; fi ;;
+  place) shift; placed "$@" ;;
   take) laid; cd "$LANES/$2" && find . -maxdepth 1 \( -name .warm-id -o -name .warm-change \) -delete && mv .warm-list .warm-was && tar xf - || exit 1
     grep '^-' .warm-change | cut -c2- | sort > .warm-gone; grep '^+' .warm-change | cut -c2- | sort > .warm-new
     comm -23 <(cut -d' ' -f2- .warm-gone | sort) <(cut -d' ' -f2- .warm-new | sort) | tr '\n' '\0' | xargs -0 -r -I{} find ./{} -maxdepth 0 -delete
@@ -80,7 +82,7 @@ B
     set -m; bash "$0" body "$3" "$5" "$2" "$7" > /dev/null 2>&1 < /dev/null & echo $! > "$r/pid.next"; mv "$r/pid.next" "$r/pid"
     exec bash "$0" follow "$3" out 0 ;;
   body) r=$W/runs/$2; m="MemoryMax=7G"; s="MemorySwapMax=10G"; [ "$3" = share ] || { m="MemoryMax=15G"; s="MemorySwapMax=24G"; }
-    if [ -d /run/systemd/system ]; then sudo -n systemd-run --quiet --scope --collect --unit="run-$2" --uid="$(id -u)" --gid="$(id -g)" -p "$m" -p "$s" bash "$r/begin"; else bash "$r/begin"; fi > "$r/out" 2> "$r/err" < "$r/in"
+    if [ -d /run/systemd/system ]; then sudo -n systemd-run --quiet --scope --collect --unit="run-$2" --uid="$(id -u)" --gid="$(id -g)" -p "$m" -p "$s" -p OOMPolicy=continue bash "$r/begin" > "$r/out" 2> "$r/err" < "$r/in"; else bash "$r/begin" > "$r/out" 2> "$r/err" < "$r/in"; fi
     echo $? > "$r/status.next"; [ "$5" = - ] || kept "$4" "$3" "$5"; mv "$W/live/$2" "$W/last"; mv "$r/status.next" "$r/status"; touch "$W/used" ;;
   follow) r=$W/runs/$2; i=0; until [ -s "$r/pid" ]; do sleep 0.02; i=$((i + 1)); [ $i -lt 500 ] || exit 255; done
     # looked at often while it speaks or is young, less often as it falls quiet; whether it ended is asked before what it said
@@ -92,8 +94,7 @@ B
     [ -f "$r/status" ] && exit "$(cat "$r/status")"; exit 255 ;;
   ended) r=$W/runs/$2; if [ -f "$r/status" ]; then echo "{\"tag\":\"Ended\",\"status\":$(cat "$r/status")}"; elif [ -s "$r/pid" ] && kill -0 "$(cat "$r/pid")" 2>/dev/null; then said Running; else said Never; fi ;;
   leave) read -r room token at < "$W/claims/$2"; [ "$token" != "$3" ] || kept "$2" share - ;;
-  cancel) sudo -n systemctl kill --signal=TERM "run-$2.scope"; i=0; while [ ! -f "$W/runs/$2/status" ] && [ $i -lt 40 ]; do sleep 0.05; i=$((i + 1)); done
-    [ -f "$W/runs/$2/status" ] || sudo -n systemctl kill --signal=KILL "run-$2.scope" ;;
+  cancel) kept "$2" share -; for f in "$W"/live/*; do [ ! -f "$f" ] || [ "$(cut -d' ' -f1 "$f")" != "$2" ] || ended "${f##*/}"; done ;;
   stop) touch "$W/ending" "$W/down" ;;
   save) laid; rsync -a --delete "$LANES/$2/" "$FIRST/" || exit 1; touch "$W/asked"; sleep 0.01; touch "$W/save"; tail -n 0 -f "$W/boot.log" & while [ -f "$W/save" ]; do sleep 0.2; done; kill $!; [ "$W/saved" -nt "$W/asked" ] ;;
 esac
