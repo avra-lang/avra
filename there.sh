@@ -55,6 +55,14 @@ changed() {
   jq -nc --argjson octets "$(($(wc -c < "$r/files.tar")))" --arg was "$(cat .warm-id)" --arg tree "$1" --rawfile g "$r/gone" --rawfile c "$r/came" '{was:$was,octets:$octets,tree:$tree,gone:($g|split("\n")|map(select(.!=""))),came:($c|split("\n")|map(select(.!="")))}' > "$r/made.next"
   { sort .warm-list | comm -23 - "$r/gone"; cat "$r/came"; } > .warm-next && mv .warm-next .warm-list && echo "$1" > .warm-id && mv "$r/made.next" "$r/made"
 }
+# The compilers the disk holds, copied beside <lane>'s packages: one reads `@std` from the packages beside itself, so from
+# anywhere else a lane's change to one would be judged by the saved tree's.
+equipped() {
+  mkdir -p "$LANES/$1/.warm-bin"
+  for c in avra avra2 avra3; do f=$FIRST/build/$c; t=$LANES/$1/.warm-bin/$c
+    if [ -x "$f" ] && { [ ! -e "$t" ] || [ "$f" -nt "$t" ] || [ "$f" -ot "$t" ]; }; then cp -p "$f" "$t.next" && mv "$t.next" "$t"; fi
+  done
+}
 # The run <id> is begun, or it never was.
 begun() { i=0; until [ -s "$W/runs/$1/pid" ]; do sleep 0.02; i=$((i + 1)); [ $i -lt 500 ] || exit 255; done; }
 # A take cut short leaves files that may be neither the old nor the new: they are struck from the list, so are sent again.
@@ -95,11 +103,12 @@ case $1 in
     { sort .warm-was | comm -23 - .warm-gone; cat .warm-new; } > .warm-next && mv .warm-next .warm-list && echo "$3" > .warm-id && find . -maxdepth 1 -name .warm-was -delete ;;
   go) [ ! -e "$W/ending" ] || exit 255
     r=$W/runs/$3; mkdir -p "$r" "$W/live" "$LANES/$2/$4"; cat > "$r/in"; : > "$r/out"; : > "$r/err"; echo "$6" | base64 -d > "$r/line"
+    equipped "$2"
     cat > "$r/begin" <<B
 export HOME=$HOME TMPDIR=${LANES%/*}/tmp/$2 AVRA_STD=$LANES/$2/packages USER=$(id -un); mkdir -p "\$TMPDIR"
 [ ! -f /w/env ] || . /w/env
 # the compilers the disk holds, behind the ones this lane built
-export PATH="$LANES/$2/build:$FIRST/build:$FIRST/packages/avra3/build:\$PATH"
+export PATH="$LANES/$2/build:$LANES/$2/.warm-bin:\$PATH"
 cd "$LANES/$2/$4" || exit 2
 bash "$r/line"; s=\$?
 grep -qs "^oom_kill [1-9]" "/sys/fs/cgroup\$(cut -d: -f3 /proc/self/cgroup 2>/dev/null)/memory.events" && echo "remote: stopped for passing the memory a lane may hold; --whole gives it a runner of its own" >&2
@@ -129,5 +138,5 @@ B
   leave) read -r room token at < "$W/claims/$2"; [ "$token" != "$3" ] || kept "$2" share - ;;
   cancel) kept "$2" share -; for f in "$W"/live/*; do [ ! -f "$f" ] || [ "$(cut -d' ' -f1 "$f")" != "$2" ] || ended "${f##*/}"; done ;;
   stop) touch "$W/ending" "$W/down"; while kill -0 "$(cat "$W/sshd.pid")" 2>/dev/null; do sleep 0.1; done ;;
-  save) laid; rsync -a --delete --filter="P /build" --filter="P /packages/*/build" "$LANES/$2/" "$FIRST/" || exit 1; touch "$W/asked"; sleep 0.01; touch "$W/save"; tail -n 0 -f "$W/boot.log" & while [ -f "$W/save" ]; do sleep 0.2; done; kill $!; [ "$W/saved" -nt "$W/asked" ] ;;
+  save) laid; rsync -a --delete --exclude="/.warm-bin" --filter="P /build" --filter="P /packages/*/build" "$LANES/$2/" "$FIRST/" || exit 1; touch "$W/asked"; sleep 0.01; touch "$W/save"; tail -n 0 -f "$W/boot.log" & while [ -f "$W/save" ]; do sleep 0.2; done; kill $!; [ "$W/saved" -nt "$W/asked" ] ;;
 esac
