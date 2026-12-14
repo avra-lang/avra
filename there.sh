@@ -20,7 +20,7 @@ mended() {
 }
 case $1 in
   up) [ ! -e "$W/ending" ] ;;
-  level) laid; d=$2
+  level) [ ! -e "$W/ending" ] || exit 255; laid; d=$2
     # a tree new here starts as a copy of the one the saved disk holds
     [ -d "$d" ] || { mkdir -p "$d"; [ ! -f /w/avra/.warm-list ] || { (cd /w/avra && cut -d' ' -f2- .warm-list | tar cf - -T - 2>/dev/null) | tar xf - -C "$d"; cp /w/avra/.warm-list "$d/"; }; }
     cd "$d" && mended && touch .warm-list
