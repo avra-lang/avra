@@ -14,7 +14,7 @@
 #                                       the place is the lane's under <token> when it ends too, or given up where that is `-`
 #   leave <lane> <token>                a place held so given up
 #   follow <run> out|err <octets>       what it says past <octets>, until it ends: its status
-#   made <run>                          once it ends, what it changed of the tree, as JSON: the tree's id before and since, and
+#   made <run>                          once it ends, what it changed of the tree, as JSON: the tree's id before and since, how much comes, and
 #                                       the lines gone and come
 #   files <run>                         a tar of those that came
 #   ended <run>                         `Running`, `Ended` and its status, or `Never` where it never began
@@ -52,7 +52,7 @@ changed() {
   { cat "$r/left"; awk 'FILENAME == ARGV[1] { p = $0; sub(/^[^ ]* /, "", p); d[p]; next } { p = $0; sub(/^[^ ]* /, "", p) } p in d' "$r/came" .warm-list; } | sort > "$r/gone"
   [ -s "$r/came" ] || [ -s "$r/gone" ] || return 0
   cut -d' ' -f2- "$r/came" | tar cf "$r/files.tar" -T - || return 1
-  jq -nc --arg was "$(cat .warm-id)" --arg tree "$1" --rawfile g "$r/gone" --rawfile c "$r/came" '{was:$was,tree:$tree,gone:($g|split("\n")|map(select(.!=""))),came:($c|split("\n")|map(select(.!="")))}' > "$r/made.next"
+  jq -nc --argjson octets "$(($(wc -c < "$r/files.tar")))" --arg was "$(cat .warm-id)" --arg tree "$1" --rawfile g "$r/gone" --rawfile c "$r/came" '{was:$was,octets:$octets,tree:$tree,gone:($g|split("\n")|map(select(.!=""))),came:($c|split("\n")|map(select(.!="")))}' > "$r/made.next"
   { sort .warm-list | comm -23 - "$r/gone"; cat "$r/came"; } > .warm-next && mv .warm-next .warm-list && echo "$1" > .warm-id && mv "$r/made.next" "$r/made"
 }
 # The run <id> is begun, or it never was.
@@ -123,7 +123,7 @@ B
     done
     [ -f "$r/status" ] && exit "$(cat "$r/status")"; exit 255 ;;
   made) r=$W/runs/$2; begun "$2"; w=2; while [ ! -f "$r/status" ]; do kill -0 "$(cat "$r/pid")" 2>/dev/null || [ -f "$r/status" ] || exit 255; sleep "$(printf '0.%02d' $w)"; [ $w -ge 20 ] || w=$((w + 1)); done
-    [ ! -f "$r/fault" ] || exit 1; cat "$r/made" 2>/dev/null || echo '{"was":"","tree":"","gone":[],"came":[]}' ;;
+    [ ! -f "$r/fault" ] || exit 1; cat "$r/made" 2>/dev/null || echo '{"was":"","octets":0,"tree":"","gone":[],"came":[]}' ;;
   files) cat "$W/runs/$2/files.tar" ;;
   ended) r=$W/runs/$2; if [ -f "$r/status" ]; then echo "{\"tag\":\"Ended\",\"status\":$(cat "$r/status")}"; elif [ -s "$r/pid" ] && kill -0 "$(cat "$r/pid")" 2>/dev/null; then said Running; else said Never; fi ;;
   leave) read -r room token at < "$W/claims/$2"; [ "$token" != "$3" ] || kept "$2" share - ;;
