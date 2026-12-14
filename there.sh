@@ -17,7 +17,8 @@
 #   ended <run>                         `Running`, `Ended` and its status, or `Never` where it never began
 #   cancel <lane>                       its run and all that started stopped, and its place given up
 #   save <lane>                         the lane's tree made the one a new lane starts as, and the disk put by
-#   stop                                the runner ends, its save made after; answered once its name is freeW=$HOME/warm; export LC_ALL=C
+#   stop                                the runner ends, its save made after; answered once its name is free
+W=$HOME/warm; export LC_ALL=C
 LANES=${WARM_LANES:-/w/lanes}; FIRST=${WARM_FIRST:-/w/avra}
 # How many lanes run here at once, and how many seconds a place is kept for one that has not begun.
 ROOM=2; KEPT=120
