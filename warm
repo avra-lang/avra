@@ -70,23 +70,31 @@ place() { echo "/w/$(basename "$(root 2>/dev/null || echo any)")"; }
 # the worktree's files, each by its content: `<hash> <path>`, what git tracks or would track, as it stands, never the
 # lead's notes or a database
 listed() {
-  { git ls-files -s | awk '$1 != "160000" { h = $2; sub(/^[^\t]*\t/, ""); print h " " $0 }' | LC_ALL=C sort -k2 > "$S.index"
-    git ls-files -mo --exclude-standard | LC_ALL=C sort -u > "$S.moved"
-    perl -ne 'chomp; print "$_\n" if -f $_' "$S.moved" > "$S.there"
-    git hash-object --stdin-paths < "$S.there" | paste -d' ' - "$S.there"
-    awk 'NR == FNR { m[$0]; next } { p = $0; sub(/^[^ ]* /, "", p); if (!(p in m)) print }' "$S.moved" "$S.index"
-  } | grep -vE '^[0-9a-f]+ ((\.lead|\.tasks|\.claude|\.avra)/|.*\.db(-shm|-wal)?$)' | LC_ALL=C sort
+  perl -e '
+    open my $m, "-|", "git ls-files -mo --exclude-standard -z" or die;
+    open my $i, "-|", "git ls-files -s -z" or die;
+    local $/ = "\0"; my (%moved, @out);
+    while (<$m>) { chomp; $moved{$_} = 1 }
+    while (<$i>) { chomp; my ($f, $p) = split /\t/, $_, 2; my ($mode, $h) = split / /, $f; push @out, [$h, $p] unless $mode eq "160000" || $moved{$p} }
+    my $aside = qr{^(\.lead|\.tasks|\.claude|\.avra)/|\.db(-shm|-wal)?$|\n};
+    my @there = grep { -f $_ && !/$aside/ } keys %moved;
+    use Digest::SHA;
+    for my $p (@there) { open my $f, "<", $p or next; binmode $f; my $s = Digest::SHA->new(1); $s->add("blob " . (-s $f) . "\0"); $s->addfile($f); push @out, [$s->hexdigest, $p] }
+    print map { "$_->[0] $_->[1]\n" } sort { $a->[0] cmp $b->[0] || $a->[1] cmp $b->[1] } grep { $_->[1] !~ $aside } @out;'
 }
 # what differs goes up and what went here goes there, both told by the list the send before left; a worktree new there
 # starts as a copy of the one the pack holds
 sent() {
   r=$(root) || return 2; t=$(now); d=$(place); cd "$r" || return 2
+  # both lists at once; a runner that does not answer is started, and asked again
+  level() { ssh $opts -o ConnectTimeout=8 w "sh ~/warm/level.sh start $d" 2>/dev/null > "$S.was.gz" && gunzip -c "$S.was.gz" > "$S.was" 2>/dev/null; }
+  { [ -f "$S.conf" ] && level; } & asked=$!
   listed > "$S.list"
-  ssh $opts w "sh ~/warm/level.sh start $d" | gunzip > "$S.was" || return 74
+  wait $asked || { up && level; } || return 74
   LC_ALL=C comm -13 "$S.was" "$S.list" | cut -d' ' -f2- > "$S.up"
   if [ -s "$S.up" ] || ! cmp -s "$S.was" "$S.list"; then
     gzip -1 < "$S.list" | ssh $opts w "sh ~/warm/level.sh gone $d" || return 74
-    [ ! -s "$S.up" ] || COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -cf - -T "$S.up" | gzip -1 | ssh $opts w "tar xzf - -C $d" || return 74
+    [ ! -s "$S.up" ] || COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata --no-fflags -cf - -T "$S.up" | gzip -1 | ssh $opts w "tar xzf - -C $d" || return 74
     ssh $opts w "sh ~/warm/level.sh done $d" || return 74
   fi
   echo "warm: $(wc -l < "$S.up" | tr -d ' ') of $(wc -l < "$S.list" | tr -d ' ') files sent, $(($(now) - t)) ms" >&2
@@ -98,7 +106,7 @@ there() { ssh $opts w "sh ~/warm/held.sh $1 $(printf %s "$2" | base64 | tr -d '\
 v=${1:-help}; [ $# -gt 0 ] && shift
 case $v in
   up) [ $# -gt 0 ] && named "$1"; up ;;
-  run) up && sent && there "$(place)" "$*" ;;
+  run) sent && there "$(place)" "$*" ;;
   sh) up && there "$(place)" "$*" ;;
   get) up && rsync -a -e "ssh $opts" "w:$(place)/$1" "${2:-$(root)/$1}" ;;
   save) up && ssh $opts w 'touch ~/warm/save; tail -n 0 -f ~/warm/boot.log & while [ -f ~/warm/save ]; do sleep 0.5; done; kill $!' && git -C "$(dirname "$(readlink -f "$0")")" fetch -q ;;
