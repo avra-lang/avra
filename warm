@@ -10,6 +10,9 @@
 # WARM=<name> names the runner (default: main). Each worktree stands at /w/<its name> there.
 set -u
 R=avra-lang/avra; N=${WARM:-main}; H=$HOME/.avra/warm
+HERE=$(dirname "$(readlink -f "$0")")
+# what the next start runs, kept under a ref no other fetch or prune here touches
+heard() { git -C "$HERE" fetch -q origin +refs/heads/warm-runner:refs/warm/head; }
 now() { perl -MTime::HiRes=time -e 'printf "%d", time*1000'; }
 named() { N=$1; S=$H/$N; opts="-F $S.conf"; }
 named "$N"
@@ -50,7 +53,7 @@ tunnel() {
 
 up() {
   stands && return 0
-  t=$(now); sha=$(git -C "$(dirname "$(readlink -f "$0")")" rev-parse origin/warm-runner) || return 74
+  t=$(now); sha=$(git -C "$HERE" rev-parse -q --verify refs/warm/head) || { heard && sha=$(git -C "$HERE" rev-parse refs/warm/head); } || return 74
   [ ! -f "$S.conf" ] || ssh -n $opts -O exit w 2>/dev/null
   set -- $(tunnel); [ $# = 4 ] || { echo "warm: CONNECTION: no tunnel was given" >&2; return 74; }
   # each start is its own ref, which carries the tunnel to its runner under the pack's key
@@ -66,7 +69,7 @@ up() {
     [ $(($(now) - t)) -lt 90000 ] || { echo "warm: CONNECTION: no runner answered in 90 s" >&2; return 74; }
     sleep 0.1
   done
-  git -C "$(dirname "$(readlink -f "$0")")" fetch -q origin warm-runner >/dev/null 2>&1 &
+  heard >/dev/null 2>&1 &
   echo "warm: $N ready after $(($(now) - t)) ms" >&2
 }
 
@@ -132,7 +135,7 @@ case $v in
   sh) up && there "$(place)" "$*" ;;
   split) split_ "$@" ;;
   get) up && rsync -a -e "ssh $opts" "w:$(place)/$1" "${2:-$(root)/$1}" ;;
-  save) up && ssh $opts w 'touch ~/warm/save; tail -n 0 -f ~/warm/boot.log & while [ -f ~/warm/save ]; do sleep 0.5; done; kill $!' && git -C "$(dirname "$(readlink -f "$0")")" fetch -q origin warm-runner ;;
+  save) up && ssh $opts w 'touch ~/warm/save; tail -n 0 -f ~/warm/boot.log & while [ -f ~/warm/save ]; do sleep 0.5; done; kill $!' && heard ;;
   log) ssh $opts w 'cat ~/warm/boot.log' ;;
   ls) gh api "repos/$R/git/matching-refs/heads/warm/" --jq '.[].ref|split("/")[3]' ;;
   down) ssh $opts w 'touch ~/warm/down'; ssh -n $opts -O exit w 2>/dev/null ;;
