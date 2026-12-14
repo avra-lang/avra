@@ -6,7 +6,8 @@
 #   status                              what runs here and what is free, as JSON
 #   level <lane> <id> <token> <room>    a place taken for the lane under <token>, `share` or `whole`, and its tree told:
 #                                       `Same` where it is the one the client calls <id>, else `Differs` and its files.
-#                                       `Busy` while the lane has a run or another's token; `Full` where there is no room
+#                                       `Busy` while the lane has a run or another's token; `Full` where there is no room,
+#                                       or the disk is short once what ended runs left in it is gone
 #   take <lane> <id>                    a tar on stdin, its first member `.warm-change`: lines `-<hash> <path>` and
 #                                       `+<hash> <path>`; the tree is then the one called <id>
 #   go <lane> <run> <dir> <room> <line> <token> <store>
@@ -24,9 +25,11 @@
 #                                       before, and the disk put by
 #   stop                                the runner ends, its save made after; answered once its name is free
 W=$HOME/warm; export LC_ALL=C
-LANES=${WARM_LANES:-/w/lanes}; FIRST=${WARM_FIRST:-/w/avra}
+LANES=${WARM_LANES:-/w/lanes}; FIRST=${WARM_FIRST:-/w/avra}; TEMP=${LANES%/*}/tmp
 # How many lanes run here at once, and how many seconds a place is kept for one that has not begun.
 ROOM=2; KEPT=120
+# How many MB of the disk stand free where a run may begin.
+FLOOR=${WARM_FLOOR:-4096}
 # An answer by its name, as `remote/wire.av` reads it.
 said() { echo "{\"tag\":\"$1\"}"; }
 # The disk is there; a runner without one after a minute is as good as gone.
@@ -71,6 +74,12 @@ disowned() {
   sudo -n systemctl kill --signal=KILL "run-$1.scope" 2>/dev/null; i=0
   while ! find "$W/runs/$1/own" -delete 2>/dev/null && [ -d "$W/runs/$1/own" ] && [ $i -lt 100 ]; do sleep 0.05; i=$((i + 1)); done
 }
+# How many MB of the disk stand free.
+free_mb() { df -Pm "$LANES" | awk 'NR == 2 { print $4 }'; }
+# What <dir> holds gone, and it; what still runs may write there as it goes, so it is tried again, and at last left to `swept`.
+emptied() { i=0; while [ -d "$1" ] && ! find "$1" -delete 2>/dev/null && [ $i -lt 20 ]; do sleep 0.05; i=$((i + 1)); done; }
+# The temporary files of every run that is not live gone: one whose end was itself cut short left them.
+swept() { for t in "$TEMP"/*; do [ -f "$W/live/${t##*/}" ] || emptied "$t"; done; }
 # The run <id> is begun, or it never was.
 begun() { i=0; until [ -s "$W/runs/$1/pid" ]; do sleep 0.02; i=$((i + 1)); [ $i -lt 500 ] || exit 255; done; }
 # A take cut short leaves files that may be neither the old nor the new: they are struck from the list, so are sent again.
@@ -93,12 +102,13 @@ placed() { # <lane> <token> <room>
   all=$(held)
   echo "$all" | awk -v l="$1" -v t="$2" '$1 == l && $3 != t { f = 1 } END { exit !f }' && { said Busy; return 1; }
   echo "$all" | awk -v l="$1" -v w="$3" -v n=$ROOM 'NF && $1 != l { s[$1]; if ($2 == "whole") x = 1 } END { for (k in s) c++; exit !(x || (w == "whole" ? c > 0 : c >= n)) }' && { said Full; return 1; }
+  [ "$(free_mb)" -ge "$FLOOR" ] || { swept; [ "$(free_mb)" -ge "$FLOOR" ]; } || { said Full; return 1; }
   kept "$1" "$3" "$2"
 }
 case $1 in
   up) [ ! -e "$W/ending" ] ;;
   status)
-    echo "{\"lanes\":[$(held | awk '!s[$1]++ { printf "%s{\"lane\":\"%s\",\"room\":\"%s\",\"run\":\"%s\"}", (n++ ? "," : ""), $1, $2, $3 }')],\"free_mb\":$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo),\"load\":\"$(cut -d' ' -f1 /proc/loadavg)\",\"left_s\":$((19800 - $(date +%s) + $(cat "$W/began"))),\"leaving\":$([ -e "$W/leaving" ] && echo true || echo false)}" ;;
+    echo "{\"lanes\":[$(held | awk '!s[$1]++ { printf "%s{\"lane\":\"%s\",\"room\":\"%s\",\"run\":\"%s\"}", (n++ ? "," : ""), $1, $2, $3 }')],\"free_mb\":$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo),\"disk_mb\":$(free_mb),\"load\":\"$(cut -d' ' -f1 /proc/loadavg)\",\"left_s\":$((19800 - $(date +%s) + $(cat "$W/began"))),\"leaving\":$([ -e "$W/leaving" ] && echo true || echo false)}" ;;
   level) [ ! -e "$W/ending" ] || exit 255; laid; claimed "$2" "$4" "$5" || exit 0; d=$LANES/$2; touch "$W/used"
     # a lane new here starts as a copy of the tree the saved disk holds
     [ -d "$d" ] || { mkdir -p "$d"; [ ! -f "$FIRST/.warm-list" ] || { (cd "$FIRST" && cut -d' ' -f2- .warm-list | tar cf - -T - 2>/dev/null) | tar xf - -C "$d"; cp "$FIRST/.warm-list" "$d/"; }; }
@@ -113,7 +123,7 @@ case $1 in
     r=$W/runs/$3; mkdir -p "$r" "$W/live" "$LANES/$2/$4"; cat > "$r/in"; : > "$r/out"; : > "$r/err"; echo "$6" | base64 -d > "$r/line"
     equipped "$2"
     cat > "$r/begin" <<B
-export HOME=$HOME TMPDIR=${LANES%/*}/tmp/$2 AVRA_STD=$LANES/$2/packages USER=$(id -un); mkdir -p "\$TMPDIR"
+export HOME=$HOME TMPDIR=$TEMP/$3 AVRA_STD=$LANES/$2/packages USER=$(id -un); mkdir -p "\$TMPDIR"
 [ ! -f /w/env ] || . /w/env
 $([ "$8" != own ] || printf 'export AVRA_MACHINE_STORE_DIR="%s" AVRA_CACHE_DIR="%s"; mkdir -p "%s" "%s"' "$r/own/store" "$r/own/cache" "$r/own/store" "$r/own/cache")
 # the compilers the disk holds, behind the ones this lane built
@@ -121,6 +131,7 @@ export PATH="$LANES/$2/build:$LANES/$2/.warm-bin:\$PATH"
 cd "$LANES/$2/$4" || exit 2
 bash "$r/line"; s=\$?
 grep -qs "^oom_kill [1-9]" "/sys/fs/cgroup\$(cut -d: -f3 /proc/self/cgroup 2>/dev/null)/memory.events" && echo "remote: stopped for passing the memory a lane may hold; --whole gives it a runner of its own" >&2
+[ \$s = 0 ] || [ "\$(df -Pm . | awk 'NR == 2 { print \$4 }')" -ge 256 ] || echo "remote: this runner's disk is full, which may be why" >&2
 exit \$s
 B
     # what the lane's runs before this made was asked for as they ended
@@ -130,7 +141,7 @@ B
     exec bash "$0" follow "$3" out 0 ;;
   body) r=$W/runs/$2; m="MemoryMax=7G"; s="MemorySwapMax=3G"; [ "$3" = share ] || { m="MemoryMax=15G"; s="MemorySwapMax=24G"; }
     if [ -d /run/systemd/system ]; then sudo -n systemd-run --quiet --scope --collect --unit="run-$2" --uid="$(id -u)" --gid="$(id -g)" -p "$m" -p "$s" -p OOMPolicy=continue bash "$r/begin" > "$r/out" 2> "$r/err" < "$r/in"; else bash "$r/begin" > "$r/out" 2> "$r/err" < "$r/in"; fi
-    echo $? > "$r/status.next"; disowned "$2"; (cd "$LANES/$4" && changed "$2") || echo fault > "$r/fault"
+    echo $? > "$r/status.next"; disowned "$2"; emptied "$TEMP/$2"; (cd "$LANES/$4" && changed "$2") || echo fault > "$r/fault"
     [ "$5" = - ] || kept "$4" "$3" "$5"; mv "$W/live/$2" "$W/last"; mv "$r/status.next" "$r/status"; touch "$W/used" ;;
   follow) r=$W/runs/$2; begun "$2"
     # looked at often while it speaks or is young, less often as it falls quiet; whether it ended is asked before what it said
