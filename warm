@@ -24,7 +24,7 @@ Host w
   BatchMode yes
   UserKnownHostsFile $S.known
   StrictHostKeyChecking yes
-  ProxyCommand cloudflared access ssh --hostname $1
+  ProxyCommand websocat -b -q -E --ws-c-uri=wss://$1/ - ws-c:ssl-connect:tcp::443 --tls-domain=$1
   ControlMaster auto
   ControlPath $H/%C
   ControlPersist 3600
@@ -37,16 +37,15 @@ stands() { [ -f "$S.conf" ] && ssh $opts -o ConnectTimeout=8 w true 2>/dev/null;
 
 up() {
   stands && return 0
-  t=$(now); sha=$(gh api repos/$R/git/ref/heads/warm-runner --jq .object.sha) || return 74
-  gh api -X DELETE "repos/$R/git/refs/heads/warm/$N" >/dev/null 2>&1
+  t=$(now); sha=$(git -C "$(dirname "$(readlink -f "$0")")" rev-parse origin/warm-runner) || return 74
   [ ! -f "$S.conf" ] || ssh $opts -O exit w 2>/dev/null
-  # what an earlier runner of this name told is older than this one's start
-  was=$(gh api "repos/$R/commits/$sha/statuses?per_page=100" --jq "[.[]|select(.context==\"warm/$N\")][0].id // 0")
-  gh api "repos/$R/git/refs" -f ref="refs/heads/warm/$N" -f sha="$sha" >/dev/null || return 74
+  # each start is its own ref, so no earlier runner of this name is mistaken for it
+  ref=warm/$N-$(date +%s)
+  gh api "repos/$R/git/refs" -f ref="refs/heads/$ref" -f sha="$sha" >/dev/null || return 74
   echo "warm: $N asked for, $(($(now) - t)) ms" >&2
   i=0; got=
   while [ $i -lt 240 ]; do
-    got=$(gh api "repos/$R/commits/$sha/statuses?per_page=30" --jq "[.[]|select(.context==\"warm/$N\" and .state==\"success\" and .id>$was)][0]|select(.)|.target_url+\" \"+.description" 2>/dev/null)
+    got=$(gh api "repos/$R/commits/$sha/statuses?per_page=30" --jq "[.[]|select(.context==\"$ref\" and .state==\"success\")][0]|select(.)|.target_url+\" \"+.description" 2>/dev/null)
     [ -n "$got" ] && break
     i=$((i + 1)); sleep 0.3
   done

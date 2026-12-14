@@ -17,10 +17,14 @@ sshd_up() {
 tunnel_up() {
   curl -fsSL --retry 3 https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-arm64 -o "$W/cloudflared" && chmod +x "$W/cloudflared"
   said "cloudflared here"
-  "$W/cloudflared" tunnel --no-autoupdate --url ssh://127.0.0.1:2222 > "$W/tunnel.log" 2>&1 &
-  for i in $(seq 600); do
-    h=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' "$W/tunnel.log" | head -1)
-    [ -n "$h" ] && grep -q 'Registered tunnel connection' "$W/tunnel.log" && break; sleep 0.05
+  # asked again where Cloudflare gives no tunnel in 6 s
+  for n in 1 2 3 4 5; do
+    "$W/cloudflared" tunnel --no-autoupdate --url ssh://127.0.0.1:2222 > "$W/tunnel.log" 2>&1 & c=$!
+    for i in $(seq 120); do
+      h=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' "$W/tunnel.log" | grep -v //api | head -1)
+      [ -n "$h" ] && grep -q 'Registered tunnel connection' "$W/tunnel.log" && break 2; sleep 0.05
+    done
+    said "no tunnel yet, asked again: $(tail -1 "$W/tunnel.log")"; kill $c; h=
   done
   echo "$h" > "$W/url"; said "tunnel $h"
 }
