@@ -68,10 +68,10 @@ B=$(date +%s); echo "$B" > "$W/began"; while :; do
   a=$(( $(date +%s) - B )); [ "$a" -gt 18000 ] && touch "$W/leaving"
   [ "$a" -gt 18060 ] && { [ -z "$(ls "$W"/live 2>/dev/null)" ] || [ "$a" -gt 20400 ]; } && { said "ended: its six hours"; break; }
 done
-# Ending: no command is taken from here on, its ref no longer says it stands, and every connection is let go of at once,
-# so a client asks for another runner and is never answered by this one, gone.
-touch "$W/ending"
-{ api -X DELETE "https://api.github.com/repos/$REPO/git/refs/heads/$NAME" && touch "$W/let-go"; } &
+# Ending: no command is taken from here on. Its ref is let go of first, by it alone and once, since the next of this name may
+# have one a moment later; then every connection, so a client asks for another runner and is never answered by this one, gone.
+touch "$W/ending" "$W/let-go"
+api -X DELETE "https://api.github.com/repos/$REPO/git/refs/heads/$NAME"
 kill "$(cat "$W/sshd.pid")"; pkill -u "$(id -u)" sshd; sleep 0.3; kill -INT "$(cat "$W/pipe.pid")"
 # the runner named main keeps what it learned, where a command ran since the last save: the store, never a lane's own tree
 case $NAME in warm/main) [ -d /w/store ] && [ "$W/last" -nt "$W/saved" ] && { find /w/lanes /w/tmp -delete 2>/dev/null; saved; } ;; esac

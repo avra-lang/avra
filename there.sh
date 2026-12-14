@@ -17,8 +17,7 @@
 #   ended <run>                         `Running`, `Ended` and its status, or `Never` where it never began
 #   cancel <lane>                       its run and all that started stopped, and its place given up
 #   save <lane>                         the lane's tree made the one a new lane starts as, and the disk put by
-#   stop                                the runner ends, once its save is made
-W=$HOME/warm; export LC_ALL=C
+#   stop                                the runner ends, its save made after; answered once its name is freeW=$HOME/warm; export LC_ALL=C
 LANES=${WARM_LANES:-/w/lanes}; FIRST=${WARM_FIRST:-/w/avra}
 # How many lanes run here at once, and how many seconds a place is kept for one that has not begun.
 ROOM=2; KEPT=120
@@ -95,6 +94,6 @@ B
   ended) r=$W/runs/$2; if [ -f "$r/status" ]; then echo "{\"tag\":\"Ended\",\"status\":$(cat "$r/status")}"; elif [ -s "$r/pid" ] && kill -0 "$(cat "$r/pid")" 2>/dev/null; then said Running; else said Never; fi ;;
   leave) read -r room token at < "$W/claims/$2"; [ "$token" != "$3" ] || kept "$2" share - ;;
   cancel) kept "$2" share -; for f in "$W"/live/*; do [ ! -f "$f" ] || [ "$(cut -d' ' -f1 "$f")" != "$2" ] || ended "${f##*/}"; done ;;
-  stop) touch "$W/ending" "$W/down" ;;
+  stop) touch "$W/ending" "$W/down"; while kill -0 "$(cat "$W/sshd.pid")" 2>/dev/null; do sleep 0.1; done ;;
   save) laid; rsync -a --delete "$LANES/$2/" "$FIRST/" || exit 1; touch "$W/asked"; sleep 0.01; touch "$W/save"; tail -n 0 -f "$W/boot.log" & while [ -f "$W/save" ]; do sleep 0.2; done; kill $!; [ "$W/saved" -nt "$W/asked" ] ;;
 esac
