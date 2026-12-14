@@ -1,41 +1,98 @@
-[ ! -f /w/env ] || . /w/env; unset LC_ALL
-    # the compilers the disk holds, behind the ones this tree built there
-    export PATH="${AVRA_STD%/packages}/build:/w/avra/build:/w/avra/packages/avra3/build:$PATH"#!/bin/bash
-# What `wisp2 remote` asks of a runner, a verb each. Nothing that touches /w is done before its disk is laid.
-#   up                          0 unless this runner is ending, when the next command belongs to another
-#   level <tree> <id>           `same` where the tree there is the one the client calls <id>, else what stands there, as
-#                               lines `<hash> <path>`
-#   take <tree> <id>            a tar on stdin, its first member `.warm-change`: lines `-<hash> <path>` and `+<hash> <path>`;
-#                               the tree is then the one called <id>
-#   run <run> <dir> <line>      the line, in base64, run there as the run <run>: its status
-#   ended <run>                 `running`, the status it ended by, or nothing where it never began
-#   stop                        the runner ends, once its save is made
-#   save                        /w put by for later starts, what that takes said
+#!/bin/bash
+# What `wisp2 remote` asks of a runner, a verb each. Several lanes share one: a lane is a worktree of somebody's, its tree
+# /w/lanes/<lane>, and it runs one line at a time. A run is the runner's own: it goes on whoever listens, what it says and
+# the status it ends by are kept, and a client that lost the connection reads on from where it was.
+#   up                                  0 unless this runner is ending, when the next command belongs to another
+#   status                              what runs here and what is free, as JSON
+#   level <lane> <id> <token> <room>    a place taken for the lane under <token>, `share` or `whole`, and its tree told:
+#                                       `same` where it is the one the client calls <id>, else `differs` and lines
+#                                       `<hash> <path>`. `busy` while the lane has a run or another's token; `full` where
+#                                       there is no room
+#   take <lane> <id>                    a tar on stdin, its first member `.warm-change`: lines `-<hash> <path>` and
+#                                       `+<hash> <path>`; the tree is then the one called <id>
+#   go <lane> <run> <dir> <room> <line> <token>
+#                                       the line, in base64, begun in <dir> of the tree as <run>, then `follow <run> out 0`;
+#                                       the place is the lane's under <token> when it ends too, or given up where that is `-`
+#   leave <lane> <token>                a place held so given up
+#   follow <run> out|err <octets>       what it says past <octets>, until it ends: its status
+#   ended <run>                         `running`, the status it ended by, or nothing where it never began
+#   cancel <run>                        it and all it started stopped
+#   save <lane>                         the lane's tree made the one a new lane starts as, and the disk put by
+#   stop                                the runner ends, once its save is made
 W=$HOME/warm; export LC_ALL=C
+LANES=${WARM_LANES:-/w/lanes}; FIRST=${WARM_FIRST:-/w/avra}
+# How many lanes run here at once, and how many seconds a place is kept for one that has not begun.
+ROOM=2; KEPT=120
 laid() { while [ ! -f "$W/ready" ]; do sleep 0.02; done; }
 # A take cut short leaves files that may be neither the old nor the new: they are struck from the list, so are sent again.
 mended() {
   [ ! -f .warm-was ] || { { [ -f .warm-change ] && cut -c2- .warm-change | cut -d' ' -f2- || :; } | sort -u > .warm-paths
     awk 'FILENAME == ARGV[1] { d[$0]; next } { p = $0; sub(/^[^ ]* /, "", p) } !(p in d)' .warm-paths .warm-was > .warm-list && find . -maxdepth 1 -name .warm-was -delete; }
 }
+# Who holds a place: lines `<lane> <room> <run or token>`, a run's from live/, a lane's that is about to begin from claims/.
+held() {
+  now=$(date +%s)
+  for f in "$W"/live/*; do [ ! -f "$f" ] || echo "$(cat "$f") ${f##*/}"; done
+  for f in "$W"/claims/*; do [ ! -f "$f" ] || { read -r room token at < "$f"; [ $((now - at)) -gt $KEPT ] || echo "${f##*/} $room $token"; }; done
+}
+# The place of <lane> held from now under <token>, or given up where that is `-`.
+kept() { if [ "$3" = - ]; then find "$W/claims/$1" -delete 2>/dev/null; else mkdir -p "$W/claims"; echo "$2 $3 $(date +%s)" > "$W/claims/$1"; fi; }
+# One client at a time decides who has a place; mkdir is what only one of them can do, and one that died inside is passed.
+alone() { until mkdir "$W/deciding" 2>/dev/null; do sleep 0.01; i=$((${i:-0} + 1)); [ "$i" -lt 500 ] || break; done; }
+decided() { find "$W/deciding" -maxdepth 0 -type d -delete; }
+claimed() { # <lane> <token> <room>
+  [ ! -e "$W/leaving" ] || { echo full; return 1; }
+  alone; placed "$@"; r=$?; decided; return $r
+}
+placed() {
+  all=$(held)
+  echo "$all" | awk -v l="$1" -v t="$2" '$1 == l && $3 != t { f = 1 } END { exit !f }' && { echo busy; return 1; }
+  echo "$all" | awk -v l="$1" -v w="$3" -v n=$ROOM 'NF && $1 != l { s[$1]; if ($2 == "whole") x = 1 } END { for (k in s) c++; exit !(x || (w == "whole" ? c > 0 : c >= n)) }' && { echo full; return 1; }
+  kept "$1" "$3" "$2"
+}
 case $1 in
   up) [ ! -e "$W/ending" ] ;;
-  level) [ ! -e "$W/ending" ] || exit 255; laid; d=$2
-    # a tree new here starts as a copy of the one the saved disk holds
-    [ -d "$d" ] || { mkdir -p "$d"; [ ! -f /w/avra/.warm-list ] || { (cd /w/avra && cut -d' ' -f2- .warm-list | tar cf - -T - 2>/dev/null) | tar xf - -C "$d"; cp /w/avra/.warm-list "$d/"; }; }
+  status)
+    echo "{\"lanes\":[$(held | awk '{ printf "%s{\"lane\":\"%s\",\"room\":\"%s\",\"run\":\"%s\"}", (NR > 1 ? "," : ""), $1, $2, $3 }')],\"free_mb\":$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo),\"load\":\"$(cut -d' ' -f1 /proc/loadavg)\",\"left_s\":$((19800 - $(date +%s) + $(cat "$W/began"))),\"leaving\":$([ -e "$W/leaving" ] && echo true || echo false)}" ;;
+  level) [ ! -e "$W/ending" ] || exit 255; laid; claimed "$2" "$4" "$5" || exit 0; d=$LANES/$2; touch "$W/used"
+    # a lane new here starts as a copy of the tree the saved disk holds
+    [ -d "$d" ] || { mkdir -p "$d"; [ ! -f "$FIRST/.warm-list" ] || { (cd "$FIRST" && cut -d' ' -f2- .warm-list | tar cf - -T - 2>/dev/null) | tar xf - -C "$d"; cp "$FIRST/.warm-list" "$d/"; }; }
     cd "$d" && mended && touch .warm-list
-    if [ "$(cat .warm-id 2>/dev/null)" = "$3" ]; then echo same; else cat .warm-list; fi ;;
-  take) laid; cd "$2" && find . -maxdepth 1 \( -name .warm-id -o -name .warm-change \) -delete && mv .warm-list .warm-was && tar xf - || exit 1
+    if [ "$(cat .warm-id 2>/dev/null)" = "$3" ]; then echo same; else echo differs; cat .warm-list; fi ;;
+  take) laid; cd "$LANES/$2" && find . -maxdepth 1 \( -name .warm-id -o -name .warm-change \) -delete && mv .warm-list .warm-was && tar xf - || exit 1
     grep '^-' .warm-change | cut -c2- | sort > .warm-gone; grep '^+' .warm-change | cut -c2- | sort > .warm-new
     comm -23 <(cut -d' ' -f2- .warm-gone | sort) <(cut -d' ' -f2- .warm-new | sort) | tr '\n' '\0' | xargs -0 -r -I{} find ./{} -maxdepth 0 -delete
     { sort .warm-was | comm -23 - .warm-gone; cat .warm-new; } > .warm-next && mv .warm-next .warm-list && echo "$3" > .warm-id && find . -maxdepth 1 -name .warm-was -delete ;;
-  run) [ ! -e "$W/ending" ] || exit 255
-    mkdir -p "$W/live" "$W/ended"; l=$W/live/$2; : > "$l"; laid
-    trap 'echo $? > "$W/ended/$(basename "$l")"; mv "$l" "$W/last"; touch "$W/used"' EXIT
-    mkdir -p "$3" && cd "$3" || exit 2
-    AVRA_STD=$(echo "$3" | cut -d/ -f1-3)/packages; export AVRA_STD; [ ! -f /w/env ] || . /w/env; unset LC_ALL
-    echo "$4" | base64 -d > "$W/line.$$"; bash "$W/line.$$" ;;
-  ended) if [ -f "$W/ended/$2" ]; then cat "$W/ended/$2"; elif [ -f "$W/live/$2" ]; then echo running; fi ;;
+  go) [ ! -e "$W/ending" ] || exit 255
+    r=$W/runs/$3; mkdir -p "$r" "$W/live" "$LANES/$2/$4"; cat > "$r/in"; : > "$r/out"; : > "$r/err"; echo "$6" | base64 -d > "$r/line"
+    cat > "$r/begin" <<B
+export HOME=$HOME TMPDIR=${LANES%/*}/tmp/$2 AVRA_STD=$LANES/$2/packages USER=$(id -un); mkdir -p "\$TMPDIR"
+[ ! -f /w/env ] || . /w/env
+# the compilers the disk holds, behind the ones this lane built
+export PATH="$LANES/$2/build:$FIRST/build:$FIRST/packages/avra3/build:\$PATH"
+cd "$LANES/$2/$4" || exit 2
+bash "$r/line"; s=\$?
+grep -qs "^oom_kill [1-9]" "/sys/fs/cgroup\$(cut -d: -f3 /proc/self/cgroup 2>/dev/null)/memory.events" && echo "remote: stopped for passing the memory a lane may hold; --whole gives it a runner of its own" >&2
+exit \$s
+B
+    echo "$2 $5" > "$W/live/$3"; kept "$2" "$5" "$7"
+    set -m; bash "$0" body "$3" "$5" "$2" "$7" > /dev/null 2>&1 < /dev/null & echo $! > "$r/pid.next"; mv "$r/pid.next" "$r/pid"
+    exec bash "$0" follow "$3" out 0 ;;
+  body) r=$W/runs/$2; m="MemoryMax=7G"; s="MemorySwapMax=10G"; [ "$3" = share ] || { m="MemoryMax=15G"; s="MemorySwapMax=24G"; }
+    if [ -d /run/systemd/system ]; then sudo -n systemd-run --quiet --scope --collect --unit="run-$2" --uid="$(id -u)" --gid="$(id -g)" -p "$m" -p "$s" bash "$r/begin"; else bash "$r/begin"; fi > "$r/out" 2> "$r/err" < "$r/in"
+    echo $? > "$r/status.next"; [ "$5" = - ] || kept "$4" "$3" "$5"; mv "$W/live/$2" "$W/last"; mv "$r/status.next" "$r/status"; touch "$W/used" ;;
+  follow) r=$W/runs/$2; i=0; until [ -s "$r/pid" ]; do sleep 0.02; i=$((i + 1)); [ $i -lt 500 ] || exit 255; done
+    # looked at often while it speaks or is young, less often as it falls quiet; whether it ended is asked before what it said
+    n=$4; w=2; while :; do
+      over=; { [ -f "$r/status" ] || ! kill -0 "$(cat "$r/pid")" 2>/dev/null; } && over=1
+      now=$(($(wc -c < "$r/$3"))); if [ "$now" -gt "$n" ]; then tail -c +$((n + 1)) "$r/$3" | head -c $((now - n)) || exit 255; n=$now; w=2; fi
+      [ -z "$over" ] || break; sleep "$(printf '0.%02d' $w)"; [ $w -ge 20 ] || w=$((w + 1))
+    done
+    [ -f "$r/status" ] && exit "$(cat "$r/status")"; exit 255 ;;
+  ended) r=$W/runs/$2; if [ -f "$r/status" ]; then cat "$r/status"; elif [ -s "$r/pid" ] && kill -0 "$(cat "$r/pid")" 2>/dev/null; then echo running; fi ;;
+  leave) read -r room token at < "$W/claims/$2"; [ "$token" != "$3" ] || kept "$2" share - ;;
+  cancel) sudo -n systemctl kill --signal=TERM "run-$2.scope"; i=0; while [ ! -f "$W/runs/$2/status" ] && [ $i -lt 40 ]; do sleep 0.05; i=$((i + 1)); done
+    [ -f "$W/runs/$2/status" ] || sudo -n systemctl kill --signal=KILL "run-$2.scope" ;;
   stop) touch "$W/ending" "$W/down" ;;
-  save) laid; touch "$W/asked"; sleep 0.01; touch "$W/save"; tail -n 0 -f "$W/boot.log" & while [ -f "$W/save" ]; do sleep 0.2; done; kill $!; [ "$W/saved" -nt "$W/asked" ] ;;
+  save) laid; rsync -a --delete "$LANES/$2/" "$FIRST/" || exit 1; touch "$W/asked"; sleep 0.01; touch "$W/save"; tail -n 0 -f "$W/boot.log" & while [ -f "$W/save" ]; do sleep 0.2; done; kill $!; [ "$W/saved" -nt "$W/asked" ] ;;
 esac

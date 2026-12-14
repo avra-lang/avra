@@ -55,7 +55,7 @@ said "all up"
 { sudo fallocate -l 24G /swap.warm && sudo chmod 600 /swap.warm && sudo mkswap -q /swap.warm && sudo swapon /swap.warm; } >/dev/null 2>&1 &
 touch "$W/used"
 # held while a command runs or one ran within IDLE seconds
-B=$(date +%s); while :; do
+B=$(date +%s); echo "$B" > "$W/began"; while :; do
   sleep 2
   [ ! -f "$W/save" ] || { saved; find "$W/save" -delete; }
   [ -f "$W/down" ] && { said "ended: asked"; break; }
@@ -63,14 +63,16 @@ B=$(date +%s); while :; do
   # so does a job left running behind its command
   awk '$1 > 0.8 { exit 1 }' /proc/loadavg || touch "$W/used"
   [ $(( $(date +%s) - $(stat -c %Y "$W/used") )) -gt "$IDLE" ] && { said "ended: idle"; break; }
-  # under GitHub's six hours, with the time a save takes; a command still running has 10 minutes more
-  a=$(( $(date +%s) - B )); [ "$a" -gt 19800 ] && { [ -z "$(ls "$W"/live 2>/dev/null)" ] || [ "$a" -gt 20400 ]; } && { said "ended: its six hours"; break; }
+  # under GitHub's six hours, with the time a save takes: from the fifth no lane is given a place, so each goes to another
+  # runner at its next run; what still runs has until the bound
+  a=$(( $(date +%s) - B )); [ "$a" -gt 18000 ] && touch "$W/leaving"
+  [ "$a" -gt 18060 ] && { [ -z "$(ls "$W"/live 2>/dev/null)" ] || [ "$a" -gt 20400 ]; } && { said "ended: its six hours"; break; }
 done
 # Ending: no command is taken from here on, its ref no longer says it stands, and every connection is let go of at once,
 # so a client asks for another runner and is never answered by this one, gone.
 touch "$W/ending"
-api -X DELETE "https://api.github.com/repos/$REPO/git/refs/heads/$NAME" &
+{ api -X DELETE "https://api.github.com/repos/$REPO/git/refs/heads/$NAME" && touch "$W/let-go"; } &
 kill "$(cat "$W/sshd.pid")"; pkill -u "$(id -u)" sshd; sleep 0.3; kill -INT "$(cat "$W/pipe.pid")"
-# the runner named main keeps what it learned, where a command ran since the last save
-case $NAME in warm/main/*) [ -d /w/store ] && [ "$W/last" -nt "$W/saved" ] && saved ;; esac
+# the runner named main keeps what it learned, where a command ran since the last save: the store, never a lane's own tree
+case $NAME in warm/main/*) [ -d /w/store ] && [ "$W/last" -nt "$W/saved" ] && { find /w/lanes /w/tmp -delete 2>/dev/null; saved; } ;; esac
 exit 0
