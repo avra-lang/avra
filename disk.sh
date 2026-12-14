@@ -15,6 +15,8 @@ case $1 in
     sudo mkdir -p /w /pack && sudo chown "$(id -un)" /pack
     # the disk is held in memory until the kernel finds time to write it, never waited for
     sudo sysctl -qw vm.dirty_ratio=80 vm.dirty_background_ratio=60 vm.dirty_expire_centisecs=12000
+    # a process a signal ends leaves no dump: one of ours reserves hundreds of GB, and its dump holds it, and a core, for a minute
+    sudo sysctl -qw kernel.core_uses_pid=0 kernel.core_pattern=
     truncate -s ${GB}G $IMG; [ -e $LOOP ] || sudo mknod $LOOP b 7 7
     # attached while empty, since attaching flushes what the file holds; nothing has it open when its parts are written
     sudo losetup $LOOP $IMG || exit 1; sudo udevadm settle
