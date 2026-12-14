@@ -45,10 +45,11 @@ saved() {
   sudo find /tmp/pack.* -delete 2>/dev/null
   sudo mksquashfs /w /tmp/pack.sqfs -comp zstd -Xcompression-level 3 -no-progress -quiet -e /w/lost+found || { said "save: mksquashfs refused"; return 1; }
   v=$(date +%Y%m%d%H%M%S); sudo chmod a+r /tmp/pack.sqfs; split -b ${PART}M -d -a 3 /tmp/pack.sqfs /tmp/pack.part.
-  id=$(api "https://api.github.com/repos/$REPO/releases/tags/warm-pack" | jq .id) || id=$(api "https://api.github.com/repos/$REPO/releases" -d '{"tag_name":"warm-pack","target_commitish":"warm-runner","prerelease":true,"name":"warm-pack","body":"What ./warm lays on a held runner: encrypted, of no use elsewhere."}' | jq .id)
+  id=$(api "https://api.github.com/repos/$REPO/releases/tags/warm-pack" | jq .id); [ -n "$id" ] || id=$(api "https://api.github.com/repos/$REPO/releases" -d '{"tag_name":"warm-pack","target_commitish":"warm-runner","prerelease":true,"name":"warm-pack","body":"What ./warm lays on a held runner: encrypted, of no use elsewhere."}' | jq .id)
+  case $id in "" | null) said "save: no release to put it in"; return 1 ;; esac
   n=0; bad=$W/save.bad; find "$bad" -delete 2>/dev/null
   for p in /tmp/pack.part.*; do
-    { enc < "$p" > "$p.enc" && curl -fsS --retry 5 --retry-all-errors -H "Authorization: Bearer $GH_TOKEN" -H "Content-Type: application/octet-stream" --data-binary "@$p.enc" "https://uploads.github.com/repos/$REPO/releases/$id/assets?name=$v.$n" >/dev/null || touch "$bad"; } &
+    { enc < "$p" > "$p.enc" && curl -fsS --retry 3 --retry-all-errors --max-time 120 -H "Authorization: Bearer $GH_TOKEN" -H "Content-Type: application/octet-stream" --data-binary "@$p.enc" "https://uploads.github.com/repos/$REPO/releases/$id/assets?name=$v.$n" >/dev/null || touch "$bad"; } &
     n=$((n + 1)); [ $((n % 8)) -ne 0 ] || wait -n
   done
   while [ "$(jobs -r | wc -l)" -gt 1 ]; do wait -n; done; sleep 1
