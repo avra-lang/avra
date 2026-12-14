@@ -56,6 +56,7 @@ saved() {
   # the pointer moves last, so a start reads a whole pack or the one before
   f=$(api "https://api.github.com/repos/$REPO/contents/PACK?ref=warm-runner" | jq -r .sha)
   api -X PUT "https://api.github.com/repos/$REPO/contents/PACK" -d "{\"message\":\"warm: pack $v (avra-2xxs)\",\"branch\":\"warm-runner\",\"content\":\"$(echo "$v $n" | base64 -w0)\"$([ "$f" = null ] || [ -z "$f" ] || echo ",\"sha\":\"$f\"")}" >/dev/null || { said "save: the pointer did not move"; return 1; }
+  touch "$W/saved"
   said "saved $v, $n parts, $(stat -c %s /tmp/pack.sqfs | awk '{print int($1/1048576)}') MB"
 }
 # held.sh <dir> <line in base64>: one command; while it runs a file in live/ names it, so the idle clock waits
@@ -84,13 +85,17 @@ wait $s $t $p
 said "all up"
 touch "$W/used"
 # held while a command runs or one ran within IDLE seconds
-while :; do
+B=$(date +%s); while :; do
   sleep 2
   [ ! -f "$W/save" ] || { saved; find "$W/save" -delete; }
   [ -f "$W/down" ] && { said "ended: asked"; break; }
   [ -n "$(ls "$W"/live 2>/dev/null)" ] && touch "$W/used"
   [ $(( $(date +%s) - $(stat -c %Y "$W/used") )) -gt "$IDLE" ] && { said "ended: idle"; break; }
+  # under GitHub's six hours, with the time a save takes; a command still running has 10 minutes more
+  a=$(( $(date +%s) - B )); [ "$a" -gt 19800 ] && { [ -z "$(ls "$W"/live 2>/dev/null)" ] || [ "$a" -gt 20400 ]; } && { said "ended: its six hours"; break; }
 done
+# the runner named main keeps what it learned, where a command ran since the last save
+case $NAME in warm/main/*) [ -d /w/store ] && [ "$W/last" -nt "$W/saved" ] && saved ;; esac
 # the tunnel is let go of, or the next start of this name is answered by this runner, gone
 pkill -INT -f "cloudflared tunnel"; sleep 3
 api -X DELETE "https://api.github.com/repos/$REPO/git/refs/heads/$NAME" || :
