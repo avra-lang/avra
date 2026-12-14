@@ -14,6 +14,9 @@
 #                                       the place is the lane's under <token> when it ends too, or given up where that is `-`
 #   leave <lane> <token>                a place held so given up
 #   follow <run> out|err <octets>       what it says past <octets>, until it ends: its status
+#   made <run>                          once it ends, what it changed of the tree, as JSON: the tree's id before and since, and
+#                                       the lines gone and come
+#   files <run>                         a tar of those that came
 #   ended <run>                         `Running`, `Ended` and its status, or `Never` where it never began
 #   cancel <lane>                       its run and all that started stopped, and its place given up
 #   save <lane>                         the lane's tree made the one a new lane starts as, with what it built over what was built
@@ -32,6 +35,28 @@ ended() {
   sudo -n systemctl kill --signal=TERM "run-$1.scope"; i=0; while [ ! -f "$W/runs/$1/status" ] && [ $i -lt 40 ]; do sleep 0.05; i=$((i + 1)); done
   [ -f "$W/runs/$1/status" ] || sudo -n systemctl kill --signal=KILL "run-$1.scope"
 }
+# What the run <id> changed of the tree it ran in, by the rules a tree is sent by: the list then says what stands, the tree
+# has the run's name for its own, and the files it made or changed are kept beside it as they were when it ended.
+changed() {
+  r=$W/runs/$1; [ -d "$W/ignore" ] || git init -q "$W/ignore"
+  git --git-dir="$W/ignore/.git" --work-tree=. ls-files -o --exclude-standard -z 2>/dev/null | perl -MTime::HiRes=stat,lstat -e '
+    my ($list, $began, $r) = @ARGV; my $t = (stat $began)[9]; my (%was, %new);
+    open my $l, "<", $list or die; while (<$l>) { chomp; $was{(split / /, $_, 2)[1]} = $_ }
+    { local $/ = "\0"; while (<STDIN>) { chomp; $new{$_} = 1 unless exists $was{$_} || m{/$|\n|^\.warm-} } }
+    open my $look, ">", "$r/look"; open my $left, ">", "$r/left";
+    for (sort keys %was) { my @s = lstat; if (!@s) { print $left "$was{$_}\n" } elsif (($s[2] & 0170000) == 0100000 && $s[10] > $t) { print $look "$_\n" } }
+    for (sort keys %new) { my @s = lstat; print $look "$_\n" if @s && ($s[2] & 0170000) == 0100000 }' .warm-list "$r/begin" "$r" || return 1
+  [ -s "$r/look" ] || [ -s "$r/left" ] || return 0
+  git --git-dir="$W/ignore/.git" --work-tree=. hash-object --no-filters --stdin-paths < "$r/look" | paste -d' ' - "$r/look" | sort > "$r/now"; [ "${PIPESTATUS[0]}" = 0 ] || return 1
+  sort .warm-list | comm -13 - "$r/now" > "$r/came"
+  { cat "$r/left"; awk 'FILENAME == ARGV[1] { p = $0; sub(/^[^ ]* /, "", p); d[p]; next } { p = $0; sub(/^[^ ]* /, "", p) } p in d' "$r/came" .warm-list; } | sort > "$r/gone"
+  [ -s "$r/came" ] || [ -s "$r/gone" ] || return 0
+  cut -d' ' -f2- "$r/came" | tar cf "$r/files.tar" -T - || return 1
+  jq -nc --arg was "$(cat .warm-id)" --arg tree "$1" --rawfile g "$r/gone" --rawfile c "$r/came" '{was:$was,tree:$tree,gone:($g|split("\n")|map(select(.!=""))),came:($c|split("\n")|map(select(.!="")))}' > "$r/made.next"
+  { sort .warm-list | comm -23 - "$r/gone"; cat "$r/came"; } > .warm-next && mv .warm-next .warm-list && echo "$1" > .warm-id && mv "$r/made.next" "$r/made"
+}
+# The run <id> is begun, or it never was.
+begun() { i=0; until [ -s "$W/runs/$1/pid" ]; do sleep 0.02; i=$((i + 1)); [ $i -lt 500 ] || exit 255; done; }
 # A take cut short leaves files that may be neither the old nor the new: they are struck from the list, so are sent again.
 mended() {
   [ ! -f .warm-was ] || { { [ -f .warm-change ] && cut -c2- .warm-change | cut -d' ' -f2- || :; } | sort -u > .warm-paths
@@ -80,13 +105,16 @@ bash "$r/line"; s=\$?
 grep -qs "^oom_kill [1-9]" "/sys/fs/cgroup\$(cut -d: -f3 /proc/self/cgroup 2>/dev/null)/memory.events" && echo "remote: stopped for passing the memory a lane may hold; --whole gives it a runner of its own" >&2
 exit \$s
 B
+    # what the lane's runs before this made was asked for as they ended
+    find "$W/runs" -path "*/$2-*/files.tar" -delete
     echo "$2 $5" > "$W/live/$3"; kept "$2" "$5" "$7"
     set -m; bash "$0" body "$3" "$5" "$2" "$7" > /dev/null 2>&1 < /dev/null & echo $! > "$r/pid.next"; mv "$r/pid.next" "$r/pid"
     exec bash "$0" follow "$3" out 0 ;;
   body) r=$W/runs/$2; m="MemoryMax=7G"; s="MemorySwapMax=3G"; [ "$3" = share ] || { m="MemoryMax=15G"; s="MemorySwapMax=24G"; }
     if [ -d /run/systemd/system ]; then sudo -n systemd-run --quiet --scope --collect --unit="run-$2" --uid="$(id -u)" --gid="$(id -g)" -p "$m" -p "$s" -p OOMPolicy=continue bash "$r/begin" > "$r/out" 2> "$r/err" < "$r/in"; else bash "$r/begin" > "$r/out" 2> "$r/err" < "$r/in"; fi
-    echo $? > "$r/status.next"; [ "$5" = - ] || kept "$4" "$3" "$5"; mv "$W/live/$2" "$W/last"; mv "$r/status.next" "$r/status"; touch "$W/used" ;;
-  follow) r=$W/runs/$2; i=0; until [ -s "$r/pid" ]; do sleep 0.02; i=$((i + 1)); [ $i -lt 500 ] || exit 255; done
+    echo $? > "$r/status.next"; (cd "$LANES/$4" && changed "$2") || echo fault > "$r/fault"
+    [ "$5" = - ] || kept "$4" "$3" "$5"; mv "$W/live/$2" "$W/last"; mv "$r/status.next" "$r/status"; touch "$W/used" ;;
+  follow) r=$W/runs/$2; begun "$2"
     # looked at often while it speaks or is young, less often as it falls quiet; whether it ended is asked before what it said
     n=$4; w=2; while :; do
       over=; { [ -f "$r/status" ] || ! kill -0 "$(cat "$r/pid")" 2>/dev/null; } && over=1
@@ -94,6 +122,9 @@ B
       [ -z "$over" ] || break; sleep "$(printf '0.%02d' $w)"; [ $w -ge 20 ] || w=$((w + 1))
     done
     [ -f "$r/status" ] && exit "$(cat "$r/status")"; exit 255 ;;
+  made) r=$W/runs/$2; begun "$2"; w=2; while [ ! -f "$r/status" ]; do kill -0 "$(cat "$r/pid")" 2>/dev/null || [ -f "$r/status" ] || exit 255; sleep "$(printf '0.%02d' $w)"; [ $w -ge 20 ] || w=$((w + 1)); done
+    [ ! -f "$r/fault" ] || exit 1; cat "$r/made" 2>/dev/null || echo '{"was":"","tree":"","gone":[],"came":[]}' ;;
+  files) cat "$W/runs/$2/files.tar" ;;
   ended) r=$W/runs/$2; if [ -f "$r/status" ]; then echo "{\"tag\":\"Ended\",\"status\":$(cat "$r/status")}"; elif [ -s "$r/pid" ] && kill -0 "$(cat "$r/pid")" 2>/dev/null; then said Running; else said Never; fi ;;
   leave) read -r room token at < "$W/claims/$2"; [ "$token" != "$3" ] || kept "$2" share - ;;
   cancel) kept "$2" share -; for f in "$W"/live/*; do [ ! -f "$f" ] || [ "$(cut -d' ' -f1 "$f")" != "$2" ] || ended "${f##*/}"; done ;;
