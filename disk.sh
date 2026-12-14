@@ -1,0 +1,31 @@
+#!/bin/bash
+# /w is a file system of its own in one file, so what is put by and laid again is the very same disk: every file keeps its
+# number and its times to the nanosecond, which is what a store of kept answers knows a file by.
+#   disk.sh lay              the saved disk laid at /w, or an empty one
+#   disk.sh cut <dir>        what the disk holds, as parts in <dir>; /w takes no write meanwhile
+# A part is zstd, then the pack's key: lines `<offset> <length>`, an empty line, then those bytes.
+set -u; IMG=/pack/disk.img; GB=40; RAW=$((160 << 20)); LOOP=/dev/loop7
+enc() { openssl enc -aes-256-ctr -pbkdf2 -iter 1000 -pass env:WARM_PACK_KEY "$@"; }
+export -f enc; export IMG
+mounted() { sudo losetup $LOOP $IMG && sudo mount -o noatime,discard $LOOP /w && sudo chown "$(id -un)" /w; }
+case $1 in
+  lay)
+    sudo mkdir -p /w /pack && sudo chown "$(id -un)" /pack
+    # the disk is held in memory until the kernel finds time to write it, never waited for
+    sudo sysctl -qw vm.dirty_ratio=80 vm.dirty_background_ratio=60 vm.dirty_expire_centisecs=12000
+    truncate -s ${GB}G $IMG; [ -e $LOOP ] || sudo mknod $LOOP b 7 7
+    if read -r v n < "$2"; then
+      export v; seq 0 $((n - 1)) | xargs -P 10 -I{} bash -o pipefail -c 'curl -fsSL --retry 3 "https://github.com/$REPO/releases/download/warm-pack/$v.{}" | enc -d | zstd -dcq | perl -e '\''
+        binmode STDIN; open my $o, "+<", $ENV{IMG} or die; binmode $o; my @at; while (<STDIN>) { last if $_ eq "\n"; push @at, [split] }
+        for (@at) { my ($p, $l) = @$_; sysseek $o, $p, 0; while ($l) { my $k = read STDIN, my $b, $l < 1048576 ? $l : 1048576; die "short" unless $k; syswrite($o, $b) == $k or die; $l -= $k } }'\''' || exit 1
+    else mkfs.ext4 -q -F -m 0 -E lazy_itable_init=1,lazy_journal_init=1 $IMG; fi
+    mounted ;;
+  cut)
+    mkdir -p "$2"; find "$2" -type f -delete; sudo fstrim /w; sudo fsfreeze -f /w || exit 1; trap 'sudo fsfreeze -u /w' EXIT; sync $IMG
+    perl -e 'open my $f, "<", $ENV{IMG} or die; my ($raw, $at, $n, $end) = ($ARGV[0], 0, 0, -s $f); my (@p, $sum); $sum = 0;
+      sub out { return unless @p; print $n++, " ", join(",", @p), "\n"; @p = (); $sum = 0 }
+      while (1) { my $d = sysseek $f, $at, 3; last unless defined $d; my $h = sysseek $f, $d, 4; $d += 0; $h += 0;
+        while ($d < $h) { my $l = $h - $d; $l = $raw - $sum if $l > $raw - $sum; push @p, "$d:$l"; $sum += $l; $d += $l; out() if $sum >= $raw } $at = $h; last if $at >= $end } out()' $RAW > "$2/list"
+    export to=$2; cut -d" " -f1 "$2/list" | xargs -P "$(nproc)" -L 1 bash -o pipefail -c 'perl -e '\''open my $f, "<", $ENV{IMG} or die; binmode STDOUT; open my $w, "<", "$ENV{to}/list"; my ($m) = grep { /^$ARGV[0] / } <$w>; chomp $m; my @at = map { [split /:/] } split /,/, (split / /, $m)[1]; print "$$_[0] $$_[1]\n" for @at; print "\n";
+      for (@at) { my ($p, $l) = @$_; sysseek $f, $p, 0; while ($l) { my $k = sysread $f, my $b, $l < 1048576 ? $l : 1048576; die unless $k; print $b; $l -= $k } }'\'' "$0" | zstd -3 -cq | enc > "$to/$0"' ;;
+esac
