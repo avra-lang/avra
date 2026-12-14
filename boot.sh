@@ -74,5 +74,5 @@ touch "$W/ending"
 { api -X DELETE "https://api.github.com/repos/$REPO/git/refs/heads/$NAME" && touch "$W/let-go"; } &
 kill "$(cat "$W/sshd.pid")"; pkill -u "$(id -u)" sshd; sleep 0.3; kill -INT "$(cat "$W/pipe.pid")"
 # the runner named main keeps what it learned, where a command ran since the last save: the store, never a lane's own tree
-case $NAME in warm/main/*) [ -d /w/store ] && [ "$W/last" -nt "$W/saved" ] && { find /w/lanes /w/tmp -delete 2>/dev/null; saved; } ;; esac
+case $NAME in warm/main) [ -d /w/store ] && [ "$W/last" -nt "$W/saved" ] && { find /w/lanes /w/tmp -delete 2>/dev/null; saved; } ;; esac
 exit 0

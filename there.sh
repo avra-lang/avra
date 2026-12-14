@@ -5,9 +5,8 @@
 #   up                                  0 unless this runner is ending, when the next command belongs to another
 #   status                              what runs here and what is free, as JSON
 #   level <lane> <id> <token> <room>    a place taken for the lane under <token>, `share` or `whole`, and its tree told:
-#                                       `same` where it is the one the client calls <id>, else `differs` and lines
-#                                       `<hash> <path>`. `busy` while the lane has a run or another's token; `full` where
-#                                       there is no room
+#                                       `Same` where it is the one the client calls <id>, else `Differs` and its files.
+#                                       `Busy` while the lane has a run or another's token; `Full` where there is no room
 #   take <lane> <id>                    a tar on stdin, its first member `.warm-change`: lines `-<hash> <path>` and
 #                                       `+<hash> <path>`; the tree is then the one called <id>
 #   go <lane> <run> <dir> <room> <line> <token>
@@ -15,7 +14,7 @@
 #                                       the place is the lane's under <token> when it ends too, or given up where that is `-`
 #   leave <lane> <token>                a place held so given up
 #   follow <run> out|err <octets>       what it says past <octets>, until it ends: its status
-#   ended <run>                         `running`, the status it ended by, or nothing where it never began
+#   ended <run>                         `Running`, `Ended` and its status, or `Never` where it never began
 #   cancel <run>                        it and all it started stopped
 #   save <lane>                         the lane's tree made the one a new lane starts as, and the disk put by
 #   stop                                the runner ends, once its save is made
@@ -23,6 +22,8 @@ W=$HOME/warm; export LC_ALL=C
 LANES=${WARM_LANES:-/w/lanes}; FIRST=${WARM_FIRST:-/w/avra}
 # How many lanes run here at once, and how many seconds a place is kept for one that has not begun.
 ROOM=2; KEPT=120
+# An answer by its name, as `remote/wire.av` reads it.
+said() { echo "{\"tag\":\"$1\"}"; }
 laid() { while [ ! -f "$W/ready" ]; do sleep 0.02; done; }
 # A take cut short leaves files that may be neither the old nor the new: they are struck from the list, so are sent again.
 mended() {
@@ -41,13 +42,13 @@ kept() { if [ "$3" = - ]; then find "$W/claims/$1" -delete 2>/dev/null; else mkd
 alone() { until mkdir "$W/deciding" 2>/dev/null; do sleep 0.01; i=$((${i:-0} + 1)); [ "$i" -lt 500 ] || break; done; }
 decided() { find "$W/deciding" -maxdepth 0 -type d -delete; }
 claimed() { # <lane> <token> <room>
-  [ ! -e "$W/leaving" ] || { echo full; return 1; }
+  [ ! -e "$W/leaving" ] || { said Full; return 1; }
   alone; placed "$@"; r=$?; decided; return $r
 }
 placed() {
   all=$(held)
-  echo "$all" | awk -v l="$1" -v t="$2" '$1 == l && $3 != t { f = 1 } END { exit !f }' && { echo busy; return 1; }
-  echo "$all" | awk -v l="$1" -v w="$3" -v n=$ROOM 'NF && $1 != l { s[$1]; if ($2 == "whole") x = 1 } END { for (k in s) c++; exit !(x || (w == "whole" ? c > 0 : c >= n)) }' && { echo full; return 1; }
+  echo "$all" | awk -v l="$1" -v t="$2" '$1 == l && $3 != t { f = 1 } END { exit !f }' && { said Busy; return 1; }
+  echo "$all" | awk -v l="$1" -v w="$3" -v n=$ROOM 'NF && $1 != l { s[$1]; if ($2 == "whole") x = 1 } END { for (k in s) c++; exit !(x || (w == "whole" ? c > 0 : c >= n)) }' && { said Full; return 1; }
   kept "$1" "$3" "$2"
 }
 case $1 in
@@ -58,7 +59,7 @@ case $1 in
     # a lane new here starts as a copy of the tree the saved disk holds
     [ -d "$d" ] || { mkdir -p "$d"; [ ! -f "$FIRST/.warm-list" ] || { (cd "$FIRST" && cut -d' ' -f2- .warm-list | tar cf - -T - 2>/dev/null) | tar xf - -C "$d"; cp "$FIRST/.warm-list" "$d/"; }; }
     cd "$d" && mended && touch .warm-list
-    if [ "$(cat .warm-id 2>/dev/null)" = "$3" ]; then echo same; else echo differs; cat .warm-list; fi ;;
+    if [ "$(cat .warm-id 2>/dev/null)" = "$3" ]; then said Same; else jq -Rnc '{tag:"Differs",files:[inputs]}' .warm-list; fi ;;
   take) laid; cd "$LANES/$2" && find . -maxdepth 1 \( -name .warm-id -o -name .warm-change \) -delete && mv .warm-list .warm-was && tar xf - || exit 1
     grep '^-' .warm-change | cut -c2- | sort > .warm-gone; grep '^+' .warm-change | cut -c2- | sort > .warm-new
     comm -23 <(cut -d' ' -f2- .warm-gone | sort) <(cut -d' ' -f2- .warm-new | sort) | tr '\n' '\0' | xargs -0 -r -I{} find ./{} -maxdepth 0 -delete
@@ -89,7 +90,7 @@ B
       [ -z "$over" ] || break; sleep "$(printf '0.%02d' $w)"; [ $w -ge 20 ] || w=$((w + 1))
     done
     [ -f "$r/status" ] && exit "$(cat "$r/status")"; exit 255 ;;
-  ended) r=$W/runs/$2; if [ -f "$r/status" ]; then cat "$r/status"; elif [ -s "$r/pid" ] && kill -0 "$(cat "$r/pid")" 2>/dev/null; then echo running; fi ;;
+  ended) r=$W/runs/$2; if [ -f "$r/status" ]; then echo "{\"tag\":\"Ended\",\"status\":$(cat "$r/status")}"; elif [ -s "$r/pid" ] && kill -0 "$(cat "$r/pid")" 2>/dev/null; then said Running; else said Never; fi ;;
   leave) read -r room token at < "$W/claims/$2"; [ "$token" != "$3" ] || kept "$2" share - ;;
   cancel) sudo -n systemctl kill --signal=TERM "run-$2.scope"; i=0; while [ ! -f "$W/runs/$2/status" ] && [ $i -lt 40 ]; do sleep 0.05; i=$((i + 1)); done
     [ -f "$W/runs/$2/status" ] || sudo -n systemctl kill --signal=KILL "run-$2.scope" ;;
