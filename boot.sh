@@ -22,16 +22,41 @@ tunnel_up() {
   "$W/cloudflared" tunnel --no-autoupdate --credentials-file "$W/tunnel.json" --url ssh://127.0.0.1:2222 run "$id" > "$W/tunnel.log" 2>&1 &
   until grep -q 'Registered tunnel connection' "$W/tunnel.log"; do sleep 0.02; done; said tunnel
 }
+# THE PACK: /w as a runner left it, a squashfs in PARTS of PART MB, each under the pack's key and fetched beside the
+# others straight to its place in the file; nothing is unpacked, it is mounted with a writable layer over it
+PART=64
+enc() { openssl enc "$@" -aes-256-ctr -pbkdf2 -iter 1000 -pass env:WARM_PACK_KEY; }
 pack_laid() {
   sudo mkdir -p /w /pack && sudo chown "$(id -un)" /w /pack
-  a=$(api "https://api.github.com/repos/$REPO/releases/tags/warm-pack" 2>/dev/null | jq -r '.assets[] | select(.name | startswith("pack.")) | .browser_download_url' | sort)
-  [ -n "$a" ] || { said "no pack"; return 0; }
-  n=0; for u in $a; do curl -fsSL --retry 3 "$u" -o "/pack/part.$n" & n=$((n + 1)); done; wait; said "pack here, $n parts"
-  for i in $(seq 0 $((n - 1))); do cat "/pack/part.$i"; done | openssl enc -d -aes-256-ctr -pbkdf2 -iter 1000 -pass env:WARM_PACK_KEY > /pack/pack.sqfs
-  mkdir -p /pack/lower /pack/upper /pack/work
+  read -r v n < "$W/PACK" || { said "no pack"; return 0; }
+  for i in $(seq 0 $((n - 1))); do
+    { curl -fsSL --retry 3 "https://github.com/$REPO/releases/download/warm-pack/$v.$i" | enc -d | dd of=/pack/pack.sqfs bs=1M seek=$((i * PART)) conv=notrunc iflag=fullblock status=none; } &
+  done; wait; said "pack here, $n parts, $(stat -c %s /pack/pack.sqfs | awk '{print int($1/1048576)}') MB"
+  mkdir -p /pack/lower /pack/upper /pack/work /pack/usr /pack/usrwork
   sudo mount -t squashfs -o loop,ro /pack/pack.sqfs /pack/lower && sudo mount -t overlay overlay -o lowerdir=/pack/lower,upperdir=/pack/upper,workdir=/pack/work /w &&
-    sudo chown "$(id -un)" /w && touch /w/.packed
+    { [ ! -d /pack/lower/sys/usr ] || sudo mount -t overlay overlay -o lowerdir=/pack/lower/sys/usr:/usr,upperdir=/pack/usr,workdir=/pack/usrwork /usr; }
   said "pack laid"
+}
+# what apt added since this image was made, kept as files under /w/sys; then /w put by as the next pack
+saved() {
+  mkdir -p /w/sys
+  awk '$3 == "install" && $1 >= d { print $4 }' d="$(date +%F)" /var/log/dpkg.log | sort -u | xargs -r dpkg -L | sort -u | while read -r f; do [ -d "$f" ] && [ ! -L "$f" ] || echo "${f#/}"; done |
+    sudo tar cf - -C / -T - --ignore-failed-read 2>/dev/null | sudo tar xf - -C /w/sys
+  sudo find /tmp/pack.* -delete 2>/dev/null
+  sudo mksquashfs /w /tmp/pack.sqfs -comp zstd -Xcompression-level 3 -no-progress -quiet -e /w/lost+found || { said "save: mksquashfs refused"; return 1; }
+  v=$(date +%Y%m%d%H%M%S); sudo chmod a+r /tmp/pack.sqfs; split -b ${PART}M -d -a 3 /tmp/pack.sqfs /tmp/pack.part.
+  id=$(api "https://api.github.com/repos/$REPO/releases/tags/warm-pack" | jq .id) || id=$(api "https://api.github.com/repos/$REPO/releases" -d '{"tag_name":"warm-pack","target_commitish":"warm-runner","prerelease":true,"name":"warm-pack","body":"What ./warm lays on a held runner: encrypted, of no use elsewhere."}' | jq .id)
+  n=0; bad=$W/save.bad; find "$bad" -delete 2>/dev/null
+  for p in /tmp/pack.part.*; do
+    { enc < "$p" > "$p.enc" && curl -fsS --retry 5 --retry-all-errors -H "Authorization: Bearer $GH_TOKEN" -H "Content-Type: application/octet-stream" --data-binary "@$p.enc" "https://uploads.github.com/repos/$REPO/releases/$id/assets?name=$v.$n" >/dev/null || touch "$bad"; } &
+    n=$((n + 1)); [ $((n % 8)) -ne 0 ] || wait -n
+  done
+  while [ "$(jobs -r | wc -l)" -gt 1 ]; do wait -n; done; sleep 1
+  [ ! -f "$bad" ] || { said "save: a part did not go up, the pack before it stands"; return 1; }
+  # the pointer moves last, so a start reads a whole pack or the one before
+  f=$(api "https://api.github.com/repos/$REPO/contents/PACK?ref=warm-runner" | jq -r .sha)
+  api -X PUT "https://api.github.com/repos/$REPO/contents/PACK" -d "{\"message\":\"warm: pack $v (avra-2xxs)\",\"branch\":\"warm-runner\",\"content\":\"$(echo "$v $n" | base64 -w0)\"$([ "$f" = null ] || [ -z "$f" ] || echo ",\"sha\":\"$f\"")}" >/dev/null || { said "save: the pointer did not move"; return 1; }
+  said "saved $v, $n parts, $(stat -c %s /tmp/pack.sqfs | awk '{print int($1/1048576)}') MB"
 }
 # held.sh <dir> <line in base64>: one command; while it runs a file in live/ names it, so the idle clock waits
 cat > "$W/held.sh" <<'H'
@@ -40,13 +65,26 @@ trap 'mv "$l" "$W/last"; touch "$W/used"' EXIT
 [ ! -f /w/env ] || . /w/env
 cd "$1" && echo "$2" | base64 -d > "$W/line.$$" && bash "$W/line.$$"
 H
+# level.sh start|gone|done <tree>: a worktree there made level with the client's (./warm's `sent`)
+cat > "$W/level.sh" <<'H'
+d=$2; export LC_ALL=C
+case $1 in
+  start) [ -d "$d" ] || { mkdir -p "$d"; [ ! -f /w/avra/.warm-list ] || { (cd /w/avra && cut -d' ' -f2- .warm-list | tar cf - -T - 2>/dev/null) | tar xf - -C "$d"; cp /w/avra/.warm-list "$d/"; }; }
+    touch "$d/.warm-list"; gzip -1 < "$d/.warm-list" ;;
+  # until `done` the list names only what surely stands, so a send cut short is made whole by the next
+  gone) cd "$d" && gunzip > .warm-next && cut -d' ' -f2- .warm-next | sort > .warm-a && cut -d' ' -f2- .warm-list | sort > .warm-b && comm -13 .warm-a .warm-b | tr '\n' '\0' | xargs -0 -r -I{} find ./{} -maxdepth 0 -delete
+    comm -12 .warm-list .warm-next > .warm-a && mv .warm-a .warm-list ;;
+  done) cd "$d" && mv .warm-next .warm-list ;;
+esac
+H
 sshd_up & s=$!; tunnel_up & t=$!; pack_laid & p=$!
 wait $s $t $p
 said "all up"
 touch "$W/used"
 # held while a command runs or one ran within IDLE seconds
 while :; do
-  sleep 10
+  sleep 2
+  [ ! -f "$W/save" ] || { saved; find "$W/save" -delete; }
   [ -f "$W/down" ] && { said "ended: asked"; break; }
   [ -n "$(ls "$W"/live 2>/dev/null)" ] && touch "$W/used"
   [ $(( $(date +%s) - $(stat -c %Y "$W/used") )) -gt "$IDLE" ] && { said "ended: idle"; break; }
