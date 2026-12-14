@@ -77,6 +77,8 @@ case $1 in
   done) cd "$d" && mv .warm-next .warm-list ;;
 esac
 H
+# a compiler built cold may pass the machine's memory
+{ sudo fallocate -l 24G /swap.warm && sudo chmod 600 /swap.warm && sudo mkswap -q /swap.warm && sudo swapon /swap.warm; } >/dev/null 2>&1 &
 sshd_up & s=$!; tunnel_up & t=$!; pack_laid & p=$!
 wait $s $t $p
 said "all up"
