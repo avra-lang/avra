@@ -1,7 +1,7 @@
 # boot.sh: what a held runner does, every part beside the others; each part's time goes to ~/warm/boot.log
 W=$HOME/warm; mkdir -p "$W"; T0=$(date +%s%N)
 said() { echo "$(( ($(date +%s%N) - T0) / 1000000 )) ms $*" | tee -a "$W/boot.log"; }
-api() { curl -fsS --retry 3 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" "$@"; }
+api() { curl -fsS --retry 3 -H @<(echo "Authorization: Bearer $GH_TOKEN") -H "Accept: application/vnd.github+json" "$@"; }
 said "start, $(nproc) cores, $(awk '/MemTotal/{print int($2/1024)}' /proc/meminfo) MB, $(df -Pm / | awk 'NR==2{print $4}') MB of disk free"
 
 sshd_up() {
@@ -47,13 +47,11 @@ saved() {
   v=$(date +%Y%m%d%H%M%S); sudo chmod a+r /tmp/pack.sqfs; split -b ${PART}M -d -a 3 /tmp/pack.sqfs /tmp/pack.part.
   id=$(api "https://api.github.com/repos/$REPO/releases/tags/warm-pack" | jq .id); [ -n "$id" ] || id=$(api "https://api.github.com/repos/$REPO/releases" -d '{"tag_name":"warm-pack","target_commitish":"warm-runner","prerelease":true,"name":"warm-pack","body":"What ./warm lays on a held runner: encrypted, of no use elsewhere."}' | jq .id)
   case $id in "" | null) said "save: no release to put it in"; return 1 ;; esac
-  n=0; bad=$W/save.bad; find "$bad" -delete 2>/dev/null
-  for p in /tmp/pack.part.*; do
-    { enc < "$p" > "$p.enc" && curl -fsS --retry 3 --retry-all-errors --max-time 120 -H "Authorization: Bearer $GH_TOKEN" -H "Content-Type: application/octet-stream" --data-binary "@$p.enc" "https://uploads.github.com/repos/$REPO/releases/$id/assets?name=$v.$n" >/dev/null || touch "$bad"; } &
-    n=$((n + 1)); [ $((n % 8)) -ne 0 ] || wait -n
-  done
-  while [ "$(jobs -r | wc -l)" -gt 1 ]; do wait -n; done; sleep 1
-  [ ! -f "$bad" ] || { said "save: a part did not go up, the pack before it stands"; return 1; }
+  # eight at a time; the token is read from a file, never a word another process here could list
+  (umask 077; echo "Authorization: Bearer $GH_TOKEN" > "$W/auth"); export WARM_PACK_KEY REPO W id v; n=$(ls /tmp/pack.part.* | wc -l)
+  ls /tmp/pack.part.* | awk '{ print NR - 1, $0 }' | xargs -P 8 -L 1 bash -c 'openssl enc -aes-256-ctr -pbkdf2 -iter 1000 -pass env:WARM_PACK_KEY < "$1" > "$1.enc" &&
+    curl -fsS --retry 3 --retry-all-errors --max-time 120 -H @"$W/auth" -H "Content-Type: application/octet-stream" --data-binary "@$1.enc" "https://uploads.github.com/repos/$REPO/releases/$id/assets?name=$v.$0" >/dev/null' ||
+    { said "save: a part did not go up, the pack before it stands"; return 1; }
   # the pointer moves last, so a start reads a whole pack or the one before
   f=$(api "https://api.github.com/repos/$REPO/contents/PACK?ref=warm-runner" | jq -r .sha)
   api -X PUT "https://api.github.com/repos/$REPO/contents/PACK" -d "{\"message\":\"warm: pack $v (avra-2xxs)\",\"branch\":\"warm-runner\",\"content\":\"$(echo "$v $n" | base64 -w0)\"$([ "$f" = null ] || [ -z "$f" ] || echo ",\"sha\":\"$f\"")}" >/dev/null || { said "save: the pointer did not move"; return 1; }
