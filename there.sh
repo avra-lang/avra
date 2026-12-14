@@ -36,6 +36,6 @@ case $1 in
     AVRA_STD=$(echo "$3" | cut -d/ -f1-3)/packages; export AVRA_STD; [ ! -f /w/env ] || . /w/env; unset LC_ALL
     echo "$4" | base64 -d > "$W/line.$$"; bash "$W/line.$$" ;;
   ended) if [ -f "$W/ended/$2" ]; then cat "$W/ended/$2"; elif [ -f "$W/live/$2" ]; then echo running; fi ;;
-  stop) touch "$W/down" ;;
+  stop) touch "$W/ending" "$W/down" ;;
   save) laid; touch "$W/asked"; sleep 0.01; touch "$W/save"; tail -n 0 -f "$W/boot.log" & while [ -f "$W/save" ]; do sleep 0.2; done; kill $!; [ "$W/saved" -nt "$W/asked" ] ;;
 esac
