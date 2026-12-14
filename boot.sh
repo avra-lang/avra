@@ -2,12 +2,11 @@
 W=$HOME/warm; mkdir -p "$W"; T0=$(date +%s%N)
 said() { echo "$(( ($(date +%s%N) - T0) / 1000000 )) ms $*" | tee -a "$W/boot.log"; }
 api() { curl -fsS --retry 3 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" "$@"; }
-told() { api "https://api.github.com/repos/$REPO/statuses/$SHA" -d "{\"state\":\"$1\",\"context\":\"$NAME\",\"target_url\":\"$2\",\"description\":\"$3\"}" >/dev/null; }
 said "start, $(nproc) cores, $(awk '/MemTotal/{print int($2/1024)}' /proc/meminfo) MB, $(df -Pm / | awk 'NR==2{print $4}') MB of disk free"
 
 sshd_up() {
   mkdir -p ~/.ssh && echo "$PUB" > "$W/authorized" && chmod 600 "$W/authorized"
-  ssh-keygen -q -t ed25519 -N '' -f "$W/host"
+  (umask 077; printf '%s\n' "$WARM_HOST_KEY" > "$W/host")
   printf '%s\n' "Port 2222" "ListenAddress 127.0.0.1" "HostKey $W/host" "AuthorizedKeysFile $W/authorized" "PidFile $W/sshd.pid" \
     "PasswordAuthentication no" "KbdInteractiveAuthentication no" "UsePAM no" "StrictModes no" "MaxSessions 64" \
     "AcceptEnv AVRA_*" "Subsystem sftp internal-sftp" > "$W/sshd.conf"
@@ -16,17 +15,12 @@ sshd_up() {
 }
 tunnel_up() {
   curl -fsSL --retry 3 https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-arm64 -o "$W/cloudflared" && chmod +x "$W/cloudflared"
+  w=$(basename "$NAME" | tr -- '-_' '+/'); while [ $(( ${#w} % 4 )) -ne 0 ]; do w="$w="; done
+  read -r id account secret < <(echo "$w" | base64 -d | openssl enc -d -aes-256-ctr -pbkdf2 -iter 1000 -pass env:WARM_PACK_KEY)
+  (umask 077; echo "{\"AccountTag\":\"$account\",\"TunnelSecret\":\"$secret\",\"TunnelID\":\"$id\"}" > "$W/tunnel.json")
   said "cloudflared here"
-  # asked again where Cloudflare gives no tunnel in 6 s
-  for n in 1 2 3 4 5; do
-    "$W/cloudflared" tunnel --no-autoupdate --url ssh://127.0.0.1:2222 > "$W/tunnel.log" 2>&1 & c=$!
-    for i in $(seq 120); do
-      h=$(grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' "$W/tunnel.log" | grep -v //api | head -1)
-      [ -n "$h" ] && grep -q 'Registered tunnel connection' "$W/tunnel.log" && break 2; sleep 0.05
-    done
-    said "no tunnel yet, asked again: $(tail -1 "$W/tunnel.log")"; kill $c; h=
-  done
-  echo "$h" > "$W/url"; said "tunnel $h"
+  "$W/cloudflared" tunnel --no-autoupdate --credentials-file "$W/tunnel.json" --url ssh://127.0.0.1:2222 run "$id" > "$W/tunnel.log" 2>&1 &
+  until grep -q 'Registered tunnel connection' "$W/tunnel.log"; do sleep 0.02; done; said tunnel
 }
 pack_laid() {
   sudo mkdir -p /w /pack && sudo chown "$(id -un)" /w /pack
@@ -48,7 +42,7 @@ cd "$1" && echo "$2" | base64 -d > "$W/line.$$" && bash "$W/line.$$"
 H
 sshd_up & s=$!; tunnel_up & t=$!; pack_laid & p=$!
 wait $s $t $p
-told success "$(cat "$W/url")" "$(cut -d' ' -f1,2 "$W/host.pub")"; said "told"
+said "all up"
 touch "$W/used"
 # held while a command runs or one ran within IDLE seconds
 while :; do
@@ -57,5 +51,4 @@ while :; do
   [ -n "$(ls "$W"/live 2>/dev/null)" ] && touch "$W/used"
   [ $(( $(date +%s) - $(stat -c %Y "$W/used") )) -gt "$IDLE" ] && { said "ended: idle"; break; }
 done
-told error "$(cat "$W/url")" ended
 api -X DELETE "https://api.github.com/repos/$REPO/git/refs/heads/$NAME" || :

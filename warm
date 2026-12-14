@@ -24,7 +24,7 @@ Host w
   BatchMode yes
   UserKnownHostsFile $S.known
   StrictHostKeyChecking yes
-  ProxyCommand websocat -b -q -E --ws-c-uri=wss://$1/ - ws-c:ssl-connect:tcp::443 --tls-domain=$1
+  ProxyCommand websocat -b -q -E --ws-c-uri=wss://$1/ - ws-c:ssl-connect:tcp:104.16.230.132:443 --tls-domain=$1
   ControlMaster auto
   ControlPath $H/%C
   ControlPersist 3600
@@ -35,27 +35,31 @@ C
 }
 stands() { [ -f "$S.conf" ] && ssh $opts -o ConnectTimeout=8 w true 2>/dev/null; }
 
+# a tunnel of our own asking, since one asked from a runner's shared address is often refused: its words on one line,
+# <host> <id> <account> <secret>. One is asked ahead for the next start, and serves within the hour
+asked() {
+  curl -fsS -m 20 -X POST https://api.trycloudflare.com/tunnel -H 'Content-Type: application/json' |
+    perl -0ne 'my %v; $v{$1} = $2 while /"(hostname|id|account_tag|secret)":"([^"]+)"/g; print "$v{hostname} $v{id} $v{account_tag} $v{secret}\n" if $v{secret}'
+}
+ahead() { (umask 077; asked > "$H/next.$$" && [ -s "$H/next.$$" ] && mv "$H/next.$$" "$H/next") >/dev/null 2>&1 & }
+tunnel() {
+  if [ -z "${FRESH:-}" ] && [ -n "$(find "$H/next" -mmin -60 2>/dev/null)" ] && mv "$H/next" "$H/taken.$$" 2>/dev/null; then cat "$H/taken.$$"; find "$H/taken.$$" -delete; else asked; fi
+}
+
 up() {
   stands && return 0
   t=$(now); sha=$(git -C "$(dirname "$(readlink -f "$0")")" rev-parse origin/warm-runner) || return 74
   [ ! -f "$S.conf" ] || ssh $opts -O exit w 2>/dev/null
-  # each start is its own ref, so no earlier runner of this name is mistaken for it
-  ref=warm/$N-$(date +%s)
-  gh api "repos/$R/git/refs" -f ref="refs/heads/$ref" -f sha="$sha" >/dev/null || return 74
+  set -- $(tunnel); [ $# = 4 ] || { echo "warm: CONNECTION: no tunnel was given" >&2; return 74; }
+  ahead
+  # each start is its own ref, which carries the tunnel to its runner under the pack's key
+  words=$(echo "$2 $3 $4" | openssl enc -aes-256-ctr -pbkdf2 -iter 1000 -pass "file:$H/pack.key" | base64 | tr -d '\n=' | tr '+/' '-_')
+  gh api "repos/$R/git/refs" -f ref="refs/heads/warm/$N/$words" -f sha="$sha" >/dev/null || return 74
   echo "warm: $N asked for, $(($(now) - t)) ms" >&2
-  i=0; got=
-  while [ $i -lt 240 ]; do
-    got=$(gh api "repos/$R/commits/$sha/statuses?per_page=30" --jq "[.[]|select(.context==\"$ref\" and .state==\"success\")][0]|select(.)|.target_url+\" \"+.description" 2>/dev/null)
-    [ -n "$got" ] && break
-    i=$((i + 1)); sleep 0.3
-  done
-  [ -n "$got" ] || { echo "warm: CONNECTION: no runner told its address" >&2; return 74; }
-  echo "warm: told after $(($(now) - t)) ms" >&2
-  url=${got%% *}; conf "${url#https://}" "${got#* }"
-  i=0
+  conf "$1" "$(cut -d' ' -f1,2 "$H/host.pub")"
   until stands; do
-    i=$((i + 1)); [ $i -lt 40 ] || { echo "warm: CONNECTION: $url does not answer" >&2; return 74; }
-    sleep 0.3
+    [ $(($(now) - t)) -lt 90000 ] || { echo "warm: CONNECTION: no runner answered in 90 s" >&2; return 74; }
+    sleep 0.1
   done
   echo "warm: $N ready after $(($(now) - t)) ms" >&2
 }
@@ -84,7 +88,7 @@ case $v in
   sh) up && there "$(place)" "$*" ;;
   get) up && rsync -a -e "ssh $opts" "w:$(place)/$1" "${2:-$(root)/$1}" ;;
   log) ssh $opts w 'cat ~/warm/boot.log' ;;
-  ls) gh api "repos/$R/git/matching-refs/heads/warm/" --jq '.[].ref|sub("refs/heads/warm/";"")' ;;
+  ls) gh api "repos/$R/git/matching-refs/heads/warm/" --jq '.[].ref|split("/")[3]' ;;
   down) ssh $opts w 'touch ~/warm/down'; ssh $opts -O exit w 2>/dev/null ;;
   *) sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac
