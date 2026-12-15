@@ -84,6 +84,14 @@ sshd_up & s=$!; pipe_up & t=$!; pack_laid & p=$!
 wait $s $t $p
 said "all up"
 linking &
+# a debugger for a trap's backtrace: lldb as the LLVM the system carries names it, and gdb, fetched beside the runs;
+# none waits for it
+debuggers() {
+  l=$(ls /usr/bin/lldb-[0-9]* 2>/dev/null | sort -V | tail -1); [ -z "$l" ] || sudo ln -sf "$l" /usr/local/bin/lldb
+  command -v gdb >/dev/null || sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends gdb > "$W/gdb.log" 2>&1
+  said "debuggers: $(command -v lldb gdb | tr '\n' ' ')"
+}
+debuggers &
 # a compiler built cold may pass the machine's memory; made after the disk is laid, since making it holds up every write
 { sudo fallocate -l 24G /swap.warm && sudo chmod 600 /swap.warm && sudo mkswap -q /swap.warm && sudo swapon /swap.warm; } >/dev/null 2>&1 &
 touch "$W/used"
