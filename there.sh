@@ -90,20 +90,21 @@ trunk_state() {
   else echo Missing; fi
 }
 # The trunk's compiler of <commit> built from its sources, with the lock held: by the saved compiler, then by what that
-# made, under the memory a shared run may hold and behind every run for the cores. Made `current`, and all but the two
-# newest let go.
+# made, under the memory a shared run may hold, behind every run for the cores and the disk, and the first the kernel
+# stops where memory runs short, never a lane's run. Made `current`, and all but the two newest let go.
 trunk_built() {
   t=$TRUNKS/$1; n=$t.next; [ ! -x "$t/avra3" ] || return 0
   find "$n" "$t.failed" -delete 2>/dev/null; mkdir -p "$n/src"
   a=$n/src/packages/avra3
   cat > "$n/build" <<B
+echo 1000 > /proc/self/oom_score_adj
 [ ! -f /w/env ] || . /w/env
 export AVRA_STD="$n/src/packages" TMPDIR="$n"
 tar xzf "$t.tgz" -C "$n/src" || exit 1
 "$FIRST/build/avra3" "$a" link=whole > "$n/first.log" 2>&1 && cp "$a/build/avra3" "$n/first" || exit 1
 "$n/first" "$a" link=whole > "$n/second.log" 2>&1 && cp "$a/build/avra3" "$n/avra3"
 B
-  if [ -d /run/systemd/system ]; then sudo -n systemd-run --quiet --scope --collect --uid="$(id -u)" --gid="$(id -g)" -p MemoryMax=7G -p MemorySwapMax=3G -p CPUWeight=10 -p OOMPolicy=continue nice -n 15 bash "$n/build"; else nice -n 15 bash "$n/build"; fi
+  if [ -d /run/systemd/system ]; then sudo -n systemd-run --quiet --scope --collect --uid="$(id -u)" --gid="$(id -g)" -p MemoryMax=7G -p MemorySwapMax=3G -p CPUWeight=10 -p IOWeight=10 -p OOMPolicy=continue nice -n 15 bash "$n/build"; else nice -n 15 bash "$n/build"; fi
   if [ -x "$n/avra3" ]; then find "$n/src" "$n/first" -delete; mv "$n" "$t"; ln -sfn "$t" "$TRUNKS/current"
   else find "$n/src" -delete 2>/dev/null; mv "$n" "$t.failed"; fi
   find "$t.tgz" -delete
