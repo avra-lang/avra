@@ -13,7 +13,9 @@
 #   go <lane> <run> <dir> <room> <line> <token> <store>
 #                                       the line, in base64, begun in <dir> of the tree as <run>, then `follow <run> out 0`;
 #                                       the place is the lane's under <token> when it ends too, or given up where that is `-`
-#                                       <store> is `shared`, or `own`: an empty one made for this run alone and gone with it
+#                                       <store> is `shared`; `own`, an empty one made for this run alone and gone with it; or
+#                                       `own:<name>`, one every run under <name> shares, gone once unused for `OWN_MINUTES`.
+#                                       An own store holds every package's `.avra-cache` too: the lane's are set by meanwhile
 #   leave <lane> <token>                a place held so given up
 #   follow <run> out|err <octets>       what it says past <octets>, until it ends: its status
 #   made <run>                          once it ends, what it changed of the tree, as JSON: the tree's id before and since, how much comes, and
@@ -26,8 +28,14 @@
 #   stop                                the runner ends, its save made after; answered once its name is free
 W=$HOME/warm; export LC_ALL=C
 LANES=${WARM_LANES:-/w/lanes}; FIRST=${WARM_FIRST:-/w/avra}; TEMP=${LANES%/*}/tmp
+# This script, wherever it is run from: what a run calls back into stands elsewhere.
+case $0 in */*) SELF=$(cd "${0%/*}" && pwd)/${0##*/} ;; *) SELF=$PWD/$0 ;; esac
 # How many lanes run here at once, and how many seconds a place is kept for one that has not begun.
 ROOM=2; KEPT=120
+# How long a named store nothing uses stands.
+OWN_MINUTES=360
+# How many sets of package caches a file judged again was red over are kept, the newest, each as long as a named store.
+CAUGHT=3
 # How many MB of the disk stand free where a run may begin.
 FLOOR=${WARM_FLOOR:-4096}
 # An answer by its name, as `remote/wire.av` reads it.
@@ -74,6 +82,33 @@ disowned() {
   sudo -n systemctl kill --signal=KILL "run-$1.scope" 2>/dev/null; i=0
   while ! find "$W/runs/$1/own" -delete 2>/dev/null && [ -d "$W/runs/$1/own" ] && [ $i -lt 100 ]; do sleep 0.05; i=$((i + 1)); done
 }
+# Where the stores of a run under <store> stand: none where it is `shared`.
+own_dir() { case $2 in shared) ;; own) echo "$W/runs/$1/own" ;; own:*) echo "$W/own/${2#own:}" ;; esac; }
+# The `.avra-cache` of each package of <lane>'s tree, from its root.
+caches() { (cd "$LANES/$1" && find packages -mindepth 2 -maxdepth 3 -type d -name .avra-cache -prune 2>/dev/null); }
+# <lane>'s package caches set by under <run>, and those its own store <dir> holds put in their place. Under a store that
+# judges again, a copy of them as they were is caught first, once a name, so what judged red there can be read after.
+set_by() {
+  case ${3##*/} in again-*) caught "$1" "${3##*/}" ;; esac
+  for c in $(caches "$1"); do mv "$LANES/$1/$c" "$LANES/$1/$c.by-$2"; done
+  [ ! -d "$3/caches" ] || (cd "$3/caches" && find . -type d -name .avra-cache -prune) | while read -r c; do mkdir -p "$LANES/$1/${c%/*}"; mv "$3/caches/$c" "$LANES/$1/$c"; done
+}
+# What <run> made of <lane>'s package caches put in its own store <dir>, and those set by put back.
+put_back() {
+  for c in $(caches "$1"); do mkdir -p "$3/caches/${c%/*}"; emptied "$3/caches/$c"; mv "$LANES/$1/$c" "$3/caches/$c"; done
+  restored "$1"
+}
+# <lane>'s package caches copied to `$W/caught/<name>` where none stands yet, the newest `CAUGHT` alone kept.
+caught() {
+  [ ! -d "$W/caught/$2" ] || return 0
+  for c in $(caches "$1"); do mkdir -p "$W/caught/$2/${c%/*}"; cp -a "$LANES/$1/$c" "$W/caught/$2/$c"; done
+  mkdir -p "$W/caught/$2"; ls -dt "$W"/caught/*/ | tail -n +$((CAUGHT + 1)) | while read -r d; do emptied "$d"; done
+}
+# Every package cache of <lane> a run set by put back: one whose run ended before it could, the cache in its place let go.
+restored() {
+  (cd "$LANES/$1" && find packages -mindepth 2 -maxdepth 3 -type d -name '.avra-cache.by-*' -prune 2>/dev/null) | while read -r h; do
+    c=${h%.by-*}; emptied "$LANES/$1/$c"; mv "$LANES/$1/$h" "$LANES/$1/$c"; done
+}
 # How many MB of the disk stand free: asked of the disk itself, since a runner just started holds no lane's directory.
 free_mb() { df -Pm "${LANES%/*}" | awk 'NR == 2 { print $4 }'; }
 # What <dir> holds gone, and it; what still runs may write there as it goes, so it is tried again, and at last left to `swept`.
@@ -115,6 +150,7 @@ case $1 in
     cd "$d" && mended && touch .warm-list
     if [ "$(cat .warm-id 2>/dev/null)" = "$3" ]; then said Same; else jq -Rnc '{tag:"Differs",files:[inputs]}' .warm-list; fi ;;
   place) shift; placed "$@" ;;
+  set_by|put_back) "$1" "$2" "$3" "$4" ;;
   take) laid; cd "$LANES/$2" && find . -maxdepth 1 \( -name .warm-id -o -name .warm-change \) -delete && mv .warm-list .warm-was && tar xf - || exit 1
     grep '^-' .warm-change | cut -c2- | sort > .warm-gone; grep '^+' .warm-change | cut -c2- | sort > .warm-new
     comm -23 <(cut -d' ' -f2- .warm-gone | sort) <(cut -d' ' -f2- .warm-new | sort) | perl -ne 'chomp; unlink; while (s{/[^/]*$}{}) { rmdir or last }'
@@ -122,16 +158,20 @@ case $1 in
   go) [ ! -e "$W/ending" ] || exit 255
     r=$W/runs/$3; mkdir -p "$r" "$W/live" "$LANES/$2/$4"; cat > "$r/in"; : > "$r/out"; : > "$r/err"; echo "$6" | base64 -d > "$r/line"
     equipped "$2"
+    case ${8:-shared} in shared|own|own:[0-9a-z]*) ;; *) echo "remote: no store \`$8\`" > "$r/err"; exit 2 ;; esac
+    restored "$2"; for k in own caught; do [ ! -d "$W/$k" ] || find "$W/$k" -mindepth 1 -maxdepth 1 -type d -mmin +$OWN_MINUTES | while read -r d; do emptied "$d"; done; done
+    o=$(own_dir "$3" "${8:-shared}"); [ -z "$o" ] || { mkdir -p "$o/store" "$o/cache"; touch "$o"; }
     cat > "$r/begin" <<B
 export HOME=$HOME TMPDIR=$TEMP/$3 AVRA_STD=$LANES/$2/packages USER=$(id -un); mkdir -p "\$TMPDIR"
 [ ! -f /w/env ] || . /w/env
 [ ! -d /w/lld ] || export LLD_PREFIX=/w/lld
 [ ! -f "$LANES/$2/tools/toolchain.env" ] || . "$LANES/$2/tools/toolchain.env"
-$([ "$8" != own ] || printf 'export AVRA_MACHINE_STORE_DIR="%s" AVRA_CACHE_DIR="%s"; mkdir -p "%s" "%s"' "$r/own/store" "$r/own/cache" "$r/own/store" "$r/own/cache")
+$([ -z "$o" ] || printf 'export AVRA_MACHINE_STORE_DIR="%s" AVRA_CACHE_DIR="%s"; WARM_LANES="%s" bash "%s" set_by "%s" "%s" "%s"' "$o/store" "$o/cache" "$LANES" "$SELF" "$2" "$3" "$o")
 # the compilers the disk holds, behind the ones this lane built
 export PATH="$LANES/$2/build:$LANES/$2/.warm-bin:\$PATH"
 cd "$LANES/$2/$4" || exit 2
 bash "$r/line"; s=\$?
+$([ -z "$o" ] || printf 'WARM_LANES="%s" bash "%s" put_back "%s" "%s" "%s"' "$LANES" "$SELF" "$2" "$3" "$o")
 grep -qs "^oom_kill [1-9]" "/sys/fs/cgroup\$(cut -d: -f3 /proc/self/cgroup 2>/dev/null)/memory.events" && echo "remote: stopped for passing the memory a lane may hold; --whole gives it a runner of its own" >&2
 [ \$s = 0 ] || [ "\$(df -Pm . | awk 'NR == 2 { print \$4 }')" -ge 256 ] || echo "remote: this runner's disk is full, which may be why" >&2
 [ ! -e "$W/torn" ] || echo "remote: this runner's disk lost a write, so what this run read or made may be wrong: run it again, another runner takes it" >&2
