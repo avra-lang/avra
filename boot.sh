@@ -63,16 +63,14 @@ pruned() {
 }
 # Whether a lane has a run here or a place held for one about to begin.
 in_use() { for f in "$W"/live/*; do [ ! -f "$f" ] || [ "$(cut -d' ' -f1 "$f")" != "$1" ] || return 0; done; [ -f "$W/claims/$1" ]; }
-# What a save keeps of the disk: the tree a lane starts as, the compilers' stores and the env, and the trunk's compilers;
-# never a lane's own tree, a run's temporary files, or what only the old compiler read. A lane with a run or a place keeps
-# its tree, and while a run is live the stores stand as they are.
+# What a save keeps of the disk: the tree a lane starts as, every store and cache a compiler keeps its answers in, the env,
+# and the trunk's compilers; never a lane's own tree or a run's temporary files. A lane with a run or a place keeps its
+# tree, and while a run is live the stores stand as they are. The stores are never pruned: a fresh runner that lost their
+# answers compiles every spec cold (avra-drer.32).
 kept_only() {
-  LANES=${WARM_LANES:-/w/lanes}; TEMP=${LANES%/*}/tmp; ROOT=${LANES%/*}
+  LANES=${WARM_LANES:-/w/lanes}; TEMP=${LANES%/*}/tmp
   for d in "$LANES"/*; do [ ! -e "$d" ] || in_use "${d##*/}" || find "$d" -delete 2>/dev/null; done
   for t in "$TEMP"/*; do [ ! -e "$t" ] || [ -f "$W/live/${t##*/}" ] || find "$t" -delete 2>/dev/null; done
-  [ -z "$(ls "$W"/live 2>/dev/null)" ] || return 0
-  for e in "$ROOT"/store/*; do [ ! -e "$e" ] || { case ${e##*/} in engine*) ;; *) find "$e" -delete 2>/dev/null ;; esac; }; done
-  find "$ROOT/cache" -delete 2>/dev/null
 }
 # The most MB a saved disk holds: every later start waits for what it lays.
 MOST=12288
