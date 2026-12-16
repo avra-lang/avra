@@ -28,8 +28,9 @@
 #   stop                                the runner ends, its save made after; answered once its name is free
 #   trunk <commit>                      `Stands` where the trunk's compiler of <commit> is built here, `Building` while one
 #                                       is, `Failed <log>` where it did not build, else `Missing`
-#   trunk-make <commit>                 its sources on stdin, a tar.gz in base64, built apart from any caller by the saved
-#                                       compiler and once more by what that made, under one lock: answered as `trunk`
+#   trunk-make <commit>                 its sources on stdin, a tar.gz in base64, taken once under a lock and built apart
+#                                       from any caller by the saved compiler and once more by what that made, under one lock:
+#                                       answered as `trunk`
 W=$HOME/warm; export LC_ALL=C
 LANES=${WARM_LANES:-/w/lanes}; FIRST=${WARM_FIRST:-/w/avra}; TEMP=${LANES%/*}/tmp
 # The trunk's compilers, each under its commit, and `current`, the one built last, which every lane is given.
@@ -97,28 +98,36 @@ trunk_built() {
   find "$n" "$t.failed" -delete 2>/dev/null; mkdir -p "$n/src"
   a=$n/src/packages/avra3
   cat > "$n/build" <<B
+set -o pipefail
 echo 1000 > /proc/self/oom_score_adj
 [ ! -f /w/env ] || . /w/env
 export AVRA_STD="$n/src/packages" TMPDIR="$n"
 tar xzf "$t.tgz" -C "$n/src" || exit 1
-"$FIRST/build/avra3" "$a" link=whole > "$n/first.log" 2>&1 && cp "$a/build/avra3" "$n/first" || exit 1
-"$n/first" "$a" link=whole > "$n/second.log" 2>&1 && cp "$a/build/avra3" "$n/avra3"
+"$FIRST/build/avra3" "$a" link=whole 2>&1 | tee "$n/first.log" && cp "$a/build/avra3" "$n/first" || exit 1
+"$n/first" "$a" link=whole 2>&1 | tee "$n/second.log" && cp "$a/build/avra3" "$n/avra3"
 B
-  if [ -d /run/systemd/system ]; then sudo -n systemd-run --quiet --scope --collect --uid="$(id -u)" --gid="$(id -g)" -p MemoryMax=7G -p MemorySwapMax=3G -p CPUWeight=10 -p IOWeight=10 -p OOMPolicy=continue nice -n 15 bash "$n/build"; else nice -n 15 bash "$n/build"; fi
+  if [ -d /run/systemd/system ]; then sudo -n systemd-run --quiet --scope --collect --uid="$(id -u)" --gid="$(id -g)" -p MemoryMax=7G -p MemorySwapMax=3G -p CPUWeight=10 -p IOWeight=10 -p OOMPolicy=continue nice -n 15 bash "$n/build"; else nice -n 15 bash "$n/build"; fi > "$n/build.log" 2>&1
   if [ -x "$n/avra3" ]; then find "$n/src" "$n/first" -delete; mv "$n" "$t"; ln -sfn "$t" "$TRUNKS/current"
   else find "$n/src" -delete 2>/dev/null; mv "$n" "$t.failed"; fi
   find "$t.tgz" -delete
   k=$(readlink "$TRUNKS/current")
   ls -dt "$TRUNKS"/* | while read -r o; do [ -d "$o" ] && [ ! -L "$o" ] && echo "$o"; done | tail -n +3 | while read -r o; do [ "$o" = "$k" ] || find "$o" -delete; done
 }
-# trunk_built with the lock held: a directory holding its taker's pid, taken over where that one is gone.
-trunk_locked() {
-  l=$TRUNKS/.lock
-  until mkdir "$l" 2>/dev/null; do
-    kill -0 "$(cat "$l/pid" 2>/dev/null)" 2>/dev/null || { find "$l" -delete 2>/dev/null; continue; }
-    sleep 1
-  done
-  echo $$ > "$l/pid"; trunk_built "$1"; find "$l" -delete
+# Runs bash with the lock <name> held, the kernel's, so it is let go of however the holder ends.
+trunk_held() {
+  l=$TRUNKS/$1; shift
+  perl -MFcntl=:flock -e '$^F = 1024; open my $f, ">>", shift or die; flock $f, LOCK_EX; $ENV{WARM_LOCK_FD} = fileno($f); exec "bash", @ARGV' "$l" "$@"
+}
+# trunk_built under the lock every build holds, so one build stands at a time.
+trunk_locked() { trunk_held .build.lock "$SELF" trunk_built "$1"; }
+# trunk-make under the lock that decides who takes a missing commit: the state is read again inside it, the sources
+# land whole on a name of their own before they are moved into place, and one build is begun.
+trunk_claimed() {
+  case $(trunk_state "$1") in Missing) ;; *) eval "exec ${WARM_LOCK_FD:-3}>&-"; cat > /dev/null; trunk_state "$1"; exit 0 ;; esac
+  t=$TRUNKS/$1; x=$(mktemp "$t.tgz.XXXXXX") || exit 1
+  base64 -d > "$x" && mv "$x" "$t.tgz" || { find "$x" -delete 2>/dev/null; exit 1; }
+  ( eval "exec ${WARM_LOCK_FD:-3}>&-"; exec nohup bash "$SELF" trunk_locked "$1" ) > /dev/null 2>&1 < /dev/null &
+  trunk_state "$1"
 }
 # The store <run> had of its own gone, and first whatever it left running, which may be writing there. It stands apart from /w,
 # which a save puts by whole.
@@ -197,10 +206,10 @@ case $1 in
   place) shift; placed "$@" ;;
   set_by|put_back) "$1" "$2" "$3" "$4" ;;
   trunk) trunk_state "$2" ;;
-  trunk-make) mkdir -p "$TRUNKS"; case $(trunk_state "$2") in Missing) ;; *) trunk_state "$2"; exit 0 ;; esac
-    base64 -d > "$TRUNKS/$2.tgz.next" && mv "$TRUNKS/$2.tgz.next" "$TRUNKS/$2.tgz" || exit 1
-    nohup bash "$SELF" trunk_locked "$2" > /dev/null 2>&1 < /dev/null & trunk_state "$2" ;;
+  trunk-make) mkdir -p "$TRUNKS"; case $(trunk_state "$2") in Missing) trunk_held .claim.lock "$SELF" trunk_claimed "$2" ;; *) cat > /dev/null; trunk_state "$2" ;; esac ;;
+  trunk_claimed) trunk_claimed "$2" ;;
   trunk_locked) trunk_locked "$2" ;;
+  trunk_built) trunk_built "$2" ;;
   take) laid; cd "$LANES/$2" && find . -maxdepth 1 \( -name .warm-id -o -name .warm-change \) -delete && mv .warm-list .warm-was && tar xf - || exit 1
     grep '^-' .warm-change | cut -c2- | sort > .warm-gone; grep '^+' .warm-change | cut -c2- | sort > .warm-new
     comm -23 <(cut -d' ' -f2- .warm-gone | sort) <(cut -d' ' -f2- .warm-new | sort) | perl -ne 'chomp; unlink; while (s{/[^/]*$}{}) { rmdir or last }'

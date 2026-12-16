@@ -39,11 +39,25 @@ pruned() {
   for p in 1 2 3 4 5 6 7 8 9 10; do api "https://api.github.com/repos/$REPO/releases/$1/assets?per_page=100&page=$p" | jq -r '.[] | "\(.id) \(.name)"'; done | past "$2" |
     xargs -r -P 4 -I{} curl -fsS --retry 3 -X DELETE -H @"$W/auth" "https://api.github.com/repos/$REPO/releases/assets/{}" || said "save: an old part stands still"
 }
+# Whether a lane has a run here or a place held for one about to begin.
+in_use() { for f in "$W"/live/*; do [ ! -f "$f" ] || [ "$(cut -d' ' -f1 "$f")" != "$1" ] || return 0; done; [ -f "$W/claims/$1" ]; }
+# What a save keeps of the disk: the tree a lane starts as, the compilers' stores and the env, and the trunk's compilers;
+# never a lane's own tree, a run's temporary files, or what only the old compiler read. A lane with a run or a place keeps
+# its tree, and while a run is live the stores stand as they are.
+kept_only() {
+  LANES=${WARM_LANES:-/w/lanes}; TEMP=${LANES%/*}/tmp; ROOT=${LANES%/*}
+  for d in "$LANES"/*; do [ ! -e "$d" ] || in_use "${d##*/}" || find "$d" -delete 2>/dev/null; done
+  for t in "$TEMP"/*; do [ ! -e "$t" ] || [ -f "$W/live/${t##*/}" ] || find "$t" -delete 2>/dev/null; done
+  [ -z "$(ls "$W"/live 2>/dev/null)" ] || return 0
+  for e in "$ROOT"/store/*; do [ ! -e "$e" ] || { case ${e##*/} in engine*) ;; *) find "$e" -delete 2>/dev/null ;; esac; }; done
+  find "$ROOT/cache" -delete 2>/dev/null
+}
 # The most MB a saved disk holds: every later start waits for what it lays.
 MOST=12288
 # /w put by as the next pack
 saved() {
   [ ! -e "$W/torn" ] || { said "save: this disk lost a write: the one before it stands"; return 1; }
+  kept_only
   u=$(df -Pm /w | awk 'NR == 2 { print $3 }'); [ "$u" -le $MOST ] || { said "save: the disk holds $u MB, more than the $MOST a start may lay: the one before it stands"; return 1; }
   v=$(date +%Y%m%d%H%M%S); bash "$W/disk.sh" cut /pack/parts || { said "save: the disk was not cut"; return 1; }
   find /pack/parts -name list -delete
@@ -116,5 +130,5 @@ touch "$W/ending" "$W/let-go"
 api -X DELETE "https://api.github.com/repos/$REPO/git/refs/heads/$NAME"
 kill "$(cat "$W/sshd.pid")"; pkill -u "$(id -u)" sshd; sleep 0.3; kill -INT "$(cat "$W/pipe.pid")"
 # the runner named main keeps what it learned, where a command ran since the last save: the store, never a lane's own tree
-case $NAME in warm/main) [ -d /w/store ] && [ "$W/last" -nt "$W/saved" ] && { find /w/lanes /w/tmp -delete 2>/dev/null; saved; } ;; esac
+case $NAME in warm/main) [ -d /w/store ] && [ "$W/last" -nt "$W/saved" ] && saved ;; esac
 exit 0
