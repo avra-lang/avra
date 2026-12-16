@@ -3,6 +3,28 @@ W=$HOME/warm; mkdir -p "$W"; T0=$(date +%s%N)
 said() { echo "$(( ($(date +%s%N) - T0) / 1000000 )) ms $*" | tee -a "$W/boot.log"; }
 api() { curl -fsS --retry 3 -H @<(echo "Authorization: Bearer $GH_TOKEN") -H "Accept: application/vnd.github+json" "$@"; }
 said "start, $(nproc) cores, $(awk '/MemTotal/{print int($2/1024)}' /proc/meminfo) MB, $(df -Pm / | awk 'NR==2{print $4}') MB of disk free"
+# The least MB of free disk a runner serves with; a runner under it takes no more places and ends once no run is live, so a
+# fresh runner of the same name returns on the pack with its room back.
+FLOOR=${WARM_FLOOR:-4096}
+LANES=${WARM_LANES:-/w/lanes}
+# How many MB of the disk stand free: asked of the lane's file system, as `there.sh` asks it.
+free_mb() { df -Pm "${LANES%/*}" | awk 'NR == 2 { print $4 }'; }
+# Whether the runner goes on: a disk under FLOOR marks it short, taking no more places, and it ends once no run is live nor a
+# place claimed for one about to begin (a claim older than the 120 s `there.sh` holds it for stands ignored, as there).
+serving() {
+  if [ ! -e "$W/short" ]; then
+    left=$(free_mb)
+    [ -z "$left" ] || [ "$left" -ge "$FLOOR" ] || { said "its disk is short"; touch "$W/short" "$W/leaving"; }
+  fi
+  [ ! -e "$W/short" ] && return 0
+  [ -n "$(ls "$W"/live 2>/dev/null)" ] && return 0
+  for f in "$W"/claims/*; do
+    [ -f "$f" ] || continue
+    read -r _ _ at < "$f"; case $at in '' | *[!0-9]*) continue ;; esac
+    [ $(( $(date +%s) - at )) -le 120 ] && return 0
+  done
+  return 1
+}
 
 sshd_up() {
   mkdir -p ~/.ssh && echo "$PUB" > "$W/authorized" && chmod 600 "$W/authorized"
@@ -122,6 +144,7 @@ date +%s > "$W/began"; while :; do
   # runner at its next run; what still runs has until the bound
   a=$(( $(date +%s) - $(cat "$W/began") )); [ "$a" -gt 18000 ] && touch "$W/leaving"
   [ ! -e "$W/torn" ] || [ -n "$(ls "$W"/live 2>/dev/null)" ] || { said "ended: its disk lost a write"; break; }
+  serving || { said "ended: its disk is short"; break; }
   [ "$a" -gt 18060 ] && { [ -z "$(ls "$W"/live 2>/dev/null)" ] || [ "$a" -gt 20400 ]; } && { said "ended: its six hours"; break; }
 done
 # Ending: no command is taken from here on. Its ref is let go of first, by it alone and once, since the next of this name may
