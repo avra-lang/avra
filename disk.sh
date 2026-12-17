@@ -5,7 +5,6 @@
 #   disk.sh cut <dir>        what the disk holds, as parts in <dir>; /w takes no write meanwhile
 # A part is zstd, then the pack's key: lines `<offset> <length>`, an empty line, then those bytes.
 set -u; T=$(date +%s%N); mark() { echo "  disk: $(( ($(date +%s%N) - T) / 1000000 )) ms $*" >> "$HOME/warm/boot.log"; }
-LIVE=/pack/live.img
 IMG=/pack/disk.img; GB=40; RAW=$((160 << 20)); LOOP=/dev/loop7
 enc() { openssl enc -aes-256-ctr -pbkdf2 -iter 1000 -pass env:WARM_PACK_KEY "$@"; }
 export -f enc; export IMG
@@ -29,10 +28,7 @@ case $1 in
     else mkfs.ext4 -q -F -m 0 -E lazy_itable_init=1,lazy_journal_init=1 $IMG; fi
     mark "its parts written"; mounted; mark mounted ;;
   cut)
-    mkdir -p "$2"; find "$2" -type f -delete; sudo rm -f "$LIVE"; sudo fsfreeze -f /w || exit 1; trap 'sudo fsfreeze -u /w; sudo rm -f "$LIVE"' EXIT; sync $IMG
-    # Only the blocks the filesystem holds: loop discard does not punch holes in the backing file, so scanning IMG raw put every freed lane, store and compaction into the pack for good.
-    sudo e2image -r -f "$LOOP" "$LIVE" || exit 1; sudo chown "$(id -un)" "$LIVE"
-    IMG=$LIVE; export IMG
+    mkdir -p "$2"; find "$2" -type f -delete; sudo fstrim /w; sudo fsfreeze -f /w || exit 1; trap 'sudo fsfreeze -u /w' EXIT; sync $IMG
     perl -e 'open my $f, "<", $ENV{IMG} or die; my ($raw, $at, $n, $end) = ($ARGV[0], 0, 0, -s $f); my (@p, $sum); $sum = 0;
       sub out { return unless @p; print $n++, " ", join(",", @p), "\n"; @p = (); $sum = 0 }
       while (1) { my $d = sysseek $f, $at, 3; last unless defined $d; my $h = sysseek $f, $d, 4; $d += 0; $h += 0;
