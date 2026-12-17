@@ -38,7 +38,7 @@ TRUNKS=${WARM_TRUNKS:-/w/trunk}
 # This script, wherever it is run from: what a run calls back into stands elsewhere.
 case $0 in */*) SELF=$(cd "${0%/*}" && pwd)/${0##*/} ;; *) SELF=$PWD/$0 ;; esac
 # How many lanes run here at once, and how many seconds a place is kept for one that has not begun.
-ROOM=2; KEPT=120
+ROOM=1; KEPT=120
 # How long a named store nothing uses stands.
 OWN_MINUTES=360
 # How many sets of package caches a file judged again was red over are kept, the newest, each as long as a named store.

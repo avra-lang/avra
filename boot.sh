@@ -99,6 +99,129 @@ kept_only() {
 }
 # The most MB a saved disk holds: every later start waits for what it lays.
 MOST=12288
+# THE PACK IS NOT PUBLISHED UNTIL IT BOOTS AND ANSWERS FOR ITSELF (avra-drer.60): a candidate is laid on one runner of its
+# own, named warm/validate-<v>-<n>, which checks its compilers' architecture, the published compiler identity and its
+# trees, and writes ok or bad to warmv/<v>; only an ok lets warm-runner's PACK pointer move.
+runner_machine() { case $(uname -m) in aarch64|arm64) echo 183 ;; x86_64|amd64) echo 62 ;; armv7l) echo 40 ;; *) echo 0 ;; esac; }
+# The first twelve letters of the sha256 of a file, as the compiler identity is named.
+sha12() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" 2>/dev/null | cut -c1-12; else shasum -a 256 "$1" 2>/dev/null | cut -c1-12; fi; }
+# What is wrong with the ELF program <path> for machine <want>, empty where it is whole.
+elf_problem() {
+  f=$1; want=$2
+  [ -f "$f" ] || { echo "missing $f"; return; }
+  [ -x "$f" ] || { echo "$f is not executable"; return; }
+  read -r -a b <<< "$(od -An -tu1 -N20 "$f" 2>/dev/null | tr '\n' ' ')"
+  [ "${#b[@]}" -ge 20 ] || { echo "$f is not a whole ELF header"; return; }
+  [ "${b[0]}" = 127 ] && [ "${b[1]}" = 69 ] && [ "${b[2]}" = 76 ] && [ "${b[3]}" = 70 ] || { echo "$f is not an ELF program"; return; }
+  [ "${b[4]}" = 2 ] || { echo "$f is not a 64-bit ELF program"; return; }
+  m=$(( b[18] + 256 * b[19] ))
+  [ "$m" = "$want" ] || echo "$f is built for machine $m, and this runner is $want"
+}
+# What is wrong with the tree <dir> and its list of files, empty where it is whole.
+tree_problem() {
+  d=$1; label=$2
+  [ -d "$d" ] || { echo "$label is missing"; return; }
+  [ -d "$d/packages" ] || echo "$label holds no packages directory"
+  [ ! -e "$d/.warm-change" ] && [ ! -e "$d/.warm-was" ] || echo "$label holds a half-applied change"
+  [ -f "$d/.warm-list" ] || { echo "$label holds no file list"; return; }
+  [ -s "$d/.warm-list" ] || return
+  missing=$(while IFS= read -r l; do [ -z "$l" ] || { p=${l#* }; [ -f "$d/$p" ] || [ -L "$d/$p" ] || { echo "$p"; break; }; }; done < "$d/.warm-list")
+  [ -z "$missing" ] || { echo "$label is missing $missing"; return; }
+  want=$(cut -d' ' -f1 "$d/.warm-list")
+  got=$(cd "$d" && cut -d' ' -f2- .warm-list | GIT_DIR=/nonexistent git hash-object --no-filters --stdin-paths 2>/dev/null)
+  [ "$want" = "$got" ] || echo "$label's files do not match its list"
+}
+# What is wrong with the disk laid at /w for the published avra2 identity <identity>, one line each; empty where whole.
+pack_problems() {
+  expected=$1; first=${WARM_FIRST:-/w/avra}; lanes=${WARM_LANES:-/w/lanes}; trunks=${WARM_TRUNKS:-/w/trunk}
+  want=$(runner_machine)
+  [ "$want" != 0 ] || { echo "this runner's architecture $(uname -m) is unknown"; return; }
+  for c in avra avra2 avra3; do p=$(elf_problem "$first/build/$c" "$want"); [ -z "$p" ] || echo "$p"; done
+  [ ! -e "$trunks/current/avra3" ] || { p=$(elf_problem "$trunks/current/avra3" "$want"); [ -z "$p" ] || echo "$p"; }
+  p=$(tree_problem "$first" "the saved tree")
+  [ -z "$p" ] || echo "$p"
+  for l in "$lanes"/*; do
+    [ -d "$l" ] || continue
+    name=${l##*/}
+    p=$(tree_problem "$l" "lane $name")
+    [ -z "$p" ] || echo "$p"
+    [ ! -d "$l/.warm-bin" ] || for c in avra avra2 avra3; do
+      [ ! -e "$l/.warm-bin/$c" ] || { p=$(elf_problem "$l/.warm-bin/$c" "$want"); [ -z "$p" ] || echo "$p"; }
+    done
+  done
+  if [ -z "$expected" ]; then
+    echo "the published avra2 identity is not known"
+  else
+    got=$(sha12 "$first/build/avra2")
+    [ "$got" = "$expected" ] || echo "avra2 identity is ${got:-none}, and the published one is $expected"
+  fi
+}
+# Write the verdict <message> of pack <v> to warmv/<v>, one commit whose message is the verdict.
+published() {
+  queue_up
+  blob=$(printf '%s\n' "$2" | qgit hash-object -w --stdin) || return 1
+  tree=$(printf '100644 blob %s\tverdict\n' "$blob" | qgit mktree) || return 1
+  commit=$(GIT_AUTHOR_NAME=warm GIT_AUTHOR_EMAIL=warm@localhost GIT_COMMITTER_NAME=warm GIT_COMMITTER_EMAIL=warm@localhost qgit commit-tree "$tree" -m "$2") || return 1
+  qgit push -q --force "$QURL" "$commit:refs/heads/warmv/$1" >/dev/null 2>&1
+}
+# The check a validation runner makes of the disk it laid. Answers ok or bad, with what it found, to warmv/<v>.
+validation() {
+  cand=${NAME#warm/validate-}; v=${cand%-*}; n=${cand##*-}
+  case "$cand" in *-*) ;; *) v= ;; esac
+  case "$v" in ''|*[!0-9]*) said "validate: $NAME names no pack"; return 1 ;; esac
+  case "$n" in ''|*[!0-9]*) said "validate: $NAME names no pack parts"; return 1 ;; esac
+  printf '%s %s\n' "$v" "$n" > "$W/PACK"
+  said "validate: laying pack $v, $n parts"
+  if ! timeout 300 bash "$W/disk.sh" lay "$W/PACK"; then
+    said "validate: the saved disk was not laid"
+    published "$v" "bad: the saved disk was not laid"
+    return 1
+  fi
+  touch "$W/ready"
+  expected=$(api "https://api.github.com/repos/$REPO/releases/tags/warm-avra2" 2>/dev/null | jq -r '.assets[]? | select(.name == "avra2") | .digest // empty' | sed -n 's/^sha256://p' | cut -c1-12)
+  problems=$(pack_problems "$expected")
+  if [ -z "$problems" ]; then
+    said "validate: pack $v passed"
+    published "$v" "ok: pack $v, $n parts: architecture, compiler identity and trees are whole" || { said "validate: its verdict did not go up"; return 1; }
+    return 0
+  fi
+  said "validate: pack $v failed: $(echo "$problems" | tr '\n' ';')"
+  published "$v" "bad: $problems" || { said "validate: its verdict did not go up"; return 1; }
+  return 1
+}
+# The verdict a validation runner wrote to warmv/<v>, waited for; nonzero and what was waited when none came.
+wait_verdict() {
+  v=$1; vname=$2; limit=${WARM_VALIDATE_SECS:-420}; waited=0
+  while [ "$waited" -lt "$limit" ]; do
+    found=$(qgit ls-remote --heads "$QURL" "refs/heads/warmv/$v" 2>/dev/null | cut -f1)
+    if [ -n "$found" ]; then
+      qgit fetch -q "$QURL" "+refs/heads/warmv/$v:refs/heads/warmv/$v" >/dev/null 2>&1 || true
+      qgit log -1 --format=%B "refs/heads/warmv/$v" 2>/dev/null
+      return 0
+    fi
+    if [ "$waited" -ge 20 ]; then
+      alive=$(qgit ls-remote --heads "$QURL" "refs/heads/warm/$vname" 2>/dev/null | cut -f1)
+      if [ -z "$alive" ]; then echo "its runner ended without a verdict"; return 1; fi
+    fi
+    sleep 5; waited=$((waited + 5))
+  done
+  echo "no verdict within ${limit} s"; return 1
+}
+# A candidate pack laid on a runner of its own and waited for: echoes its verdict, nonzero where none came; the result
+# ref is let go of either way.
+validated() {
+  v=$1; n=$2; vname="validate-${v}-${n}"
+  queue_up
+  start=$(qgit ls-remote --heads "$QURL" refs/heads/warm-runner 2>/dev/null | awk '{ print $1; exit }')
+  [ -n "$start" ] || { echo "warm-runner has no commit to start it from"; return 1; }
+  qgit push -q --force "$QURL" "$start:refs/heads/warm/$vname" >/dev/null 2>&1 || { echo "its runner did not start"; return 1; }
+  said "save: validating pack $v, $n parts on warm/$vname" >/dev/null
+  verdict=$(wait_verdict "$v" "$vname") && { qgit push -q "$QURL" ":refs/heads/warmv/$v" >/dev/null 2>&1 || true; echo "$verdict"; return 0; }
+  why=$verdict
+  qgit push -q "$QURL" ":refs/heads/warm/$vname" >/dev/null 2>&1 || true
+  qgit push -q "$QURL" ":refs/heads/warmv/$v" >/dev/null 2>&1 || true
+  echo "$why"; return 1
+}
 # /w put by as the next pack
 saved() {
   [ ! -e "$W/torn" ] || { said "save: this disk lost a write: the one before it stands"; return 1; }
@@ -113,6 +236,12 @@ saved() {
   pruned "$id" "$(api "https://api.github.com/repos/$REPO/contents/PACK?ref=warm-runner" | jq -r .content | base64 -d | cut -d' ' -f1)"
   ls /pack/parts | xargs -P 8 -L 1 bash -c 'curl -fsS --retry 3 --retry-all-errors --max-time 120 -H @"$W/auth" -H "Content-Type: application/octet-stream" --data-binary "@/pack/parts/$0" "https://uploads.github.com/repos/$REPO/releases/$id/assets?name=$v.$0" >/dev/null' 2>> "$W/save.log" ||
     { said "save: a part did not go up, the pack before it stands"; return 1; }
+  # it boots on one runner and passes its identity check before any lane starts from it
+  verdict=$(validated "$v" "$n") || { said "save: pack $v was not validated: $verdict"; return 1; }
+  case "$verdict" in
+    ok*) said "save: pack $v passed its check: ${verdict#ok: }" ;;
+    *) said "save: pack $v did not pass its check: ${verdict#bad: }"; return 1 ;;
+  esac
   # the pointer moves last, so a start reads a whole pack or the one before
   f=$(api "https://api.github.com/repos/$REPO/contents/PACK?ref=warm-runner" | jq -r .sha)
   api -X PUT "https://api.github.com/repos/$REPO/contents/PACK" -d "{\"message\":\"warm: pack $v (avra-1dab)\",\"branch\":\"warm-runner\",\"content\":\"$(echo "$v $n" | base64 -w0)\"$([ "$f" = null ] || [ -z "$f" ] || echo ",\"sha\":\"$f\"")}" >/dev/null || { said "save: the pointer did not move"; return 1; }
@@ -134,6 +263,7 @@ linking() {
 # A write of /w is made by the kernel for the run that asked for it. Charged to that run, one at the memory it may hold loses the
 # write: the file keeps zeros there, and only the kernel's log says so. Where no limit of a run reaches its disk's writes, none does.
 uncharged() { echo -io | sudo tee /sys/fs/cgroup/system.slice/cgroup.subtree_control > /dev/null || said "a run's memory limit still reaches its disk's writes"; }
+case $NAME in warm/validate-*) validation; exit $? ;; esac
 uncharged
 # The kernel heard as it speaks, since its log keeps only its newest lines: a disk that lost a write holds what no one can tell
 # from an answer, so no lane is given a place here again, its store is never saved, and the runner ends with its last run.
