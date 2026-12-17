@@ -80,7 +80,7 @@ equipped() {
   mkdir -p "$LANES/$1/.warm-bin"
   for c in avra avra2 avra3; do f=$FIRST/build/$c; t=$LANES/$1/.warm-bin/$c
     [ $c != avra3 ] || [ ! -x "$TRUNKS/current/avra3" ] || f=$TRUNKS/current/avra3
-    if [ -x "$f" ] && { [ ! -e "$t" ] || [ "$f" -nt "$t" ] || [ "$f" -ot "$t" ]; }; then cp -p "$f" "$t.next" && mv "$t.next" "$t"; fi
+    if [ -x "$f" ] && { [ ! -e "$t" ] || [ "$f" -nt "$t" ] || [ "$f" -ot "$t" ] || ! cmp -s "$f" "$t"; }; then cp -p "$f" "$t.next" && mv "$t.next" "$t"; fi
   done
 }
 # How the trunk's compiler of <commit> stands here.

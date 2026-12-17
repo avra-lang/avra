@@ -2,6 +2,31 @@
 W=$HOME/warm; mkdir -p "$W"; T0=$(date +%s%N)
 said() { echo "$(( ($(date +%s%N) - T0) / 1000000 )) ms $*" | tee -a "$W/boot.log"; }
 api() { curl -fsS --retry 3 -H @<(echo "Authorization: Bearer $GH_TOKEN") -H "Accept: application/vnd.github+json" "$@"; }
+# THE QUEUE: work is asked for and claimed by git's own protocol, so no API is spent per run.
+QURL="https://github.com/$REPO"
+qgit() { GIT_TERMINAL_PROMPT=0 git --git-dir="$W/q.git" -c credential.helper= -c credential.helper='!f() { echo username=x-access-token; echo "password=$GH_TOKEN"; }; f' "$@"; }
+queue_up() { mkdir -p "$W/q.git"; [ -d "$W/q.git/objects" ] || git init -q --bare "$W/q.git"; }
+# A request under warmq/ is taken by the first runner that asks, which reserves the place and writes its name under warmc/.
+pull_work() {
+  [ ! -e "$W/leaving" ] && [ ! -e "$W/ending" ] && [ ! -e "$W/down" ] && [ ! -e "$W/save" ] || return 0
+  queue_up
+  qgit ls-remote --heads "$QURL" 'refs/heads/warmq/*' 'refs/heads/warmc/*' > "$W/q.next" 2>/dev/null || return 0
+  grep -q 'refs/heads/warmq/' "$W/q.next" || return 0
+  awk '$2 ~ /^refs\/heads\/warmc\// { sub(/^refs\/heads\/warmc\//, "", $2); print $2 }' "$W/q.next" > "$W/q.claimed"
+  me=${NAME#warm/}
+  awk '$2 ~ /^refs\/heads\/warmq\// { sub(/^refs\/heads\/warmq\//, "", $2); print $2 }' "$W/q.next" | while read -r key; do
+    grep -qxF "$key" "$W/q.claimed" && continue
+    lane=${key%%/*}; rest=${key#*/}; room=${rest%%/*}; rest=${rest#*/}; token=${rest%%/*}
+    told=$(bash "$W/there.sh" level "$lane" 0 "$token" "$room" 2>/dev/null) || continue
+    case "$told" in '{"tag":"Same"}'|'{"tag":"Differs"'*) ;; *) continue ;; esac
+    t=$(printf '' | git --git-dir="$W/q.git" mktree 2>/dev/null) || { bash "$W/there.sh" leave "$lane" "$token" >/dev/null 2>&1; continue; }
+    c=$(GIT_AUTHOR_NAME=warm GIT_AUTHOR_EMAIL=warm@localhost GIT_COMMITTER_NAME=warm GIT_COMMITTER_EMAIL=warm@localhost \
+      qgit commit-tree "$t" -m "$me" 2>/dev/null) || { bash "$W/there.sh" leave "$lane" "$token" >/dev/null 2>&1; continue; }
+    if ! qgit push -q "$QURL" "$c:refs/heads/warmc/$key" >/dev/null 2>&1; then
+      bash "$W/there.sh" leave "$lane" "$token" >/dev/null 2>&1
+    fi
+  done
+}
 said "start, $(nproc) cores, $(awk '/MemTotal/{print int($2/1024)}' /proc/meminfo) MB, $(df -Pm / | awk 'NR==2{print $4}') MB of disk free"
 # The least MB of free disk a runner serves with; a runner under it takes no more places and ends once no run is live, so a
 # fresh runner of the same name returns on the pack with its room back.
@@ -133,6 +158,7 @@ touch "$W/used"
 date +%s > "$W/began"; while :; do
   sleep 2
   [ ! -f "$W/save" ] || { saved; find "$W/save" -delete; }
+  pull_work
   [ -f "$W/down" ] && { said "ended: asked"; break; }
   [ -n "$(ls "$W"/live 2>/dev/null)" ] && touch "$W/used"
   # so does a job left running behind its command
@@ -148,7 +174,7 @@ done
 # Ending: no command is taken from here on. Its ref is let go of first, by it alone and once, since the next of this name may
 # have one a moment later; then every connection, so a client asks for another runner and is never answered by this one, gone.
 touch "$W/ending" "$W/let-go"
-api -X DELETE "https://api.github.com/repos/$REPO/git/refs/heads/$NAME"
+queue_up; qgit push -q "$QURL" ":refs/heads/$NAME" >/dev/null 2>&1 || true
 kill "$(cat "$W/sshd.pid")"; pkill -u "$(id -u)" sshd; sleep 0.3; kill -INT "$(cat "$W/pipe.pid")"
 # the runner named main keeps what it learned, where a command ran since the last save: the store, never a lane's own tree
 case $NAME in warm/main) [ -d /w/store ] && [ "$W/last" -nt "$W/saved" ] && saved ;; esac
