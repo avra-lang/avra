@@ -278,15 +278,11 @@ case $1 in
     echo ok ;;
   blob-put) mkdir -p "$W/blobs" || exit 1; root="$W/blobs/.incoming.$$"; names="$W/.put-names.$$"; hashes="$W/.put-hashes.$$"; rm -rf "$root" "$names" "$hashes"; mkdir -p "$root" || exit 1
     tar xf - -C "$root" || { echo "blob-put: tar extract failed" >&2; rm -rf "$root"; exit 1; }
-    n=0
     (cd "$root" && find . -type f -print | sed 's|^\./||' | LC_ALL=C sort) > "$names" || { rm -rf "$root" "$names"; exit 1; }
+    n=$(wc -l < "$names" | tr -d ' ')
     if [ -s "$names" ]; then
       (cd "$root" && GIT_DIR=/nonexistent git hash-object --no-filters --stdin-paths < "$names") > "$hashes" || { echo "blob-put: hash failed" >&2; rm -rf "$root" "$names" "$hashes"; exit 1; }
-      paste -d '\t' "$names" "$hashes" | while IFS=$'\t' read -r p h; do
-        d="$W/blobs/${h:0:2}/${h:2}"
-        if [ ! -e "$d" ]; then mkdir -p "${d%/*}" && cp "$root/$p" "$d.next.$$" && chmod 0444 "$d.next.$$" && mv "$d.next.$$" "$d" || { echo "blob-put: store $h failed" >&2; exit 1; }; fi
-      done || { rm -rf "$root" "$names" "$hashes"; exit 1; }
-      n=$(wc -l < "$names")
+      perl -e 'my ($root,$blobs,$names,$hashes)=@ARGV; open my $n,"<",$names or die; open my $h,"<",$hashes or die; my %made; while (defined(my $p=<$n>) && defined(my $id=<$h>)) { chomp $p; chomp $id; my $dir="$blobs/".substr($id,0,2); if (!$made{$dir}++) { mkdir $dir unless -d $dir; } my $dst="$dir/".substr($id,2); next if -e $dst; my $tmp="$dst.next.$$"; if (!rename("$root/$p",$tmp)) { system("cp","$root/$p",$tmp)==0 or die "copy $p"; } chmod 0444,$tmp; rename($tmp,$dst) or die "rename $dst"; }' "$root" "$W/blobs" "$names" "$hashes" || { rm -rf "$root" "$names" "$hashes"; exit 1; }
     fi
     (cd "$root" && find . -type l -print | sed 's|^\./||') > "$names" || { rm -rf "$root" "$names"; exit 1; }
     if [ -s "$names" ]; then
@@ -294,7 +290,7 @@ case $1 in
         t=$(readlink "$root/$p") || exit 1
         h=$(printf '%s' "$t" | GIT_DIR=/nonexistent git hash-object --stdin) || exit 1
         d="$W/blobs/${h:0:2}/${h:2}"
-        if [ ! -e "$d" ]; then mkdir -p "${d%/*}" && printf '%s' "$t" > "$d.next.$$" && chmod 0444 "$d.next.$$" && mv "$d.next.$$" "$d" || { echo "blob-put: store link $h failed" >&2; exit 1; }; fi
+        if [ ! -e "$d" ]; then mkdir -p "${d%/*}" && printf '%s' "$t" > "$d.next.$$" && chmod 0444 "$d.next.$$" && mv "$d.next.$$" "$d" || exit 1; fi
         n=$((n+1))
       done < "$names" || { rm -rf "$root" "$names" "$hashes"; exit 1; }
     fi
@@ -336,31 +332,37 @@ PL
     done
     if perl -MIO::Socket::INET -e "exit(IO::Socket::INET->new(PeerAddr=>'127.0.0.1:$port')?0:1)"; then echo ok; exit 0; fi
     echo "pipe=$(head -c 120 "$W/blob-pipe.log" 2>/dev/null) server=$(head -c 120 "$W/blob-server.log" 2>/dev/null) port=$port"; exit 1 ;;
-  blob-fetch) secret=$2; mkdir -p "$W/blobs" || exit 1; wanted="$W/blobs/.wanted.$$"; cat > "$wanted" || exit 1
-    if [ ! -s "$wanted" ]; then rm -f "$wanted"; exit 0; fi
+  blob-fetch) secret=$2; mkdir -p "$W/blobs" || exit 1; wanted="$W/.fetch-wanted.$$"; tmp="$W/blobs/.fetch.$$"; rm -rf "$tmp"; mkdir -p "$tmp" || exit 1; cat > "$wanted" || exit 1
+    if [ ! -s "$wanted" ]; then rm -f "$wanted"; rm -rf "$tmp"; exit 0; fi
     ticket=$(IROH_SECRET="$secret" "$W/dumbpipe" generate-ticket 2>/dev/null)
-    if [ -z "$ticket" ]; then cat "$wanted"; rm -f "$wanted"; exit 0; fi
-    perl -MIPC::Open2 -MDigest::SHA -MFile::Path=make_path -e '
-      my ($blobs,$dumbpipe,$ticket,$wanted)=@ARGV;
+    if [ -z "$ticket" ]; then cat "$wanted"; rm -f "$wanted"; rm -rf "$tmp"; exit 0; fi
+    perl -MIPC::Open2 -MIO::Handle -e '
+      my ($tmp,$dumbpipe,$ticket,$wanted)=@ARGV;
       open my $ids,"<",$wanted or die; my @want; while(<$ids>){chomp; push @want,$_ if /^[0-9a-f]{40}$/;} close $ids;
       my ($r,$w); my $pid=eval { open2($r,$w,$dumbpipe,"connect",$ticket) };
-      if ($@ || !$pid) { print "$_\n" for @want; exit 0; }
+      if ($@ || !$pid) { print "FAIL $_\n" for @want; exit 0; }
       for my $i (0..$#want) {
-        my $id=$want[$i]; my $dst="$blobs/".substr($id,0,2)."/".substr($id,2);
-        if (-f $dst) { next; }
+        my $id=$want[$i]; my $dst="$tmp/$id";
+        next if -f $dst;
         print $w "GET $id\n"; $w->flush;
-        my $h=<$r>; if (!defined $h) { print "$_\n" for @want[$i..$#want]; last; }
+        my $h=<$r>; if (!defined $h) { print "FAIL $_\n" for @want[$i..$#want]; last; }
         chomp $h;
         if ($h =~ /^OK (\d+)$/) {
           my $n=$1; my $data=""; while (length($data) < $n) { my $buf; my $got=read($r,$buf,$n-length($data)); last unless $got; $data.=$buf; }
-          my $h2=Digest::SHA->new(1); $h2->add("blob ".length($data)."\0".$data);
-          if (length($data)==$n && $h2->hexdigest eq $id) { (my $dir=$dst)=~s{/[^/]+$}{}; make_path($dir); my $tmp="$dst.next.$$"; open my $o,">",$tmp or die; binmode $o; print $o $data; close $o; chmod 0444,$tmp; rename($tmp,$dst); next; }
+          if (length($data)==$n) { open my $o,">",$dst or die; binmode $o; print $o $data; close $o; next; }
         }
-        print "$id\n";
+        print "FAIL $id\n";
       }
       close $w; waitpid($pid,0);
-    ' "$W/blobs" "$W/dumbpipe" "$ticket" "$wanted"
-    rm -f "$wanted" ;;
+    ' "$tmp" "$W/dumbpipe" "$ticket" "$wanted" > "$tmp.list" || { cat "$wanted"; rm -rf "$tmp" "$tmp.list" "$wanted"; exit 0; }
+    (cd "$tmp" && find . -type f -print | sed 's|^\./||' | LC_ALL=C sort) > "$tmp.names"
+    if [ -s "$tmp.names" ]; then
+      (cd "$tmp" && GIT_DIR=/nonexistent git hash-object --no-filters --stdin-paths < "$tmp.names") > "$tmp.hashes"
+      paste -d '\t' "$tmp.names" "$tmp.hashes" > "$tmp.pairs"
+      perl -e 'my ($tmp,$blobs,$pairs)=@ARGV; open my $p,"<",$pairs or die; my %made; while (<$p>) { chomp; my ($id,$h)=split /\t/, $_, 2; next unless defined $h; if ($h ne $id) { print "FAIL $id\n"; next; } my $dir="$blobs/".substr($id,0,2); if (!$made{$dir}++) { mkdir $dir unless -d $dir; } my $dst="$dir/".substr($id,2); next if -e $dst; my $tmpfile="$tmp/$id"; chmod 0444,$tmpfile; my $next="$dst.next.$$"; rename($tmpfile,$next) || die "move $id"; rename($next,$dst) || die "put $id"; }' "$tmp" "$W/blobs" "$tmp.pairs" >> "$tmp.list"
+    fi
+    grep '^FAIL ' "$tmp.list" | sed 's/^FAIL //'
+    rm -rf "$tmp" "$tmp.list" "$tmp.names" "$tmp.hashes" "$tmp.pairs" "$wanted" ;;
   store-warm-save) k=$2; sw=$3; saver=${4:-mine}; d=$STORE/wisp2-build/$k; o=$(own_dir x "$sw"); case $sw in own:*) s=$o/store ;; *) exit 0 ;; esac; [ -d "$s" ] || exit 0; mkdir -p "$d" || exit 1; rm -f "$d"/store.tgz.next."$saver".*; t="$d/store.tgz.next.$saver.$$"; rm -f "$t"; if tar czf "$t" -C "$s" .; then mv "$t" "$d/store.tgz"; else rm -f "$t"; exit 1; fi ;;
   store-get) k=$2; n=$3; cat "$STORE/wisp2-build/$k/$n" ;;
   store-warm-take) k=$2; sw=$3; o=$(own_dir x "$sw"); case $sw in own:*) s=$o/store ;; *) cat > /dev/null; exit 0 ;; esac; parent=$(dirname "$s"); mkdir -p "$parent" || exit 1; with_lock "${s}.lock" "$SELF" store-warm-restore "$k" "$sw" ;;
