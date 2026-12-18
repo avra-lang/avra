@@ -6,8 +6,8 @@
 #   status                              what runs here and what is free, as JSON
 #   level <lane> <id> <token> <room>    a place taken for the lane under <token>, `share` or `whole`, and its tree told:
 #                                       `Differs` and the files it holds, read there; <id> is not trusted.
-#                                       `Busy` while the lane has a run or another's token; `Full` where there is no room,
-#                                       or the disk is short once what ended runs left in it is gone
+#                                       `Busy` while the lane has a run or token of another round; `Full` where there is
+#                                       no room, or the disk is short once what ended runs left in it is gone
 #   take <lane> <id>                    a tar on stdin, its first member `.warm-change`: lines `-<hash> <path>` and
 #                                       `+<hash> <path>`; the tree is then the one called <id>
 #   go <lane> <run> <dir> <room> <line> <token> <store>
@@ -278,11 +278,20 @@ lane_held() { # <lane> <command...>
   mkdir -p "$W/locks"
   perl -MFcntl=:flock -e '$^F = 1024; open my $f, ">>", shift or die; flock $f, LOCK_EX; exec "bash", @ARGV' "$l" "$@"
 }
-# Who holds a place: lines `<lane> <room> <run or token>`, a run's from live/, a lane's that is about to begin from claims/.
+# Who holds a place: lines `<lane> <room> <run or token> <token>`, a run's from live/, a lane's about to begin from
+# claims/; the run's line keeps its own name before the token that holds it.
 held() {
   now=$(date +%s)
-  for f in "$W"/live/*; do [ ! -f "$f" ] || echo "$(cat "$f") ${f##*/}"; done
-  for f in "$W"/claims/*; do [ ! -f "$f" ] || { read -r room token at < "$f"; [ $((now - at)) -gt $KEPT ] || echo "${f##*/} $room $token"; }; done
+  for f in "$W"/live/*; do
+    [ -f "$f" ] || continue
+    r=$W/runs/${f##*/}
+    [ -f "$r/status" ] && { rm -f "$f"; continue; }
+    p=$(cat "$r/pid" 2>/dev/null)
+    [ -z "$p" ] || kill -0 "$p" 2>/dev/null || { rm -f "$f"; continue; }
+    read -r ll rr lt < "$f"
+    echo "$ll $rr ${f##*/} $lt"
+  done
+  for f in "$W"/claims/*; do [ ! -f "$f" ] || { read -r room token at < "$f"; [ $((now - at)) -gt $KEPT ] || echo "${f##*/} $room $token $token"; }; done
 }
 # The place of <lane> held from now under <token>, or given up where that is `-`.
 kept() { if [ "$3" = - ]; then find "$W/claims/$1" -delete 2>/dev/null; else mkdir -p "$W/claims"; echo "$2 $3 $(date +%s)" > "$W/claims/$1"; fi; }
@@ -291,7 +300,10 @@ claimed() { perl -MFcntl=:flock -e '$^F = 9; open my $f, ">>", shift or die; flo
 placed() { # <lane> <token> <room>
   [ ! -e "$W/leaving" ] || { said Full; return 1; }
   all=$(held)
-  echo "$all" | awk -v l="$1" -v t="$2" '$1 == l && $3 != t { f = 1 } END { exit !f }' && { said Busy; return 1; }
+  echo "$all" | awk -v l="$1" -v t="$2" '
+    function rb(tok) { if (match(tok, /-[0-9]+$/)) return substr(tok, 1, RSTART - 1); return tok }
+    $1 == l && $4 != t && rb($4) != rb(t) { f = 1 }
+    END { exit !f }' && { said Busy; return 1; }
   echo "$all" | awk -v l="$1" -v w="$3" -v n=$ROOM 'NF && $1 != l { s[$1]; if ($2 == "whole") x = 1 } END { for (k in s) c++; exit !(x || (w == "whole" ? c > 0 : c >= n)) }' && { said Full; return 1; }
   [ "$(free_mb)" -ge "$FLOOR" ] || { swept; [ "$(free_mb)" -ge "$FLOOR" ]; } || { said Full; return 1; }
   kept "$1" "$3" "$2"
@@ -366,7 +378,7 @@ exit \$s
 B
     # what the lane's runs before this made was asked for as they ended
     find "$W/runs" -path "*/$2-*/files.tar" -delete
-    echo "$2 $5" > "$W/live/$3"; kept "$2" "$5" "$7"
+    echo "$2 $5 $7" > "$W/live/$3"; kept "$2" "$5" "$7"
     set -m; bash "$0" body "$3" "$5" "$2" "$7" > /dev/null 2>&1 < /dev/null & echo $! > "$r/pid.next"; mv "$r/pid.next" "$r/pid"
     exec bash "$0" follow "$3" out 0 ;;
   body) r=$W/runs/$2; m="MemoryMax=7G"; s="MemorySwapMax=3G"; [ "$3" = share ] || { m="MemoryMax=15G"; s="MemorySwapMax=24G"; }
