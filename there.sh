@@ -14,7 +14,8 @@
 #                                       the line, in base64, begun in <dir> of the tree as <run>, then `follow <run> out 0`;
 #                                       the place is the lane's under <token> when it ends too, or given up where that is `-`
 #                                       <store> is `shared`; `own`, an empty one made for this run alone and gone with it; or
-#                                       `own:<name>`, one every run under <name> shares, gone once unused for `OWN_MINUTES`.
+#                                       `own:<name>`, one every run under <name> shares under /w so a save puts it by and a lay
+#                                       brings it to every runner, gone once unused for `OWN_MINUTES`.
 #                                       An own store holds every package's `.avra-cache` too: the lane's are set by meanwhile
 #   leave <lane> <token>                a place held so given up
 #   follow <run> out|err <octets>       what it says past <octets>, until it ends: its status
@@ -32,7 +33,7 @@
 #                                       from any caller by the saved compiler and once more by what that made, under one lock:
 #                                       answered as `trunk`
 W=$HOME/warm; export LC_ALL=C
-LANES=${WARM_LANES:-/w/lanes}; FIRST=${WARM_FIRST:-/w/avra}; TEMP=${LANES%/*}/tmp
+LANES=${WARM_LANES:-/w/lanes}; FIRST=${WARM_FIRST:-/w/avra}; TEMP=${LANES%/*}/tmp; NAMED=${LANES%/*}/own; STORE=${LANES%/*}/store
 # The trunk's compilers, each under its commit, and `current`, the one built last, which every lane is given.
 TRUNKS=${WARM_TRUNKS:-/w/trunk}
 # This script, wherever it is run from: what a run calls back into stands elsewhere.
@@ -129,15 +130,16 @@ trunk_claimed() {
   ( eval "exec ${WARM_LOCK_FD:-3}>&-"; exec nohup bash "$SELF" trunk_locked "$1" ) > /dev/null 2>&1 < /dev/null &
   trunk_state "$1"
 }
-# The store <run> had of its own gone, and first whatever it left running, which may be writing there. It stands apart from /w,
-# which a save puts by whole.
+# The ephemeral store <run> had of its own gone, and first whatever it left running, which may be writing there. It stands
+# apart from /w, which a save puts by whole; a named store stands under /w and is put by with it.
 disowned() {
   [ -d "$W/runs/$1/own" ] || return 0
   sudo -n systemctl kill --signal=KILL "run-$1.scope" 2>/dev/null; i=0
   while ! find "$W/runs/$1/own" -delete 2>/dev/null && [ -d "$W/runs/$1/own" ] && [ $i -lt 100 ]; do sleep 0.05; i=$((i + 1)); done
 }
-# Where the stores of a run under <store> stand: none where it is `shared`.
-own_dir() { case $2 in shared) ;; own) echo "$W/runs/$1/own" ;; own:*) echo "$W/own/${2#own:}" ;; esac; }
+# Where the stores of a run under <store> stand: none where it is `shared`, an ephemeral one beside its run, a named one
+# under /w so a save puts it by and a lay brings it to every runner.
+own_dir() { case $2 in shared) ;; own) echo "$W/runs/$1/own" ;; own:*) echo "$NAMED/${2#own:}" ;; esac; }
 # The `.avra-cache` of each package of <lane>'s tree, from its root.
 caches() { (cd "$LANES/$1" && find packages -mindepth 2 -maxdepth 3 -type d -name .avra-cache -prune 2>/dev/null); }
 # <lane>'s package caches set by under <run>, and those its own store <dir> holds put in their place. Under a store that
@@ -205,6 +207,13 @@ case $1 in
     if [ "$(cat .warm-id 2>/dev/null)" = "$3" ]; then said Same; else jq -Rnc '{tag:"Differs",files:[inputs]}' .warm-list; fi ;;
   place) shift; placed "$@" ;;
   set_by|put_back) "$1" "$2" "$3" "$4" ;;
+  store-have) [ -x "$STORE/wisp2-build/$2/avra3" ] && echo yes || echo no ;;
+  store-install) src="$STORE/wisp2-build/$2/avra3"; dest=$3; [ -x "$src" ] || exit 0; mkdir -p "$(dirname "$dest")"; cp -p "$src" "$dest.next" && chmod +x "$dest.next" && mv "$dest.next" "$dest" && echo yes ;;
+  store-put) k=$2; d=$STORE/wisp2-build/$k; t=$STORE/wisp2-build/.tmp.$k.$$; rm -rf "$t"; mkdir -p "$t" "$STORE/wisp2-build" && tar xf - -C "$t" && chmod +x "$t/avra3" && { if [ ! -x "$d/avra3" ]; then rm -rf "$d"; mv "$t" "$d"; else rm -rf "$t"; fi; } || { rm -rf "$t"; exit 1; } ;;
+  store-clean) rm -f "$LANES/$2/$3" ;;
+  store-warm-save) k=$2; sw=$3; d=$STORE/wisp2-build/$k; o=$(own_dir x "$sw"); case $sw in own:*) s=$o/store ;; *) exit 0 ;; esac; [ -d "$s" ] || exit 0; mkdir -p "$d"; tar czf "$d/store.tgz.next" -C "$s" . && mv "$d/store.tgz.next" "$d/store.tgz" ;;
+  store-get) k=$2; n=$3; cat "$STORE/wisp2-build/$k/$n" ;;
+  store-warm-take) k=$2; sw=$3; o=$(own_dir x "$sw"); case $sw in own:*) s=$o/store ;; *) cat > /dev/null; exit 0 ;; esac; mkdir -p "$s"; tar xzf - -C "$s" ;;
   trunk) trunk_state "$2" ;;
   trunk-make) mkdir -p "$TRUNKS"; case $(trunk_state "$2") in Missing) trunk_held .claim.lock "$SELF" trunk_claimed "$2" ;; *) cat > /dev/null; trunk_state "$2" ;; esac ;;
   trunk_claimed) trunk_claimed "$2" ;;
@@ -218,7 +227,7 @@ case $1 in
     r=$W/runs/$3; mkdir -p "$r" "$W/live" "$LANES/$2/$4"; cat > "$r/in"; : > "$r/out"; : > "$r/err"; echo "$6" | base64 -d > "$r/line"
     equipped "$2"
     case ${8:-shared} in shared|own|own:[0-9a-z]*) ;; *) echo "remote: no store \`$8\`" > "$r/err"; exit 2 ;; esac
-    restored "$2"; for k in own caught; do [ ! -d "$W/$k" ] || find "$W/$k" -mindepth 1 -maxdepth 1 -type d -mmin +$OWN_MINUTES | while read -r d; do emptied "$d"; done; done
+    restored "$2"; for k in "$W/own" "$W/caught" "$NAMED"; do [ ! -d "$k" ] || find "$k" -mindepth 1 -maxdepth 1 -type d -mmin +$OWN_MINUTES | while read -r d; do emptied "$d"; done; done
     o=$(own_dir "$3" "${8:-shared}"); [ -z "$o" ] || { mkdir -p "$o/store" "$o/cache"; touch "$o"; }
     cat > "$r/begin" <<B
 export HOME=$HOME TMPDIR=$TEMP/$3 AVRA_STD=$LANES/$2/packages USER=$(id -un); mkdir -p "\$TMPDIR"
