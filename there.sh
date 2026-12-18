@@ -5,7 +5,7 @@
 #   up                                  0 unless this runner is ending, when the next command belongs to another
 #   status                              what runs here and what is free, as JSON
 #   level <lane> <id> <token> <room>    a place taken for the lane under <token>, `share` or `whole`, and its tree told:
-#                                       `Same` where it is the one the client calls <id>, else `Differs` and its files.
+#                                       `Differs` and the files it holds, read there; <id> is not trusted.
 #                                       `Busy` while the lane has a run or another's token; `Full` where there is no room,
 #                                       or the disk is short once what ended runs left in it is gone
 #   take <lane> <id>                    a tar on stdin, its first member `.warm-change`: lines `-<hash> <path>` and
@@ -70,12 +70,19 @@ changed() {
     for (sort keys %new) { my @s = lstat; print $look "$_\n" if @s && ($s[2] & 0170000) == 0100000 }' .warm-list "$r/begin" "$r" || return 1
   [ -s "$r/look" ] || [ -s "$r/left" ] || return 0
   git --git-dir="$W/ignore/.git" --work-tree=. hash-object --no-filters --stdin-paths < "$r/look" | paste -d' ' - "$r/look" | sort > "$r/now"; [ "${PIPESTATUS[0]}" = 0 ] || return 1
-  sort .warm-list | comm -13 - "$r/now" > "$r/came"
-  { cat "$r/left"; awk 'FILENAME == ARGV[1] { p = $0; sub(/^[^ ]* /, "", p); d[p]; next } { p = $0; sub(/^[^ ]* /, "", p) } p in d' "$r/came" .warm-list; } | sort > "$r/gone"
+  LC_ALL=C sort -u .warm-list | comm -13 - "$r/now" > "$r/came"
+  { cat "$r/left"; awk 'FILENAME == ARGV[1] { p = $0; sub(/^[^ ]* /, "", p); d[p]; next } { p = $0; sub(/^[^ ]* /, "", p) } p in d' "$r/came" .warm-list; } | LC_ALL=C sort -u > "$r/gone"
   [ -s "$r/came" ] || [ -s "$r/gone" ] || return 0
   cut -d' ' -f2- "$r/came" | tar cf "$r/files.tar" -T - || return 1
   jq -nc --argjson octets "$(($(wc -c < "$r/files.tar")))" --arg was "$(cat .warm-id)" --arg tree "$1" --rawfile g "$r/gone" --rawfile c "$r/came" '{was:$was,octets:$octets,tree:$tree,gone:($g|split("\n")|map(select(.!=""))),came:($c|split("\n")|map(select(.!="")))}' > "$r/made.next"
-  { sort .warm-list | comm -23 - "$r/gone"; cat "$r/came"; } > .warm-next && mv .warm-next .warm-list && printf '%s\n' "$1" > .warm-id.next && mv .warm-id.next .warm-id && mv "$r/made.next" "$r/made"
+  { LC_ALL=C sort -u .warm-list | comm -23 - "$r/gone"; cat "$r/came"; } | one_each > .warm-next || return 1
+  # the list, the id and the report stand together: a marker left by an interrupted commit is undone at the next lock
+  if [ -f .warm-list ]; then cp -p .warm-list .warm-list.prev; else : > .warm-list.prev; fi
+  if [ -f .warm-id ]; then cp -p .warm-id .warm-id.prev; else : > .warm-id.prev; fi
+  if [ -f .warm-meta ]; then cp -p .warm-meta .warm-meta.prev; else : > .warm-meta.prev; fi
+  printf '%s\n' "$r" > .warm-tx
+  mv .warm-next .warm-list && printf '%s\n' "$1" > .warm-id.next && mv .warm-id.next .warm-id && recorded && mv "$r/made.next" "$r/made" || return 1
+  rm -f .warm-tx .warm-list.prev .warm-id.prev .warm-meta.prev
 }
 # The compilers the disk holds, copied beside <lane>'s packages: one reads `@std` from the packages beside itself, so from
 # anywhere else a lane's change to one would be judged by the saved tree's.
@@ -204,42 +211,69 @@ emptied() { i=0; while [ -d "$1" ] && ! find "$1" -delete 2>/dev/null && [ $i -l
 swept() { for t in "$TEMP"/*; do [ -f "$W/live/${t##*/}" ] || emptied "$t"; done; }
 # The run <id> is begun, or it never was.
 begun() { i=0; until [ -s "$W/runs/$1/pid" ]; do sleep 0.02; i=$((i + 1)); [ $i -lt 500 ] || exit 255; done; }
+# One line a path: the last of it wins, sorted as the list is, so a tree's list is a set.
+one_each() {
+  awk '{ p = $0; sub(/^[^ ]* /, "", p); keep[p] = $0 } END { for (p in keep) print keep[p] }' | LC_ALL=C sort -u
+}
+# A changed() commit moves the list, the id and the report together: a marker left by an interrupted commit undoes it.
+unsettled() {
+  [ -f .warm-tx ] || return 0
+  r=$(cat .warm-tx)
+  if [ -f .warm-list.prev ]; then mv .warm-list.prev .warm-list; else rm -f .warm-list; fi
+  if [ -f .warm-id.prev ]; then mv .warm-id.prev .warm-id; else rm -f .warm-id; fi
+  if [ -f .warm-meta.prev ]; then mv .warm-meta.prev .warm-meta; else rm -f .warm-meta; fi
+  [ -z "$r" ] || rm -f "$r/made" "$r/made.next"
+  rm -f .warm-list.prev .warm-id.prev .warm-meta.prev .warm-list.next .warm-id.next .warm-tx
+}
 # A take cut short leaves files that may be neither the old nor the new: they are struck from the list, so are sent again.
 mended() {
   [ ! -f .warm-was ] || { { [ -f .warm-change ] && cut -c2- .warm-change | cut -d' ' -f2- || :; } | sort -u > .warm-paths
-    awk 'FILENAME == ARGV[1] { d[$0]; next } { p = $0; sub(/^[^ ]* /, "", p) } !(p in d)' .warm-paths .warm-was > .warm-list && find . -maxdepth 1 -name .warm-was -delete; }
+    awk 'FILENAME == ARGV[1] { d[$0]; next } { p = $0; sub(/^[^ ]* /, "", p) } !(p in d)' .warm-paths .warm-was | one_each > .warm-next && mv .warm-next .warm-list && find . -maxdepth 1 -name .warm-was -delete; }
 }
 # The entries of .warm-list whose file still stands here unchanged, by the identity recorded when the tree was laid:
 # a missing, replaced or edited file is left out, so it is sent again.
 standing() {
   perl -MTime::HiRes=stat,lstat -e '
     my $meta = shift; my $id = shift; my $t = (stat $id)[9]; my %was;
-    if (-f $meta) { open my $m, "<", $meta or die; while (<$m>) { chomp; my ($s,$mt,$i,$p) = split / /, $_, 4; $was{$p} = "$s $mt $i" if defined $p } }
+    if (-f $meta) { open my $m, "<", $meta or die; while (<$m>) { chomp; my ($s,$mt,$i,$c,$p) = split / /, $_, 5; $was{$p} = "$s $mt $i $c" if defined $p } }
     while (<>) { chomp; my ($h,$p) = split / /, $_, 2; next unless defined $p;
-      my @s = lstat($p); my $t0 = @s ? ($s[2] & 0170000) : 0; next unless $t0 == 0100000 || $t0 == 0120000;
-      if (-f $meta) { print "$_\n" if exists $was{$p} && "$s[7] ".sprintf("%.6f",$s[9])." $s[1]" eq $was{$p} }
+      my @s = lstat($p); next unless @s && (($s[2] & 0170000) == 0100000);
+      if (-f $meta) { print "$_\n" if exists $was{$p} && "$s[7] ".sprintf("%.6f",$s[9])." $s[1] ".sprintf("%.6f",$s[10]) eq $was{$p} }
       else { print "$_\n" if !defined $t || $s[9] <= $t } }' .warm-meta .warm-id .warm-list
 }
-# The size, time and inode of each listed file that stands, so a later level sees any edit, old time or not.
+# The entries of .warm-list whose file's content is its listed hash: a tree with no recorded identity (a lane new here,
+# a take cut short) is read, never assumed.
+hashed() {
+  perl -ne 'chomp; my ($h,$p) = split / /, $_, 2; next unless defined $p; my @s = lstat($p); print "$h $p\n" if @s && (($s[2] & 0170000) == 0100000)' .warm-list > "$W/.listed.$$"
+  [ -d "$W/ignore" ] || git init -q "$W/ignore"; cut -d" " -f2- "$W/.listed.$$" | git --git-dir="$W/ignore/.git" --work-tree=. hash-object --no-filters --stdin-paths 2>/dev/null | paste -d' ' - "$W/.listed.$$" | perl -ne 'my ($c,$h,$p) = split / /, $_, 3; print "$h $p" if defined $p && $c eq $h'
+  rm -f "$W/.listed.$$"
+}
+# What a lane's tree holds of its list: by the identity recorded when it was laid, else by its content.
+holding() { if [ -f .warm-meta ]; then standing; else hashed; fi; }
+# The size, time, inode and change time of each listed file that stands, so a later level sees any edit, old time or not.
 recorded() {
   perl -MTime::HiRes=stat,lstat -e '
     while (<>) { chomp; my ($h,$p) = split / /, $_, 2; next unless defined $p;
-      my @s = lstat($p); my $t0 = @s ? ($s[2] & 0170000) : 0; print join(" ", $s[7], sprintf("%.6f",$s[9]), $s[1], $p), "\n" if @s && ($t0 == 0100000 || $t0 == 0120000) }' .warm-list | sort > .warm-meta.next && mv .warm-meta.next .warm-meta
+      my @s = lstat($p); print @s && (($s[2] & 0170000) == 0100000) ? join(" ", $s[7], sprintf("%.6f",$s[9]), $s[1], sprintf("%.6f",$s[10]), $p)."\n" : "0 0 0 0 $p\n" }' .warm-list | sort > .warm-meta.next && mv .warm-meta.next .warm-meta
 }
-# Every untracked path the list does not name and git does not ignore gone, and the empty directories left.
+# Every untracked path the list does not name and git does not ignore gone, and the directories it alone held.
 pruned() {
   [ -d "$W/ignore" ] || git init -q "$W/ignore"
   cut -d' ' -f2- .warm-list | sort > "$W/.known.$$"
   git --git-dir="$W/ignore/.git" --work-tree=. ls-files -o --exclude-standard 2>/dev/null | perl -ne 'chomp; next if m{^build/remote/|^\.lead/|^\.tasks/|^\.claude/|^\.avra/|\.db(?:-shm|-wal)?$|^\.warm-}; print "$_\n"' | sort > "$W/.there.$$"
-  comm -23 "$W/.there.$$" "$W/.known.$$" | while IFS= read -r p; do { [ -f "$p" ] || [ -L "$p" ]; } && rm -f "$p"; done
-  find . -mindepth 1 -depth -type d -empty -not -path './.git*' -delete 2>/dev/null
+  comm -23 "$W/.there.$$" "$W/.known.$$" | while IFS= read -r p; do { [ -f "$p" ] || [ -L "$p" ]; } && rm -f "$p"; d=$(dirname "$p"); while [ "$d" != "." ] && rmdir "$d" 2>/dev/null; do d=$(dirname "$d"); done; done
   rm -f "$W/.known.$$" "$W/.there.$$"
 }
-# Runs bash with the lock <name> held, the kernel's, so it is let go of however the holder ends; the lock descriptor is
-# closed across the child's exec, so no child of the locked command inherits it.
+# Runs bash with the lock <name> held, the kernel's, so it is let go of however the holder ends.
 with_lock() {
   l=$1; shift
-  perl -MFcntl=:flock,F_SETFD,FD_CLOEXEC -e 'open my $f, ">>", shift or die "lock: $!"; fcntl($f, F_SETFD, FD_CLOEXEC); flock($f, LOCK_EX) or die "lock: $!"; my $s = system("bash", @ARGV); exit($s == 0 ? 0 : ($s >> 8) || 1);' "$l" "$@"
+  perl -MFcntl=:flock -e '$^F = 1024; open my $f, ">>", shift or die; flock $f, LOCK_EX; $ENV{WARM_LOCK_FD} = fileno($f); exec "bash", @ARGV' "$l" "$@"
+}
+# A lane's tree is changed by one process at a time: take, level and a run's changed each hold its lock.
+lane_held() { # <lane> <command...>
+  l=$W/locks/lane.$1.lock; shift
+  mkdir -p "$W/locks"
+  perl -MFcntl=:flock -e '$^F = 1024; open my $f, ">>", shift or die; flock $f, LOCK_EX; exec "bash", @ARGV' "$l" "$@"
 }
 # Who holds a place: lines `<lane> <room> <run or token>`, a run's from live/, a lane's that is about to begin from claims/.
 held() {
@@ -263,138 +297,21 @@ case $1 in
   up) [ ! -e "$W/ending" ] ;;
   status)
     echo "{\"lanes\":[$(held | awk '!s[$1]++ { printf "%s{\"lane\":\"%s\",\"room\":\"%s\",\"run\":\"%s\"}", (n++ ? "," : ""), $1, $2, $3 }')],\"free_mb\":$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo),\"disk_mb\":$(free_mb),\"load\":\"$(cut -d' ' -f1 /proc/loadavg)\",\"left_s\":$((19800 - $(date +%s) + $(cat "$W/began"))),\"leaving\":$([ -e "$W/leaving" ] && echo true || echo false)}" ;;
-  level) [ ! -e "$W/ending" ] || exit 255; laid; claimed "$2" "$4" "$5" || exit 0; d=$LANES/$2; touch "$W/used"
+  level) [ ! -e "$W/ending" ] || exit 255; laid; claimed "$2" "$4" "$5" || exit 0; touch "$W/used"; lane_held "$2" "$SELF" level_own "$2" "$3" ;;
+  level_own) d=$LANES/$2
     # a lane new here starts as a copy of the tree the saved disk holds
     [ -d "$d" ] || { mkdir -p "$d"; [ ! -f "$FIRST/.warm-list" ] || { (cd "$FIRST" && cut -d' ' -f2- .warm-list | tar cf - -T - 2>/dev/null) | tar xf - -C "$d"; cp "$FIRST/.warm-list" "$d/"; }; }
-    cd "$d" && mended && touch .warm-list && pruned
-    if [ -f .warm-id ] && [ "$(cat .warm-id 2>/dev/null)" = "$3" ] && standing | cmp -s - .warm-list; then said Same
-    elif [ -f .warm-id ]; then standing | jq -Rnc '{tag:"Differs",files:[inputs]}'
-    else jq -Rnc '{tag:"Differs",files:[inputs]}' .warm-list; fi ;;
+    cd "$d" && unsettled && mended && { [ ! -f .warm-list ] || one_each < .warm-list > .warm-next && mv .warm-next .warm-list; } && touch .warm-list
+    # always what is held, never a name: the list becomes what is held, so a file the client no longer has is pruned and
+    # one that drifted is sent again
+    holding > .warm-next && mv .warm-next .warm-list && recorded && rm -f .warm-id && pruned && jq -Rnc '{tag:"Differs",files:[inputs]}' .warm-list ;;
   place) shift; placed "$@" ;;
   set_by|put_back) "$1" "$2" "$3" "$4" ;;
   store-have) [ -x "$STORE/wisp2-build/$2/avra3" ] && echo yes || echo no ;;
   store-install) src="$STORE/wisp2-build/$2/avra3"; dest=$3; [ -x "$src" ] || exit 0; mkdir -p "$(dirname "$dest")"; cp -p "$src" "$dest.next" && chmod +x "$dest.next" && mv "$dest.next" "$dest" && echo yes ;;
   store-put) k=$2; d=$STORE/wisp2-build/$k; t=$STORE/wisp2-build/.tmp.$k.$$; rm -rf "$t"; mkdir -p "$t" "$STORE/wisp2-build" && tar xf - -C "$t" && chmod +x "$t/avra3" && { if [ ! -x "$d/avra3" ]; then rm -rf "$d"; mv "$t" "$d"; else rm -rf "$t"; fi; } || { rm -rf "$t"; exit 1; } ;;
   store-clean) rm -f "$LANES/$2/$3" ;;
-  store-warm-save) k=$2; sw=$3; fmt=$4; saver=${5:-mine}; d=$STORE/wisp2-build/$k; o=$(own_dir x "$sw"); case $sw in own:*) s=$o/store ;; *) exit 0 ;; esac; [ -d "$s" ] || exit 0; mkdir -p "$d" || exit 1; rm -f "$d"/store.tgz.next."$saver".* "$d"/store.format.next."$saver".*; t="$d/store.tgz.next.$saver.$$"; f="$d/store.format.next.$saver.$$"; rm -f "$t" "$f"; if printf '%s\n' "$fmt" > "$f" && tar czf "$t" -C "$s" . && mv "$f" "$d/store.format" && mv "$t" "$d/store.tgz"; then :; else rm -f "$t" "$f"; exit 1; fi ;;
-  blob-missing) id=$2; mkdir -p "$W/manifests" || exit 1; mf="$W/manifests/$id"; tmp="$W/manifests/.next.$$"
-    if [ -f "$mf" ]; then cat >/dev/null; else gzip -dc > "$tmp" && mv "$tmp" "$mf" || { rm -f "$tmp"; exit 1; }; fi
-    perl -e 'open my $m, "<", shift or die; my $b=shift; while (<$m>) { chomp; my ($mode,$bytes,$blob,$path)=split / /, $_, 4; next unless defined $blob && $blob =~ /^[0-9a-f]{40}$/; my $f="$b/".substr($blob,0,2)."/".substr($blob,2); print "$blob\n" unless -f $f && (-s $f) == $bytes; }' "$mf" "$W/blobs" | sort -u ;;
-  materialize) lane=$2; id=$3; mf="$W/manifests/$id"; [ -f "$mf" ] || { echo "no manifest $id" >&2; exit 1; }
-    d=$LANES/$lane; mkdir -p "$d" || exit 1; cd "$d" || exit 1
-    perl -e 'open my $m,"<",shift or die; while(<$m>){chomp; my ($mode,$bytes,$blob,$path)=split / /,$_,4; print "$path\n" if defined $path}' "$mf" | sort > "$W/.want.$$"
-    [ -d "$W/ignore" ] || git init -q "$W/ignore"
-    git --git-dir="$W/ignore/.git" --work-tree=. ls-files -o --exclude-standard 2>/dev/null | perl -ne 'chomp; next if m{^build/remote/|^\.lead/|^\.tasks/|^\.claude/|^\.avra/|\.db(?:-shm|-wal)?$|^\.warm-}; print "$_\n"' | sort > "$W/.have.$$"
-    comm -23 "$W/.have.$$" "$W/.want.$$" | while IFS= read -r p; do { [ -f "$p" ] || [ -L "$p" ]; } && rm -f "$p"; done
-    find . -mindepth 1 -depth -type d -empty -not -path './.git*' -delete 2>/dev/null
-    while IFS= read -r line; do
-      mode=${line%% *}; rest=${line#* }; bytes=${rest%% *}; rest=${rest#* }; blob=${rest%% *}; path=${rest#* }
-      b="$W/blobs/${blob:0:2}/${blob:2}"
-      [ -f "$b" ] || { echo "missing blob $blob" >&2; rm -f "$W/.want.$$" "$W/.have.$$"; exit 1; }
-      if [ "$mode" = "120000" ]; then
-        target=$(cat "$b")
-        if [ -L "$path" ] && [ "$(readlink "$path")" = "$target" ]; then :; else rm -f "$path"; mkdir -p "$(dirname "$path")"; ln -s "$target" "$path" || exit 1; fi
-      elif [ "$mode" = "100755" ]; then
-        if [ -f "$path" ] && [ ! -L "$path" ] && [ -x "$path" ] && cmp -s "$b" "$path"; then :; else mkdir -p "$(dirname "$path")"; rm -f "$path"; cp "$b" "$path.next.$$" && chmod 755 "$path.next.$$" && mv "$path.next.$$" "$path" || exit 1; fi
-      else
-        mkdir -p "$(dirname "$path")"
-        if [ -f "$path" ] && [ ! -L "$path" ] && [ "$path" -ef "$b" ]; then :; else rm -f "$path"; ln "$b" "$path" 2>/dev/null || cp "$b" "$path" || exit 1; fi
-      fi
-    done < "$mf"
-    rm -f "$W/.want.$$" "$W/.have.$$"
-    cp "$mf" .warm-manifest.next && mv .warm-manifest.next .warm-manifest
-    perl -e 'open my $m,"<",shift or die; while(<$m>){chomp; my ($mode,$bytes,$blob,$path)=split / /,$_,4; print "$blob $path\n" if defined $path}' "$mf" > .warm-list.next && mv .warm-list.next .warm-list
-    printf '%s\n' "$id" > .warm-id.next && mv .warm-id.next .warm-id
-    recorded
-    find . -mindepth 1 -depth -type d -empty -not -path './.git*' -delete 2>/dev/null
-    echo ok ;;
-  blob-put) mkdir -p "$W/blobs" || exit 1; root="$W/blobs/.incoming.$$"; names="$W/.put-names.$$"; hashes="$W/.put-hashes.$$"; echo "bp0 prevlog=[$(tail -6 "$W/put.log" 2>/dev/null | tr '\n' '|')] prevdirs=[$(du -sb "$W/blobs"/.incoming.* 2>/dev/null | tr '\n' '|')]" >&2; rm -rf "$names" "$hashes"; mkdir -p "$root" || exit 1; echo "start $(date +%s.%N)" >> "$W/put.log"
-    tar xf - -C "$root"; trc=$?; echo "end $(date +%s.%N) rc=$trc files=$(find "$root" -type f 2>/dev/null | wc -l) bytes=$(du -sb "$root" 2>/dev/null | cut -f1)" >> "$W/put.log"; echo "bp2 rc=$trc files=$(find "$root" -type f 2>/dev/null | wc -l) bytes=$(du -sb "$root" 2>/dev/null | cut -f1)" >&2; [ $trc -eq 0 ] || { echo "blob-put: tar extract failed rc=$trc" >&2; exit 1; }
-    (cd "$root" && find . -type f -print | sed 's|^\./||' | LC_ALL=C sort) > "$names" || { rm -rf "$root" "$names"; exit 1; }
-    n=$(wc -l < "$names" | tr -d ' ')
-    if [ -s "$names" ]; then
-      (cd "$root" && GIT_DIR=/nonexistent git hash-object --no-filters --stdin-paths < "$names") > "$hashes" || { echo "blob-put: hash failed" >&2; rm -rf "$root" "$names" "$hashes"; exit 1; }
-      perl -e 'my ($root,$blobs,$names,$hashes)=@ARGV; open my $n,"<",$names or die; open my $h,"<",$hashes or die; my %made; while (defined(my $p=<$n>) && defined(my $id=<$h>)) { chomp $p; chomp $id; my $dir="$blobs/".substr($id,0,2); if (!$made{$dir}++) { mkdir $dir unless -d $dir; } my $dst="$dir/".substr($id,2); next if -e $dst; my $tmp="$dst.next.$$"; if (!rename("$root/$p",$tmp)) { system("cp","$root/$p",$tmp)==0 or die "copy $p"; } chmod 0444,$tmp; rename($tmp,$dst) or die "rename $dst"; }' "$root" "$W/blobs" "$names" "$hashes" || { rm -rf "$root" "$names" "$hashes"; exit 1; }
-    fi
-    (cd "$root" && find . -type l -print | sed 's|^\./||') > "$names" || { rm -rf "$root" "$names"; exit 1; }
-    if [ -s "$names" ]; then
-      while IFS= read -r p; do
-        t=$(readlink "$root/$p") || exit 1
-        h=$(printf '%s' "$t" | GIT_DIR=/nonexistent git hash-object --stdin) || exit 1
-        d="$W/blobs/${h:0:2}/${h:2}"
-        if [ ! -e "$d" ]; then mkdir -p "${d%/*}" && printf '%s' "$t" > "$d.next.$$" && chmod 0444 "$d.next.$$" && mv "$d.next.$$" "$d" || exit 1; fi
-        n=$((n+1))
-      done < "$names" || { rm -rf "$root" "$names" "$hashes"; exit 1; }
-    fi
-    rm -rf "$root" "$names" "$hashes"; echo "$n" ;;
-  blob-serve) secret=$2; mkdir -p "$W/blobs" || exit 1; port=$(( 23000 + 0x${secret:0:4} % 10000 ))
-    if [ -f "$W/blob.pid" ] && [ -f "$W/blob.secret" ] && [ "$(cat "$W/blob.secret")" = "$secret" ]; then
-      p=$(cat "$W/blob.pid"); if ps -o args= -p "$p" 2>/dev/null | grep -q 'blob-server.pl'; then
-        if perl -MIO::Socket::INET -e "exit(IO::Socket::INET->new(PeerAddr=>'127.0.0.1:$port')?0:1)"; then echo ok; exit 0; fi
-      fi
-    fi
-    for f in "$W/blob.pid" "$W/blob-pipe.pid"; do [ -f "$f" ] || continue; p=$(cat "$f"); if ps -o args= -p "$p" 2>/dev/null | grep -Eq 'blob-server.pl|dumbpipe.*listen-tcp'; then kill "$p" 2>/dev/null || true; sleep 0.05; fi; done
-    cat > "$W/blob-server.pl" <<'PL'
-use strict; use warnings; use IO::Socket::INET;
-my ($blobs,$port)=@ARGV;
-my $srv=IO::Socket::INET->new(LocalAddr=>"127.0.0.1", LocalPort=>$port, Listen=>64, ReuseAddr=>1) or die "bind $port: $!";
-$SIG{CHLD}="IGNORE";
-while (my $c=$srv->accept()) {
-  my $pid=fork(); next unless defined $pid;
-  if ($pid==0) { close $srv; binmode $c;
-    while (my $line=<$c>) {
-      chomp $line;
-      if ($line =~ /^GET ([0-9a-f]{40})$/) {
-        my $id=$1; my $f="$blobs/".substr($id,0,2)."/".substr($id,2);
-        if (-f $f && open(my $in,"<",$f)) { binmode $in; my $sz=-s $f; print $c "OK $sz\n"; my $buf; while(read($in,$buf,1048576)){ print $c $buf } close $in; }
-        else { print $c "NO\n"; }
-      } else { print $c "NO\n"; }
-    }
-    close $c; exit 0;
-  }
-  close $c;
-}
-PL
-    nohup perl "$W/blob-server.pl" "$W/blobs" "$port" >"$W/blob-server.log" 2>&1 </dev/null & echo $! > "$W/blob.pid"
-    IROH_SECRET="$secret" nohup "$W/dumbpipe" listen-tcp --host "127.0.0.1:$port" >"$W/blob-pipe.log" 2>&1 </dev/null & echo $! > "$W/blob-pipe.pid"
-    printf '%s\n' "$secret" > "$W/blob.secret"
-    i=0; while [ $i -lt 60 ]; do
-      if perl -MIO::Socket::INET -e "exit(IO::Socket::INET->new(PeerAddr=>'127.0.0.1:$port')?0:1)" && [ -s "$W/blob-pipe.log" ]; then echo ok; exit 0; fi
-      sleep 0.05; i=$((i+1))
-    done
-    if perl -MIO::Socket::INET -e "exit(IO::Socket::INET->new(PeerAddr=>'127.0.0.1:$port')?0:1)"; then echo ok; exit 0; fi
-    echo "pipe=$(head -c 120 "$W/blob-pipe.log" 2>/dev/null) server=$(head -c 120 "$W/blob-server.log" 2>/dev/null) port=$port"; exit 1 ;;
-  blob-fetch) secret=$2; mkdir -p "$W/blobs" || exit 1; wanted="$W/.fetch-wanted.$$"; tmp="$W/blobs/.fetch.$$"; rm -rf "$tmp"; mkdir -p "$tmp" || exit 1; cat > "$wanted" || exit 1
-    if [ ! -s "$wanted" ]; then rm -f "$wanted"; rm -rf "$tmp"; exit 0; fi
-    ticket=$(IROH_SECRET="$secret" "$W/dumbpipe" generate-ticket 2>/dev/null)
-    if [ -z "$ticket" ]; then cat "$wanted"; rm -f "$wanted"; rm -rf "$tmp"; exit 0; fi
-    perl -MIPC::Open2 -MIO::Handle -e '
-      my ($tmp,$dumbpipe,$ticket,$wanted)=@ARGV;
-      open my $ids,"<",$wanted or die; my @want; while(<$ids>){chomp; push @want,$_ if /^[0-9a-f]{40}$/;} close $ids;
-      my ($r,$w); my $pid=eval { open2($r,$w,$dumbpipe,"connect",$ticket) };
-      if ($@ || !$pid) { print "FAIL $_\n" for @want; exit 0; }
-      for my $i (0..$#want) {
-        my $id=$want[$i]; my $dst="$tmp/$id";
-        next if -f $dst;
-        print $w "GET $id\n"; $w->flush;
-        my $h=<$r>; if (!defined $h) { print "FAIL $_\n" for @want[$i..$#want]; last; }
-        chomp $h;
-        if ($h =~ /^OK (\d+)$/) {
-          my $n=$1; my $data=""; while (length($data) < $n) { my $buf; my $got=read($r,$buf,$n-length($data)); last unless $got; $data.=$buf; }
-          if (length($data)==$n) { open my $o,">",$dst or die; binmode $o; print $o $data; close $o; next; }
-        }
-        print "FAIL $id\n";
-      }
-      close $w; waitpid($pid,0);
-    ' "$tmp" "$W/dumbpipe" "$ticket" "$wanted" > "$tmp.list" || { cat "$wanted"; rm -rf "$tmp" "$tmp.list" "$wanted"; exit 0; }
-    (cd "$tmp" && find . -type f -print | sed 's|^\./||' | LC_ALL=C sort) > "$tmp.names"
-    if [ -s "$tmp.names" ]; then
-      (cd "$tmp" && GIT_DIR=/nonexistent git hash-object --no-filters --stdin-paths < "$tmp.names") > "$tmp.hashes"
-      paste -d '\t' "$tmp.names" "$tmp.hashes" > "$tmp.pairs"
-      perl -e 'my ($tmp,$blobs,$pairs)=@ARGV; open my $p,"<",$pairs or die; my %made; while (<$p>) { chomp; my ($id,$h)=split /\t/, $_, 2; next unless defined $h; if ($h ne $id) { print "FAIL $id\n"; next; } my $dir="$blobs/".substr($id,0,2); if (!$made{$dir}++) { mkdir $dir unless -d $dir; } my $dst="$dir/".substr($id,2); next if -e $dst; my $tmpfile="$tmp/$id"; chmod 0444,$tmpfile; my $next="$dst.next.$$"; rename($tmpfile,$next) || die "move $id"; rename($next,$dst) || die "put $id"; }' "$tmp" "$W/blobs" "$tmp.pairs" >> "$tmp.list"
-    fi
-    grep '^FAIL ' "$tmp.list" | sed 's/^FAIL //'
-    rm -rf "$tmp" "$tmp.list" "$tmp.names" "$tmp.hashes" "$tmp.pairs" "$wanted" ;;
+  store-warm-save) k=$2; sw=$3; fmt=$4; d=$STORE/wisp2-build/$k; o=$(own_dir x "$sw"); case $sw in own:*) s=$o/store ;; *) exit 0 ;; esac; [ -d "$s" ] || exit 0; mkdir -p "$d" || exit 1; rm -f "$d"/store.tgz.next.* "$d"/store.format.next.*; t="$d/store.tgz.next.$$"; f="$d/store.format.next.$$"; rm -f "$t" "$f"; if printf '%s\n' "$fmt" > "$f" && tar czf "$t" -C "$s" . && mv "$f" "$d/store.format" && mv "$t" "$d/store.tgz"; then :; else rm -f "$t" "$f"; exit 1; fi ;;
   store-get) k=$2; n=$3; cat "$STORE/wisp2-build/$k/$n" ;;
   store-warm-take) k=$2; sw=$3; o=$(own_dir x "$sw"); case $sw in own:*) s=$o/store ;; *) cat > /dev/null; exit 0 ;; esac; parent=$(dirname "$s"); mkdir -p "$parent" || exit 1; with_lock "${s}.lock" "$SELF" store-warm-restore "$k" "$sw" ;;
   store-warm-restore) k=$2; sw=$3; o=$(own_dir x "$sw"); s=$o/store; rm -rf "${s}.next."* "${s}.old."*; t="${s}.next.$$"; old="${s}.old.$$"; mkdir -p "$t" || exit 1; if tar xzf - -C "$t"; then [ ! -d "$s" ] || mv "$s" "$old"; if mv "$t" "$s"; then rm -rf "$old"; else { [ ! -e "$s" ] && [ -d "$old" ] && mv "$old" "$s"; }; rm -rf "$t"; exit 1; fi; else rm -rf "$t"; exit 1; fi ;;
@@ -404,14 +321,24 @@ PL
   compiler) compiler_id "$2" ;;
   trunk_locked) trunk_locked "$2" ;;
   trunk_built) trunk_built "$2" ;;
-  take) laid; cd "$LANES/$2" && find . -maxdepth 1 \( -name .warm-id -o -name .warm-change -o -name .warm-meta \) -delete && mv .warm-list .warm-was && tar xf - || exit 1
-    grep '^-' .warm-change | cut -c2- | sort > .warm-gone; grep '^+' .warm-change | cut -c2- | sort > .warm-new
-    comm -23 <(cut -d' ' -f2- .warm-gone | sort) <(cut -d' ' -f2- .warm-new | sort) | perl -ne 'chomp; unlink; while (s{/[^/]*$}{}) { rmdir or last }'
-    { sort .warm-was | comm -23 - .warm-gone; cat .warm-new; } > .warm-next && mv .warm-next .warm-list && printf '%s\n' "$3" > .warm-id.next && mv .warm-id.next .warm-id && find . -maxdepth 1 -name .warm-was -delete
+  take) laid; lane_held "$2" "$SELF" take_own "$2" "$3" ;;
+  take_own) cd "$LANES/$2" || exit 1; unsettled
+    find . -maxdepth 1 \( -name .warm-id -o -name .warm-change -o -name .warm-meta \) -delete && mv .warm-list .warm-was && tar xf - || exit 1
+    grep '^-' .warm-change | cut -c2- | LC_ALL=C sort -u > .warm-gone; grep '^+' .warm-change | cut -c2- | LC_ALL=C sort -u > .warm-new
+    comm -23 <(cut -d' ' -f2- .warm-gone | LC_ALL=C sort -u) <(cut -d' ' -f2- .warm-new | LC_ALL=C sort -u) | perl -ne 'chomp; unlink; while (s{/[^/]*$}{}) { rmdir or last }'
+    { LC_ALL=C sort -u .warm-was | comm -23 - .warm-gone; cat .warm-new; } | one_each > .warm-next && mv .warm-next .warm-list && printf '%s\n' "$3" > .warm-id.next && mv .warm-id.next .warm-id && find . -maxdepth 1 -name .warm-was -delete
     recorded
     pruned ;;
+  changed_own) cd "$LANES/$2" || exit 1; unsettled; changed "$3" ;;
+  checked_own) cd "$LANES/$2" || { echo "the lane tree cannot be entered"; exit 1; }; unsettled
+    [ -f .warm-meta ] && [ -f .warm-list ] || exit 0
+    awk 'FILENAME == ARGV[1] { p = $0; sub(/^[^ ]* [^ ]* [^ ]* [^ ]* /, "", p); seen[p] = 1; next } { p = $0; sub(/^[^ ]* /, "", p) } p in seen' .warm-meta .warm-list > "$W/.checked.$$"
+    comm -23 <(LC_ALL=C sort -u "$W/.checked.$$") <(standing | LC_ALL=C sort -u) | cut -d' ' -f2-
+    rm -f "$W/.checked.$$" ;;
   go) [ ! -e "$W/ending" ] || exit 255
     r=$W/runs/$3; mkdir -p "$r" "$W/live" "$LANES/$2/$4"; cat > "$r/in"; : > "$r/out"; : > "$r/err"; echo "$6" | base64 -d > "$r/line"
+    bad=$(lane_held "$2" "$SELF" checked_own "$2") || bad="the lane's list cannot be read"
+    if [ -n "$bad" ]; then echo "remote: this runner's tree is not what was sent: ${bad}" > "$r/err"; echo "remote: this runner's tree is not what was sent: ${bad}"; echo 2 > "$r/status"; exit 2; fi
     equipped "$2"
     case ${8:-shared} in shared|own|own:[0-9a-z]*) ;; *) echo "remote: no store \`$8\`" > "$r/err"; exit 2 ;; esac
     restored "$2"; for k in "$W/own" "$W/caught" "$NAMED"; do [ ! -d "$k" ] || find "$k" -mindepth 1 -maxdepth 1 -type d -mmin +$OWN_MINUTES | while read -r d; do emptied "$d"; done; done
@@ -440,8 +367,8 @@ B
     exec bash "$0" follow "$3" out 0 ;;
   body) r=$W/runs/$2; m="MemoryMax=7G"; s="MemorySwapMax=3G"; [ "$3" = share ] || { m="MemoryMax=15G"; s="MemorySwapMax=24G"; }
     if [ -d /run/systemd/system ]; then sudo -n systemd-run --quiet --scope --collect --unit="run-$2" --uid="$(id -u)" --gid="$(id -g)" -p "$m" -p "$s" -p OOMPolicy=continue bash "$r/begin" > "$r/out" 2> "$r/err" < "$r/in"; else bash "$r/begin" > "$r/out" 2> "$r/err" < "$r/in"; fi
-    echo $? > "$r/status.next"; disowned "$2"; emptied "$TEMP/$2"; (cd "$LANES/$4" && changed "$2") || echo fault > "$r/fault"
-    [ "$5" = - ] || kept "$4" "$3" "$5"; mv "$W/live/$2" "$W/last"; mv "$r/status.next" "$r/status"; touch "$W/used" ;;
+    echo $? > "$r/status.next"; disowned "$2"; emptied "$TEMP/$2"; lane_held "$4" "$SELF" changed_own "$4" "$2" || echo fault > "$r/fault"; mv "$r/status.next" "$r/status"
+    [ "$5" = - ] || kept "$4" "$3" "$5"; mv "$W/live/$2" "$W/last"; touch "$W/used" ;;
   follow) r=$W/runs/$2; begun "$2"
     # looked at often while it speaks or is young, less often as it falls quiet; whether it ended is asked before what it said
     n=$4; w=2; while :; do
