@@ -238,7 +238,7 @@ standing() {
     my $meta = shift; my %was;
     if (-f $meta) { open my $m, "<", $meta or die; while (<$m>) { chomp; my ($s,$mt,$i,$c,$p) = split / /, $_, 5; $was{$p} = "$s $mt $i $c" if defined $p } }
     while (<>) { chomp; my ($h,$p) = split / /, $_, 2; next unless defined $p;
-      my @s = lstat($p); next unless @s && (($s[2] & 0170000) == 0100000);
+      my @s = lstat($p); next unless @s && ((($s[2] & 0170000) == 0100000) || (($s[2] & 0170000) == 0120000));
       print "$_\n" if exists $was{$p} && "$s[7] ".sprintf("%.6f",$s[9])." $s[1] ".sprintf("%.6f",$s[10]) eq $was{$p} }' .warm-meta .warm-list
 }
 # The entries of .warm-list whose file's content is its listed hash: a tree with no recorded identity (a lane new here,
@@ -246,6 +246,9 @@ standing() {
 hashed() {
   perl -ne 'chomp; my ($h,$p) = split / /, $_, 2; next unless defined $p; my @s = lstat($p); print "$h $p\n" if @s && (($s[2] & 0170000) == 0100000)' .warm-list > "$W/.listed.$$"
   [ -d "$W/ignore" ] || git init -q "$W/ignore"; cut -d" " -f2- "$W/.listed.$$" | git --git-dir="$W/ignore/.git" --work-tree=. hash-object --no-filters --stdin-paths 2>/dev/null | paste -d' ' - "$W/.listed.$$" | perl -ne 'my ($c,$h,$p) = split / /, $_, 3; print "$h $p" if defined $p && $c eq $h'
+  # a link is held where git's hash of the path it names is its listed one, as `git ls-files -s` hashes a link
+  perl -MDigest::SHA=sha1_hex -ne 'chomp; my ($h,$p) = split / /, $_, 2; next unless defined $p; my @s = lstat($p); next unless @s && ($s[2] & 0170000) == 0120000;
+    my $t = readlink($p); print "$h $p\n" if defined $t && sha1_hex("blob " . length($t) . "\0" . $t) eq $h' .warm-list
   rm -f "$W/.listed.$$"
 }
 # What a lane's tree holds of its list: by the identity recorded when it was laid, else by its content.
@@ -254,7 +257,7 @@ holding() { if [ -f .warm-meta ]; then standing; else hashed; fi; }
 recorded() {
   perl -MTime::HiRes=stat,lstat -e '
     while (<>) { chomp; my ($h,$p) = split / /, $_, 2; next unless defined $p;
-      my @s = lstat($p); print @s && (($s[2] & 0170000) == 0100000) ? join(" ", $s[7], sprintf("%.6f",$s[9]), $s[1], sprintf("%.6f",$s[10]), $p)."\n" : "0 0 0 0 $p\n" }' .warm-list | sort > .warm-meta.next && mv .warm-meta.next .warm-meta
+      my @s = lstat($p); print @s && ((($s[2] & 0170000) == 0100000) || (($s[2] & 0170000) == 0120000)) ? join(" ", $s[7], sprintf("%.6f",$s[9]), $s[1], sprintf("%.6f",$s[10]), $p)."\n" : "0 0 0 0 $p\n" }' .warm-list | sort > .warm-meta.next && mv .warm-meta.next .warm-meta
 }
 # Every untracked path the list does not name and git does not ignore gone, and the directories it alone held.
 pruned() {
@@ -305,7 +308,7 @@ case $1 in
     cd "$d" && unsettled && mended && { [ ! -f .warm-list ] || one_each < .warm-list > .warm-next && mv .warm-next .warm-list; } && touch .warm-list
     # always what is held, never a name: the list becomes what is held, so a file the client no longer has is pruned and
     # one that drifted is sent again
-    holding > .warm-next && mv .warm-next .warm-list && recorded && rm -f .warm-id && pruned && jq -Rnc '{tag:"Differs",files:[inputs]}' .warm-list ;;
+    holding | one_each > .warm-next && mv .warm-next .warm-list && recorded && rm -f .warm-id && pruned && jq -Rnc '{tag:"Differs",files:[inputs]}' .warm-list ;;
   place) shift; placed "$@" ;;
   set_by|put_back) "$1" "$2" "$3" "$4" ;;
   store-have) [ -x "$STORE/wisp2-build/$2/avra3" ] && echo yes || echo no ;;
