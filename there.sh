@@ -296,7 +296,8 @@ placed() { # <lane> <token> <room>
 case $1 in
   up) [ ! -e "$W/ending" ] ;;
   status)
-    echo "{\"lanes\":[$(held | awk '!s[$1]++ { printf "%s{\"lane\":\"%s\",\"room\":\"%s\",\"run\":\"%s\"}", (n++ ? "," : ""), $1, $2, $3 }')],\"free_mb\":$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo),\"disk_mb\":$(free_mb),\"load\":\"$(cut -d' ' -f1 /proc/loadavg)\",\"left_s\":$((19800 - $(date +%s) + $(cat "$W/began"))),\"leaving\":$([ -e "$W/leaving" ] && echo true || echo false)}" ;;
+    left_at=$(cat "$W/leaves_at" 2>/dev/null || echo $((19800 + $(cat "$W/began"))))
+    echo "{\"lanes\":[$(held | awk '!s[$1]++ { printf "%s{\"lane\":\"%s\",\"room\":\"%s\",\"run\":\"%s\"}", (n++ ? "," : ""), $1, $2, $3 }')],\"free_mb\":$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 0),\"disk_mb\":$(free_mb),\"load\":\"$(cut -d' ' -f1 /proc/loadavg 2>/dev/null)\",\"left_s\":$((left_at - $(date +%s))),\"leaving\":$([ -e "$W/leaving" ] && echo true || echo false)}" ;;
   level) [ ! -e "$W/ending" ] || exit 255; laid; claimed "$2" "$4" "$5" || exit 0; touch "$W/used"; lane_held "$2" "$SELF" level_own "$2" "$3" ;;
   level_own) d=$LANES/$2
     # a lane new here starts as a copy of the tree the saved disk holds

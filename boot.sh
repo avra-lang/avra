@@ -284,8 +284,15 @@ debuggers &
 # a compiler built cold may pass the machine's memory; made after the disk is laid, since making it holds up every write
 { sudo fallocate -l 24G /swap.warm && sudo chmod 600 /swap.warm && sudo mkswap -q /swap.warm && sudo swapon /swap.warm; } >/dev/null 2>&1 &
 touch "$W/used"
+# How many seconds into its life this runner takes no more places: spread by name over fifty minutes (from 4 h 10 m to
+# 5 h), so runners started in one wave leave one at a time instead of expiring in a wave of their own.
+leaves_in() { echo $(( 15000 + $(printf '%s' "$1" | cksum | cut -d' ' -f1) % 3000 )); }
 # held while a command runs or one ran within IDLE seconds
-date +%s > "$W/began"; while :; do
+date +%s > "$W/began"
+LEAVES_IN=$(leaves_in "$NAME")
+END_IN=$(( LEAVES_IN + 2400 ))
+echo $(( $(cat "$W/began") + LEAVES_IN )) > "$W/leaves_at"
+while :; do
   sleep 2
   [ ! -f "$W/save" ] || { saved; find "$W/save" -delete; }
   pull_work
@@ -294,12 +301,12 @@ date +%s > "$W/began"; while :; do
   # so does a job left running behind its command
   awk '$1 > 0.8 { exit 1 }' /proc/loadavg || touch "$W/used"
   [ $(( $(date +%s) - $(stat -c %Y "$W/used") )) -gt "$IDLE" ] && { said "ended: idle"; break; }
-  # under GitHub's six hours, with the time a save takes: from the fifth no lane is given a place, so each goes to another
-  # runner at its next run; what still runs has until the bound
-  a=$(( $(date +%s) - $(cat "$W/began") )); [ "$a" -gt 18000 ] && touch "$W/leaving"
+  # under GitHub's six hours, with the time a save takes: from LEAVES_IN no lane is given a place, so each goes to
+  # another runner at its next run; what still runs has until END_IN
+  a=$(( $(date +%s) - $(cat "$W/began") )); [ "$a" -gt "$LEAVES_IN" ] && touch "$W/leaving"
   [ ! -e "$W/torn" ] || [ -n "$(ls "$W"/live 2>/dev/null)" ] || { said "ended: its disk lost a write"; break; }
   serving || { said "ended: its disk is short"; break; }
-  [ "$a" -gt 18060 ] && { [ -z "$(ls "$W"/live 2>/dev/null)" ] || [ "$a" -gt 20400 ]; } && { said "ended: its six hours"; break; }
+  [ "$a" -gt $(( LEAVES_IN + 60 )) ] && { [ -z "$(ls "$W"/live 2>/dev/null)" ] || [ "$a" -gt "$END_IN" ]; } && { said "ended: its six hours"; break; }
 done
 # Ending: no command is taken from here on. Its ref is let go of first, by it alone and once, since the next of this name may
 # have one a moment later; then every connection, so a client asks for another runner and is never answered by this one, gone.
