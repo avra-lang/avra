@@ -276,8 +276,8 @@ case $1 in
     recorded
     find . -mindepth 1 -depth -type d -empty -not -path './.git*' -delete 2>/dev/null
     echo ok ;;
-  blob-put) echo "bp0 ${1:-none}" || true; mkdir -p "$W/blobs" || exit 1; root="$W/blobs/.incoming.$$"; names="$W/.put-names.$$"; hashes="$W/.put-hashes.$$"; rm -rf "$root" "$names" "$hashes"; mkdir -p "$root" || exit 1
-    tar xf - -C "$root" || { echo "blob-put: tar extract failed" >&2; rm -rf "$root"; exit 1; }
+  blob-put) echo "bp0 ${1:-none} W=${W:-unset}" || true; mkdir -p "$W/blobs" || { echo "bp1-mkdir-fail" >&2; exit 1; }; echo "bp1" >&2; root="$W/blobs/.incoming.$$"; names="$W/.put-names.$$"; hashes="$W/.put-hashes.$$"; rm -rf "$root" "$names" "$hashes"; mkdir -p "$root" || { echo "bp2-mkdir-fail" >&2; exit 1; }; echo "bp2" >&2
+    tar xf - -C "$root" || { echo "blob-put: tar extract failed" >&2; rm -rf "$root"; exit 1; }; echo "bp3" >&2
     (cd "$root" && find . -type f -print | sed 's|^\./||' | LC_ALL=C sort) > "$names" || { rm -rf "$root" "$names"; exit 1; }
     n=$(wc -l < "$names" | tr -d ' ')
     if [ -s "$names" ]; then
