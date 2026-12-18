@@ -231,15 +231,15 @@ mended() {
     awk 'FILENAME == ARGV[1] { d[$0]; next } { p = $0; sub(/^[^ ]* /, "", p) } !(p in d)' .warm-paths .warm-was | one_each > .warm-next && mv .warm-next .warm-list && find . -maxdepth 1 -name .warm-was -delete; }
 }
 # The entries of .warm-list whose file still stands here unchanged, by the identity recorded when the tree was laid:
-# a missing, replaced or edited file is left out, so it is sent again.
+# a missing, replaced or edited file is left out, so it is sent again. Called only where .warm-meta stands: a tree with no
+# recorded identity is read by hashed(), never trusted by its times.
 standing() {
   perl -MTime::HiRes=stat,lstat -e '
-    my $meta = shift; my $id = shift; my $t = (stat $id)[9]; my %was;
+    my $meta = shift; my %was;
     if (-f $meta) { open my $m, "<", $meta or die; while (<$m>) { chomp; my ($s,$mt,$i,$c,$p) = split / /, $_, 5; $was{$p} = "$s $mt $i $c" if defined $p } }
     while (<>) { chomp; my ($h,$p) = split / /, $_, 2; next unless defined $p;
       my @s = lstat($p); next unless @s && (($s[2] & 0170000) == 0100000);
-      if (-f $meta) { print "$_\n" if exists $was{$p} && "$s[7] ".sprintf("%.6f",$s[9])." $s[1] ".sprintf("%.6f",$s[10]) eq $was{$p} }
-      else { print "$_\n" if !defined $t || $s[9] <= $t } }' .warm-meta .warm-id .warm-list
+      print "$_\n" if exists $was{$p} && "$s[7] ".sprintf("%.6f",$s[9])." $s[1] ".sprintf("%.6f",$s[10]) eq $was{$p} }' .warm-meta .warm-list
 }
 # The entries of .warm-list whose file's content is its listed hash: a tree with no recorded identity (a lane new here,
 # a take cut short) is read, never assumed.
