@@ -276,19 +276,19 @@ case $1 in
     recorded
     find . -mindepth 1 -depth -type d -empty -not -path './.git*' -delete 2>/dev/null
     echo ok ;;
-  blob-put) mkdir -p "$W/blobs" || exit 1; root="$W/blobs/.incoming.$$"; names="$W/.put-names.$$"; hashes="$W/.put-hashes.$$"; rm -rf "$root" "$names" "$hashes"; mkdir -p "$root" || exit 1
+  blob-put) echo "bp0 ${1:-none}" || true; mkdir -p "$W/blobs" || exit 1; root="$W/blobs/.incoming.$$"; names="$W/.put-names.$$"; hashes="$W/.put-hashes.$$"; rm -rf "$root" "$names" "$hashes"; mkdir -p "$root" || exit 1
     tar xf - -C "$root" || { echo "blob-put: tar extract failed" >&2; rm -rf "$root"; exit 1; }
     (cd "$root" && find . -type f -print | sed 's|^\./||' | LC_ALL=C sort) > "$names" || { rm -rf "$root" "$names"; exit 1; }
     n=$(wc -l < "$names" | tr -d ' ')
     if [ -s "$names" ]; then
-      (cd "$root" && GIT_DIR=/nonexistent git hash-object --no-filters --stdin-paths < "$names") > "$hashes" || { echo "blob-put: hash failed" >&2; rm -rf "$root" "$names" "$hashes"; exit 1; }
+      (cd "$root" && git hash-object --no-filters --stdin-paths < "$names") > "$hashes" || { echo "blob-put: hash failed" >&2; rm -rf "$root" "$names" "$hashes"; exit 1; }
       perl -e 'my ($root,$blobs,$names,$hashes)=@ARGV; open my $n,"<",$names or die; open my $h,"<",$hashes or die; my %made; while (defined(my $p=<$n>) && defined(my $id=<$h>)) { chomp $p; chomp $id; my $dir="$blobs/".substr($id,0,2); if (!$made{$dir}++) { mkdir $dir unless -d $dir; } my $dst="$dir/".substr($id,2); next if -e $dst; my $tmp="$dst.next.$$"; if (!rename("$root/$p",$tmp)) { system("cp","$root/$p",$tmp)==0 or die "copy $p"; } chmod 0444,$tmp; rename($tmp,$dst) or die "rename $dst"; }' "$root" "$W/blobs" "$names" "$hashes" || { rm -rf "$root" "$names" "$hashes"; exit 1; }
     fi
     (cd "$root" && find . -type l -print | sed 's|^\./||') > "$names" || { rm -rf "$root" "$names"; exit 1; }
     if [ -s "$names" ]; then
       while IFS= read -r p; do
         t=$(readlink "$root/$p") || exit 1
-        h=$(printf '%s' "$t" | GIT_DIR=/nonexistent git hash-object --stdin) || exit 1
+        h=$(printf '%s' "$t" | git hash-object --stdin) || exit 1
         d="$W/blobs/${h:0:2}/${h:2}"
         if [ ! -e "$d" ]; then mkdir -p "${d%/*}" && printf '%s' "$t" > "$d.next.$$" && chmod 0444 "$d.next.$$" && mv "$d.next.$$" "$d" || exit 1; fi
         n=$((n+1))
@@ -357,7 +357,7 @@ PL
     ' "$tmp" "$W/dumbpipe" "$ticket" "$wanted" > "$tmp.list" || { cat "$wanted"; rm -rf "$tmp" "$tmp.list" "$wanted"; exit 0; }
     (cd "$tmp" && find . -type f -print | sed 's|^\./||' | LC_ALL=C sort) > "$tmp.names"
     if [ -s "$tmp.names" ]; then
-      (cd "$tmp" && GIT_DIR=/nonexistent git hash-object --no-filters --stdin-paths < "$tmp.names") > "$tmp.hashes"
+      (cd "$tmp" && git hash-object --no-filters --stdin-paths < "$tmp.names") > "$tmp.hashes"
       paste -d '\t' "$tmp.names" "$tmp.hashes" > "$tmp.pairs"
       perl -e 'my ($tmp,$blobs,$pairs)=@ARGV; open my $p,"<",$pairs or die; my %made; while (<$p>) { chomp; my ($id,$h)=split /\t/, $_, 2; next unless defined $h; if ($h ne $id) { print "FAIL $id\n"; next; } my $dir="$blobs/".substr($id,0,2); if (!$made{$dir}++) { mkdir $dir unless -d $dir; } my $dst="$dir/".substr($id,2); next if -e $dst; my $tmpfile="$tmp/$id"; chmod 0444,$tmpfile; my $next="$dst.next.$$"; rename($tmpfile,$next) || die "move $id"; rename($next,$dst) || die "put $id"; }' "$tmp" "$W/blobs" "$tmp.pairs" >> "$tmp.list"
     fi
