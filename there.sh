@@ -276,22 +276,29 @@ case $1 in
     recorded
     find . -mindepth 1 -depth -type d -empty -not -path './.git*' -delete 2>/dev/null
     echo ok ;;
-  blob-put) mkdir -p "$W/blobs" || exit 1; root="$W/blobs/.incoming.$$"; rm -rf "$root"; mkdir -p "$root" || exit 1
-    tar xf - -C "$root" || { rm -rf "$root"; exit 1; }
-    perl -MDigest::SHA -MFile::Find -MFile::Path=make_path -MFile::Basename=dirname -e '
-      my ($root,$blobs)=@ARGV; my $n=0;
-      File::Find::find({ no_chdir=>1, wanted=>sub {
-        return unless -f $_ || -l $_;
-        my $data; my $h=Digest::SHA->new(1);
-        if (-l $_) { my $t=readlink($_); $h->add("blob ".length($t)."\0".$t); $data=$t; }
-        else { my $sz=-s $_; $h->add("blob $sz\0"); open my $fh,"<",$_ or return; binmode $fh; my $b; while(read($fh,$b,1048576)){$h->add($b)} close $fh; }
-        my $id=$h->hexdigest; my $dst="$blobs/".substr($id,0,2)."/".substr($id,2);
-        if (!-e $dst) { make_path(dirname($dst)); if (defined $data) { my $tmp="$dst.next.$$"; open my $o,">",$tmp or die; binmode $o; print $o $data; close $o; rename($tmp,$dst); } else { rename($_,$dst) or do { my $tmp="$dst.next.$$"; rename($_,$tmp) && rename($tmp,$dst); }; } chmod 0444,$dst; }
-        $n++;
-      }}, $root);
-      print "$n\n";
-    ' "$root" "$W/blobs"
-    rm -rf "$root" ;;
+  blob-put) mkdir -p "$W/blobs" || exit 1; root="$W/blobs/.incoming.$$"; names="$W/.put-names.$$"; hashes="$W/.put-hashes.$$"; rm -rf "$root" "$names" "$hashes"; mkdir -p "$root" || exit 1
+    tar xf - -C "$root" || { echo "blob-put: tar extract failed" >&2; rm -rf "$root"; exit 1; }
+    n=0
+    (cd "$root" && find . -type f -print | sed 's|^\./||' | LC_ALL=C sort) > "$names" || { rm -rf "$root" "$names"; exit 1; }
+    if [ -s "$names" ]; then
+      (cd "$root" && GIT_DIR=/nonexistent git hash-object --no-filters --stdin-paths < "$names") > "$hashes" || { echo "blob-put: hash failed" >&2; rm -rf "$root" "$names" "$hashes"; exit 1; }
+      paste -d '\t' "$names" "$hashes" | while IFS=$'\t' read -r p h; do
+        d="$W/blobs/${h:0:2}/${h:2}"
+        if [ ! -e "$d" ]; then mkdir -p "${d%/*}" && cp "$root/$p" "$d.next.$$" && chmod 0444 "$d.next.$$" && mv "$d.next.$$" "$d" || { echo "blob-put: store $h failed" >&2; exit 1; }; fi
+      done || { rm -rf "$root" "$names" "$hashes"; exit 1; }
+      n=$(wc -l < "$names")
+    fi
+    (cd "$root" && find . -type l -print | sed 's|^\./||') > "$names" || { rm -rf "$root" "$names"; exit 1; }
+    if [ -s "$names" ]; then
+      while IFS= read -r p; do
+        t=$(readlink "$root/$p") || exit 1
+        h=$(printf '%s' "$t" | GIT_DIR=/nonexistent git hash-object --stdin) || exit 1
+        d="$W/blobs/${h:0:2}/${h:2}"
+        if [ ! -e "$d" ]; then mkdir -p "${d%/*}" && printf '%s' "$t" > "$d.next.$$" && chmod 0444 "$d.next.$$" && mv "$d.next.$$" "$d" || { echo "blob-put: store link $h failed" >&2; exit 1; }; fi
+        n=$((n+1))
+      done < "$names" || { rm -rf "$root" "$names" "$hashes"; exit 1; }
+    fi
+    rm -rf "$root" "$names" "$hashes"; echo "$n" ;;
   blob-serve) secret=$2; mkdir -p "$W/blobs" || exit 1; port=$(( 23000 + 0x${secret:0:4} % 10000 ))
     if [ -f "$W/blob.pid" ] && [ -f "$W/blob.secret" ] && [ "$(cat "$W/blob.secret")" = "$secret" ]; then
       p=$(cat "$W/blob.pid"); if ps -o args= -p "$p" 2>/dev/null | grep -q 'blob-server.pl'; then
