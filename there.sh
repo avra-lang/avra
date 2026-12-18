@@ -32,6 +32,8 @@
 #   trunk-make <commit>                 its sources on stdin, a tar.gz in base64, taken once under a lock and built apart
 #                                       from any caller by the saved compiler and once more by what that made, under one lock:
 #                                       answered as `trunk`
+#   compiler <lane>                     the identity of the compiler its tree is built from: its source files and the
+#                                       compilers the disk stands behind the lane's own
 W=$HOME/warm; export LC_ALL=C
 LANES=${WARM_LANES:-/w/lanes}; FIRST=${WARM_FIRST:-/w/avra}; TEMP=${LANES%/*}/tmp; NAMED=${LANES%/*}/own; STORE=${LANES%/*}/store
 # The trunk's compilers, each under its commit, and `current`, the one built last, which every lane is given.
@@ -142,6 +144,35 @@ disowned() {
 own_dir() { case $2 in shared) ;; own) echo "$W/runs/$1/own" ;; own:*) echo "$NAMED/${2#own:}" ;; esac; }
 # The `.avra-cache` of each package of <lane>'s tree, from its root.
 caches() { (cd "$LANES/$1" && find packages -mindepth 2 -maxdepth 3 -type d -name .avra-cache -prune 2>/dev/null); }
+# The packages the compiler is built from, and the runtime it links: any of their files moved, the compiler is another, and
+# a package's `.avra-cache` another wrote is not this one's to read.
+COMPILER_SOURCES="packages/avra3/ packages/std-avra/ packages/std-c/ packages/std-cli/ packages/std-derive/ packages/std-engine/ packages/std-errors/ packages/std-grammar/ packages/std-graph/ packages/std-io/ packages/std-ir/ packages/std-json/ packages/std-link/ packages/std-meta/ packages/std-native/ packages/std-path/ packages/std-process/ packages/std-program/ packages/std-relation/ packages/std-syntax/ packages/std-test/ packages/std-text/ packages/std-time/ packages/std-toml/ packages/std-prelude/ runtime/"
+# <lane>'s compiler identity: the compiler-source lines of its tree's list, and a stamp of every compiler binary the disk
+# stands behind the lane's own (its trimmed copies and the trunk's builders); another binary is another unit shape.
+compiler_id() {
+  {
+    [ ! -f "$LANES/$1/.warm-list" ] || awk -v pre="$COMPILER_SOURCES" 'BEGIN { n = split(pre, a, " "); for (i = 1; i <= n; i++) p[a[i]] = 1 } { q = $0; sub(/^[^ ]* /, "", q); for (k in p) if (index(q, k) == 1) { print "src " $0; next } }' "$LANES/$1/.warm-list"
+    for d in "$LANES/$1/.warm-bin" "$TRUNKS"/*; do
+      [ -d "$d" ] || continue
+      for c in avra avra2 avra3; do
+        b="$d/$c"; [ -f "$b" ] || continue
+        printf 'bin %s %s\n' "$b" "$(perl -MTime::HiRes=stat -e 'my @s = stat shift; printf "%s %s %.6f %.6f", $s[1], $s[7], $s[9], $s[10]' "$b")"
+      done
+    done
+  } | LC_ALL=C sort | sha256sum | cut -c1-12
+}
+# <lane>'s package caches, and those of the own store <dir> where one is named, let go where the compiler its tree is built
+# from is not the one that wrote them; <id> is then written as the one that will.
+caches_by() { # <lane> <id> <own dir or empty>
+  [ "$(cat "$LANES/$1/.warm-compiler" 2>/dev/null)" = "$2" ] || {
+    for c in $(caches "$1"); do emptied "$LANES/$1/$c"; done
+    echo "$2" > "$LANES/$1/.warm-compiler"
+  }
+  [ -z "$3" ] || [ "$(cat "$3/.warm-compiler" 2>/dev/null)" = "$2" ] || {
+    [ ! -d "$3/caches" ] || emptied "$3/caches"
+    echo "$2" > "$3/.warm-compiler"
+  }
+}
 # <lane>'s package caches set by under <run>, and those its own store <dir> holds put in their place. Under a store that
 # judges again, a copy of them as they were is caught first, once a name, so what judged red there can be read after.
 set_by() {
@@ -245,6 +276,7 @@ case $1 in
   store-install) src="$STORE/wisp2-build/$2/avra3"; dest=$3; [ -x "$src" ] || exit 0; mkdir -p "$(dirname "$dest")"; cp -p "$src" "$dest.next" && chmod +x "$dest.next" && mv "$dest.next" "$dest" && echo yes ;;
   store-put) k=$2; d=$STORE/wisp2-build/$k; t=$STORE/wisp2-build/.tmp.$k.$$; rm -rf "$t"; mkdir -p "$t" "$STORE/wisp2-build" && tar xf - -C "$t" && chmod +x "$t/avra3" && { if [ ! -x "$d/avra3" ]; then rm -rf "$d"; mv "$t" "$d"; else rm -rf "$t"; fi; } || { rm -rf "$t"; exit 1; } ;;
   store-clean) rm -f "$LANES/$2/$3" ;;
+  store-warm-save) k=$2; sw=$3; fmt=$4; saver=${5:-mine}; d=$STORE/wisp2-build/$k; o=$(own_dir x "$sw"); case $sw in own:*) s=$o/store ;; *) exit 0 ;; esac; [ -d "$s" ] || exit 0; mkdir -p "$d" || exit 1; rm -f "$d"/store.tgz.next."$saver".* "$d"/store.format.next."$saver".*; t="$d/store.tgz.next.$saver.$$"; f="$d/store.format.next.$saver.$$"; rm -f "$t" "$f"; if printf '%s\n' "$fmt" > "$f" && tar czf "$t" -C "$s" . && mv "$f" "$d/store.format" && mv "$t" "$d/store.tgz"; then :; else rm -f "$t" "$f"; exit 1; fi ;;
   blob-missing) id=$2; mkdir -p "$W/manifests" || exit 1; mf="$W/manifests/$id"; tmp="$W/manifests/.next.$$"
     if [ -f "$mf" ]; then cat >/dev/null; else gzip -dc > "$tmp" && mv "$tmp" "$mf" || { rm -f "$tmp"; exit 1; }; fi
     perl -e 'open my $m, "<", shift or die; my $b=shift; while (<$m>) { chomp; my ($mode,$bytes,$blob,$path)=split / /, $_, 4; next unless defined $blob && $blob =~ /^[0-9a-f]{40}$/; my $f="$b/".substr($blob,0,2)."/".substr($blob,2); print "$blob\n" unless -f $f && (-s $f) == $bytes; }' "$mf" "$W/blobs" | sort -u ;;
@@ -276,19 +308,19 @@ case $1 in
     recorded
     find . -mindepth 1 -depth -type d -empty -not -path './.git*' -delete 2>/dev/null
     echo ok ;;
-  blob-put) echo "bp0 ${1:-none} W=${W:-unset}" || true; mkdir -p "$W/blobs" || { echo "bp1-mkdir-fail" >&2; exit 1; }; echo "bp1" >&2; root="$W/blobs/.incoming.$$"; names="$W/.put-names.$$"; hashes="$W/.put-hashes.$$"; rm -rf "$root" "$names" "$hashes"; mkdir -p "$root" || { echo "bp2-mkdir-fail" >&2; exit 1; }; echo "bp2" >&2
-    tar xf - -C "$root" || { echo "blob-put: tar extract failed" >&2; rm -rf "$root"; exit 1; }; echo "bp3" >&2
+  blob-put) mkdir -p "$W/blobs" || exit 1; root="$W/blobs/.incoming.$$"; names="$W/.put-names.$$"; hashes="$W/.put-hashes.$$"; rm -rf "$root" "$names" "$hashes"; mkdir -p "$root" || exit 1
+    tar xf - -C "$root" || { echo "blob-put: tar extract failed" >&2; rm -rf "$root"; exit 1; }
     (cd "$root" && find . -type f -print | sed 's|^\./||' | LC_ALL=C sort) > "$names" || { rm -rf "$root" "$names"; exit 1; }
     n=$(wc -l < "$names" | tr -d ' ')
     if [ -s "$names" ]; then
-      (cd "$root" && git hash-object --no-filters --stdin-paths < "$names") > "$hashes" || { echo "blob-put: hash failed" >&2; rm -rf "$root" "$names" "$hashes"; exit 1; }
+      (cd "$root" && GIT_DIR=/nonexistent git hash-object --no-filters --stdin-paths < "$names") > "$hashes" || { echo "blob-put: hash failed" >&2; rm -rf "$root" "$names" "$hashes"; exit 1; }
       perl -e 'my ($root,$blobs,$names,$hashes)=@ARGV; open my $n,"<",$names or die; open my $h,"<",$hashes or die; my %made; while (defined(my $p=<$n>) && defined(my $id=<$h>)) { chomp $p; chomp $id; my $dir="$blobs/".substr($id,0,2); if (!$made{$dir}++) { mkdir $dir unless -d $dir; } my $dst="$dir/".substr($id,2); next if -e $dst; my $tmp="$dst.next.$$"; if (!rename("$root/$p",$tmp)) { system("cp","$root/$p",$tmp)==0 or die "copy $p"; } chmod 0444,$tmp; rename($tmp,$dst) or die "rename $dst"; }' "$root" "$W/blobs" "$names" "$hashes" || { rm -rf "$root" "$names" "$hashes"; exit 1; }
     fi
     (cd "$root" && find . -type l -print | sed 's|^\./||') > "$names" || { rm -rf "$root" "$names"; exit 1; }
     if [ -s "$names" ]; then
       while IFS= read -r p; do
         t=$(readlink "$root/$p") || exit 1
-        h=$(printf '%s' "$t" | git hash-object --stdin) || exit 1
+        h=$(printf '%s' "$t" | GIT_DIR=/nonexistent git hash-object --stdin) || exit 1
         d="$W/blobs/${h:0:2}/${h:2}"
         if [ ! -e "$d" ]; then mkdir -p "${d%/*}" && printf '%s' "$t" > "$d.next.$$" && chmod 0444 "$d.next.$$" && mv "$d.next.$$" "$d" || exit 1; fi
         n=$((n+1))
@@ -357,19 +389,19 @@ PL
     ' "$tmp" "$W/dumbpipe" "$ticket" "$wanted" > "$tmp.list" || { cat "$wanted"; rm -rf "$tmp" "$tmp.list" "$wanted"; exit 0; }
     (cd "$tmp" && find . -type f -print | sed 's|^\./||' | LC_ALL=C sort) > "$tmp.names"
     if [ -s "$tmp.names" ]; then
-      (cd "$tmp" && git hash-object --no-filters --stdin-paths < "$tmp.names") > "$tmp.hashes"
+      (cd "$tmp" && GIT_DIR=/nonexistent git hash-object --no-filters --stdin-paths < "$tmp.names") > "$tmp.hashes"
       paste -d '\t' "$tmp.names" "$tmp.hashes" > "$tmp.pairs"
       perl -e 'my ($tmp,$blobs,$pairs)=@ARGV; open my $p,"<",$pairs or die; my %made; while (<$p>) { chomp; my ($id,$h)=split /\t/, $_, 2; next unless defined $h; if ($h ne $id) { print "FAIL $id\n"; next; } my $dir="$blobs/".substr($id,0,2); if (!$made{$dir}++) { mkdir $dir unless -d $dir; } my $dst="$dir/".substr($id,2); next if -e $dst; my $tmpfile="$tmp/$id"; chmod 0444,$tmpfile; my $next="$dst.next.$$"; rename($tmpfile,$next) || die "move $id"; rename($next,$dst) || die "put $id"; }' "$tmp" "$W/blobs" "$tmp.pairs" >> "$tmp.list"
     fi
     grep '^FAIL ' "$tmp.list" | sed 's/^FAIL //'
     rm -rf "$tmp" "$tmp.list" "$tmp.names" "$tmp.hashes" "$tmp.pairs" "$wanted" ;;
-  store-warm-save) k=$2; sw=$3; saver=${4:-mine}; d=$STORE/wisp2-build/$k; o=$(own_dir x "$sw"); case $sw in own:*) s=$o/store ;; *) exit 0 ;; esac; [ -d "$s" ] || exit 0; mkdir -p "$d" || exit 1; rm -f "$d"/store.tgz.next."$saver".*; t="$d/store.tgz.next.$saver.$$"; rm -f "$t"; if tar czf "$t" -C "$s" .; then mv "$t" "$d/store.tgz"; else rm -f "$t"; exit 1; fi ;;
   store-get) k=$2; n=$3; cat "$STORE/wisp2-build/$k/$n" ;;
   store-warm-take) k=$2; sw=$3; o=$(own_dir x "$sw"); case $sw in own:*) s=$o/store ;; *) cat > /dev/null; exit 0 ;; esac; parent=$(dirname "$s"); mkdir -p "$parent" || exit 1; with_lock "${s}.lock" "$SELF" store-warm-restore "$k" "$sw" ;;
   store-warm-restore) k=$2; sw=$3; o=$(own_dir x "$sw"); s=$o/store; rm -rf "${s}.next."* "${s}.old."*; t="${s}.next.$$"; old="${s}.old.$$"; mkdir -p "$t" || exit 1; if tar xzf - -C "$t"; then [ ! -d "$s" ] || mv "$s" "$old"; if mv "$t" "$s"; then rm -rf "$old"; else { [ ! -e "$s" ] && [ -d "$old" ] && mv "$old" "$s"; }; rm -rf "$t"; exit 1; fi; else rm -rf "$t"; exit 1; fi ;;
   trunk) trunk_state "$2" ;;
   trunk-make) mkdir -p "$TRUNKS"; case $(trunk_state "$2") in Missing) trunk_held .claim.lock "$SELF" trunk_claimed "$2" ;; *) cat > /dev/null; trunk_state "$2" ;; esac ;;
   trunk_claimed) trunk_claimed "$2" ;;
+  compiler) compiler_id "$2" ;;
   trunk_locked) trunk_locked "$2" ;;
   trunk_built) trunk_built "$2" ;;
   take) laid; cd "$LANES/$2" && find . -maxdepth 1 \( -name .warm-id -o -name .warm-change -o -name .warm-meta \) -delete && mv .warm-list .warm-was && tar xf - || exit 1
@@ -384,6 +416,7 @@ PL
     case ${8:-shared} in shared|own|own:[0-9a-z]*) ;; *) echo "remote: no store \`$8\`" > "$r/err"; exit 2 ;; esac
     restored "$2"; for k in "$W/own" "$W/caught" "$NAMED"; do [ ! -d "$k" ] || find "$k" -mindepth 1 -maxdepth 1 -type d -mmin +$OWN_MINUTES | while read -r d; do emptied "$d"; done; done
     o=$(own_dir "$3" "${8:-shared}"); [ -z "$o" ] || { mkdir -p "$o/store" "$o/cache"; touch "$o"; }
+    caches_by "$2" "$(compiler_id "$2")" "$o"
     cat > "$r/begin" <<B
 export HOME=$HOME TMPDIR=$TEMP/$3 AVRA_STD=$LANES/$2/packages USER=$(id -un); mkdir -p "\$TMPDIR"
 [ ! -f /w/env ] || . /w/env
