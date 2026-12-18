@@ -327,7 +327,8 @@ PL
       if perl -MIO::Socket::INET -e "exit(IO::Socket::INET->new(PeerAddr=>'127.0.0.1:$port')?0:1)" && [ -s "$W/blob-pipe.log" ]; then echo ok; exit 0; fi
       sleep 0.05; i=$((i+1))
     done
-    [ -s "$W/blob-pipe.log" ] && echo ok || { echo "the blob pipe did not start" >&2; exit 1; } ;;
+    if perl -MIO::Socket::INET -e "exit(IO::Socket::INET->new(PeerAddr=>'127.0.0.1:$port')?0:1)"; then echo ok; exit 0; fi
+    echo "pipe=$(head -c 120 "$W/blob-pipe.log" 2>/dev/null) server=$(head -c 120 "$W/blob-server.log" 2>/dev/null) port=$port"; exit 1 ;;
   blob-fetch) secret=$2; mkdir -p "$W/blobs" || exit 1; wanted="$W/blobs/.wanted.$$"; cat > "$wanted" || exit 1
     if [ ! -s "$wanted" ]; then rm -f "$wanted"; exit 0; fi
     ticket=$(IROH_SECRET="$secret" "$W/dumbpipe" generate-ticket 2>/dev/null)
