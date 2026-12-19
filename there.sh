@@ -84,15 +84,14 @@ changed() {
   { cat "$r/left"; awk 'FILENAME == ARGV[1] { p = $0; sub(/^[^ ]* /, "", p); d[p]; next } { p = $0; sub(/^[^ ]* /, "", p) } p in d' "$r/came" .warm-list; } | LC_ALL=C sort -u > "$r/gone"
   [ -s "$r/came" ] || [ -s "$r/gone" ] || return 0
   cut -d' ' -f2- "$r/came" | tar cf "$r/files.tar" -T - || return 1
-  jq -nc --argjson octets "$(($(wc -c < "$r/files.tar")))" --arg was "$(cat .warm-id)" --arg tree "$1" --rawfile g "$r/gone" --rawfile c "$r/came" '{was:$was,octets:$octets,tree:$tree,gone:($g|split("\n")|map(select(.!=""))),came:($c|split("\n")|map(select(.!="")))}' > "$r/made.next"
+  jq -nc --argjson octets "$(($(wc -c < "$r/files.tar")))" --arg was "$(tip)" --arg tree "$1" --rawfile g "$r/gone" --rawfile c "$r/came" '{was:$was,octets:$octets,tree:$tree,gone:($g|split("\n")|map(select(.!=""))),came:($c|split("\n")|map(select(.!="")))}' > "$r/made.next"
   { LC_ALL=C sort -u .warm-list | comm -23 - "$r/gone"; cat "$r/came"; } | one_each > .warm-next || return 1
-  # the list, the id and the report stand together: a marker left by an interrupted commit is undone at the next lock
+  # the list and the report stand together: a marker left by an interrupted commit is undone at the next lock
   if [ -f .warm-list ]; then cp -p .warm-list .warm-list.prev; else : > .warm-list.prev; fi
-  if [ -f .warm-id ]; then cp -p .warm-id .warm-id.prev; else : > .warm-id.prev; fi
   if [ -f .warm-meta ]; then cp -p .warm-meta .warm-meta.prev; else : > .warm-meta.prev; fi
   printf '%s\n' "$r" > .warm-tx
-  mv .warm-next .warm-list && printf '%s\n' "$1" > .warm-id.next && mv .warm-id.next .warm-id && recorded && mv "$r/made.next" "$r/made" || return 1
-  rm -f .warm-tx .warm-list.prev .warm-id.prev .warm-meta.prev
+  mv .warm-next .warm-list && recorded "$1" && mv "$r/made.next" "$r/made" || return 1
+  rm -f .warm-tx .warm-list.prev .warm-meta.prev
 }
 # The compilers the disk holds, copied beside <lane>'s packages: one reads `@std` from the packages beside itself, so from
 # anywhere else a lane's change to one would be judged by the saved tree's.
@@ -274,20 +273,27 @@ begun() { i=0; until [ -s "$W/runs/$1/pid" ]; do sleep 0.02; i=$((i + 1)); [ $i 
 one_each() {
   awk '{ p = $0; sub(/^[^ ]* /, "", p); keep[p] = $0 } END { for (p in keep) print keep[p] }' | LC_ALL=C sort -u
 }
-# A changed() commit moves the list, the id and the report together: a marker left by an interrupted commit undoes it.
+# A changed() commit moves the list and the report together: a marker left by an interrupted commit undoes it.
 unsettled() {
   [ -f .warm-tx ] || return 0
   r=$(cat .warm-tx)
   if [ -f .warm-list.prev ]; then mv .warm-list.prev .warm-list; else rm -f .warm-list; fi
-  if [ -f .warm-id.prev ]; then mv .warm-id.prev .warm-id; else rm -f .warm-id; fi
   if [ -f .warm-meta.prev ]; then mv .warm-meta.prev .warm-meta; else rm -f .warm-meta; fi
   [ -z "$r" ] || rm -f "$r/made" "$r/made.next"
-  rm -f .warm-list.prev .warm-id.prev .warm-meta.prev .warm-list.next .warm-id.next .warm-tx
+  rm -f .warm-list.prev .warm-meta.prev .warm-list.next .warm-tx
 }
 # A take cut short leaves files that may be neither the old nor the new: they are struck from the list, so are sent again.
 mended() {
   [ ! -f .warm-was ] || { { [ -f .warm-change ] && cut -c2- .warm-change | cut -d' ' -f2- || :; } | sort -u > .warm-paths
     awk 'FILENAME == ARGV[1] { d[$0]; next } { p = $0; sub(/^[^ ]* /, "", p) } !(p in d)' .warm-paths .warm-was | one_each > .warm-next && mv .warm-next .warm-list && find . -maxdepth 1 -name .warm-was -delete; }
+}
+# The tree id an older driver compares its sent record with: what the list stood for when it was laid, kept as the
+# first line of .warm-meta, not a second mark file; a tree laid by an older host still names it in .warm-id.
+tip() {
+  local t=
+  if [ -f .warm-meta ]; then t=$(sed -n 's/^@tip //p' .warm-meta | head -n 1); fi
+  if [ -z "$t" ] && [ -f .warm-id ]; then t=$(cat .warm-id); fi
+  printf '%s' "$t"
 }
 # The entries of .warm-list whose file still stands here unchanged, by the identity recorded when the tree was laid:
 # a missing, replaced or edited file is left out, so it is sent again. Called only where .warm-meta stands: a tree with no
@@ -295,7 +301,7 @@ mended() {
 standing() {
   perl -MTime::HiRes=stat,lstat -e '
     my $meta = shift; my %was;
-    if (-f $meta) { open my $m, "<", $meta or die; while (<$m>) { chomp; my ($s,$mt,$i,$c,$p) = split / /, $_, 5; $was{$p} = "$s $mt $i $c" if defined $p } }
+    if (-f $meta) { open my $m, "<", $meta or die; while (<$m>) { chomp; next if /^@tip /; my ($s,$mt,$i,$c,$p) = split / /, $_, 5; $was{$p} = "$s $mt $i $c" if defined $p } }
     while (<>) { chomp; my ($h,$p) = split / /, $_, 2; next unless defined $p;
       my @s = lstat($p); next unless @s && ((($s[2] & 0170000) == 0100000) || (($s[2] & 0170000) == 0120000));
       print "$_\n" if exists $was{$p} && "$s[7] ".sprintf("%.6f",$s[9])." $s[1] ".sprintf("%.6f",$s[10]) eq $was{$p} }' .warm-meta .warm-list
@@ -312,11 +318,15 @@ hashed() {
 }
 # What a lane's tree holds of its list: by the identity recorded when it was laid, else by its content.
 holding() { if [ -f .warm-meta ]; then standing; else hashed; fi; }
-# The size, time, inode and change time of each listed file that stands, so a later level sees any edit, old time or not.
+# The size, time, inode and change time of each listed file that stands, so a later level sees any edit, old time or not;
+# the tree id, when one is given, else the one already standing.
 recorded() {
-  perl -MTime::HiRes=stat,lstat -e '
-    while (<>) { chomp; my ($h,$p) = split / /, $_, 2; next unless defined $p;
-      my @s = lstat($p); print @s && ((($s[2] & 0170000) == 0100000) || (($s[2] & 0170000) == 0120000)) ? join(" ", $s[7], sprintf("%.6f",$s[9]), $s[1], sprintf("%.6f",$s[10]), $p)."\n" : "0 0 0 0 $p\n" }' .warm-list | sort > .warm-meta.next && mv .warm-meta.next .warm-meta
+  local t=${1:-$(tip)}
+  { [ -z "$t" ] || printf '@tip %s\n' "$t"
+    perl -MTime::HiRes=stat,lstat -e '
+      while (<>) { chomp; my ($h,$p) = split / /, $_, 2; next unless defined $p;
+        my @s = lstat($p); print @s && ((($s[2] & 0170000) == 0100000) || (($s[2] & 0170000) == 0120000)) ? join(" ", $s[7], sprintf("%.6f",$s[9]), $s[1], sprintf("%.6f",$s[10]), $p)."\n" : "0 0 0 0 $p\n" }' .warm-list | sort
+  } > .warm-meta.next && mv .warm-meta.next .warm-meta && rm -f .warm-id
 }
 # Every untracked path the list does not name and git does not ignore gone, and the directories it alone held.
 pruned() {
@@ -414,7 +424,7 @@ case $1 in
     cd "$d" && unsettled && mended && { [ ! -f .warm-list ] || one_each < .warm-list > .warm-next && mv .warm-next .warm-list; } && touch .warm-list
     # always what is held, never a name: the list becomes what is held, so a file the client no longer has is pruned and
     # one that drifted is sent again
-    holding | one_each > .warm-next && mv .warm-next .warm-list && recorded && rm -f .warm-id && pruned && jq -Rnc '{tag:"Differs",files:[inputs]}' .warm-list ;;
+    holding | one_each > .warm-next && mv .warm-next .warm-list && recorded && pruned && jq -Rnc '{tag:"Differs",files:[inputs]}' .warm-list ;;
   place) shift; placed "$@" ;;
   check) shift; refused "$@" ;;
   set_by|put_back) "$1" "$2" "$3" "$4" ;;
@@ -435,16 +445,15 @@ case $1 in
   take) laid; run_held "$2" "$SELF" take_locked "$2" "$3" ;;
   take_locked) lane_held "$2" "$SELF" take_own "$2" "$3" ;;
   take_own) cd "$LANES/$2" || exit 1; seen "$2"; unsettled
-    find . -maxdepth 1 \( -name .warm-id -o -name .warm-change -o -name .warm-meta \) -delete && mv .warm-list .warm-was && tar xf - || exit 1
+    find . -maxdepth 1 \( -name .warm-change -o -name .warm-meta \) -delete && mv .warm-list .warm-was && tar xf - || exit 1
     grep '^-' .warm-change | cut -c2- | LC_ALL=C sort -u > .warm-gone; grep '^+' .warm-change | cut -c2- | LC_ALL=C sort -u > .warm-new
     comm -23 <(cut -d' ' -f2- .warm-gone | LC_ALL=C sort -u) <(cut -d' ' -f2- .warm-new | LC_ALL=C sort -u) | perl -ne 'chomp; unlink; while (s{/[^/]*$}{}) { rmdir or last }'
-    { LC_ALL=C sort -u .warm-was | comm -23 - .warm-gone; cat .warm-new; } | one_each > .warm-next && mv .warm-next .warm-list && printf '%s\n' "$3" > .warm-id.next && mv .warm-id.next .warm-id && find . -maxdepth 1 -name .warm-was -delete
-    recorded
+    { LC_ALL=C sort -u .warm-was | comm -23 - .warm-gone; cat .warm-new; } | one_each > .warm-next && mv .warm-next .warm-list && recorded "$3" && find . -maxdepth 1 -name .warm-was -delete
     pruned ;;
   changed_own) cd "$LANES/$2" || exit 1; unsettled; changed "$3" ;;
   checked_own) cd "$LANES/$2" || { echo "the lane tree cannot be entered"; exit 1; }; unsettled
     [ -f .warm-meta ] && [ -f .warm-list ] || exit 0
-    awk 'FILENAME == ARGV[1] { p = $0; sub(/^[^ ]* [^ ]* [^ ]* [^ ]* /, "", p); seen[p] = 1; next } { p = $0; sub(/^[^ ]* /, "", p) } p in seen' .warm-meta .warm-list > "$W/.checked.$$"
+    awk 'FILENAME == ARGV[1] { if ($0 ~ /^@tip /) next; p = $0; sub(/^[^ ]* [^ ]* [^ ]* [^ ]* /, "", p); seen[p] = 1; next } { p = $0; sub(/^[^ ]* /, "", p) } p in seen' .warm-meta .warm-list > "$W/.checked.$$"
     comm -23 <(LC_ALL=C sort -u "$W/.checked.$$") <(standing | LC_ALL=C sort -u) | cut -d' ' -f2-
     rm -f "$W/.checked.$$" ;;
   go) [ ! -e "$W/ending" ] || exit 255
