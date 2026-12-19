@@ -3,7 +3,8 @@
 # /w/lanes/<lane>, and it runs one line at a time. A run is the runner's own: it goes on whoever listens, what it says and
 # the status it ends by are kept, and a client that lost the connection reads on from where it was.
 #   up                                  0 unless this runner is ending, when the next command belongs to another
-#   host                                the published host commit this runner booted from
+#   host                                the published host commit this runner booted from (display; never judged)
+#   protocol                            the host protocol number this runner and driver must share
 #   status                              what runs here and what is free, as JSON
 #   level <lane> <id> <token> <room>    a place taken for the lane under <token>, `share` or `whole`, and its tree told:
 #                                       `Differs` and the files it holds, read there; <id> is not trusted.
@@ -54,6 +55,9 @@ RUN_MINUTES=${WARM_RUN_MINUTES:-30}
 CAUGHT=3
 # How many MB of the disk stand free where a run may begin.
 FLOOR=${WARM_FLOOR:-5120}
+# The host protocol a driver and runner must share; bump only when an older driver or runner would mis-read the other,
+# and move pool.av's HOST_PROTOCOL_MIN with it in the same commit.
+HOST_PROTOCOL=1
 # An answer by its name, as `remote/wire.av` reads it.
 said() { echo "{\"tag\":\"$1\"}"; }
 # The disk is there; a runner without one after a minute is as good as gone.
@@ -398,6 +402,7 @@ place_asked() { with_lock "$W/deciding.lock" "$SELF" check "$@"; }
 case $1 in
   up) [ ! -e "$W/ending" ] ;;
   host) cat "$W/host_commit" 2>/dev/null ;;
+  protocol) printf '%s\n' "$HOST_PROTOCOL" ;;
   status)
     left_at=$(cat "$W/leaves_at" 2>/dev/null || echo $((19800 + $(cat "$W/began"))))
     echo "{\"lanes\":[$(held | awk '!s[$1]++ { printf "%s{\"lane\":\"%s\",\"room\":\"%s\",\"run\":\"%s\"}", (n++ ? "," : ""), $1, $2, $3 }')],\"free_mb\":$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 0),\"disk_mb\":$(free_mb),\"load\":\"$(cut -d' ' -f1 /proc/loadavg 2>/dev/null)\",\"left_s\":$((left_at - $(date +%s))),\"leaving\":$([ -e "$W/leaving" ] && echo true || echo false)}" ;;
