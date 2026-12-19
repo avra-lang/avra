@@ -451,6 +451,21 @@ placed() { # <lane> <token> <room>
 }
 # What a place request is told, read-only, under the deciding lock, so a second round hears Busy before waiting on a run.
 place_asked() { with_lock "$W/deciding.lock" "$SELF" check "$@"; }
+# <key>'s compiler build put in the official store from a tar on stdin. Each failing step says what failed on stderr, with
+# the key and the disk's room where a write failed, so the driver can say why the compiler did not arrive.
+store_put() {
+  local k=$1 d t
+  d="$STORE/wisp2-build/$k"; t="$STORE/wisp2-build/.tmp.$k.$$"
+  rm -rf "$t"
+  if ! mkdir -p "$t" "$STORE/wisp2-build"; then echo "store-put $k: could not make $STORE/wisp2-build ($(free_mb) MB free)" >&2; rm -rf "$t"; exit 1; fi
+  if ! tar xf - -C "$t"; then echo "store-put $k: could not unpack the compiler archive into $t" >&2; rm -rf "$t"; exit 1; fi
+  if ! chmod +x "$t/avra3"; then echo "store-put $k: the archive holds no avra3 or it could not be made executable" >&2; rm -rf "$t"; exit 1; fi
+  if [ ! -x "$d/avra3" ]; then
+    if ! { rm -rf "$d" && mv "$t" "$d"; }; then echo "store-put $k: could not put $d in place ($(free_mb) MB free)" >&2; rm -rf "$t"; exit 1; fi
+  else
+    rm -rf "$t"
+  fi
+}
 case $1 in
   up) [ ! -e "$W/ending" ] ;;
   host) cat "$W/host_commit" 2>/dev/null ;;
@@ -472,7 +487,7 @@ case $1 in
   set_by|put_back) "$1" "$2" "$3" "$4" ;;
   store-have) d="$STORE/wisp2-build/$2"; [ -x "$d/avra3" ] && { touch "$d"; echo yes; } || echo no ;;
   store-install) src="$STORE/wisp2-build/$2/avra3"; dest=$3; [ -x "$src" ] || exit 0; mkdir -p "$(dirname "$dest")"; cp -p "$src" "$dest.next" && chmod +x "$dest.next" && mv "$dest.next" "$dest" && touch "$STORE/wisp2-build/$2" && echo yes ;;
-  store-put) k=$2; d=$STORE/wisp2-build/$k; t=$STORE/wisp2-build/.tmp.$k.$$; rm -rf "$t"; mkdir -p "$t" "$STORE/wisp2-build" && tar xf - -C "$t" && chmod +x "$t/avra3" && { if [ ! -x "$d/avra3" ]; then rm -rf "$d"; mv "$t" "$d"; else rm -rf "$t"; fi; } || { rm -rf "$t"; exit 1; } ;;
+  store-put) store_put "$2" ;;
   store-clean) rm -f "$LANES/$2/$3" ;;
   store-warm-save) k=$2; sw=$3; fmt=$4; d=$STORE/wisp2-build/$k; o=$(own_dir x "$sw"); case $sw in own:*) s=$o/store ;; *) exit 0 ;; esac; [ -d "$s" ] || exit 0; mkdir -p "$d" || exit 1; rm -f "$d"/store.tgz.next.* "$d"/store.format.next.*; t="$d/store.tgz.next.$$"; f="$d/store.format.next.$$"; rm -f "$t" "$f"; if printf '%s\n' "$fmt" > "$f" && tar czf "$t" -C "$s" . && mv "$f" "$d/store.format" && mv "$t" "$d/store.tgz"; then :; else rm -f "$t" "$f"; exit 1; fi ;;
   store-get) k=$2; n=$3; cat "$STORE/wisp2-build/$k/$n" ;;
