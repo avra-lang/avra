@@ -224,6 +224,17 @@ emptied() { i=0; while [ -d "$1" ] && ! find "$1" -delete 2>/dev/null && [ $i -l
 swept() { for t in "$TEMP"/*; do [ -f "$W/live/${t##*/}" ] || emptied "$t"; done; }
 # A lane was seen: what a runner may let go of once its disk is short.
 seen() { mkdir -p "$W/seen"; touch "$W/seen/$1"; }
+# The named stores that no live run names and nobody touched for OWN_MINUTES gone; `go` touches its store each run.
+stale_stores() {
+  local live d name
+  live=$(awk '$4 ~ /^own:/ { sub(/^own:/, "", $4); print $4 }' "$W"/live/* 2>/dev/null)
+  for d in "$NAMED"/*; do
+    [ -d "$d" ] || continue
+    name=${d##*/}
+    printf '%s\n' "$live" | grep -qxF "$name" && continue
+    [ -n "$(find "$d" -maxdepth 0 -mmin +$OWN_MINUTES 2>/dev/null)" ] && emptied "$d"
+  done
+}
 # The disk is short: what no run holds and nothing touched for its minutes gone, lanes first, then run files and stores.
 reclaimed() {
   local active d l stamp skip=${1:-}
@@ -248,7 +259,8 @@ reclaimed() {
     [ -d "$d" ] || continue
     [ -n "$(find "$d" -maxdepth 0 -mmin +$OWN_MINUTES 2>/dev/null)" ] && emptied "$d"
   done
-  for k in "$NAMED" "$W/own" "$W/caught"; do
+  stale_stores
+  for k in "$W/own" "$W/caught"; do
     [ ! -d "$k" ] || find "$k" -mindepth 1 -maxdepth 1 -type d -mmin +$OWN_MINUTES | while read -r d; do emptied "$d"; done
   done
 }
@@ -338,7 +350,7 @@ held() {
     [ -f "$r/status" ] && { rm -f "$f"; continue; }
     p=$(cat "$r/pid" 2>/dev/null)
     [ -z "$p" ] || kill -0 "$p" 2>/dev/null || { rm -f "$f"; continue; }
-    read -r ll rr lt < "$f"
+    read -r ll rr lt _st < "$f"
     echo "$ll $rr ${f##*/} $lt"
   done
   for f in "$W"/claims/*/*; do
@@ -432,8 +444,10 @@ case $1 in
     if [ -n "$bad" ]; then echo "remote: this runner's tree is not what was sent: ${bad}" > "$r/err"; echo "remote: this runner's tree is not what was sent: ${bad}"; echo 2 > "$r/status"; exit 2; fi
     equipped "$2"
     case ${8:-shared} in shared|own|own:[0-9a-z]*) ;; *) echo "remote: no store \`$8\`" > "$r/err"; exit 2 ;; esac
-    restored "$2"; for k in "$W/own" "$W/caught" "$NAMED"; do [ ! -d "$k" ] || find "$k" -mindepth 1 -maxdepth 1 -type d -mmin +$OWN_MINUTES | while read -r d; do emptied "$d"; done; done
+    restored "$2"
     o=$(own_dir "$3" "${8:-shared}"); [ -z "$o" ] || { mkdir -p "$o/store" "$o/cache"; touch "$o"; }
+    for k in "$W/own" "$W/caught"; do [ ! -d "$k" ] || find "$k" -mindepth 1 -maxdepth 1 -type d -mmin +$OWN_MINUTES | while read -r d; do emptied "$d"; done; done
+    stale_stores
     caches_by "$2" "$(compiler_id "$2")" "$o"
     cat > "$r/begin" <<B
 export HOME=$HOME TMPDIR=$TEMP/$3 AVRA_STD=$LANES/$2/packages USER=$(id -un); mkdir -p "\$TMPDIR"
@@ -453,7 +467,7 @@ exit \$s
 B
     # what the lane's runs before this made was asked for as they ended
     find "$W/runs" -path "*/$2-*/files.tar" -delete
-    echo "$2 $5 $7" > "$W/live/$3"; kept "$2" "$5" "$7"
+    echo "$2 $5 $7 ${8:-shared}" > "$W/live/$3"; kept "$2" "$5" "$7"
     set -m; bash "$0" body "$3" "$5" "$2" "$7" > /dev/null 2>&1 < /dev/null & echo $! > "$r/pid.next"; mv "$r/pid.next" "$r/pid"
     exec bash "$0" follow "$3" out 0 ;;
   body) r=$W/runs/$2; m="MemoryMax=7G"; s="MemorySwapMax=3G"; [ "$3" = share ] || { m="MemoryMax=15G"; s="MemorySwapMax=24G"; }
