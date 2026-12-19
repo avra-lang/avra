@@ -58,7 +58,7 @@ CAUGHT=3
 FLOOR=${WARM_FLOOR:-5120}
 # The host protocol a driver and runner must share; bump only when an older driver or runner would mis-read the other,
 # and move pool.av's HOST_PROTOCOL_MIN with it in the same commit.
-HOST_PROTOCOL=1
+HOST_PROTOCOL=2
 # An answer by its name, as `remote/wire.av` reads it.
 said() { echo "{\"tag\":\"$1\"}"; }
 # The disk is there; a runner without one after a minute is as good as gone.
@@ -486,7 +486,7 @@ case $1 in
   check) shift; refused "$@" ;;
   set_by|put_back) "$1" "$2" "$3" "$4" ;;
   store-have) d="$STORE/wisp2-build/$2"; [ -x "$d/avra3" ] && { touch "$d"; echo yes; } || echo no ;;
-  store-install) src="$STORE/wisp2-build/$2/avra3"; dest=$3; [ -x "$src" ] || exit 0; mkdir -p "$(dirname "$dest")"; cp -p "$src" "$dest.next" && chmod +x "$dest.next" && mv "$dest.next" "$dest" && touch "$STORE/wisp2-build/$2" && echo yes ;;
+  store-install) k=$2; if [ -n "$4" ]; then dest="$LANES/$3/$4"; else dest=$3; fi; src="$STORE/wisp2-build/$k/avra3"; [ -x "$src" ] || exit 0; mkdir -p "$(dirname "$dest")"; cp -p "$src" "$dest.next" && chmod +x "$dest.next" && mv "$dest.next" "$dest" && touch "$STORE/wisp2-build/$k" && echo yes ;;
   store-put) store_put "$2" ;;
   store-clean) rm -f "$LANES/$2/$3" ;;
   store-warm-save) k=$2; sw=$3; fmt=$4; d=$STORE/wisp2-build/$k; o=$(own_dir x "$sw"); case $sw in own:*) s=$o/store ;; *) exit 0 ;; esac; [ -d "$s" ] || exit 0; mkdir -p "$d" || exit 1; rm -f "$d"/store.tgz.next.* "$d"/store.format.next.*; t="$d/store.tgz.next.$$"; f="$d/store.format.next.$$"; rm -f "$t" "$f"; if printf '%s\n' "$fmt" > "$f" && tar czf "$t" -C "$s" . && mv "$f" "$d/store.format" && mv "$t" "$d/store.tgz"; then :; else rm -f "$t" "$f"; exit 1; fi ;;
