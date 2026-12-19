@@ -6,18 +6,20 @@
 #   status                              what runs here and what is free, as JSON
 #   level <lane> <id> <token> <room>    a place taken for the lane under <token>, `share` or `whole`, and its tree told:
 #                                       `Differs` and the files it holds, read there; <id> is not trusted.
+#                                       A live run of the lane stands first, so a sibling's level waits for its tree.
 #                                       `Busy` while the lane has a run or token of another round; `Full` where there is
 #                                       no room, or the disk is short once what ended runs left in it is gone
 #   take <lane> <id>                    a tar on stdin, its first member `.warm-change`: lines `-<hash> <path>` and
 #                                       `+<hash> <path>`; the tree is then the one called <id>
 #   go <lane> <run> <dir> <room> <line> <token> <store>
 #                                       the line, in base64, begun in <dir> of the tree as <run>, then `follow <run> out 0`;
+#                                       one run of a lane's tree at a time: a sibling waits while another stands live;
 #                                       the place is the lane's under <token> when it ends too, or given up where that is `-`
 #                                       <store> is `shared`; `own`, an empty one made for this run alone and gone with it; or
 #                                       `own:<name>`, one every run under <name> shares under /w so a save puts it by and a lay
 #                                       brings it to every runner, gone once unused for `OWN_MINUTES`.
 #                                       An own store holds every package's `.avra-cache` too: the lane's are set by meanwhile
-#   leave <lane> <token>                a place held so given up
+#   leave <lane> <token>                the place held under <token> given up, and no other
 #   follow <run> out|err <octets>       what it says past <octets>, until it ends: its status
 #   made <run>                          once it ends, what it changed of the tree, as JSON: the tree's id before and since, how much comes, and
 #                                       the lines gone and come
@@ -267,19 +269,26 @@ pruned() {
   comm -23 "$W/.there.$$" "$W/.known.$$" | while IFS= read -r p; do { [ -f "$p" ] || [ -L "$p" ]; } && rm -f "$p"; d=$(dirname "$p"); while [ "$d" != "." ] && rmdir "$d" 2>/dev/null; do d=$(dirname "$d"); done; done
   rm -f "$W/.known.$$" "$W/.there.$$"
 }
+# One run of <lane>'s tree at a time: the lock stands while its run body runs, whatever its caller does.
+run_held() { # <lane> <command...>
+  l=$W/locks/run.$1.lock; shift
+  mkdir -p "$W/locks"
+  perl -MFcntl=:flock -e '$^F = 1024; open my $f, ">>", shift or die; flock $f, LOCK_EX; exec "bash", @ARGV' "$l" "$@"
+}
 # Runs bash with the lock <name> held, the kernel's, so it is let go of however the holder ends.
 with_lock() {
   l=$1; shift
   perl -MFcntl=:flock -e '$^F = 1024; open my $f, ">>", shift or die; flock $f, LOCK_EX; $ENV{WARM_LOCK_FD} = fileno($f); exec "bash", @ARGV' "$l" "$@"
 }
-# A lane's tree is changed by one process at a time: take, level and a run's changed each hold its lock.
+# A lane's tree is changed by one process at a time: take, level and a run's changed each hold its lane lock,
+# and take and level wait on the lane's run lock too, so a sibling never rewrites the tree under a live run.
 lane_held() { # <lane> <command...>
   l=$W/locks/lane.$1.lock; shift
   mkdir -p "$W/locks"
   perl -MFcntl=:flock -e '$^F = 1024; open my $f, ">>", shift or die; flock $f, LOCK_EX; exec "bash", @ARGV' "$l" "$@"
 }
 # Who holds a place: lines `<lane> <room> <run or token> <token>`, a run's from live/, a lane's about to begin from
-# claims/; the run's line keeps its own name before the token that holds it.
+# claims/<lane>/<token>; the run's line keeps its own name before the token that holds it.
 held() {
   now=$(date +%s)
   for f in "$W"/live/*; do
@@ -291,10 +300,27 @@ held() {
     read -r ll rr lt < "$f"
     echo "$ll $rr ${f##*/} $lt"
   done
-  for f in "$W"/claims/*; do [ ! -f "$f" ] || { read -r room token at < "$f"; [ $((now - at)) -gt $KEPT ] || echo "${f##*/} $room $token $token"; }; done
+  for f in "$W"/claims/*/*; do
+    [ -f "$f" ] || continue
+    read -r ll rr lt at < "$f"
+    case $at in '' | *[!0-9]*) continue ;; esac
+    [ $((now - at)) -gt $KEPT ] || echo "$ll $rr $lt $lt"
+  done
 }
-# The place of <lane> held from now under <token>, or given up where that is `-`.
-kept() { if [ "$3" = - ]; then find "$W/claims/$1" -delete 2>/dev/null; else mkdir -p "$W/claims"; echo "$2 $3 $(date +%s)" > "$W/claims/$1"; fi; }
+# The place of <lane> held from now under <token>, or the lane's own place given up where that is `-`.
+kept() { if [ "$3" = - ]; then given_up "$1"; else mkdir -p "$W/claims/$1"; echo "$1 $2 $3 $(date +%s)" > "$W/claims/$1/$3"; fi; }
+# The lane's own place given up, keeping each sibling worker's `-<n>` token.
+given_up() {
+  for f in "$W"/claims/"$1"/*; do
+    [ ! -f "$f" ] || { printf '%s\n' "${f##*/}" | grep -Eq -- '-[0-9]+$' || rm -f "$f"; }
+  done
+  rmdir "$W/claims/$1" 2>/dev/null || :
+  return 0
+}
+# The place of <lane> under <token> gone, and no other.
+unclaimed() { rm -f "$W/claims/$1/$2"; rmdir "$W/claims/$1" 2>/dev/null || :; return 0; }
+# Every place of <lane> gone.
+cleared() { find "$W/claims/$1" -delete 2>/dev/null; return 0; }
 # One client at a time decides who has a place: the lock is the kernel's, so it is let go of however its holder ends.
 claimed() { perl -MFcntl=:flock -e '$^F = 9; open my $f, ">>", shift or die; flock $f, LOCK_EX; exec "bash", @ARGV' "$W/deciding.lock" "$0" place "$@"; }
 placed() { # <lane> <token> <room>
@@ -313,7 +339,8 @@ case $1 in
   status)
     left_at=$(cat "$W/leaves_at" 2>/dev/null || echo $((19800 + $(cat "$W/began"))))
     echo "{\"lanes\":[$(held | awk '!s[$1]++ { printf "%s{\"lane\":\"%s\",\"room\":\"%s\",\"run\":\"%s\"}", (n++ ? "," : ""), $1, $2, $3 }')],\"free_mb\":$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 0),\"disk_mb\":$(free_mb),\"load\":\"$(cut -d' ' -f1 /proc/loadavg 2>/dev/null)\",\"left_s\":$((left_at - $(date +%s))),\"leaving\":$([ -e "$W/leaving" ] && echo true || echo false)}" ;;
-  level) [ ! -e "$W/ending" ] || exit 255; laid; claimed "$2" "$4" "$5" || exit 0; touch "$W/used"; lane_held "$2" "$SELF" level_own "$2" "$3" ;;
+  level) [ ! -e "$W/ending" ] || exit 255; laid; run_held "$2" "$SELF" level_locked "$2" "$3" "$4" "$5" ;;
+  level_locked) claimed "$2" "$4" "$5" || exit 0; touch "$W/used"; lane_held "$2" "$SELF" level_own "$2" "$3" ;;
   level_own) d=$LANES/$2
     # a lane new here starts as a copy of the tree the saved disk holds
     [ -d "$d" ] || { mkdir -p "$d"; [ ! -f "$FIRST/.warm-list" ] || { (cd "$FIRST" && cut -d' ' -f2- .warm-list | tar cf - -T - 2>/dev/null) | tar xf - -C "$d"; cp "$FIRST/.warm-list" "$d/"; }; }
@@ -337,7 +364,8 @@ case $1 in
   compiler) compiler_id "$2" ;;
   trunk_locked) trunk_locked "$2" ;;
   trunk_built) trunk_built "$2" ;;
-  take) laid; lane_held "$2" "$SELF" take_own "$2" "$3" ;;
+  take) laid; run_held "$2" "$SELF" take_locked "$2" "$3" ;;
+  take_locked) lane_held "$2" "$SELF" take_own "$2" "$3" ;;
   take_own) cd "$LANES/$2" || exit 1; unsettled
     find . -maxdepth 1 \( -name .warm-id -o -name .warm-change -o -name .warm-meta \) -delete && mv .warm-list .warm-was && tar xf - || exit 1
     grep '^-' .warm-change | cut -c2- | LC_ALL=C sort -u > .warm-gone; grep '^+' .warm-change | cut -c2- | LC_ALL=C sort -u > .warm-new
@@ -352,7 +380,10 @@ case $1 in
     comm -23 <(LC_ALL=C sort -u "$W/.checked.$$") <(standing | LC_ALL=C sort -u) | cut -d' ' -f2-
     rm -f "$W/.checked.$$" ;;
   go) [ ! -e "$W/ending" ] || exit 255
-    r=$W/runs/$3; mkdir -p "$r" "$W/live" "$LANES/$2/$4"; cat > "$r/in"; : > "$r/out"; : > "$r/err"; echo "$6" | base64 -d > "$r/line"
+    shift; r=$W/runs/$2; mkdir -p "$r"; cat > "$r/in"
+    run_held "$1" "$SELF" go_own "$@" ;;
+  go_own) [ ! -e "$W/ending" ] || exit 255
+    r=$W/runs/$3; mkdir -p "$r" "$W/live" "$LANES/$2/$4"; : > "$r/out"; : > "$r/err"; echo "$6" | base64 -d > "$r/line"
     bad=$(lane_held "$2" "$SELF" checked_own "$2") || bad="the lane's list cannot be read"
     if [ -n "$bad" ]; then echo "remote: this runner's tree is not what was sent: ${bad}" > "$r/err"; echo "remote: this runner's tree is not what was sent: ${bad}"; echo 2 > "$r/status"; exit 2; fi
     equipped "$2"
@@ -397,8 +428,8 @@ B
     [ ! -f "$r/fault" ] || exit 1; cat "$r/made" 2>/dev/null || echo '{"was":"","octets":0,"tree":"","gone":[],"came":[]}' ;;
   files) cat "$W/runs/$2/files.tar" ;;
   ended) r=$W/runs/$2; if [ -f "$r/status" ]; then echo "{\"tag\":\"Ended\",\"status\":$(cat "$r/status")}"; elif [ -s "$r/pid" ] && kill -0 "$(cat "$r/pid")" 2>/dev/null; then said Running; else said Never; fi ;;
-  leave) read -r room token at < "$W/claims/$2"; [ "$token" != "$3" ] || kept "$2" share - ;;
-  cancel) kept "$2" share -; for f in "$W"/live/*; do [ ! -f "$f" ] || [ "$(cut -d' ' -f1 "$f")" != "$2" ] || ended "${f##*/}"; done ;;
+  leave) unclaimed "$2" "$3" ;;
+  cancel) cleared "$2"; for f in "$W"/live/*; do [ ! -f "$f" ] || [ "$(cut -d' ' -f1 "$f")" != "$2" ] || ended "${f##*/}"; done ;;
   stop) touch "$W/ending" "$W/down"; while kill -0 "$(cat "$W/sshd.pid")" 2>/dev/null; do sleep 0.1; done ;;
   save) laid; rsync -a --delete --exclude="/.warm-bin" --filter="P /build/***" --filter="P /packages/*/build/***" "$LANES/$2/" "$FIRST/" || exit 1; touch "$W/asked"; sleep 0.01; touch "$W/save"; tail -n 0 -f "$W/boot.log" & while [ -f "$W/save" ]; do sleep 0.2; done; kill $!; [ "$W/saved" -nt "$W/asked" ] ;;
 esac

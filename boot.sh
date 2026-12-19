@@ -43,9 +43,9 @@ serving() {
   fi
   [ ! -e "$W/short" ] && return 0
   [ -n "$(ls "$W"/live 2>/dev/null)" ] && return 0
-  for f in "$W"/claims/*; do
+  for f in "$W"/claims/*/*; do
     [ -f "$f" ] || continue
-    read -r _ _ at < "$f"; case $at in '' | *[!0-9]*) continue ;; esac
+    read -r _ _ _ at < "$f"; case $at in '' | *[!0-9]*) continue ;; esac
     [ $(( $(date +%s) - at )) -le 120 ] && return 0
   done
   return 1
@@ -87,7 +87,10 @@ pruned() {
     xargs -r -P 4 -I{} curl -fsS --retry 3 -X DELETE -H @"$W/auth" "https://api.github.com/repos/$REPO/releases/assets/{}" || said "save: an old part stands still"
 }
 # Whether a lane has a run here or a place held for one about to begin.
-in_use() { for f in "$W"/live/*; do [ ! -f "$f" ] || [ "$(cut -d' ' -f1 "$f")" != "$1" ] || return 0; done; [ -f "$W/claims/$1" ]; }
+in_use() { for f in "$W"/live/*; do [ ! -f "$f" ] || [ "$(cut -d' ' -f1 "$f")" != "$1" ] || return 0; done
+  for f in "$W"/claims/*/*; do [ ! -f "$f" ] || { read -r l _ _ _ < "$f"; [ "$l" != "$1" ] || return 0; }; done
+  return 1
+}
 # What a save keeps of the disk: the tree a lane starts as, every store and cache a compiler keeps its answers in, the env,
 # and the trunk's compilers; never a lane's own tree or a run's temporary files. A lane with a run or a place keeps its
 # tree, and while a run is live the stores stand as they are. The stores are never pruned: a fresh runner that lost their
