@@ -75,7 +75,7 @@ changed() {
   git --git-dir="$W/ignore/.git" --work-tree=. ls-files -o --exclude-standard -z 2>/dev/null | perl -MTime::HiRes=stat,lstat -e '
     my ($list, $began, $r) = @ARGV; my $t = (stat $began)[9]; my (%was, %new);
     open my $l, "<", $list or die; while (<$l>) { chomp; $was{(split / /, $_, 2)[1]} = $_ }
-    { local $/ = "\0"; while (<STDIN>) { chomp; $new{$_} = 1 unless exists $was{$_} || m{/$|\n|^\.warm-} } }
+    { local $/ = "\0"; while (<STDIN>) { chomp; $new{$_} = 1 unless exists $was{$_} || m{/$|\n|^\.warm-|^wisp-bin-} } }
     open my $look, ">", "$r/look"; open my $left, ">", "$r/left";
     for (sort keys %was) { my @s = lstat; if (!@s) { print $left "$was{$_}\n" } elsif (($s[2] & 0170000) == 0100000 && $s[10] > $t) { print $look "$_\n" } }
     for (sort keys %new) { my @s = lstat; print $look "$_\n" if @s && ($s[2] & 0170000) == 0100000 }' .warm-list "$r/begin" "$r" || return 1
@@ -509,6 +509,7 @@ case $1 in
     pruned ;;
   changed_own) cd "$LANES/$2" || exit 1; unsettled; changed "$3" ;;
   checked_own) cd "$LANES/$2" || { echo "the lane tree cannot be entered"; exit 1; }; unsettled
+    if [ -f .warm-list ] && grep -q ' wisp-bin-' .warm-list; then grep -v ' wisp-bin-' .warm-list > "$W/.warm-next.$$" && mv "$W/.warm-next.$$" .warm-list; fi
     [ -f .warm-meta ] && [ -f .warm-list ] || exit 0
     awk 'FILENAME == ARGV[1] { if ($0 ~ /^@tip /) next; p = $0; sub(/^[^ ]* [^ ]* [^ ]* [^ ]* /, "", p); seen[p] = 1; next } { p = $0; sub(/^[^ ]* /, "", p) } p in seen' .warm-meta .warm-list > "$W/.checked.$$"
     comm -23 <(LC_ALL=C sort -u "$W/.checked.$$") <(standing | LC_ALL=C sort -u) | cut -d' ' -f2-
