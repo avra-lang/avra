@@ -376,7 +376,8 @@ unclaimed() { rm -f "$W/claims/$1/$2"; rmdir "$W/claims/$1" 2>/dev/null || :; re
 cleared() { find "$W/claims/$1" -delete 2>/dev/null; return 0; }
 # One client at a time decides who has a place: the lock is the kernel's, so it is let go of however its holder ends.
 claimed() { perl -MFcntl=:flock -e '$^F = 9; open my $f, ">>", shift or die; flock $f, LOCK_EX; exec "bash", @ARGV' "$W/deciding.lock" "$0" place "$@"; }
-placed() { # <lane> <token> <room>
+# What a place request would be told before anything is kept: `Full` where leaving or no room, `Busy` for another round of the lane.
+refused() { # <lane> <token> <room>
   [ ! -e "$W/leaving" ] || { said Full; return 1; }
   all=$(held)
   echo "$all" | awk -v l="$1" -v t="$2" '
@@ -384,17 +385,23 @@ placed() { # <lane> <token> <room>
     $1 == l && $4 != t && rb($4) != rb(t) { f = 1 }
     END { exit !f }' && { said Busy; return 1; }
   echo "$all" | awk -v l="$1" -v w="$3" -v n=$ROOM 'NF && $1 != l { s[$1]; if ($2 == "whole") x = 1 } END { for (k in s) c++; exit !(x || (w == "whole" ? c > 0 : c >= n)) }' && { said Full; return 1; }
+  return 0
+}
+placed() { # <lane> <token> <room>
+  refused "$1" "$2" "$3" || return 1
   seen "$1"
   [ "$(free_mb)" -ge "$FLOOR" ] || { swept; reclaimed "$1"; [ "$(free_mb)" -ge "$FLOOR" ]; } || { said Full; return 1; }
   kept "$1" "$3" "$2"
 }
+# What a place request is told, read-only, under the deciding lock, so a second round hears Busy before waiting on a run.
+place_asked() { with_lock "$W/deciding.lock" "$SELF" check "$@"; }
 case $1 in
   up) [ ! -e "$W/ending" ] ;;
   host) cat "$W/host_commit" 2>/dev/null ;;
   status)
     left_at=$(cat "$W/leaves_at" 2>/dev/null || echo $((19800 + $(cat "$W/began"))))
     echo "{\"lanes\":[$(held | awk '!s[$1]++ { printf "%s{\"lane\":\"%s\",\"room\":\"%s\",\"run\":\"%s\"}", (n++ ? "," : ""), $1, $2, $3 }')],\"free_mb\":$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 0),\"disk_mb\":$(free_mb),\"load\":\"$(cut -d' ' -f1 /proc/loadavg 2>/dev/null)\",\"left_s\":$((left_at - $(date +%s))),\"leaving\":$([ -e "$W/leaving" ] && echo true || echo false)}" ;;
-  level) [ ! -e "$W/ending" ] || exit 255; seen "$2"; laid; run_held "$2" "$SELF" level_locked "$2" "$3" "$4" "$5" ;;
+  level) [ ! -e "$W/ending" ] || exit 255; seen "$2"; laid; place_asked "$2" "$4" "$5" || exit 0; run_held "$2" "$SELF" level_locked "$2" "$3" "$4" "$5" ;;
   level_locked) claimed "$2" "$4" "$5" || exit 0; touch "$W/used"; lane_held "$2" "$SELF" level_own "$2" "$3" ;;
   level_own) d=$LANES/$2; seen "$2"
     # a lane new here starts as a copy of the tree the saved disk holds
@@ -404,6 +411,7 @@ case $1 in
     # one that drifted is sent again
     holding | one_each > .warm-next && mv .warm-next .warm-list && recorded && rm -f .warm-id && pruned && jq -Rnc '{tag:"Differs",files:[inputs]}' .warm-list ;;
   place) shift; placed "$@" ;;
+  check) shift; refused "$@" ;;
   set_by|put_back) "$1" "$2" "$3" "$4" ;;
   store-have) d="$STORE/wisp2-build/$2"; [ -x "$d/avra3" ] && { touch "$d"; echo yes; } || echo no ;;
   store-install) src="$STORE/wisp2-build/$2/avra3"; dest=$3; [ -x "$src" ] || exit 0; mkdir -p "$(dirname "$dest")"; cp -p "$src" "$dest.next" && chmod +x "$dest.next" && mv "$dest.next" "$dest" && touch "$STORE/wisp2-build/$2" && echo yes ;;
