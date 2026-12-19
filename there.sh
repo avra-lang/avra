@@ -157,14 +157,21 @@ disowned() {
 own_dir() { case $2 in shared) ;; own) echo "$W/runs/$1/own" ;; own:*) echo "$NAMED/${2#own:}" ;; esac; }
 # The `.avra-cache` of each package of <lane>'s tree, from its root.
 caches() { (cd "$LANES/$1" && find packages -mindepth 2 -maxdepth 3 -type d -name .avra-cache -prune 2>/dev/null); }
-# The packages the compiler is built from, and the runtime it links: any of their files moved, the compiler is another, and
-# a package's `.avra-cache` another wrote is not this one's to read.
-COMPILER_SOURCES="packages/avra3/ packages/std-avra/ packages/std-c/ packages/std-cli/ packages/std-derive/ packages/std-engine/ packages/std-errors/ packages/std-grammar/ packages/std-graph/ packages/std-io/ packages/std-ir/ packages/std-json/ packages/std-link/ packages/std-meta/ packages/std-native/ packages/std-path/ packages/std-process/ packages/std-program/ packages/std-relation/ packages/std-syntax/ packages/std-test/ packages/std-text/ packages/std-time/ packages/std-toml/ packages/std-prelude/ runtime/"
-# <lane>'s compiler identity: the compiler-source lines of its tree's list, and a stamp of every compiler binary the disk
-# stands behind the lane's own (its trimmed copies and the trunk's builders); another binary is another unit shape.
+# The packages a lane that predates `tools/compiler-sources.sh` is built from, its cache identity read from these.
+COMPILER_SOURCES_OLD="packages/avra3/ packages/std-avra/ packages/std-c/ packages/std-cli/ packages/std-derive/ packages/std-engine/ packages/std-errors/ packages/std-grammar/ packages/std-graph/ packages/std-io/ packages/std-ir/ packages/std-json/ packages/std-link/ packages/std-meta/ packages/std-native/ packages/std-path/ packages/std-process/ packages/std-program/ packages/std-relation/ packages/std-syntax/ packages/std-test/ packages/std-text/ packages/std-time/ packages/std-toml/ packages/std-prelude/ runtime/"
+# The compiler-source lines of the tree's list come from the tree's one definition (`tools/compiler-sources.sh`), and a
+# stamp of every compiler binary the disk stands behind the lane's own (its trimmed copies and the trunk's builders);
+# another source generation or another binary is another unit shape, so a package cache written by one is not the other's.
+# <lane>'s compiler identity.
 compiler_id() {
   {
-    [ ! -f "$LANES/$1/.warm-list" ] || awk -v pre="$COMPILER_SOURCES" 'BEGIN { n = split(pre, a, " "); for (i = 1; i <= n; i++) p[a[i]] = 1 } { q = $0; sub(/^[^ ]* /, "", q); for (k in p) if (index(q, k) == 1) { print "src " $0; next } }' "$LANES/$1/.warm-list"
+    if [ -f "$LANES/$1/tools/compiler-sources.sh" ]; then
+      [ ! -f "$LANES/$1/.warm-list" ] ||
+        (cd "$LANES/$1" && sh tools/compiler-sources.sh filter-warm . < .warm-list | sed 's/^/src /')
+    else
+      [ ! -f "$LANES/$1/.warm-list" ] ||
+        awk -v pre="$COMPILER_SOURCES_OLD" 'BEGIN { n = split(pre, a, " "); for (i = 1; i <= n; i++) p[a[i]] = 1 } { q = $0; sub(/^[^ ]* /, "", q); for (k in p) if (index(q, k) == 1) { print "src " $0; next } }' "$LANES/$1/.warm-list"
+    fi
     for d in "$LANES/$1/.warm-bin" "$TRUNKS"/*; do
       [ -d "$d" ] || continue
       for c in avra avra2 avra3; do
