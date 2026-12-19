@@ -45,7 +45,7 @@ TRUNKS=${WARM_TRUNKS:-/w/trunk}
 # This script, wherever it is run from: what a run calls back into stands elsewhere.
 case $0 in */*) SELF=$(cd "${0%/*}" && pwd)/${0##*/} ;; *) SELF=$PWD/$0 ;; esac
 # How many lanes run here at once, and how many seconds a place is kept for one that has not begun.
-ROOM=1; KEPT=120
+ROOM=1; KEPT=120; SHARE_LEFT=300; WHOLE_LEFT=1800
 # How long a named store nothing uses stands, and a compiler's own root under a machine store no process marked used.
 OWN_MINUTES=360
 ROOT_MINUTES=${WARM_ROOT_MINUTES:-360}
@@ -441,7 +441,12 @@ refused() { # <lane> <token> <room>
 placed() { # <lane> <token> <room>
   refused "$1" "$2" "$3" || return 1
   seen "$1"
-  [ "$(free_mb)" -ge "$FLOOR" ] || { swept; reclaimed "$1"; [ "$(free_mb)" -ge "$FLOOR" ]; } || { said Full; return 1; }
+  local end_at left need
+  end_at=$(cat "$W/leaves_at" 2>/dev/null || echo $((19800 + $(cat "$W/began" 2>/dev/null || date +%s))))
+  left=$(( end_at - $(date +%s) ))
+  need=$([ "$3" = whole ] && echo "${WHOLE_LEFT:-1800}" || echo "${SHARE_LEFT:-300}")
+  [ "$left" -ge "$need" ] || { echo "runner life short: ${left} s left, needs ${need} s" >&2; said Full; return 1; }
+  [ "$(free_mb)" -ge "$FLOOR" ] || { swept; reclaimed "$1"; [ "$(free_mb)" -ge "$FLOOR" ]; } || { echo "runner disk full: $(free_mb) MB free, needs ${FLOOR} MB" >&2; said Full; return 1; }
   kept "$1" "$3" "$2"
 }
 # What a place request is told, read-only, under the deciding lock, so a second round hears Busy before waiting on a run.
