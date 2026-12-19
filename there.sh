@@ -226,12 +226,14 @@ swept() { for t in "$TEMP"/*; do [ -f "$W/live/${t##*/}" ] || emptied "$t"; done
 seen() { mkdir -p "$W/seen"; touch "$W/seen/$1"; }
 # The disk is short: what no run holds and nothing touched for its minutes gone, lanes first, then run files and stores.
 reclaimed() {
-  local active d l stamp
+  local active d l stamp skip=${1:-}
   active=$(held | awk '{print $1}' | LC_ALL=C sort -u)
   for d in "$LANES"/*; do
     [ -d "$d" ] || continue
     l=${d##*/}
+    [ "$l" = "$skip" ] && continue
     printf '%s\n' "$active" | grep -qxF "$l" && continue
+    for f in "$W"/live/*; do [ -f "$f" ] || continue; [ "$(cut -d' ' -f1 "$f")" = "$l" ] && continue 2; done
     stamp=$W/seen/$l
     if [ -f "$stamp" ]; then [ -z "$(find "$stamp" -maxdepth 0 -mmin +$LANE_MINUTES 2>/dev/null)" ] && continue
     else [ -z "$(find "$d" -maxdepth 0 -mmin +$LANE_MINUTES 2>/dev/null)" ] && continue; fi
@@ -370,7 +372,8 @@ placed() { # <lane> <token> <room>
     $1 == l && $4 != t && rb($4) != rb(t) { f = 1 }
     END { exit !f }' && { said Busy; return 1; }
   echo "$all" | awk -v l="$1" -v w="$3" -v n=$ROOM 'NF && $1 != l { s[$1]; if ($2 == "whole") x = 1 } END { for (k in s) c++; exit !(x || (w == "whole" ? c > 0 : c >= n)) }' && { said Full; return 1; }
-  [ "$(free_mb)" -ge "$FLOOR" ] || { swept; reclaimed; [ "$(free_mb)" -ge "$FLOOR" ]; } || { said Full; return 1; }
+  seen "$1"
+  [ "$(free_mb)" -ge "$FLOOR" ] || { swept; reclaimed "$1"; [ "$(free_mb)" -ge "$FLOOR" ]; } || { said Full; return 1; }
   kept "$1" "$3" "$2"
 }
 case $1 in
@@ -379,7 +382,7 @@ case $1 in
   status)
     left_at=$(cat "$W/leaves_at" 2>/dev/null || echo $((19800 + $(cat "$W/began"))))
     echo "{\"lanes\":[$(held | awk '!s[$1]++ { printf "%s{\"lane\":\"%s\",\"room\":\"%s\",\"run\":\"%s\"}", (n++ ? "," : ""), $1, $2, $3 }')],\"free_mb\":$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 0),\"disk_mb\":$(free_mb),\"load\":\"$(cut -d' ' -f1 /proc/loadavg 2>/dev/null)\",\"left_s\":$((left_at - $(date +%s))),\"leaving\":$([ -e "$W/leaving" ] && echo true || echo false)}" ;;
-  level) [ ! -e "$W/ending" ] || exit 255; laid; run_held "$2" "$SELF" level_locked "$2" "$3" "$4" "$5" ;;
+  level) [ ! -e "$W/ending" ] || exit 255; seen "$2"; laid; run_held "$2" "$SELF" level_locked "$2" "$3" "$4" "$5" ;;
   level_locked) claimed "$2" "$4" "$5" || exit 0; touch "$W/used"; lane_held "$2" "$SELF" level_own "$2" "$3" ;;
   level_own) d=$LANES/$2; seen "$2"
     # a lane new here starts as a copy of the tree the saved disk holds
