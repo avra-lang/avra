@@ -1,5 +1,8 @@
 # boot.sh: what a held runner does, every part beside the others; each part's time goes to ~/warm/boot.log
 W=$HOME/warm; mkdir -p "$W"; T0=$(date +%s%N)
+# What a runner started with: the commit of the published host it booted from, beside the sshd host key.
+stamped() { printf '%s\n' "${SHA:-}" > "$W/host_commit"; }
+stamped
 said() { echo "$(( ($(date +%s%N) - T0) / 1000000 )) ms $*" | tee -a "$W/boot.log"; }
 api() { curl -fsS --retry 3 -H @<(echo "Authorization: Bearer $GH_TOKEN") -H "Accept: application/vnd.github+json" "$@"; }
 # THE QUEUE: work is asked for and claimed by git's own protocol, so no API is spent per run.

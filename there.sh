@@ -3,6 +3,7 @@
 # /w/lanes/<lane>, and it runs one line at a time. A run is the runner's own: it goes on whoever listens, what it says and
 # the status it ends by are kept, and a client that lost the connection reads on from where it was.
 #   up                                  0 unless this runner is ending, when the next command belongs to another
+#   host                                the published host commit this runner booted from
 #   status                              what runs here and what is free, as JSON
 #   level <lane> <id> <token> <room>    a place taken for the lane under <token>, `share` or `whole`, and its tree told:
 #                                       `Differs` and the files it holds, read there; <id> is not trusted.
@@ -46,10 +47,13 @@ case $0 in */*) SELF=$(cd "${0%/*}" && pwd)/${0##*/} ;; *) SELF=$PWD/$0 ;; esac
 ROOM=1; KEPT=120
 # How long a named store nothing uses stands.
 OWN_MINUTES=360
+# How long a lane home no run holds and nothing touched stands where the disk is short, and how long a finished run's files stand.
+LANE_MINUTES=${WARM_LANE_MINUTES:-120}
+RUN_MINUTES=${WARM_RUN_MINUTES:-30}
 # How many sets of package caches a file judged again was red over are kept, the newest, each as long as a named store.
 CAUGHT=3
 # How many MB of the disk stand free where a run may begin.
-FLOOR=${WARM_FLOOR:-4096}
+FLOOR=${WARM_FLOOR:-5120}
 # An answer by its name, as `remote/wire.av` reads it.
 said() { echo "{\"tag\":\"$1\"}"; }
 # The disk is there; a runner without one after a minute is as good as gone.
@@ -211,6 +215,34 @@ free_mb() { df -Pm "${LANES%/*}" | awk 'NR == 2 { print $4 }'; }
 emptied() { i=0; while [ -d "$1" ] && ! find "$1" -delete 2>/dev/null && [ $i -lt 20 ]; do sleep 0.05; i=$((i + 1)); done; }
 # The temporary files of every run that is not live gone: one whose end was itself cut short left them.
 swept() { for t in "$TEMP"/*; do [ -f "$W/live/${t##*/}" ] || emptied "$t"; done; }
+# A lane was seen: what a runner may let go of once its disk is short.
+seen() { mkdir -p "$W/seen"; touch "$W/seen/$1"; }
+# The disk is short: what no run holds and nothing touched for its minutes gone, lanes first, then run files and stores.
+reclaimed() {
+  local active d l stamp
+  active=$(held | awk '{print $1}' | LC_ALL=C sort -u)
+  for d in "$LANES"/*; do
+    [ -d "$d" ] || continue
+    l=${d##*/}
+    printf '%s\n' "$active" | grep -qxF "$l" && continue
+    stamp=$W/seen/$l
+    if [ -f "$stamp" ]; then [ -z "$(find "$stamp" -maxdepth 0 -mmin +$LANE_MINUTES 2>/dev/null)" ] && continue
+    else [ -z "$(find "$d" -maxdepth 0 -mmin +$LANE_MINUTES 2>/dev/null)" ] && continue; fi
+    emptied "$d"
+  done
+  for d in "$W"/runs/*; do
+    [ -d "$d" ] || continue
+    [ -f "$W/live/${d##*/}" ] && continue
+    [ -n "$(find "$d" -maxdepth 0 -mmin +$RUN_MINUTES 2>/dev/null)" ] && emptied "$d"
+  done
+  for d in "$STORE"/wisp2-build/*; do
+    [ -d "$d" ] || continue
+    [ -n "$(find "$d" -maxdepth 0 -mmin +$OWN_MINUTES 2>/dev/null)" ] && emptied "$d"
+  done
+  for k in "$NAMED" "$W/own" "$W/caught"; do
+    [ ! -d "$k" ] || find "$k" -mindepth 1 -maxdepth 1 -type d -mmin +$OWN_MINUTES | while read -r d; do emptied "$d"; done
+  done
+}
 # The run <id> is begun, or it never was.
 begun() { i=0; until [ -s "$W/runs/$1/pid" ]; do sleep 0.02; i=$((i + 1)); [ $i -lt 500 ] || exit 255; done; }
 # One line a path: the last of it wins, sorted as the list is, so a tree's list is a set.
@@ -331,17 +363,18 @@ placed() { # <lane> <token> <room>
     $1 == l && $4 != t && rb($4) != rb(t) { f = 1 }
     END { exit !f }' && { said Busy; return 1; }
   echo "$all" | awk -v l="$1" -v w="$3" -v n=$ROOM 'NF && $1 != l { s[$1]; if ($2 == "whole") x = 1 } END { for (k in s) c++; exit !(x || (w == "whole" ? c > 0 : c >= n)) }' && { said Full; return 1; }
-  [ "$(free_mb)" -ge "$FLOOR" ] || { swept; [ "$(free_mb)" -ge "$FLOOR" ]; } || { said Full; return 1; }
+  [ "$(free_mb)" -ge "$FLOOR" ] || { swept; reclaimed; [ "$(free_mb)" -ge "$FLOOR" ]; } || { said Full; return 1; }
   kept "$1" "$3" "$2"
 }
 case $1 in
   up) [ ! -e "$W/ending" ] ;;
+  host) cat "$W/host_commit" 2>/dev/null ;;
   status)
     left_at=$(cat "$W/leaves_at" 2>/dev/null || echo $((19800 + $(cat "$W/began"))))
     echo "{\"lanes\":[$(held | awk '!s[$1]++ { printf "%s{\"lane\":\"%s\",\"room\":\"%s\",\"run\":\"%s\"}", (n++ ? "," : ""), $1, $2, $3 }')],\"free_mb\":$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 0),\"disk_mb\":$(free_mb),\"load\":\"$(cut -d' ' -f1 /proc/loadavg 2>/dev/null)\",\"left_s\":$((left_at - $(date +%s))),\"leaving\":$([ -e "$W/leaving" ] && echo true || echo false)}" ;;
   level) [ ! -e "$W/ending" ] || exit 255; laid; run_held "$2" "$SELF" level_locked "$2" "$3" "$4" "$5" ;;
   level_locked) claimed "$2" "$4" "$5" || exit 0; touch "$W/used"; lane_held "$2" "$SELF" level_own "$2" "$3" ;;
-  level_own) d=$LANES/$2
+  level_own) d=$LANES/$2; seen "$2"
     # a lane new here starts as a copy of the tree the saved disk holds
     [ -d "$d" ] || { mkdir -p "$d"; [ ! -f "$FIRST/.warm-list" ] || { (cd "$FIRST" && cut -d' ' -f2- .warm-list | tar cf - -T - 2>/dev/null) | tar xf - -C "$d"; cp "$FIRST/.warm-list" "$d/"; }; }
     cd "$d" && unsettled && mended && { [ ! -f .warm-list ] || one_each < .warm-list > .warm-next && mv .warm-next .warm-list; } && touch .warm-list
@@ -350,8 +383,8 @@ case $1 in
     holding | one_each > .warm-next && mv .warm-next .warm-list && recorded && rm -f .warm-id && pruned && jq -Rnc '{tag:"Differs",files:[inputs]}' .warm-list ;;
   place) shift; placed "$@" ;;
   set_by|put_back) "$1" "$2" "$3" "$4" ;;
-  store-have) [ -x "$STORE/wisp2-build/$2/avra3" ] && echo yes || echo no ;;
-  store-install) src="$STORE/wisp2-build/$2/avra3"; dest=$3; [ -x "$src" ] || exit 0; mkdir -p "$(dirname "$dest")"; cp -p "$src" "$dest.next" && chmod +x "$dest.next" && mv "$dest.next" "$dest" && echo yes ;;
+  store-have) d="$STORE/wisp2-build/$2"; [ -x "$d/avra3" ] && { touch "$d"; echo yes; } || echo no ;;
+  store-install) src="$STORE/wisp2-build/$2/avra3"; dest=$3; [ -x "$src" ] || exit 0; mkdir -p "$(dirname "$dest")"; cp -p "$src" "$dest.next" && chmod +x "$dest.next" && mv "$dest.next" "$dest" && touch "$STORE/wisp2-build/$2" && echo yes ;;
   store-put) k=$2; d=$STORE/wisp2-build/$k; t=$STORE/wisp2-build/.tmp.$k.$$; rm -rf "$t"; mkdir -p "$t" "$STORE/wisp2-build" && tar xf - -C "$t" && chmod +x "$t/avra3" && { if [ ! -x "$d/avra3" ]; then rm -rf "$d"; mv "$t" "$d"; else rm -rf "$t"; fi; } || { rm -rf "$t"; exit 1; } ;;
   store-clean) rm -f "$LANES/$2/$3" ;;
   store-warm-save) k=$2; sw=$3; fmt=$4; d=$STORE/wisp2-build/$k; o=$(own_dir x "$sw"); case $sw in own:*) s=$o/store ;; *) exit 0 ;; esac; [ -d "$s" ] || exit 0; mkdir -p "$d" || exit 1; rm -f "$d"/store.tgz.next.* "$d"/store.format.next.*; t="$d/store.tgz.next.$$"; f="$d/store.format.next.$$"; rm -f "$t" "$f"; if printf '%s\n' "$fmt" > "$f" && tar czf "$t" -C "$s" . && mv "$f" "$d/store.format" && mv "$t" "$d/store.tgz"; then :; else rm -f "$t" "$f"; exit 1; fi ;;
@@ -366,7 +399,7 @@ case $1 in
   trunk_built) trunk_built "$2" ;;
   take) laid; run_held "$2" "$SELF" take_locked "$2" "$3" ;;
   take_locked) lane_held "$2" "$SELF" take_own "$2" "$3" ;;
-  take_own) cd "$LANES/$2" || exit 1; unsettled
+  take_own) cd "$LANES/$2" || exit 1; seen "$2"; unsettled
     find . -maxdepth 1 \( -name .warm-id -o -name .warm-change -o -name .warm-meta \) -delete && mv .warm-list .warm-was && tar xf - || exit 1
     grep '^-' .warm-change | cut -c2- | LC_ALL=C sort -u > .warm-gone; grep '^+' .warm-change | cut -c2- | LC_ALL=C sort -u > .warm-new
     comm -23 <(cut -d' ' -f2- .warm-gone | LC_ALL=C sort -u) <(cut -d' ' -f2- .warm-new | LC_ALL=C sort -u) | perl -ne 'chomp; unlink; while (s{/[^/]*$}{}) { rmdir or last }'
@@ -383,6 +416,7 @@ case $1 in
     shift; r=$W/runs/$2; mkdir -p "$r"; cat > "$r/in"
     run_held "$1" "$SELF" go_own "$@" ;;
   go_own) [ ! -e "$W/ending" ] || exit 255
+    seen "$2"
     r=$W/runs/$3; mkdir -p "$r" "$W/live" "$LANES/$2/$4"; : > "$r/out"; : > "$r/err"; echo "$6" | base64 -d > "$r/line"
     bad=$(lane_held "$2" "$SELF" checked_own "$2") || bad="the lane's list cannot be read"
     if [ -n "$bad" ]; then echo "remote: this runner's tree is not what was sent: ${bad}" > "$r/err"; echo "remote: this runner's tree is not what was sent: ${bad}"; echo 2 > "$r/status"; exit 2; fi
