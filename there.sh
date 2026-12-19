@@ -46,8 +46,9 @@ TRUNKS=${WARM_TRUNKS:-/w/trunk}
 case $0 in */*) SELF=$(cd "${0%/*}" && pwd)/${0##*/} ;; *) SELF=$PWD/$0 ;; esac
 # How many lanes run here at once, and how many seconds a place is kept for one that has not begun.
 ROOM=1; KEPT=120
-# How long a named store nothing uses stands.
+# How long a named store nothing uses stands, and a compiler's own root under a machine store no process marked used.
 OWN_MINUTES=360
+ROOT_MINUTES=${WARM_ROOT_MINUTES:-360}
 # How long a lane home no run holds and nothing touched stands where the disk is short, and how long a finished run's files stand.
 LANE_MINUTES=${WARM_LANE_MINUTES:-120}
 RUN_MINUTES=${WARM_RUN_MINUTES:-30}
@@ -238,6 +239,41 @@ stale_stores() {
     [ -n "$(find "$d" -maxdepth 0 -mmin +$OWN_MINUTES 2>/dev/null)" ] && emptied "$d"
   done
 }
+# The per-compiler roots under the machine stores gone, oldest-used first, where the disk is short: one root a
+# 64-hex digest or an `unnamed-` process name, never a root a store stands on (`standing` locked), touched in
+# ROOT_MINUTES, or not a root at all.
+stale_roots() {
+  local base root
+  for base in "$STORE" "$NAMED"/*/store; do
+    [ -d "$base" ] || continue
+    while read -r root; do
+      [ -d "$root" ] || continue
+      [ -f "$root/standing" ] && perl -MFcntl=:flock -e 'open my $f, "<", shift or exit 0; exit(flock($f, LOCK_EX|LOCK_NB) ? 1 : 0)' "$root/standing" 2>/dev/null && continue
+      if [ -f "$root/used" ]; then
+        [ -n "$(find "$root/used" -maxdepth 0 -mmin +$ROOT_MINUTES 2>/dev/null)" ] || continue
+      else
+        [ -n "$(find "$root" -maxdepth 0 -mmin +$ROOT_MINUTES 2>/dev/null)" ] || continue
+        [ -z "$(find "$root" -type f -mmin -$ROOT_MINUTES -print -quit 2>/dev/null)" ] || continue
+      fi
+      emptied "$root"
+    done < <(perl -e '
+      my @found;
+      for my $base (@ARGV) {
+        for my $name (glob "$base/*") {
+          next unless -d $name;
+          for my $root (glob "$name/*") {
+            next unless -d $root;
+            my $key = $root; $key =~ s{.*/}{};
+            next unless $key =~ /^(?:[0-9a-f]{64}|unnamed-)/;
+            my $mark = -e "$root/used" ? (stat("$root/used"))[9] : (stat($root))[9];
+            push @found, [$mark || 0, $root];
+          }
+        }
+      }
+      print "$_->[1]\n" for sort { $a->[0] <=> $b->[0] } @found;
+    ' "$base")
+  done
+}
 # The disk is short: what no run holds and nothing touched for its minutes gone, lanes first, then run files and stores.
 reclaimed() {
   local active d l stamp skip=${1:-}
@@ -263,6 +299,7 @@ reclaimed() {
     [ -n "$(find "$d" -maxdepth 0 -mmin +$OWN_MINUTES 2>/dev/null)" ] && emptied "$d"
   done
   stale_stores
+  stale_roots
   for k in "$W/own" "$W/caught"; do
     [ ! -d "$k" ] || find "$k" -mindepth 1 -maxdepth 1 -type d -mmin +$OWN_MINUTES | while read -r d; do emptied "$d"; done
   done
