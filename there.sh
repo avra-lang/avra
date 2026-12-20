@@ -58,7 +58,7 @@ CAUGHT=3
 FLOOR=${WARM_FLOOR:-5120}
 # The host protocol a driver and runner must share; bump only when an older driver or runner would mis-read the other,
 # and move pool.av's HOST_PROTOCOL_MIN with it in the same commit.
-HOST_PROTOCOL=2
+HOST_PROTOCOL=3
 # An answer by its name, as `remote/wire.av` reads it.
 said() { echo "{\"tag\":\"$1\"}"; }
 # The disk is there; a runner without one after a minute is as good as gone.
