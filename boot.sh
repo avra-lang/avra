@@ -30,6 +30,69 @@ pull_work() {
     fi
   done
 }
+# Whether the runner is between runs: no live run, no place claimed for one about to begin, no save or ending in flight.
+host_idle() {
+  [ ! -e "$W/ending" ] && [ ! -e "$W/down" ] && [ ! -e "$W/leaving" ] && [ ! -e "$W/save" ] || return 1
+  [ -z "$(ls "$W"/live 2>/dev/null)" ] || return 1
+  for f in "$W"/claims/*/*; do
+    [ -f "$f" ] || continue
+    read -r _ _ _ at < "$f"; case $at in '' | *[!0-9]*) continue ;; esac
+    [ $(( $(date +%s) - at )) -le 120 ] && return 1
+  done
+  return 0
+}
+
+# Refresh a standing runner's host scripts in place from the published warm-runner commit, between runs, checked by
+# commit: scripts and PACK come from that commit's tree, parse first, and swap in only if the runner is still idle.
+host_refresh() {
+  host_idle || return 0
+  queue_up
+  local new old T f
+  new=$(qgit ls-remote "$QURL" "refs/heads/warm-runner" 2>/dev/null | awk 'NR==1{print $1}')
+  old=$(cat "$W/host_commit" 2>/dev/null)
+  [ -n "$new" ] && [ "$new" != "$old" ] || return 0
+  qgit fetch -q "$QURL" "+refs/heads/warm-runner:refs/heads/warm-runner" 2>/dev/null || return 0
+  T="$W/host.next"; rm -rf "$T"; mkdir -p "$T" || return 0
+  for f in boot.sh there.sh disk.sh PACK; do
+    qgit show "${new}:${f}" > "$T/$f" 2>/dev/null || { rm -rf "$T"; return 0; }
+  done
+  bash -n "$T/boot.sh" "$T/there.sh" "$T/disk.sh" 2>/dev/null || { rm -rf "$T"; said "host ${new:0:10}: its scripts did not parse, kept ${old:0:10}"; return 0; }
+  mkdir "$W/swapping" 2>/dev/null || { rm -rf "$T"; return 0; }
+  if ! host_idle; then rm -rf "$T"; rmdir "$W/swapping" 2>/dev/null; return 0; fi
+  local P="$W/host.prev" ok=1 proto
+  rm -rf "$P"; mkdir -p "$P" || { rm -rf "$T"; rmdir "$W/swapping" 2>/dev/null; return 0; }
+  for f in boot.sh there.sh disk.sh PACK; do
+    [ ! -e "$W/$f" ] || mv "$W/$f" "$P/$f" || ok=0
+  done
+  for f in there.sh disk.sh PACK boot.sh; do
+    [ "$ok" = 1 ] && { mv "$T/$f" "$W/$f" || ok=0; }
+  done
+  rm -rf "$T"
+  if [ "$ok" = 1 ]; then
+    proto=$(WARM_SWAPPING_SELF=1 bash "$W/there.sh" protocol 2>/dev/null | tr -d '[:space:]')
+    case "$proto" in '' | *[!0-9]*) ok=0; said "host ${new:0:10}: there.sh does not answer a protocol number" ;; esac
+    if [ "$ok" = 1 ] && ! WARM_SWAPPING_SELF=1 bash "$W/there.sh" up >/dev/null 2>&1; then
+      ok=0; said "host ${new:0:10}: there.sh up refused"
+    fi
+    if [ "$ok" = 1 ] && ! awk 'NF==2 && $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+/{yes=1} END{exit !yes}' "$W/PACK" 2>/dev/null; then
+      ok=0; said "host ${new:0:10}: PACK is not a saved-disk pointer"
+    fi
+  fi
+  if [ "$ok" = 1 ]; then
+    rm -rf "$P"
+    printf '%s\n' "$new" > "$W/host_commit"
+    rmdir "$W/swapping" 2>/dev/null
+    said "host refreshed in place to ${new:0:10}"
+    return 0
+  fi
+  for f in boot.sh there.sh disk.sh PACK; do
+    if [ -e "$P/$f" ]; then mv "$P/$f" "$W/$f" || true; else rm -f "$W/$f"; fi
+  done
+  rm -rf "$P"
+  printf '%s\n' "${old:-}" > "$W/host_commit"
+  rmdir "$W/swapping" 2>/dev/null
+  said "host ${new:0:10}: self-check failed, kept ${old:0:10}"
+}
 said "start, $(nproc) cores, $(awk '/MemTotal/{print int($2/1024)}' /proc/meminfo) MB, $(df -Pm / | awk 'NR==2{print $4}') MB of disk free"
 # The least MB of free disk a runner serves with; a runner under it takes no more places and ends once no run is live, so a
 # fresh runner of the same name returns on the pack with its room back.
@@ -302,6 +365,7 @@ while :; do
   sleep 2
   [ ! -f "$W/save" ] || { saved; find "$W/save" -delete; }
   pull_work
+  [ $(( $(date +%s) - $(cat "$W/host_checked" 2>/dev/null || echo 0) )) -ge 30 ] && { date +%s > "$W/host_checked"; host_refresh; }
   [ -f "$W/down" ] && { said "ended: asked"; break; }
   [ -n "$(ls "$W"/live 2>/dev/null)" ] && touch "$W/used"
   # so does a job left running behind its command
