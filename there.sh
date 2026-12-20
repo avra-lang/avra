@@ -75,7 +75,7 @@ changed() {
   git --git-dir="$W/ignore/.git" --work-tree=. ls-files -o --exclude-standard -z 2>/dev/null | perl -MTime::HiRes=stat,lstat -e '
     my ($list, $began, $r) = @ARGV; my $t = (stat $began)[9]; my (%was, %new);
     open my $l, "<", $list or die; while (<$l>) { chomp; $was{(split / /, $_, 2)[1]} = $_ }
-    { local $/ = "\0"; while (<STDIN>) { chomp; $new{$_} = 1 unless exists $was{$_} || m{/$|\n|^\.warm-|^wisp-bin-} } }
+    { local $/ = "\0"; while (<STDIN>) { chomp; $new{$_} = 1 unless exists $was{$_} || m{/$|\n|^\.warm-} } }
     open my $look, ">", "$r/look"; open my $left, ">", "$r/left";
     for (sort keys %was) { my @s = lstat; if (!@s) { print $left "$was{$_}\n" } elsif (($s[2] & 0170000) == 0100000 && $s[10] > $t) { print $look "$_\n" } }
     for (sort keys %new) { my @s = lstat; print $look "$_\n" if @s && ($s[2] & 0170000) == 0100000 }' .warm-list "$r/begin" "$r" || return 1
@@ -86,7 +86,7 @@ changed() {
   [ -s "$r/came" ] || [ -s "$r/gone" ] || return 0
   cut -d' ' -f2- "$r/came" | tar cf "$r/files.tar" -T - || return 1
   jq -nc --argjson octets "$(($(wc -c < "$r/files.tar")))" --arg was "$(tip)" --arg tree "$1" --rawfile g "$r/gone" --rawfile c "$r/came" '{was:$was,octets:$octets,tree:$tree,gone:($g|split("\n")|map(select(.!=""))),came:($c|split("\n")|map(select(.!="")))}' > "$r/made.next"
-  { LC_ALL=C sort -u .warm-list | comm -23 - "$r/gone"; cat "$r/came"; } | one_each > .warm-next || return 1
+  { LC_ALL=C sort -u .warm-list | comm -23 - "$r/gone"; cat "$r/came"; } | awk '!/ wisp-bin-/' | one_each > .warm-next || return 1
   # the list and the report stand together: a marker left by an interrupted commit is undone at the next lock
   if [ -f .warm-list ]; then cp -p .warm-list .warm-list.prev; else : > .warm-list.prev; fi
   if [ -f .warm-meta ]; then cp -p .warm-meta .warm-meta.prev; else : > .warm-meta.prev; fi
