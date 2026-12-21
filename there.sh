@@ -103,10 +103,11 @@ equipped() {
     if [ -x "$f" ] && { [ ! -e "$t" ] || [ "$f" -nt "$t" ] || [ "$f" -ot "$t" ] || ! cmp -s "$f" "$t"; }; then cp -p "$f" "$t.next" && mv "$t.next" "$t"; fi
   done
 }
-# How the trunk's compiler of <commit> stands here.
+# How the trunk's compiler of <commit> stands here. A failure older than this script is no answer of it: the commit is
+# built again.
 trunk_state() {
   if [ -x "$TRUNKS/$1/avra3" ]; then echo Stands
-  elif [ -d "$TRUNKS/$1.failed" ]; then echo "Failed $TRUNKS/$1.failed"
+  elif [ -d "$TRUNKS/$1.failed" ] && [ ! "$SELF" -nt "$TRUNKS/$1.failed" ]; then echo "Failed $TRUNKS/$1.failed"
   elif [ -e "$TRUNKS/$1.tgz" ]; then echo Building
   else echo Missing; fi
 }
