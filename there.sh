@@ -32,7 +32,8 @@
 #                                       before, and the disk put by
 #   stop                                the runner ends, its save made after; answered once its name is free
 #   trunk <commit>                      `Stands` where the trunk's compiler of <commit> is built here, `Building` while one
-#                                       is, `Failed <log>` where it did not build, else `Missing`
+#                                       is, `Failed <log>` where it did not build, else `Missing`; then, on the same line, the
+#                                       avra3 a line here is given, `<commit> <seconds>` or `saved <seconds>` by how long ago it was made
 #   trunk-make <commit>                 its sources on stdin, a tar.gz in base64, taken once under a lock and built apart
 #                                       from any caller by the saved compiler and once more by what that made, under one lock:
 #                                       answered as `trunk`
@@ -94,23 +95,32 @@ changed() {
   mv .warm-next .warm-list && recorded "$1" && mv "$r/made.next" "$r/made" || return 1
   rm -f .warm-tx .warm-list.prev .warm-meta.prev
 }
+# The avra3 every line here is given: the trunk's built last, else the saved one.
+given() { if [ -x "$TRUNKS/current/avra3" ]; then echo "$(readlink -f "$TRUNKS/current")/avra3"; else echo "$FIRST/build/avra3"; fi; }
+# That one as `<commit> <seconds>` or `saved <seconds>`, by how long ago it was made; nothing where none stands.
+given_told() {
+  g=$(given); [ -x "$g" ] || return 0; b=${g%/avra3}; b=${b##*/}; [ "$g" != "$FIRST/build/avra3" ] || b=saved
+  echo "$b $(perl -e 'print time - (stat shift)[9]' "$g")"
+}
 # The compilers the disk holds, copied beside <lane>'s packages: one reads `@std` from the packages beside itself, so from
 # anywhere else a lane's change to one would be judged by the saved tree's.
 equipped() {
   mkdir -p "$LANES/$1/.warm-bin"
   for c in avra avra2 avra3; do f=$FIRST/build/$c; t=$LANES/$1/.warm-bin/$c
-    [ $c != avra3 ] || [ ! -x "$TRUNKS/current/avra3" ] || f=$TRUNKS/current/avra3
+    [ $c != avra3 ] || f=$(given)
     if [ -x "$f" ] && { [ ! -e "$t" ] || [ "$f" -nt "$t" ] || [ "$f" -ot "$t" ] || ! cmp -s "$f" "$t"; }; then cp -p "$f" "$t.next" && mv "$t.next" "$t"; fi
   done
 }
 # How the trunk's compiler of <commit> stands here. A failure older than this script is no answer of it: the commit is
 # built again.
-trunk_state() {
+trunk_head() {
   if [ -x "$TRUNKS/$1/avra3" ]; then echo Stands
   elif [ -d "$TRUNKS/$1.failed" ] && [ ! "$SELF" -nt "$TRUNKS/$1.failed" ]; then echo "Failed $TRUNKS/$1.failed"
   elif [ -e "$TRUNKS/$1.tgz" ]; then echo Building
   else echo Missing; fi
 }
+# That, and the avra3 a line here is given meanwhile.
+trunk_state() { s=$(given_told); echo "$(trunk_head "$1")${s:+ $s}"; }
 # The trunk's compiler of <commit> built from its sources, with the lock held: by the trunk compiler that stands here, else the saved
 # one, then by what that made, under the memory a shared run may hold, behind every run for the cores and the disk, and the first the kernel
 # stops where memory runs short, never a lane's run. Made `current`, and all but the two newest let go.
@@ -118,7 +128,7 @@ trunk_built() {
   t=$TRUNKS/$1; n=$t.next; [ ! -x "$t/avra3" ] || return 0
   find "$n" "$t.failed" -delete 2>/dev/null; mkdir -p "$n/src"
   a=$n/src/packages/avra3
-  b=$FIRST/build/avra3; [ ! -x "$TRUNKS/current/avra3" ] || b=$(readlink -f "$TRUNKS/current")/avra3
+  b=$(given)
   cat > "$n/build" <<B
 set -o pipefail
 echo 1000 > /proc/self/oom_score_adj
@@ -145,7 +155,7 @@ trunk_locked() { trunk_held .build.lock "$SELF" trunk_built "$1"; }
 # trunk-make under the lock that decides who takes a missing commit: the state is read again inside it, the sources
 # land whole on a name of their own before they are moved into place, and one build is begun.
 trunk_claimed() {
-  case $(trunk_state "$1") in Missing) ;; *) eval "exec ${WARM_LOCK_FD:-3}>&-"; cat > /dev/null; trunk_state "$1"; exit 0 ;; esac
+  case $(trunk_head "$1") in Missing) ;; *) eval "exec ${WARM_LOCK_FD:-3}>&-"; cat > /dev/null; trunk_state "$1"; exit 0 ;; esac
   t=$TRUNKS/$1; x=$(mktemp "$t.tgz.XXXXXX") || exit 1
   base64 -d > "$x" && mv "$x" "$t.tgz" || { find "$x" -delete 2>/dev/null; exit 1; }
   ( eval "exec ${WARM_LOCK_FD:-3}>&-"; exec nohup bash "$SELF" trunk_locked "$1" ) > /dev/null 2>&1 < /dev/null &
@@ -505,7 +515,7 @@ case $1 in
   store-warm-take) k=$2; sw=$3; o=$(own_dir x "$sw"); case $sw in own:*) s=$o/store ;; *) cat > /dev/null; exit 0 ;; esac; parent=$(dirname "$s"); mkdir -p "$parent" || exit 1; with_lock "${s}.lock" "$SELF" store-warm-restore "$k" "$sw" ;;
   store-warm-restore) k=$2; sw=$3; o=$(own_dir x "$sw"); s=$o/store; rm -rf "${s}.next."* "${s}.old."*; t="${s}.next.$$"; old="${s}.old.$$"; mkdir -p "$t" || exit 1; if tar xzf - -C "$t"; then [ ! -d "$s" ] || mv "$s" "$old"; if mv "$t" "$s"; then rm -rf "$old"; else { [ ! -e "$s" ] && [ -d "$old" ] && mv "$old" "$s"; }; rm -rf "$t"; exit 1; fi; else rm -rf "$t"; exit 1; fi ;;
   trunk) trunk_state "$2" ;;
-  trunk-make) mkdir -p "$TRUNKS"; case $(trunk_state "$2") in Missing) trunk_held .claim.lock "$SELF" trunk_claimed "$2" ;; *) cat > /dev/null; trunk_state "$2" ;; esac ;;
+  trunk-make) mkdir -p "$TRUNKS"; case $(trunk_head "$2") in Missing) trunk_held .claim.lock "$SELF" trunk_claimed "$2" ;; *) cat > /dev/null; trunk_state "$2" ;; esac ;;
   trunk_claimed) trunk_claimed "$2" ;;
   compiler) compiler_id "$2" ;;
   trunk_locked) trunk_locked "$2" ;;
