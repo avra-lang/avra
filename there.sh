@@ -36,10 +36,6 @@
 #   trunk-make <commit>                 its sources on stdin, a tar.gz in base64, taken once under a lock and built apart
 #                                       from any caller by the saved compiler and once more by what that made, under one lock:
 #                                       answered as `trunk`
-#   pool-put <key> <store> <lane> <mark> <key>'s build and the answers it made under <store> since <mark> of <lane>'s tree, put on the pool's
-#                                       release: `<MB> MB in <s> s`
-#   pool-get <key> <store>              <key>'s build and its answers laid under <store> from that release: `had`, `none`, or
-#                                       `<MB> MB in <s> s`
 #   compiler <lane>                     the identity of the compiler its tree is built from: its source files and the
 #                                       compilers the disk stands behind the lane's own
 W=$HOME/warm; export LC_ALL=C
@@ -114,20 +110,21 @@ trunk_state() {
   elif [ -e "$TRUNKS/$1.tgz" ]; then echo Building
   else echo Missing; fi
 }
-# The trunk's compiler of <commit> built from its sources, with the lock held: by the saved compiler, then by what that
-# made, under the memory a shared run may hold, behind every run for the cores and the disk, and the first the kernel
+# The trunk's compiler of <commit> built from its sources, with the lock held: by the trunk compiler that stands here, else the saved
+# one, then by what that made, under the memory a shared run may hold, behind every run for the cores and the disk, and the first the kernel
 # stops where memory runs short, never a lane's run. Made `current`, and all but the two newest let go.
 trunk_built() {
   t=$TRUNKS/$1; n=$t.next; [ ! -x "$t/avra3" ] || return 0
   find "$n" "$t.failed" -delete 2>/dev/null; mkdir -p "$n/src"
   a=$n/src/packages/avra3
+  b=$FIRST/build/avra3; [ ! -x "$TRUNKS/current/avra3" ] || b=$(readlink -f "$TRUNKS/current")/avra3
   cat > "$n/build" <<B
 set -o pipefail
 echo 1000 > /proc/self/oom_score_adj
 [ ! -f /w/env ] || . /w/env
 export AVRA_STD="$n/src/packages" TMPDIR="$n"
 tar xzf "$t.tgz" -C "$n/src" || exit 1
-"$FIRST/build/avra3" "$a" link=whole 2>&1 | tee "$n/first.log" && cp "$a/build/avra3" "$n/first" || exit 1
+"$b" "$a" link=whole 2>&1 | tee "$n/first.log" && cp "$a/build/avra3" "$n/first" || exit 1
 "$n/first" "$a" link=whole 2>&1 | tee "$n/second.log" && cp "$a/build/avra3" "$n/avra3"
 B
   if [ -d /run/systemd/system ]; then sudo -n systemd-run --quiet --scope --collect --uid="$(id -u)" --gid="$(id -g)" -p MemoryMax=7G -p MemorySwapMax=3G -p CPUWeight=10 -p IOWeight=10 -p OOMPolicy=continue nice -n 15 bash "$n/build"; else nice -n 15 bash "$n/build"; fi > "$n/build.log" 2>&1
@@ -472,58 +469,6 @@ store_put() {
     rm -rf "$t"
   fi
 }
-# THE POOL'S STORE: a compiler build and the answers it made, packed once by the runner that made them and laid on every
-# other from GitHub's release, encrypted under the pack's key, since anyone reads that release. The runner's own secrets
-# stand in its boot process alone: read there, handed to the one command that needs them, never put on the disk.
-POOL_RELEASE=warm-stores
-# How many pool packs the release keeps, the newest: a release holds 1000 assets.
-POOL_KEPT=200
-secret() { local p; p=$(pgrep -o -u "$(id -u)" -f "$W/boot.sh") || return 1; tr '\0' '\n' < "/proc/$p/environ" | sed -n "s/^$1=//p"; }
-penc() { WARM_PACK_KEY=$(secret WARM_PACK_KEY) openssl enc "$@" -aes-256-ctr -pbkdf2 -iter 1000 -pass env:WARM_PACK_KEY; }
-papi() { curl -fsS --retry 3 -H @<(echo "Authorization: Bearer $(secret GH_TOKEN)") -H "Accept: application/vnd.github+json" "$@"; }
-# The store a run under <store> reads, and the root a compiler of print <print> keeps its answers under there.
-store_base() { case $1 in own:*) echo "$(own_dir x "$1")/store" ;; *) echo "$STORE" ;; esac; }
-store_root() { echo "$(store_base "$2")/engine3/$1"; }
-# The print of the one compiler that opened a root under <store> since <mark> was made: a root's `used` is stamped as a
-# compiler opens it, and a runner runs one lane's line at a time. Nothing where none or more than one did.
-print_since() { local found; found=$(find "$(store_base "$1")/engine3" -mindepth 2 -maxdepth 2 -name used -newer "$2" 2>/dev/null); [ "$(printf '%s\n' "$found" | grep -c .)" = 1 ] && basename "${found%/used}"; }
-# <key>'s build and the answers it made under <store> since <mark> of <lane>'s tree, packed and put on the pool's
-# release; said as `<MB> MB in <s> s`.
-pool_put() {
-  local k=$1 bin="$STORE/wisp2-build/$1/avra3" print root repo id t0 f
-  [ -x "$bin" ] || { echo "pool-put $k: no build of it here" >&2; return 1; }
-  print=$(print_since "$2" "$LANES/$3/$4"); [ -n "$print" ] || { echo "pool-put $k: no one compiler opened a store under $2 since $4" >&2; return 1; }
-  echo "$print" > "${bin%/*}/print"
-  root=$(store_root "$print" "$2"); [ -d "$root" ] || { echo "pool-put $k: no answers of it here" >&2; return 1; }
-  repo=$(secret REPO); [ -n "$repo" ] || { echo "pool-put $k: this runner's boot holds no repository" >&2; return 1; }
-  t0=$(date +%s%N); f="$TEMP/pool.$k.$$"; mkdir -p "$TEMP"
-  tar cf - -C "${bin%/*}" avra3 -C "${root%/engine3/*}" "engine3/${root##*/}" | zstd -T0 -3 -q | penc > "$f" || { rm -f "$f"; echo "pool-put $k: not packed" >&2; return 1; }
-  id=$(papi "https://api.github.com/repos/$repo/releases/tags/$POOL_RELEASE" 2>/dev/null | jq -r .id)
-  case $id in "" | null) id=$(papi "https://api.github.com/repos/$repo/releases" -d "{\"tag_name\":\"$POOL_RELEASE\",\"target_commitish\":\"warm-runner\",\"prerelease\":true,\"name\":\"$POOL_RELEASE\",\"body\":\"What one runner built and every other lays: encrypted, of no use elsewhere.\"}" | jq -r .id) ;; esac
-  case $id in "" | null) rm -f "$f"; echo "pool-put $k: no release to put it in" >&2; return 1 ;; esac
-  papi "https://api.github.com/repos/$repo/releases/$id/assets?per_page=100" | jq -r --arg k "$k" '.[] | select(.name == $k) | .id' |
-    xargs -r -I{} curl -fsS --retry 3 -X DELETE -H @<(echo "Authorization: Bearer $(secret GH_TOKEN)") "https://api.github.com/repos/$repo/releases/assets/{}"
-  curl -fsS --retry 3 --retry-all-errors --max-time 600 -H @<(echo "Authorization: Bearer $(secret GH_TOKEN)") -H "Content-Type: application/octet-stream" \
-    --data-binary "@$f" "https://uploads.github.com/repos/$repo/releases/$id/assets?name=$k" > /dev/null || { rm -f "$f"; echo "pool-put $k: did not go up" >&2; return 1; }
-  echo "$(( $(stat -c %s "$f") >> 20 )) MB in $(( ($(date +%s%N) - t0) / 1000000000 )) s"; rm -f "$f"
-  for p in 1 2 3 4 5 6 7 8 9 10; do papi "https://api.github.com/repos/$repo/releases/$id/assets?per_page=100&page=$p" | jq -r '.[] | "\(.created_at) \(.id)"'; done |
-    sort -r | tail -n +$((POOL_KEPT + 1)) | cut -d' ' -f2 | xargs -r -I{} curl -fsS --retry 3 -X DELETE -H @<(echo "Authorization: Bearer $(secret GH_TOKEN)") "https://api.github.com/repos/$repo/releases/assets/{}" || :
-}
-# <key>'s build and its answers laid under <store> from the pool's release: `had` where both stand here already, `none`
-# where nobody put them, else `<MB> MB in <s> s`. Answers that stand here are kept: they are the same compiler's.
-pool_get() {
-  local k=$1 d="$STORE/wisp2-build/$1" repo t0 t root
-  if [ -x "$d/avra3" ] && [ -s "$d/print" ] && [ -d "$(store_root "$(cat "$d/print")" "$2")" ]; then touch "$d"; echo had; return 0; fi
-  repo=$(secret REPO); [ -n "$repo" ] || { echo "pool-get $k: this runner's boot holds no repository" >&2; return 1; }
-  t0=$(date +%s%N); t="$TEMP/pool.$k.$$"; mkdir -p "$t" "$STORE/wisp2-build"
-  curl -fsSL --retry 3 -o "$t.enc" "https://github.com/$repo/releases/download/$POOL_RELEASE/$k" 2> /dev/null || { rm -rf "$t" "$t.enc"; echo none; return 0; }
-  penc -d < "$t.enc" | zstd -dcq | tar xf - -C "$t" || { rm -rf "$t" "$t.enc"; echo "pool-get $k: its pack did not unpack" >&2; return 1; }
-  chmod +x "$t/avra3"; root=$(store_root "$(ls "$t/engine3")" "$2"); mkdir -p "${root%/*}" "$d"
-  [ -x "$d/avra3" ] || mv "$t/avra3" "$d/avra3"
-  [ -d "$root" ] || mv "$t/engine3/${root##*/}" "$root"
-  echo "${root##*/}" > "$d/print"
-  echo "$(( $(stat -c %s "$t.enc") >> 20 )) MB in $(( ($(date +%s%N) - t0) / 1000000000 )) s"; rm -rf "$t" "$t.enc"; touch "$d"
-}
 if [ -z "$WARM_SWAPPING_SELF" ] && [ -e "$W/swapping" ]; then
   sw=0
   while [ -e "$W/swapping" ] && [ "$sw" -lt 50 ]; do sleep 0.05; sw=$((sw + 1)); done
@@ -551,8 +496,6 @@ case $1 in
   store-have) d="$STORE/wisp2-build/$2"; [ -x "$d/avra3" ] && { touch "$d"; echo yes; } || echo no ;;
   store-install) k=$2; if [ -n "$4" ]; then dest="$LANES/$3/$4"; else dest=$3; fi; src="$STORE/wisp2-build/$k/avra3"; [ -x "$src" ] || exit 0; mkdir -p "$(dirname "$dest")"; cp -p "$src" "$dest.next" && chmod +x "$dest.next" && mv "$dest.next" "$dest" && rm -f "${dest}.stamp" && touch "$STORE/wisp2-build/$k" && echo yes ;;
   store-put) store_put "$2" ;;
-  pool-put) pool_put "$2" "$3" "$4" "$5" ;;
-  pool-get) pool_get "$2" "$3" ;;
   store-clean) rm -f "$LANES/$2/$3" ;;
   store-warm-save) k=$2; sw=$3; fmt=$4; o=$(own_dir x "$sw"); case $sw in own:*) s=$o/store ;; *) exit 0 ;; esac; mkdir -p "$o" || exit 1; with_lock "${s}.lock" "$SELF" store-warm-save-key "$k" "$sw" "$fmt" ;;
   store-warm-save-key) k=$2; sw=$3; fmt=$4; d=$STORE/wisp2-build/$k; mkdir -p "$d" || exit 1; with_lock "$d/.save.lock" "$SELF" store-warm-save-locked "$k" "$sw" "$fmt" ;;
