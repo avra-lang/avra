@@ -222,6 +222,8 @@ restored() {
 }
 # How many MB of the disk stand free: asked of the disk itself, since a runner just started holds no lane's directory.
 free_mb() { df -Pm "${LANES%/*}" | awk 'NR == 2 { print $4 }'; }
+# The seconds this runner has before it takes no more places, or nothing while its start has not yet written its life.
+life_left() { local at; at=$(cat "$W/leaves_at" 2>/dev/null); case $at in ""|*[!0-9]*) return 0 ;; esac; echo $(( at - $(date +%s) )); }
 # What <dir> holds gone, and it; what still runs may write there as it goes, so it is tried again, and at last left to `swept`.
 emptied() { i=0; while [ -d "$1" ] && ! find "$1" -delete 2>/dev/null && [ $i -lt 20 ]; do sleep 0.05; i=$((i + 1)); done; }
 # The temporary files of every run that is not live gone: one whose end was itself cut short left them.
@@ -441,9 +443,9 @@ refused() { # <lane> <token> <room>
 placed() { # <lane> <token> <room>
   refused "$1" "$2" "$3" || return 1
   seen "$1"
-  local end_at left need
-  end_at=$(cat "$W/leaves_at" 2>/dev/null || echo $((19800 + $(cat "$W/began" 2>/dev/null || date +%s))))
-  left=$(( end_at - $(date +%s) ))
+  local left need
+  left=$(life_left)
+  [ -n "$left" ] || { echo "runner still starting: its life is not yet written" >&2; said Full; return 1; }
   need=$([ "$3" = whole ] && echo "${WHOLE_LEFT:-1800}" || echo "${SHARE_LEFT:-300}")
   [ "$left" -ge "$need" ] || { echo "runner life short: ${left} s left, needs ${need} s" >&2; said Full; return 1; }
   [ "$(free_mb)" -ge "$FLOOR" ] || { swept; reclaimed "$1"; [ "$(free_mb)" -ge "$FLOOR" ]; } || { echo "runner disk full: $(free_mb) MB free, needs ${FLOOR} MB" >&2; said Full; return 1; }
@@ -476,8 +478,8 @@ case $1 in
   host) cat "$W/host_commit" 2>/dev/null ;;
   protocol) printf '%s\n' "$HOST_PROTOCOL" ;;
   status)
-    left_at=$(cat "$W/leaves_at" 2>/dev/null || echo $((19800 + $(cat "$W/began"))))
-    echo "{\"lanes\":[$(held | awk '!s[$1]++ { printf "%s{\"lane\":\"%s\",\"room\":\"%s\",\"run\":\"%s\"}", (n++ ? "," : ""), $1, $2, $3 }')],\"free_mb\":$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 0),\"disk_mb\":$(free_mb),\"load\":\"$(cut -d' ' -f1 /proc/loadavg 2>/dev/null)\",\"left_s\":$((left_at - $(date +%s))),\"leaving\":$([ -e "$W/leaving" ] && echo true || echo false)}" ;;
+    left=$(life_left)
+    echo "{\"lanes\":[$(held | awk '!s[$1]++ { printf "%s{\"lane\":\"%s\",\"room\":\"%s\",\"run\":\"%s\"}", (n++ ? "," : ""), $1, $2, $3 }')],\"free_mb\":$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 0),\"disk_mb\":$(free_mb),\"load\":\"$(cut -d' ' -f1 /proc/loadavg 2>/dev/null)\",\"left_s\":${left:-null},\"leaving\":$([ -e "$W/leaving" ] && echo true || echo false)}" ;;
   level) [ ! -e "$W/ending" ] || exit 255; seen "$2"; laid; place_asked "$2" "$4" "$5" || exit 0; run_held "$2" "$SELF" level_locked "$2" "$3" "$4" "$5" ;;
   level_locked) claimed "$2" "$4" "$5" || exit 0; touch "$W/used"; lane_held "$2" "$SELF" level_own "$2" "$3" ;;
   level_own) d=$LANES/$2; seen "$2"

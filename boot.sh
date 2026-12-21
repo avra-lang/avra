@@ -3,6 +3,13 @@ W=$HOME/warm; mkdir -p "$W"; T0=$(date +%s%N)
 # What a runner started with: the commit of the published host it booted from, beside the sshd host key.
 stamped() { printf '%s\n' "${SHA:-}" > "$W/host_commit"; }
 stamped
+# How many seconds into its life this runner takes no more places: spread by name over fifty minutes (from 4 h 10 m to
+# 5 h), so runners started in one wave leave one at a time instead of expiring in a wave of their own.
+leaves_in() { echo $(( 15000 + $(printf %s "$1" | cksum | cut -d" " -f1) % 3000 )); }
+# Its life is stamped first, before anything can reach it, so no ask ever reads a life not yet written.
+BEGAN=$(date +%s); LEAVES_IN=$(leaves_in "$NAME"); END_IN=$(( LEAVES_IN + 2400 ))
+echo "$BEGAN" > "$W/began.next" && mv "$W/began.next" "$W/began"
+echo $(( BEGAN + LEAVES_IN )) > "$W/leaves_at.next" && mv "$W/leaves_at.next" "$W/leaves_at"
 said() { echo "$(( ($(date +%s%N) - T0) / 1000000 )) ms $*" | tee -a "$W/boot.log"; }
 api() { curl -fsS --retry 3 -H @<(echo "Authorization: Bearer $GH_TOKEN") -H "Accept: application/vnd.github+json" "$@"; }
 # THE QUEUE: work is asked for and claimed by git's own protocol, so no API is spent per run.
@@ -225,14 +232,16 @@ pack_problems() {
     [ "$got" = "$expected" ] || echo "avra2 identity is ${got:-none}, and the published one is $expected"
   fi
 }
-# Write the verdict <message> of pack <v> to warmv/<v>, one commit whose message is the verdict.
-published() {
+# <message> written to ref <ref>, one commit holding no workflow file; git's own words where it is refused.
+noted() {
   queue_up
   blob=$(printf '%s\n' "$2" | qgit hash-object -w --stdin) || return 1
   tree=$(printf '100644 blob %s\tverdict\n' "$blob" | qgit mktree) || return 1
   commit=$(GIT_AUTHOR_NAME=warm GIT_AUTHOR_EMAIL=warm@localhost GIT_COMMITTER_NAME=warm GIT_COMMITTER_EMAIL=warm@localhost qgit commit-tree "$tree" -m "$2") || return 1
-  qgit push -q --force "$QURL" "$commit:refs/heads/warmv/$1" >/dev/null 2>&1
+  qgit push -q --force "$QURL" "$commit:refs/heads/$1" 2>&1 >/dev/null
 }
+# Write the verdict <message> of pack <v> to warmv/<v>.
+published() { noted "warmv/$1" "$2"; }
 # The check a validation runner makes of the disk it laid. Answers ok or bad, with what it found, to warmv/<v>.
 validation() {
   cand=${NAME#warm/validate-}; v=${cand%-*}; n=${cand##*-}
@@ -240,6 +249,9 @@ validation() {
   case "$v" in ''|*[!0-9]*) said "validate: $NAME names no pack"; return 1 ;; esac
   case "$n" in ''|*[!0-9]*) said "validate: $NAME names no pack parts"; return 1 ;; esac
   printf '%s %s\n' "$v" "$n" > "$W/PACK"
+  # warmb/<v> stands while this check runs, so the saver tells a check that ended from one not yet begun
+  noted "warmb/$v" began >/dev/null || true
+  trap 'qgit push -q "$QURL" ":refs/heads/warmb/$v" >/dev/null 2>&1 || true' EXIT
   said "validate: laying pack $v, $n parts"
   if ! timeout 300 bash "$W/disk.sh" lay "$W/PACK"; then
     said "validate: the saved disk was not laid"
@@ -260,7 +272,7 @@ validation() {
 }
 # The verdict a validation runner wrote to warmv/<v>, waited for; nonzero and what was waited when none came.
 wait_verdict() {
-  v=$1; vname=$2; limit=${WARM_VALIDATE_SECS:-420}; waited=0
+  v=$1; limit=${WARM_VALIDATE_SECS:-420}; waited=0; seen=
   while [ "$waited" -lt "$limit" ]; do
     found=$(qgit ls-remote --heads "$QURL" "refs/heads/warmv/$v" 2>/dev/null | cut -f1)
     if [ -n "$found" ]; then
@@ -268,26 +280,24 @@ wait_verdict() {
       qgit log -1 --format=%B "refs/heads/warmv/$v" 2>/dev/null
       return 0
     fi
-    if [ "$waited" -ge 20 ]; then
-      alive=$(qgit ls-remote --heads "$QURL" "refs/heads/warm/$vname" 2>/dev/null | cut -f1)
-      if [ -z "$alive" ]; then echo "its runner ended without a verdict"; return 1; fi
-    fi
+    began=$(qgit ls-remote --heads "$QURL" "refs/heads/warmb/$v" 2>/dev/null | cut -f1)
+    if [ -n "$began" ]; then seen=1; elif [ -n "$seen" ]; then echo "its runner ended without a verdict"; return 1; fi
     sleep 5; waited=$((waited + 5))
   done
   echo "no verdict within ${limit} s"; return 1
 }
 # A candidate pack laid on a runner of its own and waited for: echoes its verdict, nonzero where none came; the result
-# ref is let go of either way.
+# ref is let go of either way. The runner is DISPATCHED on warm-runner, never started by a pushed ref: a push made with
+# the job's token starts no workflow, and a ref at a commit holding a workflow file is refused to it.
 validated() {
-  v=$1; n=$2; vname="validate-${v}-${n}"
+  v=$1; n=$2; vname="warm/validate-${v}-${n}"
   queue_up
-  start=$(qgit ls-remote --heads "$QURL" refs/heads/warm-runner 2>/dev/null | awk '{ print $1; exit }')
-  [ -n "$start" ] || { echo "warm-runner has no commit to start it from"; return 1; }
-  qgit push -q --force "$QURL" "$start:refs/heads/warm/$vname" >/dev/null 2>&1 || { echo "its runner did not start"; return 1; }
-  said "save: validating pack $v, $n parts on warm/$vname" >/dev/null
-  verdict=$(wait_verdict "$v" "$vname") && { qgit push -q "$QURL" ":refs/heads/warmv/$v" >/dev/null 2>&1 || true; echo "$verdict"; return 0; }
+  why=$(api -X POST "https://api.github.com/repos/$REPO/actions/workflows/warm.yml/dispatches" -d "{\"ref\":\"warm-runner\",\"inputs\":{\"name\":\"$vname\"}}" 2>&1 >/dev/null) ||
+    { echo "its runner did not start: ${why:-the dispatch was refused}"; return 1; }
+  said "save: validating pack $v, $n parts on $vname" >/dev/null
+  verdict=$(wait_verdict "$v") && { qgit push -q "$QURL" ":refs/heads/warmv/$v" >/dev/null 2>&1 || true; echo "$verdict"; return 0; }
   why=$verdict
-  qgit push -q "$QURL" ":refs/heads/warm/$vname" >/dev/null 2>&1 || true
+  qgit push -q "$QURL" ":refs/heads/warmb/$v" >/dev/null 2>&1 || true
   qgit push -q "$QURL" ":refs/heads/warmv/$v" >/dev/null 2>&1 || true
   echo "$why"; return 1
 }
@@ -353,14 +363,7 @@ debuggers &
 # a compiler built cold may pass the machine's memory; made after the disk is laid, since making it holds up every write
 { sudo fallocate -l 24G /swap.warm && sudo chmod 600 /swap.warm && sudo mkswap -q /swap.warm && sudo swapon /swap.warm; } >/dev/null 2>&1 &
 touch "$W/used"
-# How many seconds into its life this runner takes no more places: spread by name over fifty minutes (from 4 h 10 m to
-# 5 h), so runners started in one wave leave one at a time instead of expiring in a wave of their own.
-leaves_in() { echo $(( 15000 + $(printf '%s' "$1" | cksum | cut -d' ' -f1) % 3000 )); }
 # held while a command runs or one ran within IDLE seconds
-date +%s > "$W/began"
-LEAVES_IN=$(leaves_in "$NAME")
-END_IN=$(( LEAVES_IN + 2400 ))
-echo $(( $(cat "$W/began") + LEAVES_IN )) > "$W/leaves_at"
 while :; do
   sleep 2
   [ ! -f "$W/save" ] || { saved; find "$W/save" -delete; }
