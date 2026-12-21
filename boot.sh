@@ -193,19 +193,22 @@ elf_problem() {
   m=$(( b[18] + 256 * b[19] ))
   [ "$m" = "$want" ] || echo "$f is built for machine $m, and this runner is $want"
 }
-# What is wrong with the tree <dir> and its list of files, empty where it is whole.
+# What is wrong with the tree <dir> and its list of files, empty where it is whole. `.warm-change` stands after every
+# finished take; only `.warm-was` or `.warm-tx` mark one cut short. Each path is hashed as git hashes it: a file by its
+# bytes, a link by the path it names, never followed.
 tree_problem() {
   d=$1; label=$2
   [ -d "$d" ] || { echo "$label is missing"; return; }
   [ -d "$d/packages" ] || echo "$label holds no packages directory"
-  [ ! -e "$d/.warm-change" ] && [ ! -e "$d/.warm-was" ] || echo "$label holds a half-applied change"
+  [ ! -e "$d/.warm-was" ] && [ ! -e "$d/.warm-tx" ] || echo "$label holds a half-applied change"
   [ -f "$d/.warm-list" ] || { echo "$label holds no file list"; return; }
-  [ -s "$d/.warm-list" ] || return
-  missing=$(while IFS= read -r l; do [ -z "$l" ] || { p=${l#* }; [ -f "$d/$p" ] || [ -L "$d/$p" ] || { echo "$p"; break; }; }; done < "$d/.warm-list")
-  [ -z "$missing" ] || { echo "$label is missing $missing"; return; }
-  want=$(cut -d' ' -f1 "$d/.warm-list")
-  got=$(cd "$d" && cut -d' ' -f2- .warm-list | GIT_DIR=/nonexistent git hash-object --no-filters --stdin-paths 2>/dev/null)
-  [ "$want" = "$got" ] || echo "$label's files do not match its list"
+  (cd "$d" && perl -MDigest::SHA=sha1_hex -ne '
+    chomp; my ($h, $p) = split / /, $_, 2; next unless defined $p;
+    if (-l $p) { my $t = readlink $p; $b = defined $t ? $t : "" }
+    elsif (-f _) { open my $f, "<:raw", $p or next; local $/; $b = <$f> // "" }
+    else { print "is missing $p\n"; exit }
+    next if sha1_hex("blob " . length($b) . "\0" . $b) eq $h;
+    print "has $p unlike its list\n"; exit' .warm-list) | sed "s|^|$label |"
 }
 # What is wrong with the disk laid at /w for the published avra2 identity <identity>, one line each; empty where whole.
 pack_problems() {
