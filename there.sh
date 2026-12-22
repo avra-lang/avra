@@ -53,6 +53,8 @@ TRUNKS=${WARM_TRUNKS:-/w/trunk}
 # of what a program that stands no more left. At a lane's own path each lane would begin from nothing, and what the pool
 # brought would go with the next compaction.
 TREE=${LANES%/*}/tree
+# The systemd unit the run <run> is: a machine takes one of a name at a time, and more than one home may stand on it.
+unit_of() { echo "run-$(cksum <<< "$W" | cut -d" " -f1)-$1"; }
 # Whether this machine may lay a tree there for one run alone.
 lays_tree() { [ -d /run/systemd/system ]; }
 # The command run as root with <dir> standing at $TREE, seen by what it starts and by nothing else.
@@ -64,9 +66,14 @@ TOLD_ON=HOME,WARM_LANES,WARM_FIRST,WARM_TRUNKS,WARM_FLOOR,WARM_POOL,WARM_POOL_PA
 AS_ME=(setpriv --reuid "$(id -u)" --regid "$(id -g)" --init-groups)
 # The command run as this user where <dir> stands at $TREE.
 in_tree() { local d=$1; shift; if lays_tree; then TOLD=--preserve-env=$TOLD_ON at_tree "$d" "${AS_ME[@]}" "$@"; else "$@"; fi; }
-# The command run where no lane's tree stands but the one at $TREE, so a compiler takes every other's program as gone.
-alone() {
-  if lays_tree; then sudo -n "--preserve-env=$TOLD_ON" unshare -m bash -c 'mount -t tmpfs none "$1" && shift && exec "$@"' alone "$LANES" "${AS_ME[@]}" "$@"; else "$@"; fi
+# The command run where the tree at $TREE alone stands of all a run may have left a program in: the lanes, /tmp, that tree's own
+# `build`, where a landing lays other commits, and every run's temporary directory but <dir>. So a compiler takes each program
+# as gone but the packages of that tree, whatever a landing's proof built beside them, and a pool holds what a lane asks for.
+alone() { # <dir> <command...>
+  local keep=$1 d hidden; shift
+  if ! lays_tree; then "$@"; return; fi
+  hidden=("$LANES" /tmp "$TREE/build"); for d in "$TEMP"/*/; do [ "${d%/}" = "$keep" ] || hidden+=("${d%/}"); done
+  sudo -n "--preserve-env=$TOLD_ON" unshare -m bash -c 'n=$1; shift; while [ "$n" -gt 0 ]; do [ ! -d "$1" ] || mount -t tmpfs none "$1"; shift; n=$((n - 1)); done; exec "$@"' alone "${#hidden[@]}" "${hidden[@]}" "${AS_ME[@]}" "$@"
 }
 # This script, wherever it is run from: what a run calls back into stands elsewhere.
 case $0 in */*) SELF=$(cd "${0%/*}" && pwd)/${0##*/} ;; *) SELF=$PWD/$0 ;; esac
@@ -91,8 +98,8 @@ said() { echo "{\"tag\":\"$1\"}"; }
 laid() { i=0; while [ ! -f "$W/ready" ]; do sleep 0.02; i=$((i + 1)); [ $i -lt 3000 ] || exit 255; done; }
 # The run <id> stopped with all it started: asked to end, then made to.
 ended() {
-  sudo -n systemctl kill --signal=TERM "run-$1.scope"; i=0; while [ ! -f "$W/runs/$1/status" ] && [ $i -lt 40 ]; do sleep 0.05; i=$((i + 1)); done
-  [ -f "$W/runs/$1/status" ] || sudo -n systemctl kill --signal=KILL "run-$1.scope"
+  sudo -n systemctl kill --signal=TERM "$(unit_of "$1").scope"; i=0; while [ ! -f "$W/runs/$1/status" ] && [ $i -lt 40 ]; do sleep 0.05; i=$((i + 1)); done
+  [ -f "$W/runs/$1/status" ] || sudo -n systemctl kill --signal=KILL "$(unit_of "$1").scope"
 }
 # What the run <id> changed of the tree it ran in, by the rules a tree is sent by: the list then says what stands, the tree
 # has the run's name for its own, and the files it made or changed are kept beside it as they were when it ended.
@@ -304,14 +311,14 @@ settled() { # <root> <dir>
 # The store <dir> let go of everything in <root> but what the programs of the tree at $TREE were last built from: the
 # compiler's own compaction, over links, so no store a lane stands on loses a file. Its words, last the MB that stay.
 leaned() { # <compiler> <root> <dir>
-  alone env AVRA_MACHINE_STORE_DIR="$3" "$1" --collect --force --less
+  alone "$3" env AVRA_MACHINE_STORE_DIR="$3" "$1" --collect --force --less
   du -scm "$3/engine3/$2/blobs" "$3/engine3/$2/segments" | tail -n 1 | cut -f1
 }
 # Whether <compiler> finds in the store <dir> all that its own package needs, asked by building it there where it stands at
 # $TREE: a build that finds all writes no blob, and one that must work anything out is not waited for past HELD_S.
 held_whole() { # <compiler> <root> <dir>
   local b="$3/engine3/$2/blobs" n; n=$(ls -f "$b" | wc -l)
-  alone env HELD_S="$HELD_S" bash -c '
+  alone "$3" env HELD_S="$HELD_S" bash -c '
     [ ! -f /w/env ] || . /w/env
     [ ! -d /w/lld ] || export LLD_PREFIX=/w/lld
     cd "$1" || exit 1; [ ! -f tools/toolchain.env ] || . tools/toolchain.env
@@ -405,7 +412,7 @@ trunk_topped() {
 # apart from /w, which a save puts by whole; a named store stands under /w and is put by with it.
 disowned() {
   [ -d "$W/runs/$1/own" ] || return 0
-  sudo -n systemctl kill --signal=KILL "run-$1.scope" 2>/dev/null; i=0
+  sudo -n systemctl kill --signal=KILL "$(unit_of "$1").scope" 2>/dev/null; i=0
   while ! find "$W/runs/$1/own" -delete 2>/dev/null && [ -d "$W/runs/$1/own" ] && [ $i -lt 100 ]; do sleep 0.05; i=$((i + 1)); done
 }
 # Where the stores of a run under <store> stand: none where it is `shared`, an ephemeral one beside its run, a named one
@@ -821,7 +828,7 @@ B
     # what came meanwhile is given to the lane, and the caches another compiler wrote let go, as `go` did before
     trunk_awaited "$4"; cmp -s "$(given)" "$LANES/$4/.warm-bin/avra3" || { equipped "$4"; caches_by "$4" "$(compiler_id "$4")" "$(own_dir "$2" "$(cut -d' ' -f4 "$W/live/$2")")"; }
     given_said > "$r/err"
-    if lays_tree; then at_tree "$LANES/$4" systemd-run --quiet --scope --collect --unit="run-$2" --uid="$(id -u)" --gid="$(id -g)" -p "$m" -p "$s" -p OOMPolicy=continue bash "$r/begin" > "$r/out" 2>> "$r/err" < "$r/in"; else bash "$r/begin" > "$r/out" 2>> "$r/err" < "$r/in"; fi
+    if lays_tree; then at_tree "$LANES/$4" systemd-run --quiet --scope --collect --unit="$(unit_of "$2")" --uid="$(id -u)" --gid="$(id -g)" -p "$m" -p "$s" -p OOMPolicy=continue bash "$r/begin" > "$r/out" 2>> "$r/err" < "$r/in"; else bash "$r/begin" > "$r/out" 2>> "$r/err" < "$r/in"; fi
     echo $? > "$r/status.next"; disowned "$2"; emptied "$TEMP/$2"; lane_held "$4" "$SELF" changed_own "$4" "$2" || echo fault > "$r/fault"; mv "$r/status.next" "$r/status"
     [ "$5" = - ] || kept "$4" "$3" "$5"; mv "$W/live/$2" "$W/last"; touch "$W/used" ;;
   follow) r=$W/runs/$2; begun "$2"

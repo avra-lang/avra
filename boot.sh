@@ -12,6 +12,8 @@ echo "$BEGAN" > "$W/began.next" && mv "$W/began.next" "$W/began"
 echo $(( BEGAN + LEAVES_IN )) > "$W/leaves_at.next" && mv "$W/leaves_at.next" "$W/leaves_at"
 said() { echo "$(( ($(date +%s%N) - T0) / 1000000 )) ms $*" | tee -a "$W/boot.log"; }
 api() { curl -fsS --retry 3 -H @<(echo "Authorization: Bearer $GH_TOKEN") -H "Accept: application/vnd.github+json" "$@"; }
+# Known to every bash this one starts, so several run at once and none is handed the token another way.
+export -f api
 # THE QUEUE: work is asked for and claimed by git's own protocol, so no API is spent per run.
 QURL="https://github.com/$REPO"
 qgit() { GIT_TERMINAL_PROMPT=0 git --git-dir="$W/q.git" -c credential.helper= -c credential.helper='!f() { echo username=x-access-token; echo "password=$GH_TOKEN"; }; f' "$@"; }
@@ -157,7 +159,11 @@ past() { awk -v cur="$1" '{ split($2, p, "."); id[NR] = $1; v[NR] = p[1]; if (p[
 # Those assets gone, before a save adds its own: a release holds 1000.
 pruned() {
   for p in 1 2 3 4 5 6 7 8 9 10; do api "https://api.github.com/repos/$REPO/releases/$1/assets?per_page=100&page=$p" | jq -r '.[] | "\(.id) \(.name)"'; done | past "$2" |
-    xargs -r -P 4 -I{} curl -fsS --retry 3 -X DELETE -H @"$W/auth" "https://api.github.com/repos/$REPO/releases/assets/{}" || said "save: an old part stands still"
+    xargs -r -P 4 -L 1 bash -c 'api -X DELETE "https://api.github.com/repos/$REPO/releases/assets/$0"' || said "save: an old part stands still"
+}
+# Each part in <dir> put in the release <id> as the save <v>'s, eight at a time. It fails where one did not go up.
+parts_up() { # <dir> <id> <v>
+  ls "$1" | id=$2 v=$3 from=$1 xargs -P 8 -L 1 bash -c 'api --retry-all-errors --max-time 120 -H "Content-Type: application/octet-stream" --data-binary "@$from/$0" "https://uploads.github.com/repos/$REPO/releases/$id/assets?name=$v.$0" >/dev/null'
 }
 # Whether a lane has a run here or a place held for one about to begin.
 in_use() { for f in "$W"/live/*; do [ ! -f "$f" ] || [ "$(cut -d' ' -f1 "$f")" != "$1" ] || return 0; done
@@ -313,10 +319,9 @@ saved() {
   find /pack/parts -name list -delete
   id=$(api "https://api.github.com/repos/$REPO/releases/tags/warm-pack" | jq .id); [ -n "$id" ] || id=$(api "https://api.github.com/repos/$REPO/releases" -d '{"tag_name":"warm-pack","target_commitish":"warm-runner","prerelease":true,"name":"warm-pack","body":"What wisp2 remote lays on a held runner: encrypted, of no use elsewhere."}' | jq .id)
   case $id in "" | null) said "save: no release to put it in"; return 1 ;; esac
-  # eight at a time; the token is read from a file, never a word another process here could list
-  (umask 077; echo "Authorization: Bearer $GH_TOKEN" > "$W/auth"); export WARM_PACK_KEY REPO W id v; n=$(ls /pack/parts | wc -l)
+  n=$(ls /pack/parts | wc -l)
   pruned "$id" "$(api "https://api.github.com/repos/$REPO/contents/PACK?ref=warm-runner" | jq -r .content | base64 -d | cut -d' ' -f1)"
-  ls /pack/parts | xargs -P 8 -L 1 bash -c 'curl -fsS --retry 3 --retry-all-errors --max-time 120 -H @"$W/auth" -H "Content-Type: application/octet-stream" --data-binary "@/pack/parts/$0" "https://uploads.github.com/repos/$REPO/releases/$id/assets?name=$v.$0" >/dev/null' 2>> "$W/save.log" ||
+  parts_up /pack/parts "$id" "$v" 2>> "$W/save.log" ||
     { said "save: a part did not go up, the pack before it stands"; return 1; }
   # it boots on one runner and passes its identity check before any lane starts from it
   verdict=$(validated "$v" "$n") || { said "save: pack $v was not validated: $verdict"; return 1; }
