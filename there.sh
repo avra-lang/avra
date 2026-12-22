@@ -33,10 +33,14 @@
 #   stop                                the runner ends, its save made after; answered once its name is free
 #   trunk <commit>                      `Stands` where the trunk's compiler of <commit> is built here, `Building` while one
 #                                       is, `Failed <log>` where it did not build, else `Missing`; then, on the same line, the
-#                                       avra3 a line here is given, `<commit> <seconds>` or `saved <seconds>` by how long ago it was made
-#   trunk-make <commit>                 its sources on stdin, a tar.gz in base64, taken once under a lock and built apart
-#                                       from any caller by the saved compiler and once more by what that made, under one lock:
-#                                       answered as `trunk`
+#                                       avra3 a line here is given, `<commit> <seconds>` or `saved <seconds>` by how long ago it was made,
+#                                       and `pooled` where its store root holds what the pool does
+#   trunk-make <commit>                 its sources on stdin, a tar.gz in base64, taken once under a lock; then, apart from any
+#                                       caller, its compiler laid from the pool, or where no runner put it there built by the
+#                                       compiler that stands and once more by what that made, under one lock: answered as `trunk`
+#   trunk-put <commit>                  its compiler and the store root that compiler opens put on the pool, for every other
+#                                       runner to lay instead of building: `<MB> MB as <MB> MB in <s> s: <root>`. A runner that
+#                                       builds one puts it by itself; asked again once more is known, it is put anew
 #   compiler <lane>                     the identity of the compiler its tree is built from: its source files and the
 #                                       compilers the disk stands behind the lane's own
 W=$HOME/warm; export LC_ALL=C
@@ -97,10 +101,11 @@ changed() {
 }
 # The avra3 every line here is given: the trunk's built last, else the saved one.
 given() { if [ -x "$TRUNKS/current/avra3" ]; then echo "$(readlink -f "$TRUNKS/current")/avra3"; else echo "$FIRST/build/avra3"; fi; }
-# That one as `<commit> <seconds>` or `saved <seconds>`, by how long ago it was made; nothing where none stands.
+# That one as `<commit> <seconds>` or `saved <seconds>`, by how long ago it was made, and `pooled` where the store root it
+# opens holds what the pool does; nothing where none stands.
 given_told() {
   g=$(given); [ -x "$g" ] || return 0; b=${g%/avra3}; b=${b##*/}; [ "$g" != "$FIRST/build/avra3" ] || b=saved
-  echo "$b $(perl -e 'print time - (stat shift)[9]' "$g")"
+  echo "$b $(perl -e 'print time - (stat shift)[9]' "$g")$([ ! -f "${g%/avra3}/pooled" ] || echo " pooled")"
 }
 # The compilers the disk holds, copied beside <lane>'s packages: one reads `@std` from the packages beside itself, so from
 # anywhere else a lane's change to one would be judged by the saved tree's.
@@ -123,30 +128,39 @@ trunk_head() {
 trunk_state() { s=$(given_told); echo "$(trunk_head "$1")${s:+ $s}"; }
 # The trunk's compiler of <commit> built from its sources, with the lock held: by the trunk compiler that stands here, else the saved
 # one, then by what that made, under the memory a shared run may hold, behind every run for the cores and the disk, and the first the kernel
-# stops where memory runs short, never a lane's run. Made `current`, and all but the two newest let go.
+# stops where memory runs short, never a lane's run. Laid from the pool instead where a runner put it there, or is about
+# to; put there once built.
 trunk_built() {
   t=$TRUNKS/$1; n=$t.next; [ ! -x "$t/avra3" ] || return 0
-  find "$n" "$t.failed" -delete 2>/dev/null; mkdir -p "$n/src"
+  find "$n" "$t.failed" -delete 2>/dev/null
+  i=0; until trunk_got "$1" || trunk_mine "$1"; do [ $i -lt "$CLAIMED_S" ] || break; sleep "$CLAIM_ASKED_S"; i=$((i + CLAIM_ASKED_S)); done
+  if [ -x "$t/avra3" ]; then find "$t.tgz" -delete; return 0; fi
+  mkdir -p "$n/src"
   a=$n/src/packages/avra3
   b=$(given)
   cat > "$n/build" <<B
 set -o pipefail
 echo 1000 > /proc/self/oom_score_adj
 [ ! -f /w/env ] || . /w/env
-export AVRA_STD="$n/src/packages" TMPDIR="$n"
+export AVRA_STD="$n/src/packages" TMPDIR="$n" AVRA_MEM_CEILING_MB=10000
 tar xzf "$t.tgz" -C "$n/src" || exit 1
 "$b" "$a" link=whole 2>&1 | tee "$n/first.log" && cp "$a/build/avra3" "$n/first" || exit 1
 "$n/first" "$a" link=whole 2>&1 | tee "$n/second.log" && cp "$a/build/avra3" "$n/avra3"
 B
   if [ -d /run/systemd/system ]; then sudo -n systemd-run --quiet --scope --collect --uid="$(id -u)" --gid="$(id -g)" -p MemoryMax=7G -p MemorySwapMax=3G -p CPUWeight=10 -p IOWeight=10 -p OOMPolicy=continue nice -n 15 bash "$n/build"; else nice -n 15 bash "$n/build"; fi > "$n/build.log" 2>&1
-  if [ -x "$n/avra3" ]; then find "$n/src" "$n/first" -delete; mv "$n" "$t"; ln -sfn "$t" "$TRUNKS/current"
+  if [ -x "$n/avra3" ]; then find "$n/src" "$n/first" -delete; trunk_stood "$1"; ! pool_there || trunk_put "$1" > "$t/put.log" 2>&1
   else find "$n/src" -delete 2>/dev/null; mv "$n" "$t.failed"; fi
-  find "$t.tgz" -delete
+  find "$t.tgz" -delete; pool_off "trunk-$1.claim"
+}
+# <commit>'s compiler, whole in its `.next`, put in its place and made `current`, and all but the two newest let go.
+trunk_stood() {
+  local k; mv "$TRUNKS/$1.next" "$TRUNKS/$1"; ln -sfn "$TRUNKS/$1" "$TRUNKS/current"
   k=$(readlink "$TRUNKS/current")
   ls -dt "$TRUNKS"/* | while read -r o; do [ -d "$o" ] && [ ! -L "$o" ] && echo "$o"; done | tail -n +3 | while read -r o; do [ "$o" = "$k" ] || find "$o" -delete; done
 }
 # Runs bash with the lock <name> held, the kernel's, so it is let go of however the holder ends.
 trunk_held() {
+  mkdir -p "$TRUNKS"
   l=$TRUNKS/$1; shift
   perl -MFcntl=:flock -e '$^F = 1024; open my $f, ">>", shift or die; flock $f, LOCK_EX; $ENV{WARM_LOCK_FD} = fileno($f); exec "bash", @ARGV' "$l" "$@"
 }
@@ -160,6 +174,151 @@ trunk_claimed() {
   base64 -d > "$x" && mv "$x" "$t.tgz" || { find "$x" -delete 2>/dev/null; exit 1; }
   ( eval "exec ${WARM_LOCK_FD:-3}>&-"; exec nohup bash "$SELF" trunk_locked "$1" ) > /dev/null 2>&1 < /dev/null &
   trunk_state "$1"
+}
+# THE POOL: what one runner made and every other lays instead of making it, on a release of its own, encrypted under the
+# pack's key since anyone reads that release: the trunk's compiler of a commit, and the store root that compiler opens. The
+# runner's secrets stand in its boot process alone: read there, handed to the one command that needs them, never put on
+# the disk. `WARM_POOL` names a directory that stands for the release.
+POOL_RELEASE=warm-trunk
+# How large one part is, which a release takes under 2 GB; how many commits the pool keeps; how long a claim to build one
+# is waited for, and how often it is asked after, in seconds.
+POOL_PART=${WARM_POOL_PART:-1800m}; POOL_KEPT=3; CLAIMED_S=${WARM_CLAIMED_S:-2400}; CLAIM_ASKED_S=${WARM_CLAIM_ASKED_S:-20}
+# How many seconds a put waits for the writers of a store to end.
+export SETTLED_S=${WARM_SETTLED_S:-60}
+secret() {
+  [ -z "${!1}" ] || { echo "${!1}"; return 0; }
+  local p; p=$(pgrep -o -u "$(id -u)" -f "$W/boot.sh") || return 1
+  tr '\0' '\n' < "/proc/$p/environ" 2>/dev/null | sed -n "s/^$1=//p"
+}
+pool_there() { [ -n "$WARM_POOL" ] || [ -n "$(secret GH_TOKEN)" ]; }
+penc() { WARM_PACK_KEY=$(secret WARM_PACK_KEY) openssl enc "$@" -aes-256-ctr -pbkdf2 -iter 1000 -pass env:WARM_PACK_KEY; }
+papi() { curl -fsS --retry 3 -H @<(echo "Authorization: Bearer $(secret GH_TOKEN)") -H "Accept: application/vnd.github+json" "$@"; }
+pool_url() { echo "https://$1.github.com/repos/$(secret REPO)/releases"; }
+# The release's id; made where none stands, by one of those that ask at once.
+pool_id() {
+  local id; id=$(papi "$(pool_url api)/tags/$POOL_RELEASE" 2>/dev/null | jq -r '.id // empty')
+  [ -n "$id" ] || id=$(papi "$(pool_url api)" -d "{\"tag_name\":\"$POOL_RELEASE\",\"target_commitish\":\"warm-runner\",\"prerelease\":true,\"name\":\"$POOL_RELEASE\",\"body\":\"What one runner built and every other lays: encrypted, of no use elsewhere.\"}" 2>/dev/null | jq -r '.id // empty')
+  [ -n "$id" ] || id=$(papi "$(pool_url api)/tags/$POOL_RELEASE" 2>/dev/null | jq -r '.id // empty')
+  echo "$id"
+}
+# What the pool holds, the newest first: lines `<id> <name>`.
+pool_names() {
+  if [ -n "$WARM_POOL" ]; then ls -t "$WARM_POOL" | sed 's/^.*$/& &/'; return; fi
+  local id p; id=$(pool_id); [ -n "$id" ] || return 0
+  for p in 1 2; do papi "$(pool_url api)/$id/assets?per_page=100&page=$p" | jq -r '.[] | "\(.created_at) \(.id) \(.name)"'; done | sort -r | cut -d' ' -f2-
+}
+# <name> said whole; it fails where the pool has none. Asked under the second it is asked in: GitHub answers a name it had
+# not a moment ago as if it still had none.
+pool_down() {
+  if [ -n "$WARM_POOL" ]; then cat "$WARM_POOL/$1" 2>/dev/null; return; fi
+  curl -fsSL --retry 3 "https://github.com/$(secret REPO)/releases/download/$POOL_RELEASE/$1?t=$(date +%s)" 2>/dev/null
+}
+# <file> put as <name>; it fails where the pool has one of that name, so of those that put one at once a single one did.
+pool_up() {
+  if [ -n "$WARM_POOL" ]; then (set -o noclobber; cat "$1" > "$WARM_POOL/$2") 2>/dev/null; return; fi
+  local id; id=$(pool_id); [ -n "$id" ] || return 1
+  curl -fsS --retry 3 --max-time 900 -H @<(echo "Authorization: Bearer $(secret GH_TOKEN)") -H "Content-Type: application/octet-stream" --data-binary "@$1" "$(pool_url uploads)/$id/assets?name=$2" > /dev/null 2>&1
+}
+# Each asset of the pool named <name...> gone.
+pool_off() {
+  pool_there || return 0
+  local n i; for n in "$@"; do
+    if [ -n "$WARM_POOL" ]; then find "$WARM_POOL/$n" -delete 2>/dev/null; continue; fi
+    pool_names | awk -v n="$n" '$2 == n { print $1 }' | while read -r i; do papi -X DELETE "$(pool_url api)/assets/$i" > /dev/null; done
+  done
+}
+# Whether this runner is the one that builds <commit>'s compiler: the first to claim it, or any where there is no pool.
+trunk_mine() {
+  pool_there || return 0
+  ! pool_down "trunk-$1.claim" > /dev/null || return 1
+  local f s; f=$(mktemp); date +%s > "$f"; pool_up "$f" "trunk-$1.claim"; s=$?; find "$f" -delete; return $s
+}
+# The name of the store root <compiler> opens, asked of itself over a machine store of nothing.
+root_of() {
+  local d; d=$(mktemp -d); AVRA_MACHINE_STORE_DIR=$d "$1" --collect --owed > /dev/null 2>&1
+  ls "$d/engine3" 2>/dev/null | head -n 1; find "$d" -delete
+}
+# <out> filled with the names, from $STORE, of the files of the store root <root> that are whole for good, then the command
+# run, no sweep letting one of them go meanwhile. A segment is whole once its writer ended, waited for up to SETTLED_S: one
+# held longer is left out, and counted on stderr. The index's tiers are left out: a store reads the segments no tier covers
+# as it opens, and writes a tier of its own.
+settled() {
+  perl -MFcntl=:flock -e '
+    $^F = 1024; my ($store, $root, $out, @then) = @ARGV; my $d = "$store/engine3/$root"; my @held;
+    my ($newest) = sort { $b <=> $a } grep { /^\d+$/ } map { s{.*/}{}r } glob "$d/leaving/*";
+    for my $f ("$d/standing", defined $newest ? "$d/leaving/$newest" : ()) { open my $h, "<", $f or next; flock $h, LOCK_SH; push @held, $h }
+    my $until = time + $ENV{SETTLED_S}; my %written;
+    sub held_by_writer { my $f = shift; open my $h, "<", $f or return 0; return !flock $h, LOCK_SH | LOCK_NB }
+    while (1) { %written = map { $_ => 1 } grep { held_by_writer($_) } glob "$d/segments/*.seg"; last if !%written || time >= $until; select undef, undef, undef, 0.2 }
+    print STDERR scalar(keys %written), " segment(s) still written left out\n" if %written;
+    open my $l, ">", $out or die;
+    for my $k ("segments", "blobs") { opendir my $in, "$d/$k" or next; for (sort readdir $in) {
+      next if /^\./ || /\.staged$/; my $f = "$d/$k/$_"; next if $written{$f} || !-s $f || ($k eq "segments" && !/\.seg$/);
+      print $l "engine3/$root/$k/$_\0" } }
+    close $l; exec @then or die' "$STORE" "$@"
+}
+# <commit>'s compiler and the store root it opens put on the pool: the parts, then the one name that tells of them, then
+# what stood there before let go.
+trunk_put() {
+  local c=$1 t=$TRUNKS/$1 root w s n mb t0 p k
+  [ -x "$t/avra3" ] || { echo "trunk-put $c: its compiler does not stand here" >&2; return 1; }
+  pool_there || { echo "trunk-put $c: this runner's boot holds no pool" >&2; return 1; }
+  root=$(root_of "$t/avra3"); [ -n "$root" ] || { echo "trunk-put $c: its compiler names no store root" >&2; return 1; }
+  t0=$(date +%s); mkdir -p "$TEMP" "$STORE/engine3/$root"; w=$(mktemp -d "$TEMP/put.XXXXXX")
+  mb=$(du -sm "$STORE/engine3/$root" | cut -f1)
+  [ "$(free_mb)" -ge $((mb / 3 + 512)) ] || { emptied "$w"; echo "trunk-put $c: $(free_mb) MB free, too few to pack $mb MB" >&2; return 1; }
+  # from one directory, since a tar here and a tar there read `-C` beside `-T` each its own way
+  ln -s "$STORE/engine3" "$w/engine3"; cp "$t/avra3" "$w/avra3"
+  ( set -o pipefail; cd "$w" && settled "$root" files tar cf - --null -T files avra3 | zstd -T0 -3 -q | penc | split -a 3 -b "$POOL_PART" - part. ) ||
+    { emptied "$w"; echo "trunk-put $c: not packed" >&2; return 1; }
+  s=$(date +%s)-$$; n=0
+  for p in "$w"/part.*; do pool_up "$p" "trunk-$c.$s.$n" || { emptied "$w"; echo "trunk-put $c: part $n did not go up" >&2; return 1; }; n=$((n + 1)); done
+  echo "$s $n $root $mb $(sha256sum "$t/avra3" | cut -d' ' -f1)" > "$w/told"
+  pool_off "trunk-$c"; pool_up "$w/told" "trunk-$c" || { emptied "$w"; echo "trunk-put $c: what tells of it did not go up" >&2; return 1; }
+  echo "$s" > "$t/pooled"
+  echo "$mb MB as $(( $(cat "$w"/part.* | wc -c) >> 20 )) MB in $(($(date +%s) - t0)) s: $root"; emptied "$w"
+  pool_names | cut -d' ' -f2 > "$TEMP/pool.$$"; k=" $c $(grep -x 'trunk-[^.]*' "$TEMP/pool.$$" | cut -d- -f2 | head -n $POOL_KEPT | tr '\n' ' ') "
+  # a part stands while its commit is kept and, of this commit, while it is of what was just put
+  while read -r p; do
+    n=${p#trunk-}; case $p in *.claim | "trunk-$c" | "trunk-$c.$s".*) continue ;; "trunk-$c".*) ;; *) case $k in *" ${n%%.*} "*) continue ;; esac ;; esac
+    pool_off "$p"
+  done < "$TEMP/pool.$$"
+  find "$TEMP/pool.$$" -delete
+}
+# <commit>'s compiler laid from the pool where it does not stand, and what the pool holds of its root laid into this
+# runner's own; nothing where what stands there was laid before. It fails where the pool has none, or it did not come whole.
+trunk_got() {
+  local c=$1 t=$TRUNKS/$1 s n root mb sum w t0
+  pool_there || return 1
+  read -r s n root mb sum <<< "$(pool_down "trunk-$c")"; [ -n "$sum" ] || return 1
+  [ ! -x "$t/avra3" ] || [ "$(cat "$t/pooled" 2>/dev/null)" != "$s" ] || return 0
+  [ "$(free_mb)" -ge $((mb + FLOOR)) ] || reclaimed
+  [ "$(free_mb)" -ge $((mb + 512)) ] || { echo "trunk $c: $(free_mb) MB free, too few for $mb MB" >&2; return 1; }
+  t0=$(date +%s); mkdir -p "$TEMP"; w=$(mktemp -d "$TEMP/laid.XXXXXX")
+  ( set -o pipefail; { i=0; while [ $i -lt "$n" ]; do pool_down "trunk-$c.$s.$i" || exit 1; i=$((i + 1)); done; } | penc -d | zstd -dcq | tar xf - -C "$w" ) &&
+    [ "$(sha256sum "$w/avra3" | cut -d' ' -f1)" = "$sum" ] || { emptied "$w"; echo "trunk $c: what the pool holds of it did not come whole" >&2; return 1; }
+  root_met "$w" "$root" "$s" || { emptied "$w"; echo "trunk $c: its store root could not be laid" >&2; return 1; }
+  if [ ! -x "$t/avra3" ]; then mkdir -p "$t.next"; mv "$w/avra3" "$t.next/avra3"; trunk_stood "$c"; fi
+  echo "$mb MB laid in $(($(date +%s) - t0)) s: $root" > "$t/laid.log"; echo "$s" > "$t/pooled"; emptied "$w"
+}
+# What <dir> holds of the store root <root> put in this runner's own, which keeps all it learned: a blob is named by its
+# content and a segment is never written again, so each is moved in whole where none of its name stands. A segment whose
+# name another writer took here, by its process and second, goes in under a name with <stamp>. The blobs go before the
+# segments that name them; a store that stands open meets the segments at its next look.
+root_met() {
+  mkdir -p "$STORE/engine3/$2/blobs" "$STORE/engine3/$2/segments"
+  perl -MFile::Compare -e '
+    my ($from, $to, $stamp) = @ARGV;
+    for my $k ("blobs", "segments") { opendir my $in, "$from/$k" or next; for (readdir $in) {
+      next if /^\.\.?$/; my $at = "$to/$k/$_";
+      if (-e $at) { next if $k eq "blobs" || !compare("$from/$k/$_", $at); $at =~ s/\.seg$/-$stamp.seg/; next if -e $at }
+      rename "$from/$k/$_", $at or die "$at: $!" } }' "$1/engine3/$2" "$STORE/engine3/$2" "$3" || return 1
+  touch "$STORE/engine3/$2/used"
+}
+# What was put of <commit> since it stood here laid beside whatever runs, looked for at most every five minutes.
+trunk_topped() {
+  [ -x "$TRUNKS/$1/avra3" ] && [ -z "$(find "$TRUNKS/$1/looked" -mmin -5 2>/dev/null)" ] && pool_there || return 0
+  touch "$TRUNKS/$1/looked"; ( exec nohup bash "$SELF" trunk_later "$1" ) > /dev/null 2>&1 < /dev/null &
 }
 # The ephemeral store <run> had of its own gone, and first whatever it left running, which may be writing there. It stands
 # apart from /w, which a save puts by whole; a named store stands under /w and is put by with it.
@@ -514,8 +673,12 @@ case $1 in
   store-get) k=$2; n=$3; cat "$STORE/wisp2-build/$k/$n" ;;
   store-warm-take) k=$2; sw=$3; o=$(own_dir x "$sw"); case $sw in own:*) s=$o/store ;; *) cat > /dev/null; exit 0 ;; esac; parent=$(dirname "$s"); mkdir -p "$parent" || exit 1; with_lock "${s}.lock" "$SELF" store-warm-restore "$k" "$sw" ;;
   store-warm-restore) k=$2; sw=$3; o=$(own_dir x "$sw"); s=$o/store; rm -rf "${s}.next."* "${s}.old."*; t="${s}.next.$$"; old="${s}.old.$$"; mkdir -p "$t" || exit 1; if tar xzf - -C "$t"; then [ ! -d "$s" ] || mv "$s" "$old"; if mv "$t" "$s"; then rm -rf "$old"; else { [ ! -e "$s" ] && [ -d "$old" ] && mv "$old" "$s"; }; rm -rf "$t"; exit 1; fi; else rm -rf "$t"; exit 1; fi ;;
-  trunk) trunk_state "$2" ;;
-  trunk-make) mkdir -p "$TRUNKS"; case $(trunk_head "$2") in Missing) trunk_held .claim.lock "$SELF" trunk_claimed "$2" ;; *) cat > /dev/null; trunk_state "$2" ;; esac ;;
+  trunk) trunk_state "$2"; trunk_topped "$2" ;;
+  trunk-put) trunk_held .build.lock "$SELF" trunk_put "$2" ;;
+  trunk_put) trunk_put "$2" ;;
+  trunk_later) trunk_held .build.lock "$SELF" trunk_got "$2" ;;
+  trunk_got) trunk_got "$2" ;;
+  trunk-make) case $(trunk_head "$2") in Missing) trunk_held .claim.lock "$SELF" trunk_claimed "$2" ;; *) cat > /dev/null; trunk_state "$2" ;; esac ;;
   trunk_claimed) trunk_claimed "$2" ;;
   compiler) compiler_id "$2" ;;
   trunk_locked) trunk_locked "$2" ;;
