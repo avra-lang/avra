@@ -75,6 +75,12 @@ alone() { # <dir> <command...>
   hidden=("$LANES" /tmp "$TREE/build"); for d in "$TEMP"/*/; do [ "${d%/}" = "$keep" ] || hidden+=("${d%/}"); done
   sudo -n "--preserve-env=$TOLD_ON" unshare -m bash -c 'n=$1; shift; while [ "$n" -gt 0 ]; do [ ! -d "$1" ] || mount -t tmpfs none "$1"; shift; n=$((n - 1)); done; exec "$@"' alone "${#hidden[@]}" "${hidden[@]}" "${AS_ME[@]}" "$@"
 }
+# The command run as this user where the tree at $TREE stands as it is, but all that is written there lies in <dir>: nothing of
+# it is ever seen by the run whose tree it is.
+over_tree() { # <dir> <command...>
+  local d=$1; shift; mkdir -p "$d/upper" "$d/work"
+  sudo -n "--preserve-env=$TOLD_ON" unshare -m bash -c 'mount -t overlay overlay -o "lowerdir=$1,upperdir=$2/upper,workdir=$2/work" "$1" && shift 2 && exec "$@"' over_tree "$TREE" "$d" "${AS_ME[@]}" "$@"
+}
 # This script, wherever it is run from: what a run calls back into stands elsewhere.
 case $0 in */*) SELF=$(cd "${0%/*}" && pwd)/${0##*/} ;; *) SELF=$PWD/$0 ;; esac
 # How many lanes run here at once, and how many seconds a place is kept for one that has not begun.
@@ -230,7 +236,7 @@ trunk_claimed() {
 POOL_RELEASE=warm-trunk
 # How large one part is, which a release takes under 2 GB; how many commits the pool keeps; the most MB of a root it takes;
 # how long a claim to build one is waited for, and how often it is asked after, in seconds.
-POOL_PART=${WARM_POOL_PART:-1800m}; POOL_KEPT=3; POOL_MOST=${WARM_POOL_MOST:-5120}; CLAIMED_S=${WARM_CLAIMED_S:-2400}; CLAIM_ASKED_S=${WARM_CLAIM_ASKED_S:-20}
+POOL_PART=${WARM_POOL_PART:-1800m}; POOL_KEPT=3; POOL_MOST=${WARM_POOL_MOST:-9500}; CLAIMED_S=${WARM_CLAIMED_S:-2400}; CLAIM_ASKED_S=${WARM_CLAIM_ASKED_S:-20}
 # How many seconds a put waits for the writers of a store to end.
 export SETTLED_S=${WARM_SETTLED_S:-60}
 # How many seconds a compiler is given to build itself from the root about to be put, which holds all it needs or is refused.
@@ -314,19 +320,30 @@ leaned() { # <compiler> <root> <dir>
   alone "$3" env AVRA_MACHINE_STORE_DIR="$3" "$1" --collect --force --less
   du -scm "$3/engine3/$2/blobs" "$3/engine3/$2/segments" | tail -n 1 | cut -f1
 }
-# What a pooled root holds of the tree at $TREE, built over the store <dir>: the compiler, and of each package the lanes ask most
-# of its first spec, which brings the units every other of its specs is made of. It fails at the first that does not build.
-pooled_built() { # <compiler> <dir> <scratch>
-  mkdir -p "$3"; env HELD_BY="$1" HELD_IN="$2" HELD_AT="$3" bash -c '
+# What a pooled root holds of the tree at $TREE, built over the store <dir>: the compiler, linked whole and as a development
+# build, whose objects an edit's build links; and of each package the lanes ask most of one spec, the one of the whole package
+# where it has it, else the first. Where the tree may be written, an edit of std-avra too, built and taken back: it asks for the
+# tool that runs that package's generators, which a build with nothing edited never does, so no root would hold it. It fails at
+# the first that does not build.
+pooled_built() { # <compiler> <dir> <scratch> [edited]
+  mkdir -p "$3"; env HELD_BY="$1" HELD_IN="$2" HELD_AT="$3" HELD_EDIT="${4:-}" bash -c '
     [ ! -f /w/env ] || . /w/env
     [ ! -d /w/lld ] || export LLD_PREFIX=/w/lld
     cd "$1" || exit 1; [ ! -f tools/toolchain.env ] || . tools/toolchain.env
     export AVRA_STD="$1/packages" AVRA_MACHINE_STORE_DIR="$HELD_IN" AVRA_CACHE_DIR="$HELD_AT/cache" TMPDIR="$HELD_AT"
-    echo "== packages/avra3"; "$HELD_BY" packages/avra3 link=whole --time || exit 1
+    built() { echo "== $1"; shift; "$HELD_BY" "$@" --time || exit 1; }
+    specs() { find "packages/$1/src" -name "$2" | LC_ALL=C sort; }
+    built packages/avra3 packages/avra3 link=whole
+    built packages/avra3 packages/avra3
+    f=$(find packages/std-avra/src -maxdepth 1 -name "*.av" 2>/dev/null | LC_ALL=C sort | head -n 1)
+    if [ -n "$HELD_EDIT" ] && [ -n "$f" ]; then
+      cp -p "$f" "$HELD_AT/unedited"; printf "\nfn edited_for_the_pool() -> int { 0 }\n" >> "$f"; built "an edit of $f" packages/avra3
+      cp -p "$HELD_AT/unedited" "$f"; built packages/avra3 packages/avra3
+    fi
     for p in std-avra std-engine wisp2; do
       [ -d "packages/$p/src" ] || continue
-      s=$(find "packages/$p/src" -name "*_spec.av" | LC_ALL=C sort | head -n 1); [ -n "$s" ] || { echo "packages/$p has no spec to build" >&2; exit 1; }
-      echo "== $s"; "$HELD_BY" "$1/$s" --time || exit 1
+      s=$({ specs "$p" package_spec.av; specs "$p" "*_spec.av"; } | head -n 1); [ -n "$s" ] || { echo "packages/$p has no spec to build" >&2; exit 1; }
+      built "$s" "$1/$s"
     done' pooled_built "$TREE"
 }
 # The packages of the tree at $TREE whose kept build a compaction, by the words on stdin, let go whole; a tool of one is none.
@@ -367,7 +384,23 @@ pool_stays() { # <file> <commit>
 # and none stands yet. The root is the one in the store of the run that asks, which a lane that lays its store out anew has of
 # its own. It is refused where that compiler must work anything of itself out again from it, and over POOL_MOST: a runner's
 # disk holds one of these beside its lanes.
+# Waits until nothing works over the machine store <dir>. A build starts its store's jobs beside itself and ends before them, some
+# under no lock of the store's; each was started with the store's name, by which it is known from its first moment on. It fails,
+# naming them, where one goes on past HELD_S.
+left_alone() { # <dir>
+  local on until=$(($(date +%s) + HELD_S))
+  while on=$(grep -lszxF "AVRA_MACHINE_STORE_DIR=$1" /proc/[0-9]*/environ 2>/dev/null | cut -d/ -f3); [ -n "$on" ]; do
+    [ "$(date +%s)" -lt "$until" ] || { echo "still written by:" >&2; ps -o pid=,args= -p "$(echo $on | tr ' ' ',')" >&2; return 1; }
+    sleep 0.2
+  done
+}
 trunk_put() { # <commit> [<avra3>]
+  # it writes over the tree it is asked in: that one is its run's
+  if lays_tree && [ -d "$TREE/packages" ] && [ -z "${PUT_OVER:-}" ]; then
+    local over s; mkdir -p "$TEMP"; over=$(mktemp -d "$TEMP/over.XXXXXX")
+    over_tree "$over" env PUT_OVER=1 PATH="$PATH" AVRA_MACHINE_STORE_DIR="${AVRA_MACHINE_STORE_DIR:-$STORE}" bash "$SELF" trunk_put "$@"; s=$?
+    sudo -n find "$over" -delete; return $s
+  fi
   local c=$1 t=$TRUNKS/$1 root w s n mb was t0 p k lost own=$STORE
   local STORE=${AVRA_MACHINE_STORE_DIR:-$STORE}
   [ -x "$t/avra3" ] || [ ! -x "${2:-}" ] || { mkdir -p "$t.next"; cp "$2" "$t.next/avra3"; trunk_stood "$c"; }
@@ -377,13 +410,14 @@ trunk_put() { # <commit> [<avra3>]
   root=$(root_of "$t/avra3"); [ -n "$root" ] || { echo "trunk-put $c: its compiler names no store root" >&2; return 1; }
   t0=$(date +%s); mkdir -p "$TEMP" "$STORE/engine3/$root"; w=$(mktemp -d "$TEMP/put.XXXXXX")
   # what the pool is to hold is built here first, so no script that asks for a put can leave it out
-  pooled_built "$t/avra3" "$STORE" "$w/scratch" > "$w/built.log" 2>&1 || { tail -n 5 "$w/built.log" >&2; emptied "$w"; echo "trunk-put $c: what its root is to hold does not build at $TREE" >&2; return 1; }
+  pooled_built "$t/avra3" "$STORE" "$w/scratch" ${PUT_OVER:+edited} > "$w/built.log" 2>&1 || { tail -n 5 "$w/built.log" >&2; emptied "$w"; echo "trunk-put $c: what its root is to hold does not build at $TREE" >&2; return 1; }
   was=$(du -sm "$STORE/engine3/$root" | cut -f1)
   settled "$root" "$w" && leaned "$t/avra3" "$root" "$w" > "$w/leaned" || { emptied "$w"; echo "trunk-put $c: its root could not be linked and compacted" >&2; return 1; }
   mb=$(tail -n 1 "$w/leaned"); echo "of $was MB: $(head -n 1 "$w/leaned")"
   lost=$(packages_lost < "$w/leaned"); [ -z "$lost" ] || { emptied "$w"; echo "trunk-put $c: the compaction let go of what was kept of $lost, since records it reaches lie nowhere: build it again at $TREE, then ask again" >&2; return 1; }
   held_whole "$t/avra3" "$root" "$w" > "$w/told" || { cat "$w/told" >&2; emptied "$w"; echo "trunk-put $c: what is packed of $STORE/engine3/$root, $was MB, does not hold what it is to" >&2; return 1; }
   cat "$w/told"
+  left_alone "$w" || { emptied "$w"; echo "trunk-put $c: a job of its root did not end in $HELD_S s, so it cannot be packed whole" >&2; return 1; }
   [ "$mb" -le "$POOL_MOST" ] || { emptied "$w"; echo "trunk-put $c: $mb MB is more than the $POOL_MOST MB a runner lays" >&2; return 1; }
   [ "$(free_mb)" -ge $((mb / 3 + 512)) ] || { emptied "$w"; echo "trunk-put $c: $(free_mb) MB free, too few to pack $mb MB" >&2; return 1; }
   cp "$t/avra3" "$w/avra3"
@@ -788,7 +822,7 @@ case $1 in
   protocol) printf '%s\n' "$HOST_PROTOCOL" ;;
   status)
     left=$(life_left)
-    echo "{\"lanes\":[$(held | awk '!s[$1]++ { printf "%s{\"lane\":\"%s\",\"room\":\"%s\",\"run\":\"%s\"}", (n++ ? "," : ""), $1, $2, $3 }')],\"free_mb\":$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 0),\"disk_mb\":$(free_mb),\"load\":\"$(cut -d' ' -f1 /proc/loadavg 2>/dev/null)\",\"left_s\":${left:-null},\"leaving\":$([ -e "$W/leaving" ] && echo true || echo false)}" ;;
+    echo "{\"lanes\":[$(held | awk '!s[$1]++ { printf "%s{\"lane\":\"%s\",\"room\":\"%s\",\"run\":\"%s\"}", (n++ ? "," : ""), $1, $2, $3 }')],\"free_mb\":$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 0),\"disk_mb\":$(free_mb),\"load\":\"$(cut -d' ' -f1 /proc/loadavg 2>/dev/null)\",\"left_s\":${left:-null},\"idle_s\":$([ -e "$W/used" ] && echo $(($(date +%s) - $(stat -c %Y "$W/used"))) || echo null),\"leaving\":$([ -e "$W/leaving" ] && echo true || echo false)}" ;;
   level) [ ! -e "$W/ending" ] || exit 255; seen "$2"; laid; place_asked "$2" "$4" "$5" || exit 0; run_held "$2" "$SELF" level_locked "$2" "$3" "$4" "$5" ;;
   level_locked) claimed "$2" "$4" "$5" || exit 0; touch "$W/used"; lane_held "$2" "$SELF" level_own "$2" "$3" ;;
   level_own) d=$LANES/$2; seen "$2"
