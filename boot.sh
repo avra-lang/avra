@@ -130,7 +130,7 @@ sshd_up() {
   mkdir -p ~/.ssh && echo "$PUB" > "$W/authorized" && chmod 600 "$W/authorized"
   (umask 077; printf '%s\n' "$WARM_HOST_KEY" > "$W/host")
   printf '%s\n' "Port 2222" "ListenAddress 127.0.0.1" "HostKey $W/host" "AuthorizedKeysFile $W/authorized" "PidFile $W/sshd.pid" \
-    "PasswordAuthentication no" "KbdInteractiveAuthentication no" "UsePAM no" "StrictModes no" "MaxSessions 64" \
+    "PasswordAuthentication no" "KbdInteractiveAuthentication no" "UsePAM no" "StrictModes no" "MaxSessions 256" "MaxStartups 100:30:300" \
     "AcceptEnv AVRA_*" "Subsystem sftp internal-sftp" > "$W/sshd.conf"
   command -v /usr/sbin/sshd >/dev/null || sudo apt-get install -y -qq openssh-server >/dev/null
   sudo mkdir -p /run/sshd; /usr/sbin/sshd -f "$W/sshd.conf" -E "$W/sshd.log"; said sshd
