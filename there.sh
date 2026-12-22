@@ -353,10 +353,13 @@ held_told() { # <status> <most>
     { last = $0 }
     END { told(); printf "\n"; if (status != 0) { print name " did not end well: " (status == 124 ? "past " secs " s" : "status " status ", " last); exit 1 } if (short) { print substr(dear, 2); exit 1 } }'
 }
-# The names of the pool's list <file>, newest first, that stay as <commit> is put: it, the newest POOL_KEPT that were the
-# trunk's head, and the newest two that were not, so one put before it landed takes the place of no landed one.
+# The commits the pool's list <file>, newest first, holds a root of that was the trunk's head, by when each root was put: a mark
+# is made whenever a client first asks, so an older commit's may be the younger.
+pool_landed() { awk '{ all[++n] = $0; has[$0] } END { for (i = 1; i <= n; i++) if (all[i] ~ /^trunk-[^.]*$/ && (all[i] ".landed") in has) print substr(all[i], 7) }' "$1"; }
+# Those of <file> that stay as <commit> is put: it, the newest POOL_KEPT that were the trunk's head, and the newest two that
+# were not, so one put before it landed takes the place of no landed one.
 pool_stays() { # <file> <commit>
-  local landed; landed=$(sed -n 's/^trunk-\(.*\)\.landed$/\1/p' "$1")
+  local landed; landed=$(pool_landed "$1")
   { echo "$2"; [ -z "$landed" ] || echo "$landed" | head -n "$POOL_KEPT"; grep -x 'trunk-[^.]*' "$1" | cut -d- -f2 | grep -vxF "${landed:- }" | head -n 2; } | tr '\n' ' '
 }
 # <commit>'s compiler, and of the store root it opens what the tree at $TREE was built from, put on the pool: the parts, then
@@ -431,10 +434,9 @@ trunk_got() { # <commit> [unasked]
 # The newest compiler the pool holds of those that were the trunk's head laid with its root before any client asks, or the
 # newest of all where none is told to have been: a runner is found a minute after its disk stands, and holds it by then.
 trunk_first() {
-  local c; pool_there || return 0
-  c=$(pool_names | cut -d' ' -f2 | awk '/^trunk-[^.]*$/ { has[$0]; if (newest == "") newest = $0 }
-    /^trunk-[^.]*[.]landed$/ { landed[++n] = substr($0, 1, length($0) - 7) }
-    END { for (i = 1; i <= n; i++) if (landed[i] in has) { newest = landed[i]; break } print substr(newest, 7) }')
+  local c l; pool_there || return 0
+  l=$(mktemp); pool_names | cut -d' ' -f2 > "$l"; c=$(pool_landed "$l" | head -n 1)
+  [ -n "$c" ] || c=$(grep -x 'trunk-[^.]*' "$l" | head -n 1 | cut -d- -f2); find "$l" -delete
   [ -n "$c" ] && trunk_got "$c" unasked
 }
 # What <dir> holds of the store root <root> put in this runner's own, which keeps all it learned: a blob is named by its
