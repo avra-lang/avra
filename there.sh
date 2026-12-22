@@ -234,7 +234,7 @@ POOL_PART=${WARM_POOL_PART:-1800m}; POOL_KEPT=3; POOL_MOST=${WARM_POOL_MOST:-512
 # How many seconds a put waits for the writers of a store to end.
 export SETTLED_S=${WARM_SETTLED_S:-60}
 # How many seconds a compiler is given to build itself from the root about to be put, which holds all it needs or is refused.
-HELD_S=${WARM_HELD_S:-90}
+HELD_S=${WARM_HELD_S:-300}
 secret() {
   [ -z "${!1}" ] || { echo "${!1}"; return 0; }
   local p; p=$(pgrep -o -u "$(id -u)" -f "$W/boot.sh") || return 1
@@ -322,19 +322,36 @@ pooled_built() { # <compiler> <dir> <scratch>
     [ ! -d /w/lld ] || export LLD_PREFIX=/w/lld
     cd "$1" || exit 1; [ ! -f tools/toolchain.env ] || . tools/toolchain.env
     export AVRA_STD="$1/packages" AVRA_MACHINE_STORE_DIR="$HELD_IN" AVRA_CACHE_DIR="$HELD_AT/cache" TMPDIR="$HELD_AT"
-    "$HELD_BY" packages/avra3 link=whole || exit 1
+    echo "== packages/avra3"; "$HELD_BY" packages/avra3 link=whole --time || exit 1
     for p in std-avra std-engine wisp2; do
       [ -d "packages/$p/src" ] || continue
       s=$(find "packages/$p/src" -name "*_spec.av" | LC_ALL=C sort | head -n 1); [ -n "$s" ] || { echo "packages/$p has no spec to build" >&2; exit 1; }
-      "$HELD_BY" "$1/$s" || exit 1
+      echo "== $s"; "$HELD_BY" "$1/$s" --time || exit 1
     done' pooled_built "$TREE"
 }
-# Whether <compiler> finds in the store <dir> all of that: a build that finds all writes no blob, and one that must work
-# anything out is not waited for past HELD_S.
+# The packages of the tree at $TREE whose kept build a compaction, by the words on stdin, let go whole; a tool of one is none.
+packages_lost() { sed -n 's/.*lies nowhere: //p' | tr ',' '\n' | sed -n "s|^ *build $TREE/packages/\([^/]*\)\$|\1|p" | paste -sd ' ' -; }
+# How many questions a build with nothing edited may still work out from a packed root: an object is asked outside every kept
+# build, so a compaction keeps none of the few hundred a test image has, and each takes milliseconds. A package whose own kept
+# build is missing works out a hundred thousand.
+WORKED_MOST=${WARM_WORKED_MOST:-2000}
+# Whether <compiler> finds in the store <dir> all of that, by what each build there says it worked out again; one that is not done
+# within HELD_S found too little. What it says, the builds and their questions, is on stdout: where one worked too much, that one's
+# ten dearest.
 held_whole() { # <compiler> <root> <dir>
-  local b="$3/engine3/$2/blobs" n; n=$(ls -f "$b" | wc -l)
-  alone "$3" timeout "$HELD_S" bash -c "$(declare -f pooled_built); TREE=\$1; pooled_built \"\$2\" \"\$3\" \"\$3/scratch\"" held "$TREE" "$1" "$3" > "$3/held.log" 2>&1 || return 1
-  [ "$(ls -f "$b" | wc -l)" = "$n" ]
+  alone "$3" timeout "$HELD_S" bash -c "$(declare -f pooled_built); TREE=\$1; pooled_built \"\$2\" \"\$3\" \"\$3/scratch\"" held "$TREE" "$1" "$3" > "$3/held.log" 2>&1
+  held_told "$?" "$WORKED_MOST" < "$3/held.log"
+}
+held_told() { # <status> <most>
+  awk -v status="$1" -v most="$2" -v secs="$HELD_S" '
+    function told() { if (name != "") { printf "%s%s worked out %d", (said++ ? "; " : "asked again: "), name, worked; if (worked > most) { short = 1; dear = dear "\n" name " worked out " worked " questions again, most of them:" rows } } }
+    /^== / { told(); name = $2; worked = 0; rows = ""; n = 0; on = 0; next }
+    / worked +found +again +query/ { on = 1; next }
+    on && $2 ~ /%$/ && n < 10 { n++; rows = rows "\n  " $0; next }
+    / CPU s / { on = 0 }
+    /^[0-9]+ questions worked out/ { worked = $1 }
+    { last = $0 }
+    END { told(); printf "\n"; if (status != 0) { print name " did not end well: " (status == 124 ? "past " secs " s" : "status " status ", " last); exit 1 } if (short) { print substr(dear, 2); exit 1 } }'
 }
 # The names of the pool's list <file>, newest first, that stay as <commit> is put: it, the newest POOL_KEPT that were the
 # trunk's head, and the newest two that were not, so one put before it landed takes the place of no landed one.
@@ -348,7 +365,7 @@ pool_stays() { # <file> <commit>
 # its own. It is refused where that compiler must work anything of itself out again from it, and over POOL_MOST: a runner's
 # disk holds one of these beside its lanes.
 trunk_put() { # <commit> [<avra3>]
-  local c=$1 t=$TRUNKS/$1 root w s n mb was t0 p k own=$STORE
+  local c=$1 t=$TRUNKS/$1 root w s n mb was t0 p k lost own=$STORE
   local STORE=${AVRA_MACHINE_STORE_DIR:-$STORE}
   [ -x "$t/avra3" ] || [ ! -x "${2:-}" ] || { mkdir -p "$t.next"; cp "$2" "$t.next/avra3"; trunk_stood "$c"; }
   [ -x "$t/avra3" ] || { echo "trunk-put $c: its compiler does not stand here" >&2; return 1; }
@@ -361,7 +378,9 @@ trunk_put() { # <commit> [<avra3>]
   was=$(du -sm "$STORE/engine3/$root" | cut -f1)
   settled "$root" "$w" && leaned "$t/avra3" "$root" "$w" > "$w/leaned" || { emptied "$w"; echo "trunk-put $c: its root could not be linked and compacted" >&2; return 1; }
   mb=$(tail -n 1 "$w/leaned"); echo "of $was MB: $(head -n 1 "$w/leaned")"
-  held_whole "$t/avra3" "$root" "$w" || { tail -n 3 "$w/held.log" >&2; emptied "$w"; echo "trunk-put $c: its compiler does not find itself whole in $STORE/engine3/$root, $was MB: build it there, at $TREE, then ask again" >&2; return 1; }
+  lost=$(packages_lost < "$w/leaned"); [ -z "$lost" ] || { emptied "$w"; echo "trunk-put $c: the compaction let go of what was kept of $lost, since records it reaches lie nowhere: build it again at $TREE, then ask again" >&2; return 1; }
+  held_whole "$t/avra3" "$root" "$w" > "$w/told" || { cat "$w/told" >&2; emptied "$w"; echo "trunk-put $c: what is packed of $STORE/engine3/$root, $was MB, does not hold what it is to" >&2; return 1; }
+  cat "$w/told"
   [ "$mb" -le "$POOL_MOST" ] || { emptied "$w"; echo "trunk-put $c: $mb MB is more than the $POOL_MOST MB a runner lays" >&2; return 1; }
   [ "$(free_mb)" -ge $((mb / 3 + 512)) ] || { emptied "$w"; echo "trunk-put $c: $(free_mb) MB free, too few to pack $mb MB" >&2; return 1; }
   cp "$t/avra3" "$w/avra3"
