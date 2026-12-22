@@ -149,6 +149,7 @@ enc() { openssl enc "$@" -aes-256-ctr -pbkdf2 -iter 1000 -pass env:WARM_PACK_KEY
 pack_laid() {
   bash "$W/disk.sh" lay "$W/PACK" || { said "the saved disk was not laid: an empty one"; sudo umount /w; sudo losetup -d /dev/loop7; find /pack -name disk.img -delete; bash "$W/disk.sh" lay /dev/null; }
   touch "$W/ready"
+  ( bash "$W/there.sh" trunk-first > "$W/first.log" 2>&1; said "the pool's root: $(cat /w/trunk/current/laid.log "$W/first.log" 2>/dev/null | tail -n 1)" ) &
   said "disk laid, $(du -sm /pack/disk.img | cut -f1) MB"
 }
 # Of `<asset> <save>.<part>` lines, the assets no start will read: all but those of the save PACK names, <1>, and the four
