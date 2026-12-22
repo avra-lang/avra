@@ -41,6 +41,7 @@
 #   trunk-put <commit>                  its compiler and the store root that compiler opens put on the pool, for every other
 #                                       runner to lay instead of building: `<MB> MB as <MB> MB in <s> s: <root>`. A runner that
 #                                       builds one puts it by itself; asked again once more is known, it is put anew
+#   trunk-await <commit> <lane>         the place of <lane> held, answered as `trunk` once its compiler is laid from the pool
 #   compiler <lane>                     the identity of the compiler its tree is built from: its source files and the
 #                                       compilers the disk stands behind the lane's own
 W=$HOME/warm; export LC_ALL=C
@@ -107,6 +108,25 @@ given_told() {
   g=$(given); [ -x "$g" ] || return 0; b=${g%/avra3}; b=${b##*/}; [ "$g" != "$FIRST/build/avra3" ] || b=saved
   echo "$b $(perl -e 'print time - (stat shift)[9]' "$g")$([ ! -f "${g%/avra3}/pooled" ] || echo " pooled")"
 }
+# The trunk's compiler last asked of this runner, where the pool holds it and it does not stand here yet, waited for up to
+# AWAITED_S with the place of <lane> held; how many seconds that took is left in `waited`, and none is where nothing is
+# awaited: one that has to be built takes minutes, and a line goes on without it.
+AWAITED_S=${WARM_AWAITED_S:-120}
+trunk_awaited() { # <lane>
+  local c began f ll rr lt; waited=
+  c=$(cat "$TRUNKS/asked" 2>/dev/null); [ -n "$c" ] && [ "$(trunk_head "$c")" = Building ] && pool_there && [ -n "$(pool_down "trunk-$c")" ] || return 0
+  began=$(date +%s); waited=0
+  while [ "$(given)" != "$(readlink -f "$TRUNKS")/$c/avra3" ] && [ "$(trunk_head "$c")" != "Failed $TRUNKS/$c.failed" ] && [ "$waited" -lt "$AWAITED_S" ]; do
+    for f in "$W/claims/$1"/*; do [ ! -f "$f" ] || { read -r ll rr lt _ < "$f"; echo "$ll $rr $lt $(date +%s)" > "$f"; }; done
+    sleep 0.2; waited=$(($(date +%s) - began))
+  done
+}
+# What a line is told of its compiler before it begins, on stderr: how long it waited for the trunk's, and that it is given
+# the saved one, which is days old, where no compiler of the trunk stands.
+given_said() {
+  [ -z "$waited" ] || echo "remote: waited $waited s for the trunk's compiler"
+  [ ! -s "$TRUNKS/asked" ] || case "$(given_told)" in saved*) echo "remote: GIVEN THE SAVED COMPILER, $(($(given_told | cut -d' ' -f2) / 86400)) days old: the trunk's $(cut -c1-10 "$TRUNKS/asked") does not stand here ($(trunk_head "$(cat "$TRUNKS/asked")" | cut -d' ' -f1))" ;; esac
+}
 # The compilers the disk holds, copied beside <lane>'s packages: one reads `@std` from the packages beside itself, so from
 # anywhere else a lane's change to one would be judged by the saved tree's.
 equipped() {
@@ -170,6 +190,7 @@ trunk_locked() { trunk_held .build.lock "$SELF" trunk_built "$1"; }
 # land whole on a name of their own before they are moved into place, and one build is begun.
 trunk_claimed() {
   case $(trunk_head "$1") in Missing) ;; *) eval "exec ${WARM_LOCK_FD:-3}>&-"; cat > /dev/null; trunk_state "$1"; exit 0 ;; esac
+  echo "$1" > "$TRUNKS/asked"
   t=$TRUNKS/$1; x=$(mktemp "$t.tgz.XXXXXX") || exit 1
   base64 -d > "$x" && mv "$x" "$t.tgz" || { find "$x" -delete 2>/dev/null; exit 1; }
   ( eval "exec ${WARM_LOCK_FD:-3}>&-"; exec nohup bash "$SELF" trunk_locked "$1" ) > /dev/null 2>&1 < /dev/null &
@@ -687,6 +708,7 @@ case $1 in
   trunk_got) trunk_got "$2" ;;
   trunk-make) case $(trunk_head "$2") in Missing) trunk_held .claim.lock "$SELF" trunk_claimed "$2" ;; *) cat > /dev/null; trunk_state "$2" ;; esac ;;
   trunk_claimed) trunk_claimed "$2" ;;
+  trunk-await) trunk_awaited "$3"; trunk_state "$2" ;;
   compiler) compiler_id "$2" ;;
   trunk_locked) trunk_locked "$2" ;;
   trunk_built) trunk_built "$2" ;;
@@ -742,7 +764,10 @@ B
     set -m; bash "$0" body "$3" "$5" "$2" "$7" > /dev/null 2>&1 < /dev/null & echo $! > "$r/pid.next"; mv "$r/pid.next" "$r/pid"
     exec bash "$0" follow "$3" out 0 ;;
   body) r=$W/runs/$2; m="MemoryMax=7G"; s="MemorySwapMax=3G"; [ "$3" = share ] || { m="MemoryMax=15G"; s="MemorySwapMax=24G"; }
-    if [ -d /run/systemd/system ]; then sudo -n systemd-run --quiet --scope --collect --unit="run-$2" --uid="$(id -u)" --gid="$(id -g)" -p "$m" -p "$s" -p OOMPolicy=continue bash "$r/begin" > "$r/out" 2> "$r/err" < "$r/in"; else bash "$r/begin" > "$r/out" 2> "$r/err" < "$r/in"; fi
+    # what came meanwhile is given to the lane, and the caches another compiler wrote let go, as `go` did before
+    trunk_awaited "$4"; [ -z "$waited" ] || { equipped "$4"; caches_by "$4" "$(compiler_id "$4")" "$(own_dir "$2" "$(cut -d' ' -f4 "$W/live/$2")")"; }
+    given_said > "$r/err"
+    if [ -d /run/systemd/system ]; then sudo -n systemd-run --quiet --scope --collect --unit="run-$2" --uid="$(id -u)" --gid="$(id -g)" -p "$m" -p "$s" -p OOMPolicy=continue bash "$r/begin" > "$r/out" 2>> "$r/err" < "$r/in"; else bash "$r/begin" > "$r/out" 2>> "$r/err" < "$r/in"; fi
     echo $? > "$r/status.next"; disowned "$2"; emptied "$TEMP/$2"; lane_held "$4" "$SELF" changed_own "$4" "$2" || echo fault > "$r/fault"; mv "$r/status.next" "$r/status"
     [ "$5" = - ] || kept "$4" "$3" "$5"; mv "$W/live/$2" "$W/last"; touch "$W/used" ;;
   follow) r=$W/runs/$2; begun "$2"
