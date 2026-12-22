@@ -288,7 +288,7 @@ trunk_put() {
 # <commit>'s compiler laid from the pool where it does not stand, and what the pool holds of its root laid into this
 # runner's own; nothing where what stands there was laid before. It fails where the pool has none, or it did not come whole.
 trunk_got() {
-  local c=$1 t=$TRUNKS/$1 s n root mb sum w t0 only=
+  local c=$1 t=$TRUNKS/$1 s n root mb sum w t0 t1 only=
   pool_there || return 1
   read -r s n root mb sum <<< "$(pool_down "trunk-$c")"; [ -n "$sum" ] || return 1
   [ ! -x "$t/avra3" ] || [ "$(cat "$t/pooled" 2>/dev/null)" != "$s" ] || return 0
@@ -304,7 +304,9 @@ trunk_got() {
   if [ ! -x "$t/avra3" ]; then mkdir -p "$t.next"; mv "$w/avra3" "$t.next/avra3"; trunk_stood "$c"; fi
   emptied "$w"
   [ -z "$only" ] || { echo "the compiler alone: $(free_mb) MB free, too few for its root, $mb MB" > "$t/laid.log"; return 0; }
-  echo "$mb MB laid in $(($(date +%s) - t0)) s: $root" > "$t/laid.log"; echo "$s" > "$t/pooled"
+  # opened once here, which writes the index of what came, so a lane's first compiler finds it written
+  t1=$(date +%s); AVRA_MACHINE_STORE_DIR=$STORE "$t/avra3" --collect --owed > /dev/null 2>&1
+  echo "$mb MB laid in $((t1 - t0)) s, its index in $(($(date +%s) - t1)) s: $root" > "$t/laid.log"; echo "$s" > "$t/pooled"
 }
 # What <dir> holds of the store root <root> put in this runner's own, which keeps all it learned: a blob is named by its
 # content and a segment is never written again, so each is moved in whole where none of its name stands. A segment whose
