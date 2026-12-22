@@ -288,18 +288,23 @@ trunk_put() {
 # <commit>'s compiler laid from the pool where it does not stand, and what the pool holds of its root laid into this
 # runner's own; nothing where what stands there was laid before. It fails where the pool has none, or it did not come whole.
 trunk_got() {
-  local c=$1 t=$TRUNKS/$1 s n root mb sum w t0
+  local c=$1 t=$TRUNKS/$1 s n root mb sum w t0 only=
   pool_there || return 1
   read -r s n root mb sum <<< "$(pool_down "trunk-$c")"; [ -n "$sum" ] || return 1
   [ ! -x "$t/avra3" ] || [ "$(cat "$t/pooled" 2>/dev/null)" != "$s" ] || return 0
-  [ "$(free_mb)" -ge $((mb + FLOOR)) ] || reclaimed
-  [ "$(free_mb)" -ge $((mb + 512)) ] || { echo "trunk $c: $(free_mb) MB free, too few for $mb MB" >&2; return 1; }
+  # what a lane may still need stays free: roots no compiler opened within the half hour go for it, and where that is not
+  # enough the compiler is laid alone
+  [ "$(free_mb)" -ge $((mb + FLOOR)) ] || ROOT_MINUTES=30 reclaimed
+  [ "$(free_mb)" -ge $((mb + FLOOR)) ] || only=avra3
+  [ -z "$only" ] || [ ! -x "$t/avra3" ] || { echo "trunk $c: $(free_mb) MB free, too few to lay $mb MB and leave $FLOOR MB" >&2; return 1; }
   t0=$(date +%s); mkdir -p "$TEMP"; w=$(mktemp -d "$TEMP/laid.XXXXXX")
-  ( set -o pipefail; { i=0; while [ $i -lt "$n" ]; do pool_down "trunk-$c.$s.$i" || exit 1; i=$((i + 1)); done; } | penc -d | zstd -dcq | tar xf - -C "$w" ) &&
+  ( set -o pipefail; { i=0; while [ $i -lt "$n" ]; do pool_down "trunk-$c.$s.$i" || exit 1; i=$((i + 1)); done; } | penc -d | zstd -dcq | tar xf - -C "$w" $only ) &&
     [ "$(sha256sum "$w/avra3" | cut -d' ' -f1)" = "$sum" ] || { emptied "$w"; echo "trunk $c: what the pool holds of it did not come whole" >&2; return 1; }
-  root_met "$w" "$root" "$s" || { emptied "$w"; echo "trunk $c: its store root could not be laid" >&2; return 1; }
+  [ -n "$only" ] || root_met "$w" "$root" "$s" || { emptied "$w"; echo "trunk $c: its store root could not be laid" >&2; return 1; }
   if [ ! -x "$t/avra3" ]; then mkdir -p "$t.next"; mv "$w/avra3" "$t.next/avra3"; trunk_stood "$c"; fi
-  echo "$mb MB laid in $(($(date +%s) - t0)) s: $root" > "$t/laid.log"; echo "$s" > "$t/pooled"; emptied "$w"
+  emptied "$w"
+  [ -z "$only" ] || { echo "the compiler alone: $(free_mb) MB free, too few for its root, $mb MB" > "$t/laid.log"; return 0; }
+  echo "$mb MB laid in $(($(date +%s) - t0)) s: $root" > "$t/laid.log"; echo "$s" > "$t/pooled"
 }
 # What <dir> holds of the store root <root> put in this runner's own, which keeps all it learned: a blob is named by its
 # content and a segment is never written again, so each is moved in whole where none of its name stands. A segment whose
