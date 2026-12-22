@@ -48,6 +48,14 @@ W=$HOME/warm; export LC_ALL=C
 LANES=${WARM_LANES:-/w/lanes}; FIRST=${WARM_FIRST:-/w/avra}; TEMP=${LANES%/*}/tmp; NAMED=${LANES%/*}/own; STORE=${LANES%/*}/store
 # The trunk's compilers, each under its commit, and `current`, the one built last, which every lane is given.
 TRUNKS=${WARM_TRUNKS:-/w/trunk}
+# WHERE A RUN FINDS ITS TREE, whichever lane's it is: a compiler takes up what the program at the same path left, and lets go
+# of what a program that stands no more left. At a lane's own path each lane would begin from nothing, and what the pool
+# brought would go with the next compaction.
+TREE=${LANES%/*}/tree
+# Whether this machine may lay a tree there for one run alone.
+lays_tree() { [ -d /run/systemd/system ]; }
+# The command run as root with <dir> standing at $TREE, seen by what it starts and by nothing else.
+at_tree() { local d=$1; shift; mkdir -p "$TREE"; sudo -n unshare -m bash -c 'mount --bind "$1" "$2" && shift 2 && exec "$@"' at_tree "$d" "$TREE" "$@"; }
 # This script, wherever it is run from: what a run calls back into stands elsewhere.
 case $0 in */*) SELF=$(cd "${0%/*}" && pwd)/${0##*/} ;; *) SELF=$PWD/$0 ;; esac
 # How many lanes run here at once, and how many seconds a place is kept for one that has not begun.
@@ -156,18 +164,18 @@ trunk_built() {
   i=0; until trunk_got "$1" || trunk_mine "$1"; do [ $i -lt "$CLAIMED_S" ] || break; sleep "$CLAIM_ASKED_S"; i=$((i + CLAIM_ASKED_S)); done
   if [ -x "$t/avra3" ]; then find "$t.tgz" -delete; return 0; fi
   mkdir -p "$n/src"
-  a=$n/src/packages/avra3
+  if lays_tree; then at=$TREE; else at=$n/src; fi; a=$at/packages/avra3
   b=$(given)
   cat > "$n/build" <<B
 set -o pipefail
 echo 1000 > /proc/self/oom_score_adj
 [ ! -f /w/env ] || . /w/env
-export AVRA_STD="$n/src/packages" TMPDIR="$n" AVRA_MEM_CEILING_MB=10000
+export AVRA_STD="$at/packages" TMPDIR="$n" AVRA_MEM_CEILING_MB=10000
 tar xzf "$t.tgz" -C "$n/src" || exit 1
 "$b" "$a" link=whole 2>&1 | tee "$n/first.log" && cp "$a/build/avra3" "$n/first" || exit 1
 "$n/first" "$a" link=whole 2>&1 | tee "$n/second.log" && cp "$a/build/avra3" "$n/avra3"
 B
-  if [ -d /run/systemd/system ]; then sudo -n systemd-run --quiet --scope --collect --uid="$(id -u)" --gid="$(id -g)" -p MemoryMax=7G -p MemorySwapMax=3G -p CPUWeight=10 -p IOWeight=10 -p OOMPolicy=continue nice -n 15 bash "$n/build"; else nice -n 15 bash "$n/build"; fi > "$n/build.log" 2>&1
+  if lays_tree; then at_tree "$n/src" systemd-run --quiet --scope --collect --uid="$(id -u)" --gid="$(id -g)" -p MemoryMax=7G -p MemorySwapMax=3G -p CPUWeight=10 -p IOWeight=10 -p OOMPolicy=continue nice -n 15 bash "$n/build"; else nice -n 15 bash "$n/build"; fi > "$n/build.log" 2>&1
   if [ -x "$n/avra3" ]; then find "$n/src" "$n/first" -delete; trunk_stood "$1"; ! pool_there || trunk_put "$1" > "$t/put.log" 2>&1
   else find "$n/src" -delete 2>/dev/null; mv "$n" "$t.failed"; fi
   find "$t.tgz" -delete; pool_off "trunk-$1.claim"
@@ -742,15 +750,16 @@ case $1 in
     for k in "$W/own" "$W/caught"; do [ ! -d "$k" ] || find "$k" -mindepth 1 -maxdepth 1 -type d -mmin +$OWN_MINUTES | while read -r d; do emptied "$d"; done; done
     stale_stores
     caches_by "$2" "$(compiler_id "$2")" "$o"
+    if lays_tree; then at=$TREE; else at=$LANES/$2; fi
     cat > "$r/begin" <<B
-export HOME=$HOME TMPDIR=$TEMP/$3 AVRA_STD=$LANES/$2/packages USER=$(id -un); mkdir -p "\$TMPDIR"
+export HOME=$HOME TMPDIR=$TEMP/$3 AVRA_STD=$at/packages USER=$(id -un); mkdir -p "\$TMPDIR"
 [ ! -f /w/env ] || . /w/env
 [ ! -d /w/lld ] || export LLD_PREFIX=/w/lld
-[ ! -f "$LANES/$2/tools/toolchain.env" ] || . "$LANES/$2/tools/toolchain.env"
+[ ! -f "$at/tools/toolchain.env" ] || . "$at/tools/toolchain.env"
 $([ -z "$o" ] || printf 'export AVRA_MACHINE_STORE_DIR="%s" AVRA_CACHE_DIR="%s"; WARM_LANES="%s" bash "%s" set_by "%s" "%s" "%s"' "$o/store" "$o/cache" "$LANES" "$SELF" "$2" "$3" "$o")
 # the compilers the disk holds, behind the ones this lane built
-export PATH="$LANES/$2/build:$LANES/$2/.warm-bin:\$PATH"
-cd "$LANES/$2/$4" || exit 2
+export PATH="$at/build:$at/.warm-bin:\$PATH"
+cd "$at/$4" || exit 2
 bash "$r/line"; s=\$?
 $([ -z "$o" ] || printf 'WARM_LANES="%s" bash "%s" put_back "%s" "%s" "%s"' "$LANES" "$SELF" "$2" "$3" "$o")
 grep -qs "^oom_kill [1-9]" "/sys/fs/cgroup\$(cut -d: -f3 /proc/self/cgroup 2>/dev/null)/memory.events" && echo "remote: stopped for passing the memory a lane may hold; --whole gives it a runner of its own" >&2
@@ -767,7 +776,7 @@ B
     # what came meanwhile is given to the lane, and the caches another compiler wrote let go, as `go` did before
     trunk_awaited "$4"; [ -z "$waited" ] || { equipped "$4"; caches_by "$4" "$(compiler_id "$4")" "$(own_dir "$2" "$(cut -d' ' -f4 "$W/live/$2")")"; }
     given_said > "$r/err"
-    if [ -d /run/systemd/system ]; then sudo -n systemd-run --quiet --scope --collect --unit="run-$2" --uid="$(id -u)" --gid="$(id -g)" -p "$m" -p "$s" -p OOMPolicy=continue bash "$r/begin" > "$r/out" 2>> "$r/err" < "$r/in"; else bash "$r/begin" > "$r/out" 2>> "$r/err" < "$r/in"; fi
+    if lays_tree; then at_tree "$LANES/$4" systemd-run --quiet --scope --collect --unit="run-$2" --uid="$(id -u)" --gid="$(id -g)" -p "$m" -p "$s" -p OOMPolicy=continue bash "$r/begin" > "$r/out" 2>> "$r/err" < "$r/in"; else bash "$r/begin" > "$r/out" 2>> "$r/err" < "$r/in"; fi
     echo $? > "$r/status.next"; disowned "$2"; emptied "$TEMP/$2"; lane_held "$4" "$SELF" changed_own "$4" "$2" || echo fault > "$r/fault"; mv "$r/status.next" "$r/status"
     [ "$5" = - ] || kept "$4" "$3" "$5"; mv "$W/live/$2" "$W/last"; touch "$W/used" ;;
   follow) r=$W/runs/$2; begun "$2"
