@@ -45,7 +45,9 @@
 #                                       avra3 a line here is given, `<commit> <seconds>` or `saved <seconds>` by how long ago it was made,
 #                                       and `pooled` where its store root holds what the pool does, or `none` where the pool had
 #                                       no compiler of the trunk to lay here
-#   trunk-make <commit>                 its sources on stdin, a tar.gz in base64, taken once under a lock; then, apart from any
+#   trunk-met <commit>                  the same, begun without its sources where the pool holds its compiler or another runner
+#                                       builds or puts it: `Missing` where neither is, so this runner is the one to build it
+#   trunk-make <commit> [<octets>]      its sources on stdin, a tar.gz in base64, <octets> long or not taken, once under a lock; then, apart from any
 #                                       caller, its compiler laid from the pool, or where no runner put it there built by the
 #                                       trunk's compiler that stands, or that of the last head laid from the pool, never by the
 #                                       saved one, and once more by what that made, under one lock: answered as `trunk`
@@ -261,6 +263,8 @@ trunk_built() {
     mv -T "$n" "$t.failed"; find "$t.tgz" -delete; return 0
   fi
   find "$t.why" -delete
+  # begun without its sources, it is another's to build: where that one gave up, this is missing here again
+  [ -x "$t/avra3" ] || [ -s "$t.tgz" ] || { [ -z "$(claim_told "$1")" ] || { put_marked "$1"; return 75; }; find "$t.tgz" "$t.put" -delete 2>/dev/null; return 0; }
   [ -x "$t/avra3" ] || trunk_mine "$1" || { put_marked "$1"; return 75; }
   # another may have put it, and let go of its claim, since the pool was asked
   [ $brought != 1 ] || ! pool_has "$1" || { pool_off "trunk-$1.claim"; return 75; }
@@ -304,11 +308,17 @@ trunk_held() {
 trunk_locked() { while trunk_held .build.lock "$SELF" trunk_built "$1"; [ $? = 75 ]; do sleep "$CLAIM_ASKED_S"; done; }
 # trunk-make under the lock that decides who takes a missing commit: the state is read again inside it, the sources
 # land whole on a name of their own before they are moved into place, and one build is begun.
-trunk_claimed() {
-  case $(trunk_head "$1") in Missing) ;; *) eval "exec ${WARM_LOCK_FD:-3}>&-"; cat > /dev/null; trunk_state "$1"; exit 0 ;; esac
+# Given `met` for the sources, none are read: it is begun where another builds it or it is in the pool, and stays missing else.
+trunk_claimed() { # <commit> [<octets> | met]
+  case $(trunk_head "$1") in Missing) ;; *) eval "exec ${WARM_LOCK_FD:-3}>&-"; [ "$2" = met ] || cat > /dev/null; trunk_state "$1"; exit 0 ;; esac
+  [ "$2" != met ] || { pool_there && { [ -n "$(claim_told "$1")" ] || pool_has "$1"; }; } || { trunk_state "$1"; exit 0; }
   echo "$1" > "$TRUNKS/asked"
   t=$TRUNKS/$1; x=$(mktemp "$t.tgz.XXXXXX") || exit 1
-  base64 -d > "$x" && mv "$x" "$t.tgz" || { find "$x" -delete 2>/dev/null; exit 1; }
+  if [ "$2" = met ]; then mv "$x" "$t.tgz"; put_marked "$1"
+  else
+    cat > "$x.text"; [ -z "$2" ] || [ "$(wc -c < "$x.text")" -eq "$2" ] && base64 -d < "$x.text" > "$x" && mv "$x" "$t.tgz" || { find "$x" "$x.text" -delete 2>/dev/null; exit 1; }
+    find "$x.text" -delete
+  fi
   ( eval "exec ${WARM_LOCK_FD:-3}>&-"; exec nohup bash "$SELF" trunk_locked "$1" ) > /dev/null 2>&1 < /dev/null &
   trunk_state "$1"
 }
@@ -1137,8 +1147,9 @@ case $1 in
   trunk_first) trunk_first ;;
   trunk_later) trunk_held .build.lock "$SELF" trunk_got "$2" ;;
   trunk_got) trunk_got "$2" "${3:-}" ;;
-  trunk-make) case $(trunk_head "$2") in Missing) trunk_held .claim.lock "$SELF" trunk_claimed "$2" ;; *) cat > /dev/null; trunk_state "$2" ;; esac ;;
-  trunk_claimed) trunk_claimed "$2" ;;
+  trunk-make) case $(trunk_head "$2") in Missing) trunk_held .claim.lock "$SELF" trunk_claimed "$2" "${3:-}" ;; *) cat > /dev/null; trunk_state "$2" ;; esac ;;
+  trunk-met) trunk_held .claim.lock "$SELF" trunk_claimed "$2" met ;;
+  trunk_claimed) trunk_claimed "$2" "${3:-}" ;;
   linked_beside) linked_beside "$2" "$3" ;;
   trunk-await) trunk_awaited "$3"; trunk_state "$2" ;;
   compiler) compiler_id "$2" ;;
