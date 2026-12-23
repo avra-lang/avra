@@ -126,6 +126,12 @@ serving() {
   return 1
 }
 
+# A runner with no run makes room before it is asked for it, looked at once in five minutes, beside the loop.
+roomier() {
+  [ $(( $(date +%s) - $(cat "$W/roomier" 2>/dev/null || echo 0) )) -ge 300 ] || return 0
+  date +%s > "$W/roomier"; bash "$W/there.sh" roomy > "$W/roomy.log" 2>&1 &
+}
+
 sshd_up() {
   mkdir -p ~/.ssh && echo "$PUB" > "$W/authorized" && chmod 600 "$W/authorized"
   (umask 077; printf '%s\n' "$WARM_HOST_KEY" > "$W/host")
@@ -146,17 +152,8 @@ pipe_up() {
 }
 # THE PACK: /w's own disk as a runner left it, in parts under the pack's key (disk.sh); a command waits for `ready`
 enc() { openssl enc "$@" -aes-256-ctr -pbkdf2 -iter 1000 -pass env:WARM_PACK_KEY; }
-# What every run here reads before its line: the LLVM its compiler links with and works by, and where its store and caches lie. A
-# saved disk brings its own; one that begins empty is told the newest LLVM the system carries.
-TOLD=${WARM_ENV:-/w/env}
-env_told() {
-  [ ! -f "$TOLD" ] || return 0
-  l=$(ls -d "${WARM_SYSTEM:-/usr/lib}"/llvm-[0-9]* 2>/dev/null | sort -V | tail -1); [ -x "$l/bin/clang" ] || { said "no LLVM stands here: nothing links"; return 1; }
-  printf 'export LLVM_PREFIX=%s PATH=%s/bin:$PATH NO_COLOR=1 AVRA_CXX_RUNTIME=stdc++ AVRA_SYS_SEARCH=/usr/lib AVRA_MACHINE_STORE_DIR=/w/store AVRA_CACHE_DIR=/w/cache CC=%s/bin/clang\nulimit -n 65536\nexport AVRA_HOT_LEAVES=1\n' "$l" "$l" "$l" > "$TOLD.new" && mv "$TOLD.new" "$TOLD" && said "told by ${l##*/}"
-}
 pack_laid() {
   bash "$W/disk.sh" lay "$W/PACK" || { said "the saved disk was not laid: an empty one"; sudo umount /w; sudo losetup -d /dev/loop7; find /pack -name disk.img -delete; bash "$W/disk.sh" lay /dev/null; }
-  env_told
   touch "$W/ready"
   ( bash "$W/there.sh" trunk-first > "$W/first.log" 2>&1; said "the pool's root: $(cat /w/trunk/current/laid.log "$W/first.log" 2>/dev/null | tail -n 1)" ) &
   said "disk laid, $(du -sm /pack/disk.img | cut -f1) MB"
@@ -226,16 +223,13 @@ tree_problem() {
     next if sha1_hex("blob " . length($b) . "\0" . $b) eq $h;
     print "has $p unlike its list\n"; exit' .warm-list) | sed "s|^|$label |"
 }
-# What is wrong with the disk laid at /w for the published avra2 identity <identity>, one line each; empty where whole. An avra3 is
-# asked of every disk, the saved tree's or the trunk's, and so is what its runs read first; avra and avra2 are held to theirs only where the disk holds them.
+# What is wrong with the disk laid at /w for the published avra2 identity <identity>, one line each; empty where whole.
 pack_problems() {
   expected=$1; first=${WARM_FIRST:-/w/avra}; lanes=${WARM_LANES:-/w/lanes}; trunks=${WARM_TRUNKS:-/w/trunk}
   want=$(runner_machine)
   [ "$want" != 0 ] || { echo "this runner's architecture $(uname -m) is unknown"; return; }
-  for c in avra avra2; do [ ! -e "$first/build/$c" ] || { p=$(elf_problem "$first/build/$c" "$want"); [ -z "$p" ] || echo "$p"; }; done
-  { [ ! -e "$first/build/avra3" ] && [ -e "$trunks/current/avra3" ]; } || { p=$(elf_problem "$first/build/avra3" "$want"); [ -z "$p" ] || echo "$p"; }
+  for c in avra avra2 avra3; do p=$(elf_problem "$first/build/$c" "$want"); [ -z "$p" ] || echo "$p"; done
   [ ! -e "$trunks/current/avra3" ] || { p=$(elf_problem "$trunks/current/avra3" "$want"); [ -z "$p" ] || echo "$p"; }
-  [ -f "$TOLD" ] || echo "missing $TOLD"
   p=$(tree_problem "$first" "the saved tree")
   [ -z "$p" ] || echo "$p"
   for l in "$lanes"/*; do
@@ -247,8 +241,7 @@ pack_problems() {
       [ ! -e "$l/.warm-bin/$c" ] || { p=$(elf_problem "$l/.warm-bin/$c" "$want"); [ -z "$p" ] || echo "$p"; }
     done
   done
-  if [ ! -e "$first/build/avra2" ]; then :
-  elif [ -z "$expected" ]; then
+  if [ -z "$expected" ]; then
     echo "the published avra2 identity is not known"
   else
     got=$(sha12 "$first/build/avra2")
@@ -392,7 +385,7 @@ while :; do
   pull_work
   [ $(( $(date +%s) - $(cat "$W/host_checked" 2>/dev/null || echo 0) )) -ge 30 ] && { date +%s > "$W/host_checked"; host_refresh; }
   [ -f "$W/down" ] && { said "ended: asked"; break; }
-  [ -n "$(ls "$W"/live 2>/dev/null)" ] && touch "$W/used"
+  if [ -n "$(ls "$W"/live 2>/dev/null)" ]; then touch "$W/used"; else roomier; fi
   # so does a job left running behind its command
   awk '$1 > 0.8 { exit 1 }' /proc/loadavg || touch "$W/used"
   [ $(( $(date +%s) - $(stat -c %Y "$W/used") )) -gt "$IDLE" ] && { said "ended: idle"; break; }
