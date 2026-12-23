@@ -9,7 +9,21 @@
 set -u; T=$(date +%s%N); mark() { echo "  disk: $(( ($(date +%s%N) - T) / 1000000 )) ms $*" >> "$HOME/warm/boot.log"; }
 IMG=${WARM_IMG:-/pack/disk.img}; SWAP_MB=${WARM_SWAP_MB:-24576}; RAW=$((160 << 20)); LOOP=/dev/loop7
 enc() { openssl enc -aes-256-ctr -pbkdf2 -iter 1000 -pass env:WARM_PACK_KEY "$@"; }
-export -f enc; export IMG
+# One part of the save <v> laid where it lies, fetched again where it did not come whole: what a place is given twice is the same.
+# What holds nothing is not written, since the file reads so where it was never written and a disk is mostly that.
+part() { # <n>
+  local pause why
+  for pause in 0 2 5 10 20 40; do
+    sleep "$pause"
+    why=$({ curl -fsSL --connect-timeout 20 "https://github.com/$REPO/releases/download/warm-pack/$v.$1" | enc -d | zstd -dcq | perl -e '
+      binmode STDIN; open my $o, "+<", $ENV{IMG} or die; binmode $o; my @at; while (<STDIN>) { last if $_ eq "\n"; push @at, [split] } @at or die "no list";
+      for (@at) { my ($p, $l) = @$_; while ($l) { my $k = read STDIN, my $b, $l < 1048576 ? $l : 1048576; die "short" unless $k;
+        if ($b =~ /[^\0]/) { sysseek $o, $p, 0; syswrite($o, $b) == $k or die } $p += $k; $l -= $k } }'; } 2>&1) && return 0
+    mark "part $1 of $v did not come whole: $(echo "$why" | tr '\n' ' ' | cut -c1-200)"
+  done
+  return 1
+}
+export -f enc mark part; export IMG T
 # never flushed to the machine's own disk (nobarrier): the machine ends with its job, and a flush waits for all of it
 mounted() { sudo mount -o noatime,discard,nobarrier $LOOP /w && sudo chown "$(id -un)" /w; }
 # How many MB /w may be: what its image holds and what the machine has free, less the swap file still to come and what the
@@ -37,13 +51,13 @@ case $1 in
     sudo losetup $LOOP $IMG || exit 1; sudo udevadm settle
     mark "a file for it"
     if read -r v n < "$2"; then
-      export v; seq 0 $((n - 1)) | xargs -P 10 -I{} bash -o pipefail -c 'curl -fsSL --retry 3 "https://github.com/$REPO/releases/download/warm-pack/$v.{}" | enc -d | zstd -dcq | perl -e '\''
-        binmode STDIN; open my $o, "+<", $ENV{IMG} or die; binmode $o; my @at; while (<STDIN>) { last if $_ eq "\n"; push @at, [split] }
-        for (@at) { my ($p, $l) = @$_; sysseek $o, $p, 0; while ($l) { my $k = read STDIN, my $b, $l < 1048576 ? $l : 1048576; die "short" unless $k; syswrite($o, $b) == $k or die; $l -= $k } }'\''' || exit 1
+      # the first part given up ends the rest: a disk is laid whole or not at all
+      export v; seq 0 $((n - 1)) | xargs -P 10 -I{} bash -o pipefail -c 'part {} || exit 255' || exit 1
     else mkfs.ext4 -q -F -m 0 -E lazy_itable_init=1,lazy_journal_init=1 $IMG "$(most_mb)M"; fi
     mark "its parts written"; mounted; mark mounted; grown; mark "$(df -Pm /w | awk 'NR == 2 { print $2 }') MB" ;;
   cut)
-    mkdir -p "$2"; find "$2" -type f -delete; sudo fstrim /w; sudo fsfreeze -f /w || exit 1; trap 'sudo fsfreeze -u /w' EXIT; sync $IMG
+    # what was deleted a moment ago is let go of only once it is written down, and what the file still holds as zeros takes no part
+    mkdir -p "$2"; find "$2" -type f -delete; sync -f /w; sudo fstrim /w; sudo fsfreeze -f /w || exit 1; trap 'sudo fsfreeze -u /w' EXIT; sync $IMG; fallocate -d $IMG
     perl -e 'open my $f, "<", $ENV{IMG} or die; my ($raw, $at, $n, $end) = ($ARGV[0], 0, 0, -s $f); my (@p, $sum); $sum = 0;
       sub out { return unless @p; print $n++, " ", join(",", @p), "\n"; @p = (); $sum = 0 }
       while (1) { my $d = sysseek $f, $at, 3; last unless defined $d; my $h = sysseek $f, $d, 4; $d += 0; $h += 0;

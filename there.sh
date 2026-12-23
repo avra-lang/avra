@@ -58,6 +58,9 @@
 #                                       compilers the disk stands behind the lane's own
 W=$HOME/warm; export LC_ALL=C
 LANES=${WARM_LANES:-/w/lanes}; FIRST=${WARM_FIRST:-/w/avra}; TEMP=${LANES%/*}/tmp; NAMED=${LANES%/*}/own; STORE=${LANES%/*}/store
+# What every line and every build here is given, said here and nowhere else, so a runner that began with an empty disk names it too.
+LLVM=/usr/lib/llvm-22
+SETTINGS="export LLVM_PREFIX=$LLVM PATH=$LLVM/bin:\$PATH CC=$LLVM/bin/clang NO_COLOR=1 AVRA_CXX_RUNTIME=stdc++ AVRA_SYS_SEARCH=/usr/lib AVRA_MACHINE_STORE_DIR='$STORE' AVRA_CACHE_DIR='${LANES%/*}/cache' AVRA_HOT_LEAVES=1; ulimit -n 65536 2> /dev/null"
 # The trunk's compilers, each under its commit, and `current`, the one built last, which every lane is given.
 TRUNKS=${WARM_TRUNKS:-/w/trunk}
 # WHERE A RUN FINDS ITS TREE, whichever lane's it is: a compiler takes up what the program at the same path left, and lets go
@@ -212,6 +215,15 @@ equipped() {
     if [ -x "$f" ] && { [ ! -e "$t" ] || [ "$f" -nt "$t" ] || [ "$f" -ot "$t" ] || ! cmp -s "$f" "$t"; }; then cp -p "$f" "$t.next" && mv "$t.next" "$t"; fi
   done
 }
+# Whether the compiler <lane> is given starts here and has a store to write, asked once of each compiler. Where it does not, every
+# one a line starts ends by 2 while the line may end by 0, so no line is begun here again and the next asks another runner. A text
+# is a spec's stand-in and not judged.
+able() {
+  local c=$LANES/$1/.warm-bin/avra3 id why; [ -x "$c" ] && ! grep -Iq . "$c" || return 0
+  id=$(stat -c "%Y %s" "$c"); [ "$(cat "$W/able" 2>/dev/null)" != "$id" ] || return 0
+  why=$( (eval "$SETTINGS"; mkdir -p "$AVRA_MACHINE_STORE_DIR" && [ -w "$AVRA_MACHINE_STORE_DIR" ] && "$c" --version) 2>&1) && { echo "$id" > "$W/able"; return 0; }
+  echo "the compiler given here does not start: $why" >> "$W/boot.log"; touch "$W/leaving"; return 1
+}
 # How the trunk's compiler of <commit> stands here. A failure older than this script is no answer of it, nor one of a while ago:
 # the commit is asked for again.
 trunk_head() {
@@ -255,7 +267,7 @@ trunk_built() {
   cat > "$n/build" <<B
 set -o pipefail
 echo 1000 > /proc/self/oom_score_adj
-[ ! -f /w/env ] || . /w/env
+$SETTINGS
 export AVRA_STD="$at/packages" TMPDIR="$n" AVRA_MEM_CEILING_MB=10000
 tar xzf "$t.tgz" -C "$n/src" || exit 1
 "$b" "$a" link=whole 2>&1 | tee "$n/first.log" && cp "$a/build/avra3" "$n/first" || exit 1
@@ -421,8 +433,8 @@ leaned() { # <compiler> <root> <dir>
 # the tool stands, and a build with nothing edited asks for none; a compiler of other bytes asks each tool its codes again, so
 # one build by a copy that ends in <word> asks for all of them. It fails at the first that does not build.
 pooled_built() { # <compiler> <dir> <scratch> <word>
-  mkdir -p "$3"; env HELD_BY="$1" HELD_IN="$2" HELD_AT="$3" HELD_WORD="$4" bash -c '
-    [ ! -f /w/env ] || . /w/env
+  mkdir -p "$3"; env HELD_BY="$1" HELD_IN="$2" HELD_AT="$3" HELD_WORD="$4" HELD_BY_ALL="$SETTINGS" bash -c '
+    eval "$HELD_BY_ALL"
     [ ! -d /w/lld ] || export LLD_PREFIX=/w/lld
     cd "$1" || exit 1; [ ! -f tools/toolchain.env ] || . tools/toolchain.env
     export AVRA_STD="$1/packages" AVRA_MACHINE_STORE_DIR="$HELD_IN" AVRA_CACHE_DIR="$HELD_AT/cache" TMPDIR="$HELD_AT"
@@ -1077,6 +1089,7 @@ case $1 in
   protocol) printf '%s\n' "$HOST_PROTOCOL" ;;
   floor) echo "$FLOOR" ;;
   keeps) echo "$KEEPS" ;;
+  settings) echo "$SETTINGS" ;;
   free) free_mb ;;
   status)
     left=$(life_left)
@@ -1151,7 +1164,7 @@ case $1 in
     r=$W/runs/$3; mkdir -p "$r" "$W/live" "$LANES/$2/$4"; : > "$r/out"; : > "$r/err"; echo "$6" | base64 -d > "$r/line"
     bad=$(lane_held "$2" "$SELF" checked_own "$2") || bad="the lane's list cannot be read"
     if [ -n "$bad" ]; then unsent_told "$bad" | tee "$r/err"; echo 2 > "$r/status"; exit 2; fi
-    equipped "$2"
+    equipped "$2"; able "$2" || exit 255
     case ${8:-shared} in shared|own|own:[0-9a-z]*) ;; *) echo "remote: no store \`$8\`" > "$r/err"; exit 2 ;; esac
     restored "$2"
     o=$(own_dir "$3" "${8:-shared}"); [ -z "$o" ] || { mkdir -p "$o/store" "$o/cache"; touch "$o"; }
@@ -1163,7 +1176,7 @@ case $1 in
     cat > "$r/begin" <<B
 [ ! -f "$r/stopped" ] || exit 143
 export HOME=$HOME TMPDIR=$TEMP/$3 AVRA_STD=$at/packages USER=$(id -un); mkdir -p "\$TMPDIR"
-[ ! -f /w/env ] || . /w/env
+$SETTINGS
 [ ! -d /w/lld ] || export LLD_PREFIX=/w/lld
 [ ! -f "$at/tools/toolchain.env" ] || . "$at/tools/toolchain.env"
 $([ -z "$o" ] || printf 'export AVRA_MACHINE_STORE_DIR="%s" AVRA_CACHE_DIR="%s"; WARM_LANES="%s" bash "%s" set_by "%s" "%s" "%s"' "$o/store" "$o/cache" "$LANES" "$SELF" "$2" "$3" "$o")

@@ -177,7 +177,7 @@ in_use() { for f in "$W"/live/*; do [ ! -f "$f" ] || [ "$(cut -d' ' -f1 "$f")" !
   for f in "$W"/claims/*/*; do [ ! -f "$f" ] || { read -r l _ _ _ < "$f"; [ "$l" != "$1" ] || return 0; }; done
   return 1
 }
-# What a save keeps of the disk: the tree a lane starts as, every store and cache a compiler keeps its answers in, the env,
+# What a save keeps of the disk: the tree a lane starts as, every store and cache a compiler keeps its answers in,
 # and the trunk's compilers; never a lane's own tree or a run's temporary files. A lane with a run or a place keeps its
 # tree, and while a run is live the stores stand as they are. The stores are never pruned: a fresh runner that lost their
 # answers compiles every spec cold (avra-drer.32).
@@ -342,13 +342,13 @@ saved() {
   touch "$W/saved"
   said "saved $v, $n parts, $(du -sm /pack/parts | cut -f1) MB"
 }
-# lld as the compiler loads it, beside the LLVM `/w/env` names: the system carries its archives alone, so its two shared
+# lld as the compiler loads it, beside the LLVM `there.sh settings` names: the system carries its archives alone, so its two shared
 # libraries are made of them, once, and kept on the disk a save puts by. No run waits for it: without it the compiler links by
 # `ld` and says so.
 LLD=/w/lld
 linking() {
-  [ -f /w/env ] && [ ! -d $LLD ] || return 0
-  ( . /w/env; d=$(mktemp -d /w/lld.XXXXXX) && trap 'find "$d" -delete 2>/dev/null' EXIT && cd "$d" && mkdir lib && apt-get download "liblld-${LLVM_PREFIX##*-}" && dpkg-deb -x ./*.deb x || exit 1
+  [ ! -d $LLD ] || return 0
+  ( eval "$(bash "$W/there.sh" settings)"; d=$(mktemp -d /w/lld.XXXXXX) && trap 'find "$d" -delete 2>/dev/null' EXIT && cd "$d" && mkdir lib && apt-get download "liblld-${LLVM_PREFIX##*-}" && dpkg-deb -x ./*.deb x || exit 1
     a=x$LLVM_PREFIX/lib; all() { echo "-Wl,--whole-archive $a/$1.a -Wl,--no-whole-archive"; }
     with="-L$LLVM_PREFIX/lib -lLLVM-${LLVM_PREFIX##*-} -Wl,-z,defs"
     "${CC:-clang}++" -shared -o lib/liblldCommon.so $(all liblldCommon) $with && "${CC:-clang}++" -shared -o lib/liblldELF.so $(all liblldELF) -Llib -llldCommon -lz -lzstd '-Wl,-rpath,$ORIGIN' $with || exit 1
