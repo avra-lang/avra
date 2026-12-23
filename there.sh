@@ -560,7 +560,7 @@ trunk_put() { # <commit> [<avra3>]
   pool_off "trunk-$c"; pool_up "$w/told" "trunk-$c" || { emptied "$w"; echo "trunk-put $c: what tells of it did not go up" >&2; return 1; }
   pool_off "trunk-$c.claim"
   # this runner's own root holds it only where it was put from there
-  [ "$STORE" != "$own" ] || echo "$s" > "$t/pooled"
+  [ "$STORE" != "$own" ] || { pooled_names "$s" "$root" "$w" > "$t/pooled.names"; echo "$s" > "$t/pooled"; }
   echo "$mb MB as $(( $(cat "$w"/part.* | wc -c) >> 20 )) MB in $(($(date +%s) - t0)) s: $root"; emptied "$w"
   pool_names | cut -d' ' -f2 > "$TEMP/pool.$$"; k=" $(pool_stays "$TEMP/pool.$$" "$c") "
   # a part stands while its commit is kept and, of this commit, while it is of what was just put
@@ -607,26 +607,38 @@ own_stale() {
 own_got() { # <name> <sha256> <file>
   ( set -o pipefail; pool_down "$1" | penc -d | zstd -dq > "$3" ) 2>/dev/null && [ "$(sha256sum "$3" | cut -d' ' -f1)" = "$2" ]
 }
-# What this runner's root was given in the last <seconds>, answers of whichever compiler, put for every runner to lay, and told as the
-# name it went up by, its root and its MB. A segment still written is left out after ANSWERS_S. It is gone from
-# the pool within the hour (own_stale).
-answers_up() { # <key> <seconds>
-  local root w mb n at=$(($(date +%s) - $2))
+# What a trunk's root as the pool holds it is made of: its stamp and its root, then every file of it, by name.
+pooled_names() { echo "$1 $2"; (cd "$3/engine3/$2" && find segments blobs -type f | LC_ALL=C sort); } # <stamp> <root> <dir>
+# What this runner's root holds beyond the trunk's root it was laid from the pool, answers of whichever compiler, put for every runner
+# that was laid the same one, and told as the name it went up by, its root and its MB. By name and never by time: a blob that
+# stands is not written again, so one an answer names may be older than the answer. A segment still written is left out after
+# ANSWERS_S. It is gone from the pool within the hour (own_stale).
+answers_up() { # <key>
+  local root w mb n names
   pool_there || { echo "answers-up $1: this runner's boot holds no pool" >&2; return 1; }
   root=$(root_of "$STORE/wisp2-build/$1/avra3"); [ -n "$root" ] || { echo "answers-up $1: its compiler names no store root" >&2; return 1; }
+  names=$(ls -t "$TRUNKS"/*/pooled.names 2>/dev/null | while read -r n; do [ "$(head -n 1 "$n" | cut -d' ' -f2)" != "$root" ] || { echo "$n"; break; }; done)
+  [ -n "$names" ] || { echo "answers-up $1: no trunk's root was laid here from the pool as $root, so nothing says what every runner holds" >&2; return 1; }
   mkdir -p "$TEMP"; w=$(mktemp -d "$TEMP/answers.XXXXXX")
-  SETTLED_S=$ANSWERS_S settled "$root" "$w" && find "$w/engine3" -type f ! -newermt "@$at" -delete && mb=$(du -sm "$w/engine3" | cut -f1) &&
+  SETTLED_S=$ANSWERS_S settled "$root" "$w" && (cd "$w/engine3/$root" && pooled_names - "$root" "$w" | tail -n +2 | LC_ALL=C comm -12 - <(tail -n +2 "$names") | tr '\n' '\0' | perl -0ne 'chomp; unlink') &&
+    head -n 1 "$names" > "$w/over" && mb=$(du -sm "$w/engine3" | cut -f1) &&
     [ "$(free_mb)" -ge $((mb / 3 + 512)) ] || { emptied "$w"; echo "answers-up $1: what $root was given could not be linked, or has no room" >&2; return 1; }
   n=own-$1.$(date +%s)-$$-answers
-  ( set -o pipefail; tar cf - -C "$w" engine3 | zstd -T0 -3 -q | penc > "$w/pack" ) && pool_up "$w/pack" "$n" || { emptied "$w"; echo "answers-up $1: $mb MB did not go up" >&2; return 1; }
+  ( set -o pipefail; tar cf - -C "$w" over engine3 | zstd -T0 -3 -q | penc > "$w/pack" ) && pool_up "$w/pack" "$n" || { emptied "$w"; echo "answers-up $1: $mb MB did not go up" >&2; return 1; }
   emptied "$w"; echo "{\"name\":\"$n\",\"root\":\"$root\",\"mb\":$mb}"
 }
-# What the pool holds as <name>, <mb> MB of the root <root>, laid in this runner's own: `laid`. It fails where it does not come whole.
+# What the pool holds as <name>, <mb> MB of the root <root>, laid in this runner's own: `laid`. It fails, and lays none of it, where it
+# does not come whole, or where what it was cut from does not stand here whole: an answer may name what lies there.
 answers_down() { # <name> <root> <mb>
-  local w; mkdir -p "$TEMP"
+  local w names gone; mkdir -p "$TEMP"
   [ "$(free_mb)" -ge $(($3 + FLOOR)) ] || { echo "answers-down $1: $(free_mb) MB free, too few to lay $3 MB" >&2; return 1; }
   w=$(mktemp -d "$TEMP/answers.XXXXXX")
-  ( set -o pipefail; pool_down "$1" | penc -d | zstd -dcq | tar xf - -C "$w" ) && root_met "$w" "$2" "$$" || { emptied "$w"; echo "answers-down $1: it did not come whole" >&2; return 1; }
+  ( set -o pipefail; pool_down "$1" | penc -d | zstd -dcq | tar xf - -C "$w" ) || { emptied "$w"; echo "answers-down $1: it did not come whole" >&2; return 1; }
+  names=$(grep -lxF "$(cat "$w/over" 2>/dev/null || echo none)" "$TRUNKS"/*/pooled.names 2>/dev/null | head -n 1)
+  [ -n "$names" ] || { emptied "$w"; echo "answers-down $1: it stands over a trunk's root that was not laid here" >&2; return 1; }
+  gone=$(pooled_names - "$2" "$STORE" | tail -n +2 | LC_ALL=C comm -13 - <(tail -n +2 "$names") | wc -l)
+  [ "$gone" -eq 0 ] || { emptied "$w"; echo "answers-down $1: $gone files of the trunk's root it stands over are gone here" >&2; return 1; }
+  root_met "$w" "$2" "$$" || { emptied "$w"; echo "answers-down $1: it could not be laid" >&2; return 1; }
   emptied "$w"; echo laid
 }
 # <key>'s compiler laid from the pool into this runner's store, where it is not: `laid`, and which it is and what built it. It fails
@@ -667,13 +679,14 @@ trunk_got() { # <commit> [unasked]
     [ "$(sha256sum "$w/avra3" | cut -d' ' -f1)" = "$sum" ] || { emptied "$w"; echo "trunk $c: what the pool holds of it did not come whole" >&2; return 1; }
   # a root another compiler opened, idle for the half hour, makes room for this one
   [ -n "$only" ] || ROOT_MINUTES=30 stale_roots
+  [ -n "$only" ] || { mkdir -p "$TRUNKS"; pooled_names "$s" "$root" "$w" > "$t.names"; }
   [ -n "$only" ] || root_met "$w" "$root" "$s" || { emptied "$w"; echo "trunk $c: its store root could not be laid" >&2; return 1; }
   if [ ! -x "$t/avra3" ]; then mkdir -p "$t.next"; mv "$w/avra3" "$t.next/avra3"; trunk_stood "$c" || { emptied "$w"; echo "trunk $c: its compiler came, and could not be put in its place" >&2; return 1; }; fi
   emptied "$w"
   [ -z "$only" ] || { echo "the compiler alone: $(free_mb) MB free, too few for its root, $mb MB" > "$t/laid.log"; return 0; }
   # opened once here, which writes the index of what came, so a lane's first compiler finds it written
   t1=$(date +%s); AVRA_MACHINE_STORE_DIR=$STORE "$t/avra3" --collect --owed > /dev/null 2>&1
-  echo "$mb MB laid in $((t1 - t0)) s, its index in $(($(date +%s) - t1)) s: $root" > "$t/laid.log"; echo "$s" > "$t/pooled"
+  echo "$mb MB laid in $((t1 - t0)) s, its index in $(($(date +%s) - t1)) s: $root" > "$t/laid.log"; mv "$t.names" "$t/pooled.names"; echo "$s" > "$t/pooled"
 }
 # trunk_got, asked for again while the pool holds what did not come: three times in all. It ends by 1 where the pool has none, and by
 # 2 where it holds what did not come.
@@ -1129,7 +1142,7 @@ case $1 in
   compilers-shared) compilers_shared "$2" ;;
   own-up) own_up "$2" "$3" "${4:-}" ;;
   own-is) own_is "$2" "$3" ;;
-  answers-up) answers_up "$2" "$3" ;;
+  answers-up) answers_up "$2" ;;
   answers-down) answers_down "$2" "$3" "$4" ;;
   own-down) own_down "$2" ;;
   store-clean) rm -f "$LANES/$2/$3" ;;
