@@ -21,6 +21,7 @@
 #                                       <store> is `shared`; `own`, an empty one made for this run alone and gone with it; or
 #                                       `own:<name>`, one every run under <name> shares under /w so a save puts it by and a lay
 #                                       brings it to every runner, gone once unused for `OWN_MINUTES`.
+#                                       `own:beside-<engine>` begins as links to what the shared one holds.
 #                                       An own store holds every package's `.avra-cache` too: the lane's are set by meanwhile
 #   leave <lane> <token>                the place held under <token> given up, and no other
 #   follow <run> out|err <octets>       what it says past <octets>, until it ends: its status
@@ -329,8 +330,8 @@ root_of() {
 }
 # The files of the store root <root> that are whole for good linked into the store <dir>, which takes no room, no sweep
 # letting one of them go meanwhile. A segment is whole once its writer ended, waited for up to SETTLED_S: one held longer is
-# left out, and counted on stderr. The index's tiers are left out: a store reads the segments no tier covers as it opens,
-# and writes a tier of its own.
+# left out, and counted on stderr. A file two stores hold is written by neither again, so it may be written by none.
+# The index's tiers are left out: a store reads the segments no tier covers as it opens, and writes a tier of its own.
 settled() { # <root> <dir>
   perl -MFcntl=:flock -e '
     my ($store, $root, $out) = @ARGV; my $d = "$store/engine3/$root"; my $to = "$out/engine3/$root"; my @held;
@@ -343,7 +344,19 @@ settled() { # <root> <dir>
     mkdir $_ for "$out/engine3", $to;
     for my $k ("segments", "blobs") { mkdir "$to/$k"; opendir my $in, "$d/$k" or next; for (sort readdir $in) {
       next if /^\./ || /\.staged$/; my $f = "$d/$k/$_"; next if $written{$f} || !-s $f || ($k eq "segments" && !/\.seg$/);
-      link $f, "$to/$k/$_" or die "$f: $!" } }' "$STORE" "$@"
+      chmod((stat $f)[2] & 07555, $f) or die "$f: $!"; link $f, "$to/$k/$_" or die "$f: $!" } }' "$STORE" "$@"
+}
+# The own store <dir> given links to what the shared one holds under the root the compiler a line is given opens, once a root,
+# which its `beside` says; what is left out, or a root that could not be linked, is worked out again there, and told in <dir>/said.
+begun_beside() { # <dir>
+  local r; r=$(root_of "$(given)")
+  [ -z "$r" ] || [ ! -d "$STORE/engine3/$r" ] || [ -e "$1/store/engine3/$r/beside" ] || with_lock "$1/said" "$SELF" linked_beside "$1" "$r"
+}
+linked_beside() { # <dir> <root>
+  [ ! -e "$1/store/engine3/$2/beside" ] || return 0
+  local w=$1/links.$$; mkdir -p "$w"
+  SETTLED_S=0 settled "$2" "$w" 2>> "$1/said" && STORE=$1/store root_met "$w" "$2" shared 2>> "$1/said" && : > "$1/store/engine3/$2/beside"
+  emptied "$w"
 }
 # The store <dir> let go of everything in <root> but what the programs of the tree at $TREE were last built from: the
 # compiler's own compaction, over links, so no store a lane stands on loses a file. Its words, last the MB that stay.
@@ -904,7 +917,7 @@ case $1 in
   store-clean) rm -f "$LANES/$2/$3" ;;
   store-warm-save) k=$2; sw=$3; fmt=$4; o=$(own_dir x "$sw"); case $sw in own:*) s=$o/store ;; *) exit 0 ;; esac; mkdir -p "$o" || exit 1; with_lock "${s}.lock" "$SELF" store-warm-save-key "$k" "$sw" "$fmt" ;;
   store-warm-save-key) k=$2; sw=$3; fmt=$4; d=$STORE/wisp2-build/$k; mkdir -p "$d" || exit 1; with_lock "$d/.save.lock" "$SELF" store-warm-save-locked "$k" "$sw" "$fmt" ;;
-  store-warm-save-locked) k=$2; sw=$3; fmt=$4; d=$STORE/wisp2-build/$k; o=$(own_dir x "$sw"); case $sw in own:*) s=$o/store ;; *) exit 0 ;; esac; rm -f "$d"/store.tgz.next.* "$d"/store.format.next.*; [ -d "$s" ] || exit 0; t="$d/store.tgz.next.$$"; f="$d/store.format.next.$$"; rm -f "$t" "$f"; if printf '%s\n' "$fmt" > "$f" && tar czf "$t" -C "$s" . && mv "$f" "$d/store.format" && mv "$t" "$d/store.tgz"; then :; else rm -f "$t" "$f"; exit 1; fi ;;
+  store-warm-save-locked) k=$2; sw=$3; fmt=$4; d=$STORE/wisp2-build/$k; o=$(own_dir x "$sw"); case $sw in own:*) s=$o/store ;; *) exit 0 ;; esac; rm -f "$d"/store.tgz.next.* "$d"/store.format.next.*; [ -d "$s" ] || exit 0; t="$d/store.tgz.next.$$"; f="$d/store.format.next.$$"; rm -f "$t" "$f"; if printf '%s\n' "$fmt" > "$f" && (cd "$s" && find . ! -type d -links 1 ! -name beside -print0 | tar czf "$t" --null -T -) && mv "$f" "$d/store.format" && mv "$t" "$d/store.tgz"; then :; else rm -f "$t" "$f"; exit 1; fi ;;
   store-get) k=$2; n=$3; cat "$STORE/wisp2-build/$k/$n" ;;
   store-warm-take) k=$2; sw=$3; o=$(own_dir x "$sw"); case $sw in own:*) s=$o/store ;; *) cat > /dev/null; exit 0 ;; esac; parent=$(dirname "$s"); mkdir -p "$parent" || exit 1; with_lock "${s}.lock" "$SELF" store-warm-restore "$k" "$sw" ;;
   store-warm-restore) k=$2; sw=$3; o=$(own_dir x "$sw"); s=$o/store; rm -rf "${s}.next."* "${s}.old."*; t="${s}.next.$$"; old="${s}.old.$$"; mkdir -p "$t" || exit 1; if tar xzf - -C "$t"; then [ ! -d "$s" ] || mv "$s" "$old"; if mv "$t" "$s"; then rm -rf "$old"; else { [ ! -e "$s" ] && [ -d "$old" ] && mv "$old" "$s"; }; rm -rf "$t"; exit 1; fi; else rm -rf "$t"; exit 1; fi ;;
@@ -919,6 +932,7 @@ case $1 in
   trunk_got) trunk_got "$2" "${3:-}" ;;
   trunk-make) case $(trunk_head "$2") in Missing) trunk_held .claim.lock "$SELF" trunk_claimed "$2" ;; *) cat > /dev/null; trunk_state "$2" ;; esac ;;
   trunk_claimed) trunk_claimed "$2" ;;
+  linked_beside) linked_beside "$2" "$3" ;;
   trunk-await) trunk_awaited "$3"; trunk_state "$2" ;;
   compiler) compiler_id "$2" ;;
   trunk_locked) trunk_locked "$2" ;;
@@ -951,6 +965,7 @@ case $1 in
     case ${8:-shared} in shared|own|own:[0-9a-z]*) ;; *) echo "remote: no store \`$8\`" > "$r/err"; exit 2 ;; esac
     restored "$2"
     o=$(own_dir "$3" "${8:-shared}"); [ -z "$o" ] || { mkdir -p "$o/store" "$o/cache"; touch "$o"; }
+    case ${8:-} in own:beside-*) begun_beside "$o" ;; esac
     for k in "$W/own" "$W/caught"; do [ ! -d "$k" ] || find "$k" -mindepth 1 -maxdepth 1 -type d -mmin +$OWN_MINUTES | while read -r d; do emptied "$d"; done; done
     stale_stores
     caches_by "$2" "$(compiler_id "$2")" "$o"
