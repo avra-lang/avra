@@ -32,7 +32,9 @@
 #                                       the lines gone and come
 #   files <run>                         a tar of those that came
 #   ended <run>                         `Running`, `Ended` and its status, or `Never` where it never began
-#   cancel <lane>                       its run and all that started stopped, and its place given up
+#   cancel <lane>                       its runs and all they started stopped, and its places given up: the name of each it stopped
+#   cancel-named <lane> <name>...       the same of those alone that a name calls, a run's own or the token its place is held under; a
+#                                       word of its own, since a runner that knew no names would take `cancel` for the whole lane
 #   save <lane>                         the lane's tree made the one a new lane starts as, with what it built over what was built
 #                                       before, and the disk put by
 #   roomy                               what ended lanes left gone where the disk has too little for a whole runner: the MB free then
@@ -64,8 +66,12 @@ TREE=${LANES%/*}/tree
 unit_of() { echo "run-$(cksum <<< "$W" | cut -d" " -f1)-$1"; }
 # Whether this machine may lay a tree there for one run alone.
 lays_tree() { [ -d /run/systemd/system ]; }
-# The command run as root with <dir> standing at $TREE, seen by what it starts and by nothing else.
-at_tree() { local d=$1; shift; mkdir -p "$TREE"; sudo -n ${TOLD:+"$TOLD"} unshare -m bash -c 'mount --bind "$1" "$2" && shift 2 && exec "$@"' at_tree "$d" "$TREE" "$@"; }
+# The command run as root with <dir> standing at $TREE and, where it is given one, $OWN_TMP at /tmp, seen by what it starts and by
+# nothing else. In /tmp what every process of this user shares stands for it too.
+at_tree() {
+  local d=$1; shift; mkdir -p "$TREE"
+  sudo -n ${TOLD:+"$TOLD"} unshare -m bash -c 'mount --bind "$1" "$2" && { [ -z "$3" ] || { mount --bind "/tmp/$4" "$3/$4" && mount --rbind "$3" /tmp; }; } && shift 4 && exec "$@"' at_tree "$d" "$TREE" "${OWN_TMP:-}" "$SHARED_TMP" "$@"
+}
 # What this script may be told, which a command begun as root is told too, by name: a command line is read by every process
 # here and logged, so no value goes on one. No secret is among them: what needs one reads it where `secret` does.
 TOLD_ON=HOME,WARM_LANES,WARM_FIRST,WARM_TRUNKS,WARM_FLOOR,WARM_POOL,WARM_POOL_PART,WARM_POOL_MOST,WARM_SETTLED_S,WARM_HELD_S
@@ -88,6 +94,10 @@ over_tree() { # <dir> <command...>
   local d=$1; shift; mkdir -p "$d/upper" "$d/work"
   sudo -n "--preserve-env=$TOLD_ON" unshare -m bash -c 'mount -t overlay overlay -o "lowerdir=$1,upperdir=$2/upper,workdir=$2/work" "$1" && shift 2 && exec "$@"' over_tree "$TREE" "$d" "${AS_ME[@]}" "$@"
 }
+# The directory of /tmp by which the processes of one user here agree what each may take (`runtime/avra_door.h`).
+SHARED_TMP=avra-$UID
+# Where runs left what they wrote to /tmp before it was each its own, and how many minutes what nobody holds or writes stands there.
+MACHINE_TMP=${WARM_TMP:-/tmp}; TMP_MINUTES=${WARM_TMP_MINUTES:-120}
 # This script, wherever it is run from: what a run calls back into stands elsewhere.
 case $0 in */*) SELF=$(cd "${0%/*}" && pwd)/${0##*/} ;; *) SELF=$PWD/$0 ;; esac
 # How many lanes run here at once, and how many seconds a place is kept for one that has not begun.
@@ -113,10 +123,26 @@ HOST_PROTOCOL=3
 said() { echo "{\"tag\":\"$1\"}"; }
 # The disk is there; a runner without one after a minute is as good as gone.
 laid() { i=0; while [ ! -f "$W/ready" ]; do sleep 0.02; i=$((i + 1)); [ $i -lt 3000 ] || exit 255; done; }
-# The run <id> stopped with all it started: asked to end, then made to.
+# The run <id> stopped with all it started: asked to end, then made to. One that waits its turn never begins.
 ended() {
+  : > "$W/runs/$1/stopped"; [ -f "$W/live/$1" ] || return 0
   sudo -n systemctl kill --signal=TERM "$(unit_of "$1").scope"; i=0; while [ ! -f "$W/runs/$1/status" ] && [ $i -lt 40 ]; do sleep 0.05; i=$((i + 1)); done
   [ -f "$W/runs/$1/status" ] || sudo -n systemctl kill --signal=KILL "$(unit_of "$1").scope"
+}
+# The runs that live and those that wait their turn, a line each: its name, and who asked for it, as `go` was told.
+unended() {
+  local f r
+  for f in "$W"/live/*; do [ ! -f "$f" ] || echo "${f##*/} $(cat "$f")"; done
+  for f in "$W"/runs/*/asked; do
+    r=${f%/asked}; [ ! -f "$f" ] || [ -f "$W/live/${r##*/}" ] || [ -f "$r/status" ] || [ -f "$r/stopped" ] || echo "${r##*/} $(cat "$f")"; done
+}
+# Whether the run <run> of <by>, its place held under <token>, is <lane>'s and called one of <name>..., or any of its where none is
+# given: by its own name, or by that token, a round's with or without its worker.
+is_called() { # <run> <by> <token> <lane> [<name>...]
+  local r=$1 lt=$3 n; [ "$2" = "$4" ] || return 1
+  shift 4; [ $# -gt 0 ] || return 0
+  for n; do case "$n" in "$r" | "$lt" | "${lt%-*}") return 0 ;; esac; done
+  return 1
 }
 # What the run <id> changed of the tree it ran in, by the rules a tree is sent by: the list then says what stands, the tree
 # has the run's name for its own, and the files it made or changed are kept beside it as they were when it ended.
@@ -659,10 +685,35 @@ restored() {
 free_mb() { { df -Pm "${LANES%/*}" | awk 'NR == 2 { print $4 }'; [ ! -d "$IMAGES" ] || df -Pm "$IMAGES" | awk -v k="$KEEPS" 'NR == 2 { print ($4 > k ? $4 - k : 0) }'; } | sort -n | head -n 1; }
 # The seconds this runner has before it takes no more places, or nothing while its start has not yet written its life.
 life_left() { local at; at=$(cat "$W/leaves_at" 2>/dev/null); case $at in ""|*[!0-9]*) return 0 ;; esac; echo $(( at - $(date +%s) )); }
-# What <dir> holds gone, and it; what still runs may write there as it goes, so it is tried again, and at last left to `swept`.
-emptied() { i=0; while [ -d "$1" ] && ! find "$1" -delete 2>/dev/null && [ $i -lt 20 ]; do sleep 0.05; i=$((i + 1)); done; }
-# The temporary files of every run that is not live gone: one whose end was itself cut short left them.
-swept() { for t in "$TEMP"/*; do [ -f "$W/live/${t##*/}" ] || emptied "$t"; done; }
+# What <dir> holds gone, and it; what still runs may write there as it goes, so it is tried again, then as root, whose files a run
+# may leave, and at last left to `swept`.
+emptied() { i=0; while [ -d "$1" ] && ! find "$1" -delete 2>/dev/null && [ $i -lt 20 ]; do sleep 0.05; i=$((i + 1)); done; [ ! -d "$1" ] || ! lays_tree || sudo -n find "$1" -delete 2>/dev/null; }
+# The temporary files of every run that is not live gone, one whose end was itself cut short having left them, and what ended runs
+# left in the machine's own /tmp.
+swept() { for t in "$TEMP"/*; do [ -f "$W/live/${t##*/}" ] || emptied "$t"; done; left_in_tmp; }
+# Every directory of this user's in the machine's /tmp gone that no process stands in, runs from, holds open or was told of, and
+# where nothing was written for TMP_MINUTES. Never one with a dotted name, systemd's, or the one every process here shares.
+left_in_tmp() {
+  local d
+  lays_tree || return 0
+  sudo -n perl -e '
+    my ($tmp, $uid, $shared) = @ARGV; opendir my $in, $tmp or exit; my %left;
+    for (readdir $in) { next if !/^[\w][\w.+-]*$/ || /^systemd-/ || $_ eq $shared; my @s = lstat "$tmp/$_"; $left{$_} = 1 if -d _ && $s[4] == $uid }
+    for my $p (glob "/proc/[0-9]*") {
+      last if !%left;
+      my $said = join "\n", map { readlink($_) // "" } "$p/cwd", "$p/root", "$p/exe", glob "$p/fd/*";
+      for my $f ("maps", "environ", "cmdline") { open my $h, "<", "$p/$f" or next; local $/; $said .= "\n" . (<$h> // "") }
+      delete $left{$1} while $said =~ m{\Q$tmp\E/+([\w][\w.+-]*)}g;
+    }
+    print "$_\n" for sort keys %left' "$MACHINE_TMP" "$UID" "$SHARED_TMP" < /dev/null 2>/dev/null | while IFS= read -r d; do
+    [ -n "$(sudo -n find "$MACHINE_TMP/$d" \( -mmin "-$TMP_MINUTES" -o -cmin "-$TMP_MINUTES" \) -print -quit 2>/dev/null)" ] || emptied "$MACHINE_TMP/$d"
+  done
+}
+# The same begun beside whatever runs, at most every ten minutes.
+tmp_looked() {
+  [ -z "$(find "$W/tmp-looked" -mmin -10 2>/dev/null)" ] || return 0
+  touch "$W/tmp-looked"; ( exec nohup nice -n 15 bash "$SELF" tmp-left ) > /dev/null 2>&1 < /dev/null &
+}
 # A lane was seen: what a runner may let go of once its disk is short.
 seen() { mkdir -p "$W/seen"; touch "$W/seen/$1"; }
 # The named stores that no live run names and nobody touched for OWN_MINUTES gone; `go` touches its store each run.
@@ -937,6 +988,7 @@ case $1 in
   up) [ ! -e "$W/ending" ] ;;
   roomy) with_lock "$W/deciding.lock" "$SELF" roomy_held "${2:-}" ;;
   roomy-asked) ( exec nohup bash "$SELF" roomy asked ) > "$W/roomy.log" 2>&1 < /dev/null & echo asked ;;
+  tmp-left) left_in_tmp ;;
   roomy_held) roomy "${2:-}"; echo "$(free_mb) MB free" ;;
   host) cat "$W/host_commit" 2>/dev/null ;;
   protocol) printf '%s\n' "$HOST_PROTOCOL" ;;
@@ -1003,9 +1055,10 @@ case $1 in
     comm -23 <(LC_ALL=C sort -u "$W/.checked.$$") <(standing | LC_ALL=C sort -u) | cut -d' ' -f2-
     rm -f "$W/.checked.$$" ;;
   go) [ ! -e "$W/ending" ] || exit 255
-    shift; r=$W/runs/$2; mkdir -p "$r"; cat > "$r/in"
+    shift; r=$W/runs/$2; mkdir -p "$r"; cat > "$r/in"; echo "$1 $4 $6 ${7:-shared}" > "$r/asked"; tmp_looked
     run_held "$1" "$SELF" go_own "$@" ;;
   go_own) [ ! -e "$W/ending" ] || exit 255
+    [ ! -f "$W/runs/$3/stopped" ] || { echo 143 > "$W/runs/$3/status"; exit 143; }
     with_lock "$W/deciding.lock" "$SELF" begins "$2" "$7" "$5" || exit 255
     seen "$2"
     r=$W/runs/$3; mkdir -p "$r" "$W/live" "$LANES/$2/$4"; : > "$r/out"; : > "$r/err"; echo "$6" | base64 -d > "$r/line"
@@ -1021,6 +1074,7 @@ case $1 in
     caches_by "$2" "$(compiler_id "$2")" "$o"
     if lays_tree; then at=$TREE; else at=$LANES/$2; fi
     cat > "$r/begin" <<B
+[ ! -f "$r/stopped" ] || exit 143
 export HOME=$HOME TMPDIR=$TEMP/$3 AVRA_STD=$at/packages USER=$(id -un); mkdir -p "\$TMPDIR"
 [ ! -f /w/env ] || . /w/env
 [ ! -d /w/lld ] || export LLD_PREFIX=/w/lld
@@ -1032,7 +1086,7 @@ cd "$at/$4" || exit 2
 bash "$r/line"; s=\$?
 $([ -z "$o" ] || printf 'WARM_LANES="%s" bash "%s" put_back "%s" "%s" "%s"' "$LANES" "$SELF" "$2" "$3" "$o")
 grep -qs "^oom_kill [1-9]" "/sys/fs/cgroup\$(cut -d: -f3 /proc/self/cgroup 2>/dev/null)/memory.events" && echo "remote: stopped for passing the memory a lane may hold; --whole gives it a runner of its own" >&2
-[ \$s = 0 ] || [ "\$(df -Pm . | awk 'NR == 2 { print \$4 }')" -ge 256 ] || echo "remote: this runner's disk is full, which may be why" >&2
+[ \$s = 0 ] || ! df -Pm . / | awk 'NR > 1 && \$4 < 256 { f = 1 } END { exit !f }' || echo "remote: this runner's disk is full, which may be why" >&2
 [ ! -e "$W/torn" ] || echo "remote: this runner's disk lost a write, so what this run read or made may be wrong: run it again, another runner takes it" >&2
 exit \$s
 B
@@ -1046,6 +1100,7 @@ B
     trunk_awaited "$4"; cmp -s "$(given)" "$LANES/$4/.warm-bin/avra3" || { equipped "$4"; caches_by "$4" "$(compiler_id "$4")" "$(own_dir "$2" "$(cut -d' ' -f4 "$W/live/$2")")"; }
     given_said > "$r/err"
     free_mb > "$r/free"; while sleep 5 && [ -e "$W/live/$2" ]; do free_mb >> "$r/free"; done & looks=$!
+    OWN_TMP=$TEMP/$2; mkdir -p "$OWN_TMP/$SHARED_TMP"; chmod 1777 "$OWN_TMP"; mkdir -p -m 700 "/tmp/$SHARED_TMP"
     if lays_tree; then at_tree "$LANES/$4" systemd-run --quiet --scope --collect --unit="$(unit_of "$2")" --uid="$(id -u)" --gid="$(id -g)" -p "$m" -p "$s" -p OOMPolicy=continue bash "$r/begin" > "$r/out" 2>> "$r/err" < "$r/in"; else bash "$r/begin" > "$r/out" 2>> "$r/err" < "$r/in"; fi
     echo $? > "$r/status.next"; kill "$looks"; free_mb >> "$r/free"; disowned "$2"; emptied "$TEMP/$2"; lane_held "$4" "$SELF" changed_own "$4" "$2" || echo fault > "$r/fault"; mv "$r/status.next" "$r/status"
     [ "$5" = - ] || kept "$4" "$3" "$5"; mv "$W/live/$2" "$W/last"; touch "$W/used" ;;
@@ -1065,7 +1120,12 @@ B
   promise) with_lock "$W/deciding.lock" "$SELF" promise_held "$2" "$3" ;;
   promise_held) promise "$2" "$3" ;;
   took) awk 'NR == 1 { a = l = $1 } $1 < l { l = $1 } END { if (NR) print a - l }' "$W/runs/$2/free" ;;
-  cancel) cleared "$2"; for f in "$W"/live/*; do [ ! -f "$f" ] || [ "$(cut -d' ' -f1 "$f")" != "$2" ] || ended "${f##*/}"; done ;;
+  cancel | cancel-named) l=$2; shift 2
+    [ $# -gt 0 ] || cleared "$l"
+    for n; do find "$W/claims/$l" \( -name "$n" -o -name "$n-*" \) -delete 2>/dev/null; done
+    # each is told to stop before the first is ended, whose end lets the next begin
+    theirs=$(unended | while read -r r by _ t _; do ! is_called "$r" "$by" "$t" "$l" "$@" || { : > "$W/runs/$r/stopped"; echo "$r"; }; done)
+    for r in $theirs; do ended "$r"; echo "$r"; done ;;
   stop) touch "$W/ending" "$W/down"; while kill -0 "$(cat "$W/sshd.pid")" 2>/dev/null; do sleep 0.1; done ;;
   save) laid; rsync -a --delete --exclude="/.warm-bin" --filter="P /build/***" --filter="P /packages/*/build/***" "$LANES/$2/" "$FIRST/" || exit 1; touch "$W/asked"; sleep 0.01; touch "$W/save"; tail -n 0 -f "$W/boot.log" & while [ -f "$W/save" ]; do sleep 0.2; done; kill $!; [ "$W/saved" -nt "$W/asked" ] ;;
 esac
