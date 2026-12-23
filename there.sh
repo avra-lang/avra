@@ -32,6 +32,7 @@
 #   save <lane>                         the lane's tree made the one a new lane starts as, with what it built over what was built
 #                                       before, and the disk put by
 #   roomy                               what ended lanes left gone where the disk has too little for a whole runner: the MB free then
+#   roomy-asked                         the same begun for a run that wants the disk, by shorter waits: it is not waited for
 #   stop                                the runner ends, its save made after; answered once its name is free
 #   trunk <commit>                      `Stands` where the trunk's compiler of <commit> is built here, `Building` while one
 #                                       is, `Failed <log>` where it did not build, else `Missing`; then, on the same line, the
@@ -288,6 +289,32 @@ pool_off() {
     if [ -n "$WARM_POOL" ]; then find "$WARM_POOL/$n" -delete 2>/dev/null; continue; fi
     pool_names | awk -v n="$n" '$2 == n { print $1 }' | while read -r i; do papi -X DELETE "$(pool_url api)/assets/$i" > /dev/null; done
   done
+}
+# The asset of the pool named <name> named <other>, which it may be already; it fails where the pool has neither.
+pool_as() { # <name> <other>
+  if [ -n "$WARM_POOL" ]; then [ ! -f "$WARM_POOL/$1" ] || mv "$WARM_POOL/$1" "$WARM_POOL/$2"; [ -f "$WARM_POOL/$2" ]; return; fi
+  local l i; l=$(pool_names); i=$(awk -v n="$1" '$2 == n { print $1; exit }' <<< "$l")
+  [ -n "$i" ] || { cut -d' ' -f2 <<< "$l" | grep -qxF "$2"; return; }
+  papi -X PATCH "$(pool_url api)/assets/$i" -d "{\"name\":\"$2\"}" > /dev/null
+}
+# What the pool holds of <commit> made <other>'s, whose files are the same: its parts first and what tells of them last, so
+# <other> is told of once it is whole. One that was the trunk's head stays: every runner asks for it by that name. A part that
+# cannot be named so gives each before it its own name back. Stopped in between, <commit>'s are told of and do not all come,
+# which a runner takes as none, and asked again it goes on from there.
+trunk_as() { # <commit> <other>
+  local s n i=0 k; pool_there || { echo "trunk-as $1: this runner's boot holds no pool" >&2; return 1; }
+  read -r s n _ <<< "$(pool_down "trunk-$1")"; [ -n "$n" ] || { echo "trunk-as $1: the pool holds none of it" >&2; return 1; }
+  ! pool_names | cut -d' ' -f2 | grep -qxF "trunk-$1.landed" || { echo "trunk-as $1: it was the trunk's head, so runners ask for it by that name" >&2; return 1; }
+  while [ $i -lt "$n" ]; do
+    pool_as "trunk-$1.$s.$i" "trunk-$2.$s.$i" || { named_back "$2" "$1" "$s" "$i"; echo "trunk-as $1: its part $i has not the name of $2" >&2; return 1; }
+    i=$((i + 1))
+  done
+  pool_as "trunk-$1" "trunk-$2" || { named_back "$2" "$1" "$s" "$n"; echo "trunk-as $1: what tells of it has not the name of $2" >&2; return 1; }
+  echo "what the pool holds of $1 is $2's now: their files are the same"
+}
+# The first <count> parts put as <stamp>, named <commit>'s, named <other>'s again.
+named_back() { # <commit> <other> <stamp> <count>
+  local i=0; while [ $i -lt "$4" ]; do pool_as "trunk-$1.$3.$i" "trunk-$2.$3.$i" || :; i=$((i + 1)); done
 }
 # Whether this runner is the one that builds <commit>'s compiler: the first to claim it, or any where there is no pool.
 trunk_mine() {
@@ -663,14 +690,14 @@ reclaimed() {
     [ ! -d "$k" ] || find "$k" -mindepth 1 -maxdepth 1 -type d -mmin +$OWN_MINUTES | while read -r d; do emptied "$d"; done
   done
 }
-# Room made before it is asked for, where there is too little for a whole runner: what no run holds gone by the waits of a short
-# disk, and where that frees too little by shorter ones. The root of the compiler every lane is given stands, however long unused.
-roomy() {
+# Room made where there is too little for a whole runner: what no run holds gone by the waits of a short disk, and by shorter ones
+# only where a run [asked] for it, since a lane that comes back builds again what went. The root of the compiler every lane is given stands, however long unused.
+roomy() { # [asked]
   local root
   [ "$(free_mb)" -lt "$ROOMY" ] || return 0
   root=$(root_of "$(given)"); [ -z "$root" ] || [ ! -d "$STORE/engine3/$root" ] || touch "$STORE/engine3/$root/used"
   swept; reclaimed
-  [ "$(free_mb)" -ge "$ROOMY" ] || LANE_MINUTES=30 ROOT_MINUTES=60 OWN_MINUTES=60 reclaimed
+  [ "${1:-}" != asked ] || [ "$(free_mb)" -ge "$ROOMY" ] || LANE_MINUTES=30 ROOT_MINUTES=60 OWN_MINUTES=60 reclaimed
 }
 # The run <id> is begun, or it never was.
 begun() { i=0; until [ -s "$W/runs/$1/pid" ]; do sleep 0.02; i=$((i + 1)); [ $i -lt 500 ] || exit 255; done; }
@@ -849,18 +876,20 @@ if [ -z "$WARM_SWAPPING_SELF" ] && [ -e "$W/swapping" ]; then
 fi
 case $1 in
   up) [ ! -e "$W/ending" ] ;;
-  roomy) with_lock "$W/deciding.lock" "$SELF" roomy_held ;;
-  roomy_held) roomy; echo "$(free_mb) MB free" ;;
+  roomy) with_lock "$W/deciding.lock" "$SELF" roomy_held "${2:-}" ;;
+  roomy-asked) ( exec nohup bash "$SELF" roomy asked ) > "$W/roomy.log" 2>&1 < /dev/null & echo asked ;;
+  roomy_held) roomy "${2:-}"; echo "$(free_mb) MB free" ;;
   host) cat "$W/host_commit" 2>/dev/null ;;
   protocol) printf '%s\n' "$HOST_PROTOCOL" ;;
+  floor) echo "$FLOOR" ;;
   status)
     left=$(life_left)
-    echo "{\"lanes\":[$(held | awk '!s[$1]++ { printf "%s{\"lane\":\"%s\",\"room\":\"%s\",\"run\":\"%s\"}", (n++ ? "," : ""), $1, $2, $3 }')],\"free_mb\":$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 0),\"disk_mb\":$(free_mb),\"load\":\"$(cut -d' ' -f1 /proc/loadavg 2>/dev/null)\",\"left_s\":${left:-null},\"idle_s\":$([ -e "$W/used" ] && echo $(($(date +%s) - $(stat -c %Y "$W/used"))) || echo null),\"leaving\":$([ -e "$W/leaving" ] && echo true || echo false)}" ;;
+    echo "{\"lanes\":[$(held | awk '!s[$1]++ { printf "%s{\"lane\":\"%s\",\"room\":\"%s\",\"run\":\"%s\"}", (n++ ? "," : ""), $1, $2, $3 }')],\"free_mb\":$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 0),\"disk_mb\":$(free_mb),\"floor_mb\":$FLOOR,\"load\":\"$(cut -d' ' -f1 /proc/loadavg 2>/dev/null)\",\"left_s\":${left:-null},\"idle_s\":$([ -e "$W/used" ] && echo $(($(date +%s) - $(stat -c %Y "$W/used"))) || echo null),\"leaving\":$([ -e "$W/leaving" ] && echo true || echo false)}" ;;
   level) [ ! -e "$W/ending" ] || exit 255; seen "$2"; laid; place_asked "$2" "$4" "$5" || exit 0; run_held "$2" "$SELF" level_locked "$2" "$3" "$4" "$5" ;;
   level_locked) claimed "$2" "$4" "$5" || exit 0; touch "$W/used"; lane_held "$2" "$SELF" level_own "$2" "$3" ;;
   level_own) d=$LANES/$2; seen "$2"
     # a lane new here starts as a copy of the tree the saved disk holds
-    [ -d "$d" ] || { mkdir -p "$d"; [ ! -f "$FIRST/.warm-list" ] || { (cd "$FIRST" && cut -d' ' -f2- .warm-list | tar cf - -T - 2>/dev/null) | tar xf - -C "$d"; cp "$FIRST/.warm-list" "$d/"; }; }
+    [ -d "$d" ] || { echo "no tree of this lane stood here" >&2; mkdir -p "$d"; [ ! -f "$FIRST/.warm-list" ] || { (cd "$FIRST" && cut -d' ' -f2- .warm-list | tar cf - -T - 2>/dev/null) | tar xf - -C "$d"; cp "$FIRST/.warm-list" "$d/"; }; }
     cd "$d" && unsettled && mended && { [ ! -f .warm-list ] || one_each < .warm-list > .warm-next && mv .warm-next .warm-list; } && touch .warm-list
     # always what is held, never a name: the list becomes what is held, so a file the client no longer has is pruned and
     # one that drifted is sent again
@@ -882,10 +911,12 @@ case $1 in
   trunk) trunk_state "$2"; trunk_topped "$2" ;;
   trunk-put) trunk_held .build.lock "$SELF" trunk_put "$2" ${3:+"$(readlink -f "$3")"} ;;
   trunk_put) trunk_put "$2" "${3:-}" ;;
+  trunk-as) trunk_held .build.lock "$SELF" trunk_as "$2" "$3" ;;
+  trunk_as) trunk_as "$2" "$3" ;;
   trunk-first) trunk_held .build.lock "$SELF" trunk_first ;;
   trunk_first) trunk_first ;;
   trunk_later) trunk_held .build.lock "$SELF" trunk_got "$2" ;;
-  trunk_got) trunk_got "$2" ;;
+  trunk_got) trunk_got "$2" "${3:-}" ;;
   trunk-make) case $(trunk_head "$2") in Missing) trunk_held .claim.lock "$SELF" trunk_claimed "$2" ;; *) cat > /dev/null; trunk_state "$2" ;; esac ;;
   trunk_claimed) trunk_claimed "$2" ;;
   trunk-await) trunk_awaited "$3"; trunk_state "$2" ;;

@@ -103,17 +103,18 @@ host_refresh() {
   said "host ${new:0:10}: self-check failed, kept ${old:0:10}"
 }
 said "start, $(nproc) cores, $(awk '/MemTotal/{print int($2/1024)}' /proc/meminfo) MB, $(df -Pm / | awk 'NR==2{print $4}') MB of disk free"
-# The least MB of free disk a runner serves with; a runner under it takes no more places and ends once no run is live, so a
-# fresh runner of the same name returns on the pack with its room back.
-FLOOR=${WARM_FLOOR:-4096}
+# The least MB of free disk a runner serves with, as `there.sh` says it; one under it once no run is live lets go of what it can,
+# and where that is too little takes no more places and ends, so a fresh runner of the same name returns with its room back.
+FLOOR=$(bash "$W/there.sh" floor)
 LANES=${WARM_LANES:-/w/lanes}
 # How many MB of the disk stand free: asked of the lane's file system, as `there.sh` asks it.
 free_mb() { df -Pm "${LANES%/*}" | awk 'NR == 2 { print $4 }'; }
-# Whether the runner goes on: a disk under FLOOR marks it short, taking no more places, and it ends once no run is live nor a
-# place claimed for one about to begin (a claim older than the 120 s `there.sh` holds it for stands ignored, as there).
+# Whether the runner goes on: a disk under FLOOR with no run live marks it short, taking no more places, and it ends once no
+# place is claimed for a run about to begin (a claim older than the 120 s `there.sh` holds it for stands ignored, as there).
 serving() {
-  if [ ! -e "$W/short" ]; then
+  if [ ! -e "$W/short" ] && [ -z "$(ls "$W"/live 2>/dev/null)" ]; then
     left=$(free_mb)
+    [ -z "$left" ] || [ "$left" -ge "$FLOOR" ] || { bash "$W/there.sh" roomy > "$W/roomy.log" 2>&1; left=$(free_mb); }
     [ -z "$left" ] || [ "$left" -ge "$FLOOR" ] || { said "its disk is short"; touch "$W/short" "$W/leaving"; }
   fi
   [ ! -e "$W/short" ] && return 0
