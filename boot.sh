@@ -107,8 +107,7 @@ said "start, $(nproc) cores, $(awk '/MemTotal/{print int($2/1024)}' /proc/meminf
 # and where that is too little takes no more places and ends, so a fresh runner of the same name returns with its room back.
 FLOOR=$(bash "$W/there.sh" floor)
 LANES=${WARM_LANES:-/w/lanes}
-# How many MB of the disk stand free: asked of the lane's file system, as `there.sh` asks it.
-free_mb() { df -Pm "${LANES%/*}" | awk 'NR == 2 { print $4 }'; }
+free_mb() { bash "$W/there.sh" free; }
 # Whether the runner goes on: a disk under FLOOR with no run live marks it short, taking no more places, and it ends once no
 # place is claimed for a run about to begin (a claim older than the 120 s `there.sh` holds it for stands ignored, as there).
 serving() {
@@ -377,7 +376,7 @@ debuggers() {
 }
 debuggers &
 # a compiler built cold may pass the machine's memory; made after the disk is laid, since making it holds up every write
-{ sudo fallocate -l 24G /swap.warm && sudo chmod 600 /swap.warm && sudo mkswap -q /swap.warm && sudo swapon /swap.warm; } >/dev/null 2>&1 &
+bash "$W/disk.sh" swap > /dev/null 2>&1 &
 touch "$W/used"
 # held while a command runs or one ran within IDLE seconds
 while :; do

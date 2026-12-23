@@ -99,6 +99,8 @@ RUN_MINUTES=${WARM_RUN_MINUTES:-30}
 CAUGHT=3
 # How many MB of the disk stand free where a run may begin.
 FLOOR=${WARM_FLOOR:-5120}
+# Where the file /w is stands, and how many MB of its disk are the machine's own. Lanes told to stand elsewhere are on no such file.
+IMAGES=${WARM_IMAGES:-${WARM_LANES:+none}}; IMAGES=${IMAGES:-/pack}; KEEPS=8192
 # How many MB stand free where a runner builds a compiler from nothing, which it sees to while it has no run: as pool.av's `RemoteRoom.Whole`.
 ROOMY=${WARM_ROOMY:-18432}
 # The host protocol a driver and runner must share; bump only when an older driver or runner would mis-read the other,
@@ -487,10 +489,42 @@ trunk_put() { # <commit> [<avra3>]
   pool_names | cut -d' ' -f2 > "$TEMP/pool.$$"; k=" $(pool_stays "$TEMP/pool.$$" "$c") "
   # a part stands while its commit is kept and, of this commit, while it is of what was just put
   while read -r p; do
-    n=${p#trunk-}; case $p in *.claim | "trunk-$c.landed" | "trunk-$c" | "trunk-$c.$s".*) continue ;; "trunk-$c".*) ;; *) case $k in *" ${n%%.*} "*) continue ;; esac ;; esac
+    n=${p#trunk-}; case $p in own-* | *.claim | "trunk-$c.landed" | "trunk-$c" | "trunk-$c.$s".*) continue ;; "trunk-$c".*) ;; *) case $k in *" ${n%%.*} "*) continue ;; esac ;; esac
     pool_off "$p"
   done < "$TEMP/pool.$$"
   find "$TEMP/pool.$$" -delete
+}
+# A TREE'S OWN COMPILER, put by the runner that built it and laid by every other: `own-<key>`, by the key of what it is built from,
+# and `own-<key>.proved` the one a landing proved, which is laid before the other. Each name is one asset, whole as it is there,
+# and put once. As many as OWN_KEPT of the first stay, the newest, and a quarter as many of the second.
+OWN_KEPT=${WARM_OWN_KEPT:-60}
+# The compiler this runner's store keeps as <key>, or as <kept>, put as <key>'s; it says "stands" where the pool has it.
+own_up() { # <key> [<kept>]
+  local n=own-$1${2:+.proved} d=$STORE/wisp2-build/${2:-$1} w p
+  [ -x "$d/avra3" ] || { echo "own-up $1: it does not stand here as $d" >&2; return 1; }
+  pool_there || { echo "own-up $1: this runner's boot holds no pool" >&2; return 1; }
+  if ! pool_names | cut -d' ' -f2 | grep -qxF "$n"; then
+    mkdir -p "$TEMP"; w=$(mktemp "$TEMP/own.XXXXXX")
+    ( set -o pipefail; zstd -T0 -3 -q < "$d/avra3" | penc > "$w" ) && pool_up "$w" "$n"; find "$w" -delete
+    w=$(mktemp "$TEMP/own.XXXXXX"); pool_names | cut -d' ' -f2 > "$w"
+    grep -qxF "$n" "$w" || { find "$w" -delete; echo "own-up $1: it did not go up" >&2; return 1; }
+    { grep -x 'own-[^.]*' "$w" | tail -n "+$((OWN_KEPT + 1))"; grep -x 'own-.*\.proved' "$w" | tail -n "+$((OWN_KEPT / 4 + 1))"; } | while read -r p; do pool_off "$p"; done
+    find "$w" -delete
+  fi
+  echo stands
+}
+# <key>'s compiler laid from the pool into this runner's store, where it is not; it fails where the pool has none that comes whole.
+own_down() { # <key>
+  local w n
+  [ ! -x "$STORE/wisp2-build/$1/avra3" ] || { echo laid; return 0; }
+  pool_there || return 1
+  mkdir -p "$TEMP"; w=$(mktemp -d "$TEMP/own.XXXXXX")
+  for n in "own-$1.proved" "own-$1"; do
+    if ( set -o pipefail; pool_down "$n" | penc -d | zstd -dq > "$w/avra3" ) 2>/dev/null && [ -s "$w/avra3" ]; then
+      ( tar cf - -C "$w" avra3 | store_put "$1" ) && { emptied "$w"; case $n in *.proved) echo "laid proved" ;; *) echo laid ;; esac; return 0; }
+    fi
+  done
+  emptied "$w"; return 1
 }
 # <commit>'s compiler laid from the pool where it does not stand, and what the pool holds of its root laid into this
 # runner's own; nothing where what stands there was laid before. It fails where the pool has none, or it did not come whole.
@@ -617,8 +651,9 @@ restored() {
   (cd "$LANES/$1" && find packages -mindepth 2 -maxdepth 3 -type d -name '.avra-cache.by-*' -prune 2>/dev/null) | while read -r h; do
     c=${h%.by-*}; emptied "$LANES/$1/$c"; mv "$LANES/$1/$h" "$LANES/$1/$c"; done
 }
-# How many MB of the disk stand free: asked of the disk itself, since a runner just started holds no lane's directory.
-free_mb() { df -Pm "${LANES%/*}" | awk 'NR == 2 { print $4 }'; }
+# How many MB of the disk stand free: asked of the disk itself, since a runner just started holds no lane's directory. /w is a
+# file of the machine's, so what that has left is asked too, less what it keeps, and the lower of the two is told.
+free_mb() { { df -Pm "${LANES%/*}" | awk 'NR == 2 { print $4 }'; [ ! -d "$IMAGES" ] || df -Pm "$IMAGES" | awk -v k="$KEEPS" 'NR == 2 { print ($4 > k ? $4 - k : 0) }'; } | sort -n | head -n 1; }
 # The seconds this runner has before it takes no more places, or nothing while its start has not yet written its life.
 life_left() { local at; at=$(cat "$W/leaves_at" 2>/dev/null); case $at in ""|*[!0-9]*) return 0 ;; esac; echo $(( at - $(date +%s) )); }
 # What <dir> holds gone, and it; what still runs may write there as it goes, so it is tried again, and at last left to `swept`.
@@ -895,6 +930,8 @@ case $1 in
   host) cat "$W/host_commit" 2>/dev/null ;;
   protocol) printf '%s\n' "$HOST_PROTOCOL" ;;
   floor) echo "$FLOOR" ;;
+  keeps) echo "$KEEPS" ;;
+  free) free_mb ;;
   status)
     left=$(life_left)
     echo "{\"lanes\":[$(held | awk '!s[$1]++ { printf "%s{\"lane\":\"%s\",\"room\":\"%s\",\"run\":\"%s\"}", (n++ ? "," : ""), $1, $2, $3 }')],\"free_mb\":$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo 2>/dev/null || echo 0),\"disk_mb\":$(free_mb),\"floor_mb\":$FLOOR,\"load\":\"$(cut -d' ' -f1 /proc/loadavg 2>/dev/null)\",\"left_s\":${left:-null},\"idle_s\":$([ -e "$W/used" ] && echo $(($(date +%s) - $(stat -c %Y "$W/used"))) || echo null),\"leaving\":$([ -e "$W/leaving" ] && echo true || echo false)}" ;;
@@ -914,6 +951,8 @@ case $1 in
   store-have) d="$STORE/wisp2-build/$2"; [ -x "$d/avra3" ] && { touch "$d"; echo yes; } || echo no ;;
   store-install) k=$2; if [ -n "$4" ]; then dest="$LANES/$3/$4"; else dest=$3; fi; src="$STORE/wisp2-build/$k/avra3"; [ -x "$src" ] || exit 0; mkdir -p "$(dirname "$dest")"; cp -p "$src" "$dest.next" && chmod +x "$dest.next" && mv "$dest.next" "$dest" && rm -f "${dest}.stamp" && touch "$STORE/wisp2-build/$k" && echo yes ;;
   store-put) store_put "$2" ;;
+  own-up) own_up "$2" "${3:-}" ;;
+  own-down) own_down "$2" ;;
   store-clean) rm -f "$LANES/$2/$3" ;;
   store-warm-save) k=$2; sw=$3; fmt=$4; o=$(own_dir x "$sw"); case $sw in own:*) s=$o/store ;; *) exit 0 ;; esac; mkdir -p "$o" || exit 1; with_lock "${s}.lock" "$SELF" store-warm-save-key "$k" "$sw" "$fmt" ;;
   store-warm-save-key) k=$2; sw=$3; fmt=$4; d=$STORE/wisp2-build/$k; mkdir -p "$d" || exit 1; with_lock "$d/.save.lock" "$SELF" store-warm-save-locked "$k" "$sw" "$fmt" ;;
