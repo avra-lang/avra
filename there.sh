@@ -87,9 +87,13 @@ in_tree() { local d=$1; shift; if lays_tree; then TOLD=--preserve-env=$TOLD_ON a
 # The command run where the tree at $TREE alone stands of all a run may have left a program in: the lanes, /tmp, that tree's own
 # `build`, where a landing lays other commits, and every run's temporary directory but <dir>. So a compiler takes each program
 # as gone but the packages of that tree, whatever a landing's proof built beside them, and a pool holds what a lane asks for.
+# Of what is set here it is given what TOLD_ON names and no more, by whichever way it is begun: the rest is handed to it.
 alone() { # <dir> <command...>
   local keep=$1 d hidden; shift
-  if ! lays_tree; then "$@"; return; fi
+  if ! lays_tree; then
+    local n told=(PATH="$PATH"); for n in ${TOLD_ON//,/ }; do [ -z "${!n+set}" ] || told+=("$n=${!n}"); done
+    env -i "${told[@]}" "$@"; return
+  fi
   hidden=("$LANES" /tmp "$TREE/build"); for d in "$TEMP"/*/; do [ "${d%/}" = "$keep" ] || hidden+=("${d%/}"); done
   sudo -n "--preserve-env=$TOLD_ON" unshare -m bash -c 'n=$1; shift; while [ "$n" -gt 0 ]; do [ ! -d "$1" ] || mount -t tmpfs none "$1"; shift; n=$((n - 1)); done; exec "$@"' alone "${#hidden[@]}" "${hidden[@]}" "${AS_ME[@]}" "$@"
 }
@@ -459,9 +463,9 @@ packages_lost() { sed -n 's/.*lies nowhere: //p' | tr ',' '\n' | sed -n "s|^ *bu
 WORKED_MOST=${WARM_WORKED_MOST:-2000}
 # Whether <compiler> finds in the store <dir> all of that, by what each build there says it worked out again; one that is not done
 # within HELD_S found too little. What it says, the builds and their questions, is on stdout: where one worked too much, that one's
-# ten dearest.
+# ten dearest. It ends by 2 where a build of it failed, which says nothing of what the store holds.
 held_whole() { # <compiler> <root> <dir>
-  alone "$3" timeout "$HELD_S" bash -c "$(declare -f pooled_built); TREE=\$1; pooled_built \"\$2\" \"\$3\" \"\$3/scratch\" held" held "$TREE" "$1" "$3" > "$3/held.log" 2>&1
+  alone "$3" timeout "$HELD_S" bash -c "$(declare -f pooled_built; declare -p SETTINGS); TREE=\$1; pooled_built \"\$2\" \"\$3\" \"\$3/scratch\" held" held "$TREE" "$1" "$3" > "$3/held.log" 2>&1
   held_told "$?" "$WORKED_MOST" < "$3/held.log"
 }
 held_told() { # <status> <most>
@@ -473,7 +477,7 @@ held_told() { # <status> <most>
     / CPU s / { on = 0 }
     /^[0-9]+ questions worked out/ { worked = $1 }
     { last = $0 }
-    END { told(); printf "\n"; if (status != 0) { print name " did not end well: " (status == 124 ? "past " secs " s" : "status " status ", " last); exit 1 } if (short) { print substr(dear, 2); exit 1 } }'
+    END { told(); printf "\n"; if (status != 0) { print name " did not end well: " (status == 124 ? "past " secs " s" : "status " status ", " last); exit status == 124 ? 1 : 2 } if (short) { print substr(dear, 2); exit 1 } }'
 }
 # The commits the pool's list <file>, newest first, holds a root of that was the trunk's head, by when each root was put: a mark
 # is made whenever a client first asks, so an older commit's may be the younger.
@@ -526,7 +530,9 @@ trunk_put() { # <commit> [<avra3>]
   settled "$root" "$w" && leaned "$t/avra3" "$root" "$w" > "$w/leaned" || { emptied "$w"; echo "trunk-put $c: its root could not be linked and compacted" >&2; return 1; }
   mb=$(tail -n 1 "$w/leaned"); echo "of $was MB: $(head -n 1 "$w/leaned")"
   lost=$(packages_lost < "$w/leaned"); [ -z "$lost" ] || { emptied "$w"; echo "trunk-put $c: the compaction let go of what was kept of $lost, since records it reaches lie nowhere: build it again at $TREE, then ask again" >&2; return 1; }
-  held_whole "$t/avra3" "$root" "$w" > "$w/told" || { cat "$w/told" >&2; emptied "$w"; echo "trunk-put $c: what is packed of $STORE/engine3/$root, $was MB, does not hold what it is to" >&2; return 1; }
+  held_whole "$t/avra3" "$root" "$w" > "$w/told"; s=$?
+  [ $s != 2 ] || { cat "$w/told" >&2; emptied "$w"; echo "trunk-put $c: a build that asks what is packed of $STORE/engine3/$root, $was MB, FAILED, so nothing says whether it holds what it is to" >&2; return 1; }
+  [ $s = 0 ] || { cat "$w/told" >&2; emptied "$w"; echo "trunk-put $c: what is packed of $STORE/engine3/$root, $was MB, does not hold what it is to" >&2; return 1; }
   cat "$w/told"
   left_alone "AVRA_MACHINE_STORE_DIR=$w" || { emptied "$w"; echo "trunk-put $c: a job of its root did not end in $HELD_S s, so it cannot be packed whole" >&2; return 1; }
   # a record a package's kept build reaches and the root has not is a fault of what wrote it or of what compacted it, and the
