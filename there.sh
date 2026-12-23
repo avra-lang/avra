@@ -546,7 +546,7 @@ trunk_put() { # <commit> [<avra3>]
 # it stands there whole is it named: `own-<key>.whole`, by the key of what it is built from and how, says `<name> <sha256> <which>
 # <by>`: the octets under that name, which compiler of the tree it is (first, second or settled), and the one that built it. So one
 # whose put was cut short is never found. As many as OWN_KEPT stay, the newest, and an unnamed one an hour.
-OWN_KEPT=${WARM_OWN_KEPT:-60}; OWN_UNNAMED_S=3600
+OWN_KEPT=${WARM_OWN_KEPT:-60}; OWN_UNNAMED_S=3600; ANSWERS_S=${WARM_ANSWERS_S:-10}
 # What the pool says of <key>'s compiler; nothing where it has none.
 own_told() { pool_down "own-$1.whole" | awk 'NF == 4'; }
 # The compiler this runner's store keeps as <key>, or as <kept>, put as <key>'s, the <which> of its tree: its sha256 after
@@ -568,15 +568,38 @@ own_up() { # <key> <which> [<kept>]
   if [ "$there" = "$sum" ]; then echo "stands $sum"; else echo "other $sum"; fi
 }
 # Of the pool's names in <file>, the newest first, those of a tree's own compiler that go: first what names one of more than OWN_KEPT,
-# then what is named by none, once it is no put that goes on.
+# then what is named by none, once it is no put that goes on, and answers handed on, whoever's.
 own_stale() {
   awk -v kept="$OWN_KEPT" -v old=$(($(date +%s) - OWN_UNNAMED_S)) '!/^own-/ { next } { k = $0; sub(/[.].*/, "", k); part = substr($0, length(k) + 2) }
+    part ~ /-answers$/ { if (part + 0 < old) print; next }
     part == "whole" { if (++n <= kept) stays[k] = 1; else print; next } { of[$0] = k; at[$0] = part + 0 }
     END { for (p in of) if (!(of[p] in stays) && at[p] < old) print p }' "$1"
 }
 # What the pool holds of the compiler it calls <name>, as <file>; it fails unless its octets are <sha256>'s.
 own_got() { # <name> <sha256> <file>
   ( set -o pipefail; pool_down "$1" | penc -d | zstd -dq > "$3" ) 2>/dev/null && [ "$(sha256sum "$3" | cut -d' ' -f1)" = "$2" ]
+}
+# What this runner's root was given in the last <seconds>, answers of whichever compiler, put for every runner to lay, and told as the
+# name it went up by, its root and its MB. A segment still written is left out after ANSWERS_S. It is gone from
+# the pool within the hour (own_stale).
+answers_up() { # <key> <seconds>
+  local root w mb n at=$(($(date +%s) - $2))
+  pool_there || { echo "answers-up $1: this runner's boot holds no pool" >&2; return 1; }
+  root=$(root_of "$STORE/wisp2-build/$1/avra3"); [ -n "$root" ] || { echo "answers-up $1: its compiler names no store root" >&2; return 1; }
+  mkdir -p "$TEMP"; w=$(mktemp -d "$TEMP/answers.XXXXXX")
+  SETTLED_S=$ANSWERS_S settled "$root" "$w" && find "$w/engine3" -type f ! -newermt "@$at" -delete && mb=$(du -sm "$w/engine3" | cut -f1) &&
+    [ "$(free_mb)" -ge $((mb / 3 + 512)) ] || { emptied "$w"; echo "answers-up $1: what $root was given could not be linked, or has no room" >&2; return 1; }
+  n=own-$1.$(date +%s)-$$-answers
+  ( set -o pipefail; tar cf - -C "$w" engine3 | zstd -T0 -3 -q | penc > "$w/pack" ) && pool_up "$w/pack" "$n" || { emptied "$w"; echo "answers-up $1: $mb MB did not go up" >&2; return 1; }
+  emptied "$w"; echo "{\"name\":\"$n\",\"root\":\"$root\",\"mb\":$mb}"
+}
+# What the pool holds as <name>, <mb> MB of the root <root>, laid in this runner's own: `laid`. It fails where it does not come whole.
+answers_down() { # <name> <root> <mb>
+  local w; mkdir -p "$TEMP"
+  [ "$(free_mb)" -ge $(($3 + FLOOR)) ] || { echo "answers-down $1: $(free_mb) MB free, too few to lay $3 MB" >&2; return 1; }
+  w=$(mktemp -d "$TEMP/answers.XXXXXX")
+  ( set -o pipefail; pool_down "$1" | penc -d | zstd -dcq | tar xf - -C "$w" ) && root_met "$w" "$2" "$$" || { emptied "$w"; echo "answers-down $1: it did not come whole" >&2; return 1; }
+  emptied "$w"; echo laid
 }
 # <key>'s compiler laid from the pool into this runner's store, where it is not: `laid`, and which it is and what built it. It fails
 # where the pool has none that comes whole.
@@ -1077,6 +1100,8 @@ case $1 in
   compilers-shared) compilers_shared "$2" ;;
   own-up) own_up "$2" "$3" "${4:-}" ;;
   own-is) own_is "$2" "$3" ;;
+  answers-up) answers_up "$2" "$3" ;;
+  answers-down) answers_down "$2" "$3" "$4" ;;
   own-down) own_down "$2" ;;
   store-clean) rm -f "$LANES/$2/$3" ;;
   store-warm-save) k=$2; sw=$3; fmt=$4; o=$(own_dir x "$sw"); case $sw in own:*) s=$o/store ;; *) exit 0 ;; esac; mkdir -p "$o" || exit 1; with_lock "${s}.lock" "$SELF" store-warm-save-key "$k" "$sw" "$fmt" ;;
