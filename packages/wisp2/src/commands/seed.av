@@ -1,7 +1,6 @@
-//! `wisp2 seed` — the seed refreshed: one file that makes both compilers where none stands. Each part holds the
+//! `wisp2 seed` — the seed refreshed: one file that makes avra3 where no compiler stands. Its part, under `avra3/`, holds the
 //! compiler's own code, a copy of the C that code links, and how each file of it is compiled, read off a compiler
-//! that stands, so an edit of today's C never breaks a clone. The old compiler's part is kept at the kit's root
-//! while it is still judged; the new compiler's part lives under `avra3/`. `--links` asks of one compiler whether the seed it
+//! that stands, so an edit of today's C never breaks a clone. `--links` asks of one compiler whether the seed it
 //! would write links and runs, and moves nothing the tree keeps.
 use @std.cli.{CliResult, Runnable, command, flag}
 use @std.io.{env, exists, make_dirs, renamed, write_text}
@@ -9,7 +8,7 @@ use @std.path.{joined_path}
 use @std.process.{Command, cmd, inherited, tool_at}
 use @std.time.{secs}
 use commands.recipe.{Compiled, CompiledFile, Hole, directories_of, recipe_of}
-use commands.steps.{portable_tar, printed, run_of, step, told, tree_root}
+use commands.steps.{portable_tar, printed, step, told, tree_root}
 use runs.unkept.{gone}
 use runs.way.{compiler, standing_compiler}
 use runs.workload.{WispPath}
@@ -35,49 +34,34 @@ const SEED = "bootstrap/seed.tar.gz"
 const LINKED = "build/seed-linked.tar.gz"
 const LINKED_CACHE = "build/seed-linked"
 
-/// What the two parts are of: the old compiler's own program, and avra3's.
-const OF_OLD = "packages/cli"
+/// What the part is of: avra3's own program.
 const OF_AVRA3 = "packages/avra3"
 
-/// Where each compiler's part stands inside the kit, each with its own C, so two seeds never overwrite each other.
-const CLI = "cli"
+/// Where the part stands inside the kit, with its own C.
 const AVRA3 = "avra3"
-const KIT_CLI = "${KIT}/${CLI}"
 const KIT_AVRA3 = "${KIT}/${AVRA3}"
 
 /// The seed made and put where the tree keeps it.
 fn seeded() -> Result<string, string> {
-    gone(KIT)?
-    for part in [KIT_CLI, KIT_AVRA3] { let _ = make_dirs(part) catch e -> { fail "${part} could not be made: ${e.describe().message}" } }
-    let tree = tree_root()?
-    if exists("build/avra") {
-        let files = step("recipe cli", () -> recipe_kept(tree, "avra", "build/avra", OF_OLD, CLI))?
-        let _ = step("code cli", code_kept)?
-        let _ = step("c cli", () -> c_packed(files, CLI, "c.tar"))?
-    } else {
-        let _ = step("cli carried", carried_old)?
-    }
-    avra3_kept(tree, "packages/avra3/build/avra3")?
-    let _ = step("pack", () -> packed(SEED, [CLI, AVRA3]))?
+    let _ = laid(tree_root()?, "packages/avra3/build/avra3", SEED)?
     "${SEED} is ready"
 }
 
-/// avra3's part of the kit, as the compiler at `by` writes it.
-fn avra3_kept(tree: string, by: WispPath) -> Result<bool, string> {
-    let files = step("recipe avra3", () -> recipe_kept(tree, "avra3", by, OF_AVRA3, AVRA3))?
-    let _ = step("code avra3", () -> code_avra3_kept(by))?
-    let _ = step("c avra3", () -> c_packed(files, AVRA3, "c.tar"))?
-    .Ok(true)
+/// The seed the compiler at `by` writes, packed as `seed`.
+fn laid(tree: string, by: WispPath, seed: WispPath) -> Result<string, string> {
+    gone(KIT)?
+    let _ = make_dirs(KIT_AVRA3) catch e -> { fail "${KIT_AVRA3} could not be made: ${e.describe().message}" }
+    let files = step("recipe", () -> recipe_kept(tree, by))?
+    let _ = step("code", () -> code_kept(by))?
+    let _ = step("c", () -> c_packed(files))?
+    step("pack", () -> packed(seed))
 }
 
 /// The seed the compiler at `given` writes, of itself alone, linked and run where nothing the tree keeps is touched.
 fn linked(given: WispPath) -> Result<string, string> {
     let tree = tree_root()?
     let by = standing_compiler(tree, given)?
-    gone(KIT)?
-    let _ = make_dirs(KIT_AVRA3) catch e -> { fail "${KIT_AVRA3} could not be made: ${e.describe().message}" }
-    avra3_kept(tree, by)?
-    let _ = step("pack", () -> packed(LINKED, [AVRA3]))?
+    let _ = laid(tree, by, LINKED)?
     let conjured = cmd(tool_at("conjure", "./conjure"), ["seed"]) with { env: inherited()
         .with_var("AVRA_SEED", LINKED)
         .with_var("AVRA_CACHE_DIR", LINKED_CACHE)
@@ -88,11 +72,8 @@ fn linked(given: WispPath) -> Result<string, string> {
 }
 
 /// The recipe kept in the kit: the directories of C it names.
-fn recipe_kept(tree: string, tool: string, path: string, package: string, into: string) -> Result<
-    List<string>,
-    string,
-> {
-    let said = printed(read_by(tool, path, ["c", "--json", package]))?
+fn recipe_kept(tree: string, by: WispPath) -> Result<List<string>, string> {
+    let said = printed(read_by(by, ["c", "--json", OF_AVRA3]))?
     let files = match Compiled.from_json_text("{\"files\":${said}}") {
         .Ok(c) -> c.files,
         .Err(e) -> { fail "the compiler's answer does not read: ${e.describe().message}" },
@@ -102,8 +83,8 @@ fn recipe_kept(tree: string, tool: string, path: string, package: string, into: 
         Hole { path: told_of(files, "AVRA_HOT_LEAVES"), name: "hot" },
         Hole { path: told_of(files, "AVRA_LLVM_PREFIX"), name: "llvm" },
     ]
-    let name = if into.is_empty() { "recipe" } else { "${into}/recipe" }
-    kept(name, recipe_of(files, tree, holes) + "\n")?
+    let at = joined_path(KIT_AVRA3, "recipe")
+    if write_text(at, recipe_of(files, tree, holes) + "\n") is .Err { fail "${at} could not be written" }
     directories_of(files, tree)
 }
 
@@ -114,76 +95,41 @@ fn told_of(files: List<CompiledFile>, name: string) -> string {
     word.substring(head.length, word.length - 1)
 }
 
-/// The old compiler's own code kept in the kit.
-fn code_kept() -> Result<string, string> {
-    let code = printed(avra(["emit", OF_OLD]))?
-    if !code.contains("define ") { fail "the compiler wrote no code" }
-    kept("${CLI}/seed.ll", code)
-}
-
-/// avra3's own code kept in the kit: its whole program as LLVM text buckets, written by avra3 itself, which stands at `by`.
-fn code_avra3_kept(by: WispPath) -> Result<string, string> {
-    let _ = printed(read_by("avra3", by, ["emit", OF_AVRA3, KIT_AVRA3]))?
+/// The compiler's own code kept in the kit: its whole program as LLVM text buckets, written by itself, which stands at `by`.
+fn code_kept(by: WispPath) -> Result<string, string> {
+    let _ = printed(read_by(by, ["emit", OF_AVRA3, KIT_AVRA3]))?
     if !exists(joined_path(KIT_AVRA3, "seed-0.ll")) { fail "the compiler wrote no code" }
     .Ok(KIT_AVRA3)
 }
 
-/// The old compiler's part carried from the standing seed, where no old compiler stands to read it off again.
-fn carried_old() -> Result<string, string> {
-    if !exists(SEED) { fail "no build/avra stands here and no ${SEED} holds the old compiler's part" }
-    let carry = joined_path(KIT, "carry")
-    let _ = make_dirs(carry) catch _ -> ""
-    let _ = printed(run_of("tar", ["xzf", SEED, "-C", carry])?)?
-    let old = if exists(joined_path(joined_path(carry, CLI), "recipe")) { joined_path(carry, CLI) } else { carry }
-    for name in ["recipe", "seed.ll", "c.tar"] {
-        let from = joined_path(old, name)
-        if !exists(from) { fail "${SEED} holds no `${name}` to carry the old compiler's part" }
-        let _ = renamed(from, joined_path(KIT_CLI, name)) catch { fail "`${from}` could not be carried" }
-    }
-    gone(carry)?
-    .Ok("the old compiler's part, carried")
-}
-
-/// The C directories packed into a part's `c.tar`.
-fn c_packed(files: List<string>, into: string, name: string) -> Result<string, string> {
-    let dest = if into.is_empty() { "${KIT}/${name}" } else { "${KIT}/${into}/${name}" }
+/// The C directories packed into the kit.
+fn c_packed(files: List<string>) -> Result<string, string> {
+    let dest = joined_path(KIT_AVRA3, "c.tar")
     let _ = printed(
         portable_tar(["cf", dest, "--exclude", "tests", "--exclude", "*.json"].concat(files))?,
     )?
     .Ok(dest)
 }
 
-/// The kit's `parts` packed as `seed`, whole or not at all.
-fn packed(seed: WispPath, parts: List<string>) -> Result<string, string> {
-    let _ = printed(portable_tar(["czf", "${seed}.next", "-C", KIT].concat(parts))?)?
+/// The kit packed as `seed`, whole or not at all.
+fn packed(seed: WispPath) -> Result<string, string> {
+    let _ = printed(portable_tar(["czf", "${seed}.next", "-C", KIT, AVRA3])?)?
     match renamed("${seed}.next", seed) {
         .Ok(at) -> .Ok(at),
         .Err(_) -> .Err("${seed} could not be written"),
     }
 }
 
-/// `text` kept in the kit as `name`.
-fn kept(name: string, text: string) -> Result<string, string> {
-    let at = joined_path(KIT, name)
-    match write_text(at, text) { .Ok(_) -> .Ok(at), .Err(_) -> .Err("${at} could not be written") }
-}
-
-/// A run of a compiler read at the tree's root, never the caller's environment's tree: cwd and std are this one's.
-fn compiler_at(name: string, path: string, words: List<string>) -> Command {
+/// A run of the compiler at `by`, read at the tree's root, never the caller's environment's tree: cwd and std are this one's.
+fn read_by(by: WispPath, words: List<string>) -> Command {
     let root = env("PWD") ?? "."
-    cmd(tool_at(name, path), words) with { env: inherited().with_var("AVRA_CWD", root).with_var("AVRA_STD", joined_path(root, "packages")), timeout: secs(600), max_capture: 1073741824 }
+    cmd(tool_at("avra3", by), words) with { env: inherited().with_var("AVRA_CWD", root).with_var("AVRA_STD", joined_path(root, "packages")), timeout: secs(600), max_capture: 1073741824 }
 }
-
-/// A run of the old compiler, at the tree's root.
-fn avra(words: List<string>) -> Command { compiler_at("avra", "build/avra", words) }
-
-/// A run of one of a compiler's words, at the tree's root.
-fn read_by(name: string, path: string, words: List<string>) -> Command { compiler_at(name, path, words) }
 
 export flag links { description: "only ask whether the seed that `--compiler` writes of itself links and runs; the tree's own stays" }
 
 export command seed {
-    description: "Refresh the seed: both compilers' code, the C each links, and how each file of it is compiled"
+    description: "Refresh the seed: avra3's code, the C it links, and how each file of it is compiled"
     options: [compiler]
     flags: [links]
     run: SeedCmd {}

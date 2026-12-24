@@ -5,43 +5,46 @@
 # ending than a source's is in it where a source names it, as an embed must: a
 # note or a licence is not. Never a tests/, kept/ or build/ path.
 # remote/compiler_key.av (the tree's own avra3 key) and remote/host/there.sh (runner
-# package caches) ask here, so a package added to the build moves both. The wisp2 launcher keys its build by the broad static
-# path set (all std packages), so a launch never walks .av contents.
+# package caches) ask here, so a package added to the build moves both. The wisp2 launcher keys its build by the packages
+# it reaches itself (`reached`), and asks again only where one of their files moved.
 #
 #   sh tools/compiler-sources.sh roots <root> [package ...]       # existing roots of the set
 #   sh tools/compiler-sources.sh filter <root> [package ...]      # stdin paths; print those in the set
 #   sh tools/compiler-sources.sh filter-git <root> [package ...]  # stdin git ls-files -s lines
 #   sh tools/compiler-sources.sh filter-warm <root> [package ...] # stdin .warm-list lines `<hash> <path>`
 #   sh tools/compiler-sources.sh list <root> [package ...]        # every source file in the set, relative to root
+#   sh tools/compiler-sources.sh reached <root> <package ...>     # the packages those alone reach, standing or not
 #
 # Extra packages are additional entry packages for a tool that builds on the
 # compiler (the launcher adds wisp2); the compiler's own set starts at avra3.
 #
 # THE WALK READS THE WORKING TREE, inside or outside git: a draft under packages/ is in the compiler's source set as
 # the build compiles it. filter-git only filters a git ls-files input.
-compiler_sources_read_av() { # <src dir, relative to cwd>
-    find "$1" -name '*.av' -type f ! -path '*/tests/*' -exec cat {} + 2>/dev/null || :
+compiler_sources_read_av() { # <src dir, relative to cwd> ...
+    find "$@" -name '*.av' -type f ! -path '*/tests/*' -exec cat {} + 2>/dev/null || :
+}
+
+# Every package the entries reach by a `use`, themselves among them, whether it stands or not: read a step at a time.
+compiler_sources_reached() { # <entry package ...>, from the root
+    _cs_seen= _cs_pending=$*
+    while [ -n "$_cs_pending" ]; do
+        _cs_seen="$_cs_seen $_cs_pending" _cs_dirs=
+        for _cs_d in $_cs_pending; do [ ! -d "packages/$_cs_d/src" ] || _cs_dirs="$_cs_dirs packages/$_cs_d/src"; done
+        _cs_pending=
+        [ -n "$_cs_dirs" ] || break
+        for _cs_dep in $(compiler_sources_read_av $_cs_dirs | grep -hoE '^[[:space:]]*(export +)?use +@std\.[A-Za-z0-9_]+' | sed -E 's/^[[:space:]]*(export +)?use +@std\.//' | sort -u); do
+            case " $_cs_seen " in *" std-$_cs_dep "*) ;; *) _cs_pending="$_cs_pending std-$_cs_dep" ;; esac
+        done
+    done
+    for _cs_d in $_cs_seen; do printf 'packages/%s\n' "$_cs_d"; done
 }
 
 compiler_sources_roots() { # <root> [entry package ...]
     _cs_root=$1; shift
-    _cs_entries="avra3 std-prelude${*:+ $*}"
     (
         cd "$_cs_root" || exit 1
-        _cs_pending=$_cs_entries
-        _cs_seen=""
-        while [ -n "$_cs_pending" ]; do
-            _cs_d=${_cs_pending%% *}
-            case $_cs_pending in *' '*) _cs_pending=${_cs_pending#* } ;; *) _cs_pending= ;; esac
-            case " $_cs_seen " in *" $_cs_d "*) continue ;; esac
-            _cs_seen="$_cs_seen $_cs_d"
-            [ -d "packages/$_cs_d/src" ] || continue
-            for _cs_dep in $(compiler_sources_read_av "packages/$_cs_d/src" | grep -hoE '^[[:space:]]*(export +)?use +@std\.[A-Za-z0-9_]+' | sed -E 's/^[[:space:]]*(export +)?use +@std\.//' | sort -u); do
-                _cs_pending="$_cs_pending std-$_cs_dep"
-            done
-        done
-        for _cs_d in $_cs_seen; do
-            [ -d "packages/$_cs_d/src" ] && printf 'packages/%s\n' "$_cs_d"
+        for _cs_d in $(compiler_sources_reached avra3 std-prelude "$@"); do
+            [ ! -d "$_cs_d/src" ] || printf '%s\n' "$_cs_d"
         done
         [ -d runtime ] && printf '%s\n' runtime
         [ -f Makefile ] && printf '%s\n' Makefile
@@ -89,14 +92,18 @@ compiler_sources_kind() {
 if [ "${0##*/}" = compiler-sources.sh ]; then
     _cs_mode=${1:-}
     case $_cs_mode in
-        roots|filter|filter-git|filter-warm|list) ;;
+        roots|filter|filter-git|filter-warm|list|reached) ;;
         *)
-            sed -n '3,15s/^# \{0,1\}//p' "$0" >&2
+            sed -n '3,17s/^# \{0,1\}//p' "$0" >&2
             exit 2 ;;
     esac
     shift
     _cs_tree=${1:-.}
     [ $# -eq 0 ] || shift
+    if [ "$_cs_mode" = reached ]; then
+        cd "$_cs_tree" && compiler_sources_reached "$@" | LC_ALL=C sort -u
+        exit
+    fi
     _cs_roots=$(compiler_sources_roots "$_cs_tree" "$@") || exit 1
     case $_cs_mode in
         roots)

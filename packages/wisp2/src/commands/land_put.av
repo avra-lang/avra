@@ -2,7 +2,7 @@
 //! store its build from nothing answered into, on the runner it ran on; that very compiler and those answers are put, and no
 //! other compiler is built for it. The commit is claimed as its proof ends, before the trunk moves, so no runner begins to build it: each
 //! lane goes on with the compiler it has, and is told why. The put is the landing's last step, begun by it and waited for by
-//! nobody. A row puts it before that, as the commit it proved, and the landing then only tells it as its own. One that failed there, or whose runner is gone, is made on another runner, by the very compiler and over a store that holds
+//! nobody. A row puts it before that, as the commit it proved, and the landing then only tells it as its own, before the trunk moves. One that failed there, or whose runner is gone, is made on another runner, by the very compiler and over a store that holds
 //! nothing. One that failed twice is owed, and the next landing says so first and has it made again beside itself; any runner builds
 //! the trunk's once the claim is past its time, and the next proof puts its own.
 use @std.io.{make_dirs, text_at}
@@ -21,7 +21,7 @@ use remote.known.{main_checkout}
 use remote.landing_suites.{settled_key}
 use remote.runner.{Runner}
 use remote.trunk.{TRUNK}
-use runs.commit.{WispCommit}
+use runs.commit.{WispCommit, WispTree}
 use runs.peak.{BUILD_CEILING}
 use runs.unkept.{kept_or_told}
 
@@ -58,11 +58,42 @@ export fn put_anew_line(key: string, sum: string, tip: string) -> string {
     "export ${BUILD_CEILING}; ${laid} && ${at} && { ${put}; s=\$?; find \"\$p\" -delete; exit \$s; }"
 }
 
-/// What tells the compiler the pool holds as `held`'s, and what it answered, as `tip`'s too: a word, and no octet of either.
-export fn named_line(tip: string, held: string) -> string { "${THERE} trunk-named ${tip} ${held}" }
+/// `words` said to one after another of the runners `names`, by `says`, until one does as it is told: why the last did not, empty where
+/// one did.
+export fn said_by(names: List<RemoteName>, says: fn(RemoteName) -> Result<string, string>) -> string {
+    mut why = "no runner stands"
+    for name in names.take(WORD_ASKED) {
+        match says(name) { .Ok(_) -> { return "" }, .Err(said) -> { why = "${name.of}: ${said}" } }
+    }
+    why
+}
 
-/// What tells the pool that `tip` was the trunk's head, which it keeps for the table that begins there, whatever is put ahead since.
-export fn headed_line(tip: string) -> string { "${THERE} trunk-headed ${tip}" }
+/// How many runners a word is said to before it is given up.
+const WORD_ASKED = 4
+
+/// How long one may take to do it, in milliseconds.
+const WORD_WITHIN_MS = 20000
+
+/// A word for the pool, `words` of there.sh, said by a runner that stands: it gives no place for it and is sent no tree, so it is said while
+/// every runner is taken. Those a connection is open to are asked first.
+fn pool_word(words: List<string>) -> string {
+    let standing = RemoteStanding.now() catch why -> { return why }
+    let linked = standing.names.filter((name) -> has_link(name))
+    said_by(
+        [..linked, ..standing.names.filter((name) -> !linked.contains(name))],
+        (name) -> word_done(name, words),
+    )
+}
+
+fn word_done(name: RemoteName, words: List<string>) -> Result<string, string> {
+    let runner = Runner.named(name)?
+    runner.answer_or_why(words, WORD_WITHIN_MS)
+}
+
+fn has_link(name: RemoteName) -> bool {
+    let runner = Runner.named(name) catch { return false }
+    runner.linked()
+}
 
 /// How long a put may take before another process may take it on, in seconds.
 const PUT_MOST_S = 2400
@@ -87,11 +118,21 @@ impl LandKept {
         .Owed(held)
     }
 
+    /// What the pool holds of its compiler, and of what that answered, told as `tip`'s too, and no octet of either sent again: why it is not,
+    /// empty where it stands there as that.
+    fn named(tip: WispCommit) -> string {
+        let pooled? = self.proven() else { return "the pool holds none of it yet" }
+        if pooled == tip { return "" }
+        let why = pool_word(["trunk-named", tip.of, pooled.of])
+        if why.is_empty() { self.proves(tip) }
+        why
+    }
+
     /// The pool told once that `tip`, whose compiler it holds, was the trunk's head: why it could not be, empty where it was.
     fn told_head(tip: WispCommit) -> string {
         let said = joined_path(self.own, "head")
         if (text_at(said) ?? "").trim() == tip.of { return "" }
-        let why = line_run(null, headed_line(tip.of), .Share)
+        let why = pool_word(["trunk-headed", tip.of])
         if why.is_empty() { let _ = kept_or_told(said, "${tip.of}\n") }
         why
     }
@@ -211,6 +252,14 @@ export fn claimed_of(keeps: fn() -> bool?, claims: fn() -> bool) -> bool {
 /// How many times the runner of a proof is asked before the pool is.
 const CLAIM_TRIES = 3
 
+/// The compiler of the files `files` told as `tip`'s before the trunk of the main checkout `main` moves there, so whoever begins right after finds
+/// it: what the landing says of that.
+export fn named_first(main: string, files: WispTree, tip: WispCommit) -> string {
+    let began = now_ms()
+    let why = kept_as(main, files, files).named(tip)
+    if why.is_empty() { "the pool holds the compiler of ${tip.short()} before the trunk is there, told in ${duration_text(now_ms() - began)}" } else { "!! THE POOL DOES NOT HOLD THE COMPILER OF ${tip.short()} YET, so whoever begins now has the one before it until it is put: ${why}" }
+}
+
 /// What the last landing of the repository at `tree` proved, put here where nobody puts it, or waited for.
 export fn put_of_last(tree: string) -> Result<string, string> {
     let last? = last_landing(tree) else { return .Ok("no landing is known that owes a compiler") }
@@ -235,9 +284,14 @@ export fn put_of_last(tree: string) -> Result<string, string> {
 export const PROOF_ENDS_MS = 60000
 
 /// What the proof of the commit `tip` left put as that commit's before it lands, so its landing has a word to say and no octet to send, and its
-/// table is made on any runner: why it was not, empty where the pool holds it. It is asked as the lane the runner's next place is kept for.
+/// table is made on any runner: what is said of that. It is asked as the lane the runner's next place is kept for.
 /// One that never lands is let go of with the pool's others.
 export fn put_ahead(kept: LandKept, tip: WispCommit) -> string {
+    let why = ahead_put(kept, tip)
+    if why.is_empty() { "what its proof left is in the pool before it lands" } else { "!! WHAT ITS PROOF LEFT IS NOT IN THE POOL, so its landing puts it: ${why}" }
+}
+
+fn ahead_put(kept: LandKept, tip: WispCommit) -> string {
     if kept.proven() == tip { return "" }
     let held? = kept.stored() else { return "nobody wrote down where its proof left it" }
     let key = settled_key(tip.of) catch why -> { return why }
@@ -299,8 +353,7 @@ fn put_tries(kept: LandKept, held: LandStore, key: string, tip: WispCommit, wait
             line_run(null, put_anew_line(key, held.sum, tip.of), .Whole, [held.on])
         },
     ]
-    let pooled? = kept.proven() else { return there }
-    [() -> line_run(null, named_line(tip.of, pooled.of), .Share), ..there]
+    if kept.proven() == null { there } else { [() -> kept.named(tip), ..there] }
 }
 
 /// What was proven of the files of the commit this is run in put as that commit's.

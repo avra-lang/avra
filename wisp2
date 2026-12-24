@@ -3,11 +3,13 @@
 # another: a tree is git's or a runner's. Built by the avra3 that stands here, by the main checkout's where none does, or by the
 # one a runner holds. The compiler a command judges is its `--compiler`.
 #
-# ONE BUILD FOR ONE SET OF SOURCES AND ONE COMPILER, SHARED BY EVERY WORKTREE: the build's sources (wisp2, the compiler and
-# the std packages it is built from, the runtime and backend) and the avra3 that builds it are keyed by their content, and
-# the built binary with its dylibs is kept in the machine's one store under `wisp2-build/<key>`. A lane builds it once;
-# every worktree on the same sources, whose compiler is the same, reuses it instead of building its own copy. A build is made under a lock and placed by one rename, so no other lane sees a
-# half-made one. A tree with no wisp2 source or no store builds beside itself, as it always did.
+# ONE BUILD FOR ONE SET OF SOURCES AND ONE COMPILER, SHARED BY EVERY WORKTREE: the build's sources (wisp2, the std packages
+# it reaches, the runtime) and the avra3 that builds it are keyed by their content, and the built binary with its dylibs is kept
+# in the machine's one store under `wisp2-build/<key>`. A lane builds it once; every worktree on the same sources, whose compiler
+# is the same, reuses it instead of building its own copy. The key is kept in the tree with the stamps of its sources, so a start
+# reads those alone. A build is made under a lock and placed by one rename, so no other lane sees a half-made one. A tree with no wisp2 source or no store builds beside itself, as it always did.
+#
+# A MAC BUILDS NONE: the one it wants is asked of a runner and linked here (`tools/wisp2-client.sh`), but where WISP2_BUILD_HERE is 1.
 #
 # A WORKTREE THAT DOES NOT CHANGE THIS TOOL TAKES THE MAIN CHECKOUT'S: its std packages, compiler and runtime are what the lane
 # works on, and do not ask for the tool to be built by them. One that changes wisp2 builds its own.
@@ -16,31 +18,39 @@ from=$PWD; while [ ! -e "$from/.git" ] && [ ! -e "$from/.warm-list" ] && [ -n "$
 case $0 in */*) cd "${0%/*}" || exit 2 ;; esac
 own=$PWD; by=$own/packages/avra3/build/avra3
 . "$own/tools/lib/store.sh"
+. "$own/tools/lib/turn.sh"
 
-# The paths whose source decides the wisp2 binary: its own package, the compiler, the std packages, the runtime and
-# backend. Only the ones standing here are named.
+# The paths whose source decides the wisp2 binary: its own package, every std package reached from it by a `use`, and what no
+# `use` names: the prelude, the C every program starts by and the runtime. One that does not stand here is named too, so it is
+# seen once it does. The compiler's own packages are not among them: what it is, its digest says.
 source_paths() {
-    set --
-    for p in packages/wisp2 packages/avra3 runtime backend Makefile packages/std-*; do
-        [ -e "$p" ] && set -- "$@" "$p"
-    done
-    [ "$#" -gt 0 ] && printf '%s\n' "$@"
+    [ -d packages/wisp2 ] && reached=$(sh tools/compiler-sources.sh reached . wisp2 std-prelude) && [ -n "$reached" ] || return 1
+    echo $reached packages/std-link/src/start runtime
 }
 
-# A source file whose content a build reads: source, manifest, C and its headers, a Makefile; never a test, a kept
-# record or a build product.
+# A source file whose content a build reads: source, manifest, C and its headers; never a test, a kept record or a build
+# product.
 is_source() {
-    grep -Ev '(^|/)(tests|kept|build)/' | grep -E '(\.(av|toml|c|h|cc|cpp|s)$|(^|/)Makefile$)'
+    grep -Ev '(^|/)(tests|kept|build)/' | grep -E '\.(av|toml|c|h|cc|cpp|s)$'
+}
+
+# The stamp of each file named: its octets, inode, when it was written and laid.
+if stat -Lc %s . >/dev/null 2>&1; then stamp_way=-Lc stamp_form='%s_%i_%.Y_%.Z' stamp_name=%n; else stamp_way=-Lf stamp_form='%z_%i_%Fm_%Fc' stamp_name=%N; fi
+
+# The stamp and the name of every source under the paths given.
+stamps() {
+    find "$@" -type d \( -name tests -o -name kept -o -name build \) -prune -o -type f \
+        \( -name '*.av' -o -name '*.toml' -o -name '*.c' -o -name '*.h' -o -name '*.cc' -o -name '*.cpp' -o -name '*.s' \) \
+        -exec stat "$stamp_way" "$stamp_form $stamp_name" {} +
 }
 
 # The content key of the build's sources in this git tree: each source file's blob hash as it stands, in one sorted
 # list, hashed. Files are named by their paths, so two worktrees with the same sources key alike however their
 # commits differ. A tree whose HEAD or index is unavailable keys by the files on disk instead.
 git_source_key() {
-    paths=$(source_paths) || return 1
     listing=$(git ls-files -s -- $paths | awk -F'\t' '
         $2 ~ /(^|\/)(tests|kept|build)\// { next }
-        $2 ~ /\.(av|toml|c|h|cc|cpp|s)$/ || $2 ~ /(^|\/)Makefile$/ { print $2 "\t" $1 }') || return 1
+        $2 ~ /\.(av|toml|c|h|cc|cpp|s)$/ { print $2 "\t" $1 }') || return 1
     [ -n "$listing" ] || return 1
     changed=$(
         {
@@ -82,8 +92,7 @@ git_source_key() {
 
 # The content key of a tree git does not keep: each source file's path and hash, hashed.
 disk_source_key() {
-    paths=$(source_paths) || return 1
-    files=$(find $paths -type f \( -name '*.av' -o -name '*.toml' -o -name '*.c' -o -name '*.h' -o -name '*.cc' -o -name '*.cpp' -o -name '*.s' -o -name Makefile \) 2>/dev/null | is_source | LC_ALL=C sort) || return 1
+    files=$(find $paths -type f \( -name '*.av' -o -name '*.toml' -o -name '*.c' -o -name '*.h' -o -name '*.cc' -o -name '*.cpp' -o -name '*.s' \) 2>/dev/null | is_source | LC_ALL=C sort) || return 1
     [ -n "$files" ] || return 1
     {
         printf '%s\n' "$files"
@@ -97,7 +106,7 @@ digest_of() { if command -v shasum >/dev/null 2>&1; then shasum -a 256; else sha
 # so its octets are read again only where that differs, or where nothing can be kept there.
 compiler_digest() {
     kept_at="${by%/*}/.${by##*/}.digest"
-    stamp=$(stat -Lc '%s_%i_%.Y_%.Z' "$by" 2>/dev/null || stat -Lf '%z_%i_%Fm_%Fc' "$by" 2>/dev/null)
+    stamp=$(stat "$stamp_way" "$stamp_form" "$by" 2>/dev/null)
     if [ -n "$stamp" ] && read -r told digest 2>/dev/null < "$kept_at" && [ "$told" = "$stamp" ] && [ -n "$digest" ]; then
         printf '%s\n' "$digest"
         return
@@ -109,16 +118,28 @@ compiler_digest() {
     printf '%s\n' "$digest"
 }
 
+# The key of this tree's sources, kept in it with the paths and the stamps it was worked out from, so a start where none of them
+# moved reads stamps alone. The stamps are taken first: a file written meanwhile is read again by the next start.
+sources_digest() {
+    kept_at=packages/wisp2/build/.sources
+    if read -r digest paths 2>/dev/null < "$kept_at" && [ -n "$paths" ] &&
+        { printf '%s %s\n' "$digest" "$paths" && stamps $paths; } 2>/dev/null | cmp -s - "$kept_at"; then
+        printf '%s\n' "$digest"
+        return
+    fi
+    paths=$(source_paths) || return 1
+    stood=$(stamps $paths 2>/dev/null)
+    if [ -e .git ] && git rev-parse --verify -q HEAD >/dev/null 2>&1; then digest=$(git_source_key); else digest=$(disk_source_key); fi || return 1
+    [ -n "$digest" ] || return 1
+    { mkdir -p packages/wisp2/build && printf '%s %s\n%s\n' "$digest" "$paths" "$stood" > "$kept_at.$$" && mv "$kept_at.$$" "$kept_at"; } 2>/dev/null
+    printf '%s\n' "$digest"
+}
+
 # What a build is kept under: its sources and the compiler that makes it. None where no compiler stands to make one.
 source_key() {
     [ -n "$by" ] || return 1
-    if [ -e .git ] && git rev-parse --verify -q HEAD >/dev/null 2>&1; then
-        sources=$(git_source_key) && made_by=$(compiler_digest) || return 1
-        printf '%s\n%s\n' "$sources" "$made_by" | git hash-object --stdin
-    else
-        sources=$(disk_source_key) && made_by=$(compiler_digest) || return 1
-        printf '%s\n%s\n' "$sources" "$made_by" | digest_of
-    fi
+    sources=$(sources_digest) && made_by=$(compiler_digest) || return 1
+    printf '%s\n%s\n' "$sources" "$made_by" | if [ -e .git ] && git rev-parse --verify -q HEAD >/dev/null 2>&1; then git hash-object --stdin; else digest_of; fi
 }
 
 # What the tool itself is in the git tree $1: its shim's and package's files as they stand, by path and content, but for tests,
@@ -186,54 +207,46 @@ no_compiler() {
     exit 2
 }
 
-# Take the key's lock, or wait for the lane that holds it to place the build. A lock whose holder is gone is cleared.
-locked=0
-trap 'if [ "${locked:-0}" = 1 ]; then rm -rf "$cache.lock"; fi' EXIT
+# Whether a client this machine wants is asked of a runner, never built here.
+asked_for() { [ "$(uname -s)" = Darwin ] && [ "${WISP2_BUILD_HERE:-}" != 1 ]; }
+
+# Take the key's turn, or wait for the lane that holds it to place the build.
+locked=
+trap '[ -z "$locked" ] || turn_over "$locked"' EXIT
 if [ -n "$cache" ] && [ ! -x "$cache/wisp2" ]; then
     mkdir -p "$store/wisp2-build" 2>/dev/null || cache=
 fi
 if [ -n "$cache" ] && [ ! -x "$cache/wisp2" ]; then
-    waited=0
-    while :; do
-        if mkdir "$cache.lock" 2>/dev/null; then locked=1; break; fi
-        [ -x "$cache/wisp2" ] && break
-        holder=
-        [ -f "$cache.lock/pid" ] && holder=$(cat "$cache.lock/pid" 2>/dev/null)
-        if [ -n "$holder" ]; then
-            if ! kill -0 "$holder" 2>/dev/null; then rm -rf "$cache.lock"; continue; fi
-        elif [ "$waited" -ge 5 ]; then
-            rm -rf "$cache.lock"
-            continue
-        fi
-        waited=$((waited + 1))
-        if [ "$waited" -gt 900 ]; then cache=; break; fi
-        sleep 1
-    done
-    if [ "$locked" = 1 ]; then printf '%s\n' $$ > "$cache.lock/pid" 2>/dev/null; fi
+    turn_taken "$cache.lock" 900 "$cache/wisp2"
+    case $? in 0) locked=$cache.lock ;; 1) cache= ;; esac
 fi
-if [ "$locked" = 1 ] && [ ! -x "$cache/wisp2" ]; then
-    [ -n "$by" ] || no_compiler
-    AVRA_STD=$own/packages "$by" packages/wisp2 >/dev/null || { status=$?; exit $status; }
+if [ -n "$locked" ] && [ ! -x "$cache/wisp2" ]; then
     tmp="$store/wisp2-build/.tmp.$$"
     rm -rf "$tmp"
-    if mkdir -p "$tmp" 2>/dev/null; then
-        for f in "$own/packages/wisp2/build/wisp2" "$own/packages/wisp2/build"/wisp2-*.dylib "$own/packages/wisp2/build"/wisp2-*.so; do
+    if asked_for; then
+        mkdir -p "$tmp" && sh tools/wisp2-client.sh laid "$store" "$tmp" $(source_paths) || { status=$?; rm -rf "$tmp"; exit $status; }
+    else
+        [ -n "$by" ] || no_compiler
+        AVRA_STD=$own/packages "$by" packages/wisp2 >/dev/null || { status=$?; exit $status; }
+        mkdir -p "$tmp" 2>/dev/null && for f in "$own/packages/wisp2/build/wisp2" "$own/packages/wisp2/build"/wisp2-*.dylib "$own/packages/wisp2/build"/wisp2-*.so; do
             [ -f "$f" ] && laid "$f" "$tmp"
         done
-        if [ -x "$tmp/wisp2" ]; then
-            chmod +x "$tmp/wisp2"
-            mv "$tmp" "$cache" 2>/dev/null
-        fi
-        rm -rf "$tmp"
     fi
+    if [ -x "$tmp/wisp2" ]; then
+        chmod +x "$tmp/wisp2"
+        mv "$tmp" "$cache" 2>/dev/null
+    fi
+    rm -rf "$tmp"
 fi
-if [ "$locked" = 1 ]; then
-    locked=0
-    rm -rf "$cache.lock"
-fi
+[ -z "$locked" ] || turn_over "$locked"
+locked=
 if kept; then
     cd "${from:-$own}" && exec "$cache/wisp2" "$@"
 fi
 [ -n "$by" ] || no_compiler
+if asked_for; then
+    printf 'wisp2: the store keeps no client here, and a Mac builds none: WISP2_BUILD_HERE=1 builds it beside its sources\n' >&2
+    exit 75
+fi
 AVRA_STD=$own/packages "$by" packages/wisp2 >/dev/null || exit
 cd "${from:-$own}" && exec "$own/packages/wisp2/build/wisp2" "$@"
