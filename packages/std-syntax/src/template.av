@@ -250,6 +250,8 @@ fn sugar_of_nothing(of: string) -> string { "a sugar rewrites a `${of}`, and no 
 
 fn sugar_whole() -> string { "a sugar rewrites within one item, and this pattern matches a whole source" }
 
+fn unread_side(t: SyntaxTree) -> string { "the grammar does not read `${t.text}`, so no sugar may write or mean it" }
+
 fn hole_unbound(name: string) -> string { "the meaning fills `\$${name}`, which the pattern binds nowhere" }
 
 fn hole_run_differs(name: string, run: bool) -> string {
@@ -279,9 +281,13 @@ export type SyntaxSugar = {
 }
 
 impl SyntaxSugar {
-    /// Why this sugar cannot mean what it writes: each hole its meaning fills that its pattern binds nowhere, or binds as
-    /// a run where the meaning takes one entry — or one entry where it takes a run.
-    fn faults() -> List<string> { hole_faults(self.pattern.holes(), self.means.holes()) }
+    /// Why this sugar cannot mean what it writes: a side of it the grammar does not read, and each hole its meaning fills
+    /// that its pattern binds nowhere, or binds as a run where the meaning takes one entry — or one entry where it takes a
+    /// run.
+    fn faults() -> List<string> {
+        let unread = [unread_side(t) for t in [self.pattern, self.means] if t.broken()]
+        if unread.is_empty() { hole_faults(self.pattern.holes(), self.means.holes()) } else { unread }
+    }
 }
 
 /// A sugar where it may start: `core`, the entry of its pattern a node is read against there.
@@ -293,8 +299,9 @@ export type SyntaxSugarStart = { sugar: SyntaxSugar, core: int }
 export type SyntaxSugars = {
     /// The sugars a node of a kind may be, by the kind, in the order they are declared.
     starts: Map<SyntaxKind, List<SyntaxSugarStart>>,
-    /// The tokens each sugar writes itself: a tree that lacks one of them holds no such sugar.
-    written: List<List<SyntaxKind>>,
+    /// The tokens each sugar writes itself, those side by side together: a tree that lacks one such run holds no such
+    /// sugar.
+    written: List<List<List<SyntaxKind>>>,
     refused: List<string>,
 }
 
@@ -316,21 +323,47 @@ impl SyntaxParser {
         }
         SyntaxSugars {
             starts: starts,
-            written: held.map((g) -> g.pattern.token_kinds().filter(it != UNKNOWN_KIND)),
+            written: held.map((g) -> self.written_runs(g.pattern)),
             refused: given.flat_map((g) -> self.sugar_faults(g)),
         }
     }
 
     /// `tree` with each node a sugar matches replaced by what it stands for, the sugars inside it first: each hole filled
     /// by the entries it matched, copied as they stand — never printed and parsed again — and wrapped in the rules that
-    /// derive them where the hole stands for an outer rule. A tree that holds every token of no sugar is
-    /// itself, at no cost.
+    /// derive them where the hole stands for an outer rule. A tree that holds what no sugar writes is itself,
+    /// at no cost.
     fn meant(tree: SyntaxTree, held: SyntaxSugars) -> SyntaxMeant {
         let kinds = tree.lexed.kinds
-        if !held.written.any((own) -> own.all((k) -> kinds.contains(k))) { return SyntaxMeant { tree: tree, origins: [e for e in 0..tree.count()] } }
+        if !held.written.any((runs) -> runs.all((r) -> self.run_stands(r, kinds))) { return SyntaxMeant { tree: tree, origins: [e for e in 0..tree.count()] } }
         mut s = splice()
         self.emitted(tree, tree.root(), held, s)
         SyntaxMeant { tree: s.tree(tree), origins: s.origins }
+    }
+
+    /// The tokens the template `t` writes itself, those with no hole between them together.
+    fn written_runs(t: SyntaxTree) -> List<List<SyntaxKind>> {
+        mut out: List<List<SyntaxKind>> = [[]]
+        for k in t.token_kinds() {
+            if k == UNKNOWN_KIND { out.push([]) } else { out[out.length - 1].push(k) }
+        }
+        out.filter(!it.is_empty())
+    }
+
+    /// Whether the tokens `run` stand among `kinds` side by side, trivia apart.
+    fn run_stands(run: List<SyntaxKind>, kinds: List<SyntaxKind>) -> bool {
+        if !kinds.contains(run[0]) { return false }
+        run.length == 1 || (0..kinds.length).any((i) -> kinds[i] == run[0] && self.run_follows(run, kinds, i))
+    }
+
+    /// Whether the rest of `run` stands right after `kinds[from]`, its first, trivia apart.
+    fn run_follows(run: List<SyntaxKind>, kinds: List<SyntaxKind>, from: int) -> bool {
+        mut at = from
+        for k in run.drop(1) {
+            let next? = (at + 1..kinds.length).find(!is_trivia(kinds[it])) else { return false }
+            if kinds[next] != k { return false }
+            at = next
+        }
+        true
     }
 
     /// `tree` with each node `at` names made a hole of that name, standing for the node's own kind: a template written

@@ -51,13 +51,16 @@ fn read(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
 }
 
 /// An assignment: its value stored in the cell of the `mut` binding its target names, or written along the path its
-/// target walks from one — each box below the path's root opened for the write.
+/// target walks from one — each box below the path's root opened for the write; past a `?.`, where what it steps through is
+/// present.
 @lowering
 fn store(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
     let target? = cx.nodes(args[0]).first() else { return cx.refuse(e, not_one(0)) }
     if cx.laying.bears_task(cx.type_of(target)) { return cx.refuse(e, task_overwritten()) }
-    let v? = cx.operand(e, args[1]) else { return null }
     let given = cx.nodes(args[1]).first() ?? e
+    let path = cx.path_of(target)
+    if path != null && path!.steps.last()?.asked() != null { return cx.stored_where_there(e, target, path!, given) }
+    let v? = cx.operand(e, args[1]) else { return null }
     if !cx.names_only(target) {
         let seat = cx.seat_whole(target)
         if seat != null { return cx.refuse(target, seat_replaced(cx.text_of(seat!))) }
@@ -103,14 +106,6 @@ fn seat_replaced(name: string) -> AvraVoice {
     }
 }
 
-/// A path through a `?.` names a place only where what it steps through is present.
-fn maybe_nowhere(path: string) -> AvraVoice {
-    AvraVoice {
-        said: "`${path}` is written, and a `?.` on its way may lead to no place",
-        help: "test what may be absent first, then write through `!`, which says it is there",
-    }
-}
-
 export impl AvraLowering {
     /// A read of the const whose name is the node `d`: a call of the unit that answers it — none where `d` names no const.
     /// A read of `name` resolving to `d` that no binding holds: the fn declared there, as a value — refused where it is
@@ -153,8 +148,6 @@ export impl AvraLowering {
     /// The refusal a write along the path `t` earns.
     fn unassigned(t: int) -> AvraVoice? {
         let p? = self.path_of(t) else { return null }
-        if p.steps.is_empty() { return null }
-        if p.steps.any(it.asked() != null) { return maybe_nowhere(self.text_of(t)) }
-        self.root_unwritten(p.root, t, p.nodes())
+        if p.steps.is_empty() { null } else { self.root_unwritten(p.root, t, p.nodes()) }
     }
 }

@@ -2,14 +2,24 @@
 use @std.test.{same}
 use lowers.{avra_lowered}
 use tests.package_support.{built_from}
+use types.{mistyped_in}
 
 /// A record that rides a box, one that rides none, and the fns that answer them.
 const HEAD: string = "type B = { s: string, n: int, xs: List<int> }\nimpl B {\n    mut fn bump() { self.n = self.n + 1 }\n    mut fn up() -> int { self.n }\n}\ntype R = { n: int }\nimpl R { mut fn bump() { self.n = self.n + 1 } }\nfn b() -> B { B { s: \"a\", n: 0, xs: [] } }\nfn all() -> List<B> { [b()] }\nfn on(mut b: B) {}\nfn off(mut n: int) {}\n"
+
+/// What typing refuses `text`, below them, with.
+fn typed_refusals(text: string) -> string { mistyped_in("${HEAD}${text}", []).map(it.voice.said).join(" | ") }
 
 /// What `text`, below them, is refused with.
 fn refusals(text: string) -> string {
     let l = avra_lowered("${HEAD}${text}")
     l.refused.concat(l.units.flat_map(it.refused)).map(it.voice.said).join(" | ")
+}
+
+/// The help of each refusal of `text`, below them.
+fn lowered_help(text: string) -> string {
+    let l = avra_lowered("${HEAD}${text}")
+    l.refused.concat(l.units.flat_map(it.refused)).map(it.voice.help ?? "").join(" | ")
 }
 
 /// The refusal of a write into each of `values`, a line each.
@@ -98,6 +108,84 @@ spec "a method that writes its receiver, a value nothing holds, its answer read 
         ]
         let lost = named.filter((n) -> said.contains(values_refused(["by(\"${n}\")"])))
         same("${said.length}: ${lost.join(", ")}", "5: set, twice, down, deep, deep inside")
+    }
+}
+
+spec "a write through a `?.`" {
+    then "is refused a value that may be absent, where what it writes may not be" {
+        same(
+            [
+                typed_refusals("mut a: B? = b()\na?.n = null"),
+                typed_refusals("mut a: B? = b()\nlet v: int? = 3\na?.n = v"),
+                typed_refusals("mut a: B? = b()\n(a)?.n = if a == null { 1 } else { null }"),
+                typed_refusals("mut a: B? = b()\na?.n = 3\na?.s = \"x\""),
+            ]
+                .join("\n"),
+            "`a?.n` holds `int` where it stands, and what is written there may be absent\n`a?.n` holds `int` where it stands, and what is written there may be absent\n`(a)?.n` holds `int` where it stands, and what is written there may be absent\n",
+        )
+    }
+    then "is taken a value whose absence is answered, whichever way it goes" {
+        same(
+            [
+                typed_refusals("mut a: B? = b()\nlet v: int? = 3\na?.n = v ?? 9"),
+                typed_refusals(
+                    "mut a: B? = b()\nlet v: int? = 3\na?.n = if a == null { v ?? v ?? 1 } else { 2 }",
+                ),
+                typed_refusals("mut a: B? = b()\na?.n = match 1 { 1 -> 2, _ -> 9 }"),
+            ]
+                .join(""),
+            "",
+        )
+    }
+    then "is refused a value whose absence is answered by another" {
+        same(
+            typed_refusals("mut a: B? = b()\nlet v: int? = 3\na?.n = v ?? null"),
+            "`a?.n` holds `int` where it stands, and what is written there may be absent",
+        )
+    }
+    then "takes a value that may be absent where what it writes may be" {
+        same(
+            typed_refusals(
+                "type M = { n: int? }\nmut m: M? = M { n: 1 }\nm?.n = null\nlet v: int? = 3\nm?.n = v",
+            ),
+            "",
+        )
+    }
+    then "lands only where a write past what it steps through may" {
+        let unmarked = "is written, and the binding it starts at is no `mut` one — a write lands only where `mut` says it may"
+        same(
+            [
+                refusals("let a: B? = b()\na?.n = 3"),
+                refusals("fn f(a: B?) { a?.n = 3 }"),
+                refusals("fn some() -> B? { null }\nsome()?.n = 3"),
+                refusals("mut a: B? = b()\n(if a == null { a } else { null })?.n = 3"),
+            ]
+                .join("\n"),
+            "`a?.n` ${unmarked}\n`a?.n` ${unmarked}\n${values_refused(["some()", "(if a == null { a } else { null })"])}",
+        )
+    }
+}
+
+spec "a write past what a `?.` answers" {
+    then "is refused as the read of it is, and its help is the write that asks" {
+        let r = "type M = { r: R }\nfn f(mut m: M?) { "
+        same(
+            [
+                refusals("${r}let x = m?.r.n }"),
+                refusals("${r}m?.r.n = 3 }"),
+                refusals("${r}m?.r?.n = 3 }"),
+                refusals("${r}m?.r!.n = 3 }"),
+            ]
+                .join("\n"),
+            "`R?` may be absent, and a value that may be absent has no member `n`\n`R?` may be absent, and a value that may be absent has no member `n`\n\n",
+        )
+    }
+    then "asks at each member it steps through" {
+        let o = "type M = { r: R }\ntype O = { m: M }\nfn f(mut o: O?) { "
+        same(
+            [lowered_help("${o}o?.m?.r.n = 3 }"), lowered_help("${o}o?.m.r.n = 3 }")].join("\n"),
+            "reach through the absence with `?.n`, or answer it first with `??`\nreach through the absence with `?.r`, or answer it first with `??`",
+        )
     }
 }
 

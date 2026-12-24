@@ -275,6 +275,7 @@ impl SyntaxParser {
             calls: [],
             unions: [],
             unioned: [],
+            unread: [],
         }
     }
 
@@ -339,6 +340,8 @@ export type SyntaxRun = {
     /// What each prefix of `calls` can go on from, as far as a recovery last asked, and the call each prefix ended on.
     unions: List<SyntaxSet>,
     unioned: List<int>,
+    /// Each choice of a template none of whose branches read what stands there: its place, then its decision.
+    unread: List<int>,
 }
 
 impl SyntaxRun {
@@ -371,7 +374,6 @@ impl SyntaxRun {
             self.holes[self.significant[at]] != null
     }
 
-    /// Whether the next token can start what `first` guards: one of its tokens, or a hole, which stands for anything.
     /// Whether a hole stands here for the rule or token of `kind`: one naming no rule stands for the first it meets, one
     /// naming a rule only for that rule — the parse goes into what holds it until it is met.
     fn holed_for(kind: SyntaxKind) -> bool {
@@ -380,7 +382,16 @@ impl SyntaxRun {
         is_rule(kind) && self.parser.rule_name(kind) == wanted
     }
 
+    /// Whether the next token can start what `first` guards: one of its tokens, or a hole, which stands for anything.
     fn starts(first: SyntaxSet) -> bool { self.starts_at(self.at, first) }
+
+    /// Whether the next token starts `item`, which `first` guards: one of its tokens, or a hole — one naming a rule only
+    /// where `item` may begin with it.
+    fn enters(item: SyntaxStep, first: SyntaxSet) -> bool {
+        if !self.holed() { return first.has(self.next()) }
+        let named? = self.holes[self.significant[self.at]]!.stands else { return true }
+        self.begins_with(item, named, [])
+    }
 
     /// Whether the significant token at `at` can start what `first` guards.
     fn starts_at(at: int, first: SyntaxSet) -> bool { first.has(self.kind_at(at)) || self.holed_at(at) }
@@ -657,7 +668,7 @@ impl SyntaxRun {
             .Choice(branches, firsts, empty, _ordered, decision) -> self.chosen(branches, firsts, empty, decision),
             .Many(item, first) -> self.repeated(item, first),
             .Maybe(item, first) -> {
-                if self.starts(first) { self.step(item) }
+                if self.enters(item, first) { self.step(item) }
             },
             .Sep(item, first, between, ended) -> self.separated(item, first, between, ended),
             .Fold(operand, rule, tiers, right, joins) -> self.folded(operand, rule, tiers, right, joins, 0),
@@ -731,7 +742,40 @@ impl SyntaxRun {
             next >= 0 || empty -> next
             _ -> self.branch_sought(firsts.map(it.members()).flatten(), starting)
         }
-        if at >= 0 { self.step(branches[at]) }
+        if at < 0 { return }
+        if self.holes.is_empty() || decision < 0 { return self.step(branches[at]) }
+        self.tried(branches, firsts, at, self.at * 65536 + decision)
+    }
+
+    /// In a template, the branch `at` — or, where it fails to read what stands here, the first other the next token
+    /// starts that reads it: a hole has no kind, so the tokens past one tell no branches apart. A choice none read is
+    /// `place`, and tried once.
+    mut fn tried(branches: List<SyntaxStep>, firsts: List<SyntaxSet>, at: int, place: int) {
+        let others = [i for i in 0..branches.length if i != at && firsts[i].has(self.next())]
+        if others.is_empty() || self.unread.contains(place) { return self.step(branches[at]) }
+        let failures = self.failures()
+        for i in [at].concat(others) {
+            mut trial = self
+            trial.step(branches[i])
+            self.unread = trial.unread
+            if trial.failures() == failures { return self.went_on(trial) }
+        }
+        self.unread = self.unread.concat([place])
+        self.step(branches[at])
+    }
+
+    /// How many errors stand in the tree so far.
+    fn failures() -> int {
+        self.notes.at.filter((e) -> self.cells[e] & 65535 == ERROR_KIND).length
+    }
+
+    /// Goes on from where `trial`, begun here, came to.
+    mut fn went_on(trial: SyntaxRun) {
+        self.at = trial.at
+        self.done = trial.done
+        self.cells = trial.cells
+        self.notes = trial.notes
+        self.labels = trial.labels
     }
 
     /// The branch a hole standing here takes: the first that may begin with the rule it names, else the one that is a
@@ -750,7 +794,10 @@ impl SyntaxRun {
                 !seen.contains(id) &&
                     self.begins_with(self.parser.rules[id], name, seen.concat([id])),
             .Token(_) -> false,
-            .Seq(items, _follows) -> !items.is_empty() && self.begins_with(items[0], name, seen),
+            .Seq(items, _follows) -> {
+                let past = items.find_index(!it.may_be_empty()) ?? items.length
+                items.take(past + 1).any((i) -> self.begins_with(i, name, seen))
+            },
             .Choice(branches, _firsts, _empty, _ordered, _decision) -> branches.any((b) -> self.begins_with(b, name, seen)),
             .Many(item, _first) or .Maybe(item, _first) -> self.begins_with(item, name, seen),
             .Label(_id, item) -> self.begins_with(item, name, seen),
@@ -761,7 +808,7 @@ impl SyntaxRun {
 
     /// `item` while the next token can start it, stopping where one matches nothing.
     mut fn repeated(item: SyntaxStep, first: SyntaxSet) {
-        while self.starts(first) {
+        while self.enters(item, first) {
             let before = self.at
             self.anchored(first, item)
             if self.at == before { return }
@@ -769,7 +816,7 @@ impl SyntaxRun {
     }
 
     mut fn separated(item: SyntaxStep, first: SyntaxSet, between: SyntaxSet, ended: bool) {
-        if !self.starts(first) { return }
+        if !self.enters(item, first) { return }
         self.anchored(between, item)
         while self.goes_on(between, first, ended) {
             self.take()

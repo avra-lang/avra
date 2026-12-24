@@ -2,14 +2,28 @@
 //! sugar or a template makes is no writer's here to answer for, and neither is a file that did not read whole, where what
 //! reads a name may be lost, nor a text that stands in no file.
 //!
+//! A write through a `?.` is held to the type of what it writes. `a?.n` reads as what may be absent, for `a` may be; the
+//! `n` it writes is there wherever anything is written.
+//!
 //! COST: one walk of a file's nodes and of what its names read; its names are read as written, too, only where one of them
 //! would be refused.
 use @std.syntax.{SyntaxTree}
-use avra.{AvraLet_, parse_avra_rule_id_let_, parse_avra_rule_id_program, parse_avra_rule_id_quote_}
-use features.bindings.voices.{binding_asked, binding_unread}
+use answered.{absence_leaves}
+use avra.{
+    AvraAssign,
+    AvraLet_,
+    parse_avra_rule_id_assign,
+    parse_avra_rule_id_dotted,
+    parse_avra_rule_id_let_,
+    parse_avra_rule_id_program,
+    parse_avra_rule_id_quote_,
+}
+use features.bindings.voices.{absence_written, binding_asked, binding_unread}
 use laws.{AvraFault, AvraTelling, law}
 use lowers.{enclosing}
 use names.{AVRA_SCOPING}
+use paths.{postfix_written}
+use type_reads.{held_type}
 use types.{AvraTypedFile}
 use unread.{unread_on_purpose}
 
@@ -53,4 +67,29 @@ fn unread_said(at: int, name: string, asks: bool) -> AvraFault {
         voice: if asks { binding_asked(name) } else { binding_unread(name) },
         told: AvraTelling.After,
     }
+}
+
+/// The value the assignment at `e` of `t` writes through a `?.`, where it may be absent and what it is written at may not.
+@law(parse_avra_rule_id_assign)
+fn absence_unheld(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let a = AvraAssign { tree: t.meant.tree, at: e }
+    let value? = a.value() else { return [] }
+    let place? = a.expr() else { return [] }
+    let p? = postfix_written(a.tree, place.at) else { return [] }
+    let steps = p.step()
+    let last? = steps.last() else { return [] }
+    let named? = last.named() else { return [] }
+    if last.asked() == null { return [] }
+    let laying = t.seen.laying()
+    let before = steps.get(steps.length - 2)?.at ?? p.primary()?.at ?? p.at
+    let owner = held_type(laying.seen(t.typed.type_at(before)))
+    let head? = owner.head() else { return [] }
+    let held? = laying.field_at(head, named.written())?.field?.type_in(owner) else { return [] }
+    if laying.seen(held).nullable() ||
+        !absence_leaves(a.tree, value.at)
+            .any(
+                (n) -> a.tree.rule_of(n) != parse_avra_rule_id_dotted &&
+                    laying.seen(t.typed.type_at(n)).nullable(),
+            ) { return [] }
+    [AvraFault { at: value.at, voice: absence_written(a.tree.text_of(place.at), held) }]
 }

@@ -1,0 +1,142 @@
+// A file that stands in no package, as a person asks for it: run, built, checked and tested as a program of its own.
+use generators.{STD_ROOT}
+use tested.{standing}
+use @std.io.{list_dir}
+use @std.process.{cmd, inherited, tool_at}
+use @std.test.{in_folder, same, write_file}
+use @std.text.{text_before}
+
+let _ = standing()
+
+/// A directory of one case's own, in no package.
+type Folder = { at: string }
+
+impl Folder {
+    /// The compiler asked to `verb` the file `name` here: how it ended, and all it said, told from here.
+    fn asked(verb: string, name: string) -> string {
+        let told = inherited().with_var(STD_ROOT, standing().std).with_var("PWD", self.at)
+        let c = cmd(tool_at("avra3", standing().compiler), [verb, "${self.at}/${name}"])
+        match (c with { cwd: self.at, env: told }).outcome() {
+            .Ok(o) -> {
+                let how = if o.exit is .Clean { "" } else { "refused: " }
+                "${how}${o.out.stdout}${o.out.stderr}".replace(self.at, "@").trim()
+            },
+            .Err(e) -> "failed: ${e.describe().message}",
+        }
+    }
+
+    /// What stands here, by name.
+    fn holds() -> string { (list_dir(self.at) catch []).sorted_by(text_before).join(" ") }
+}
+
+/// What `asked` says of a folder that holds `files`, left behind by none.
+fn over(files: Map<string, string>, asked: fn(Folder) -> string) -> string {
+    in_folder(
+        (at) -> {
+            for name, text in files { write_file("${at}/${name}", text) }
+            asked(Folder { at: at })
+        },
+    )
+}
+
+const SUM: string = "println(\"\${1 + 2}\")\n"
+
+/// A program that asks a package beside the prelude.
+const ASKS: string = "use @std.io.{exists}\nprintln(\"\${exists(\"/nowhere\")}\")\n"
+
+/// One whose const reads a type of its own, worked out by a tool that reads the file.
+const SETTLES: string = "use @std.meta.{type_named}\ntype P = { a: int, b: int }\nconst C: int = type_named(\"P\")?.fields?.length ?? -1\nprintln(\"\${C}\")\n"
+
+/// One whose own type another package's generic is read over.
+const SAVES: string = "use @std.engine.encoding.{Encoded}\n@Encoded\ntype P = { a: int }\nprintln(\"\${P.from_saved(P { a: 4 }.saved())?.a ?? 0}\")\n"
+
+const HELD: string = "use @std.test.{same}\nspec \"one\" {\n    then \"it holds\" { same(\"\${1 + 2}\", \"3\") }\n}\n"
+
+spec "a lone file" {
+    then "it runs, twice alike, and nothing is written beside it" {
+        same(
+            over(
+                {"one.av": SUM},
+                (f) -> "${f.asked("run", "one.av")} ${f.asked("run", "one.av")} ${f.holds()}",
+            ),
+            "3 3 one.av",
+        )
+    }
+    then "a const of it that reads its own types is settled, and nothing is written beside it" {
+        same(
+            over({"one.av": SETTLES}, (f) -> "${f.asked("run", "one.av")} ${f.holds()}"),
+            "2 one.av",
+        )
+    }
+    then "a type of it is read by another package's generic" { same(over({"one.av": SAVES}, (f) -> f.asked("run", "one.av")), "4") }
+    then "it reads the packages of std" { same(over({"one.av": ASKS}, (f) -> f.asked("run", "one.av")), "false") }
+    then "what stands beside it is not read, a folder of sources among them" {
+        same(
+            over(
+                {"one.av": SUM, "two.av": "let broken: = \n", "src/three.av": "let broken: = \n"},
+                (f) -> "${f.asked("run", "one.av")} ${f.asked("check", "one.av").starts_with("1 packages, 1 files, 1 unbroken, 0 refused")}",
+            ),
+            "3 true",
+        )
+    }
+    then "two in one folder are two programs" {
+        same(
+            over(
+                {"one.av": SUM, "two.av": "println(\"two\")\n"},
+                (f) -> ["one.av", "two.av", "one.av"].map((n) -> f.asked("run", n)).join(" "),
+            ),
+            "3 two 3",
+        )
+    }
+    then "its build says where the image stands, which is not here" {
+        same(
+            over(
+                {"one.av": SUM},
+                (f) -> {
+                    let said = f.asked("build", "one.av").split("\n").first() ?? ""
+                    "${said.ends_with("/build/one")} ${said.starts_with("@")} ${f.holds()}"
+                },
+            ),
+            "true false one.av",
+        )
+    }
+    then "a mistake in it is said by a build as by a check, and nothing beside it" {
+        same(
+            over(
+                {"one.av": "let n: int = \"x\"\nprintln(\"\${n}\")\n"},
+                (f) -> {
+                    let told = ["check", "run"].map((v) -> f.asked(v, "one.av"))
+                    "${told.all(it.contains("lone/one.av:1:14: "))} ${told[1].contains("not kept")}"
+                },
+            ),
+            "true false",
+        )
+    }
+    then "its specs are tested" {
+        same(
+            over(
+                {"one_spec.av": HELD, "two_spec.av": "let broken: = \n"},
+                (f) -> f.asked("test", "one_spec.av").split("\n").last() ?? "",
+            ),
+            "0 failed, 1 passed in lone",
+        )
+    }
+    then "one that holds no test says so" {
+        same(
+            over({"one.av": "fn f() -> int { 1 }\n"}, (f) -> f.asked("test", "one.av")),
+            "refused: no test of `lone` goes by `one.av`",
+        )
+    }
+    then "a path that names nothing is told so by each command, and nothing else is said" {
+        same(
+            over(
+                {},
+                (f) -> ["run", "build", "check", "test"]
+                    .map((v) -> f.asked(v, "one.av"))
+                    .distinct()
+                    .join(" / "),
+            ),
+            "refused: avra3: `@/one.av` stands nowhere",
+        )
+    }
+}

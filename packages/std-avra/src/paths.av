@@ -1,6 +1,8 @@
 //! THE PATH A NODE IS: a root, then the steps taken from it. Parentheses about a place are nothing — `(b.xs)[0]` is the path
 //! `b.xs[0]` is — and what else stands in them is a value: read it may be, and no write lands in it. What a test found present
 //! belongs to the place: `(h.at).y` reaches into it, as `h.at!.y` does.
+use @std.ir.{Ins, Level, Reg}
+use @std.syntax.{SyntaxTree, SyntaxType}
 use answered.{AvraLowering as AnsweredLowering, value_leaves}
 use avra.{
     AvraPostfix,
@@ -10,9 +12,9 @@ use avra.{
     parse_avra_rule_id_postfix,
 }
 use features.bindings.voices.{value_written}
-use features.members.receivers.{AvraLowering as ReceiversLowering}
+use features.members.receivers.{AvraLowering as ReceiversLowering, AvraReceiverPlace}
 use items.{AvraVoice}
-use layouts.{avra_seat_writes}
+use layouts.{avra_layout, avra_seat_writes}
 use lowers.{AvraLowering, AvraPrefix, AvraStepAt, AvraStepTaken}
 use type_reads.{AvraLowering as TypeReadsLowering, held_type}
 
@@ -48,6 +50,29 @@ export fn place_step(s: AvraStep) -> bool {
 /// Whether a written place is reached along the step `s`: one it is read along, a `!`, or a `?.` naming a member.
 export fn reaches_place(s: AvraStep) -> bool { place_step(s) || takes_held(s) || s.asked() != null && s.named() != null }
 
+/// The postfix the node `n` of `t` stands for: itself, or the one node its single children lead to.
+export fn postfix_in(t: SyntaxTree, n: int) -> AvraPostfix? {
+    let p = AvraPostfix { tree: t, at: n }
+    if p.primary() != null && !p.step().is_empty() { return p }
+    let kids = t.children(n)
+    if kids.length == 1 { postfix_in(t, kids[0]) } else { null }
+}
+
+/// The expression the node `n` of `t` holds in parentheses, where it is that and nothing more.
+fn grouped_in(t: SyntaxTree, n: int) -> int? {
+    if t.rule_of(n) == parse_avra_rule_id_grouped { return t.nodes_in(n).first() }
+    let kids = t.children(n)
+    if kids.length == 1 { grouped_in(t, kids[0]) } else { null }
+}
+
+/// The postfix a write into the node `n` of `t` goes along, through the parentheses about it.
+export fn postfix_written(t: SyntaxTree, n: int) -> AvraPostfix? {
+    let p = postfix_in(t, n)
+    if p != null { return p }
+    let inner? = grouped_in(t, n) else { return null }
+    postfix_written(t, inner)
+}
+
 export impl AvraLowering {
     /// The step the node `n` is.
     fn step_at(n: int) -> AvraStep { AvraStep { tree: self.file.meant.tree, at: n } }
@@ -63,7 +88,7 @@ export impl AvraLowering {
             return self
                 .path_from(root, steps_at(self.nodes(call.args[1]).concat(self.nodes(call.args[2]))))
         }
-        let p = self.postfix_of(t)
+        let p = postfix_in(tree, t)
         self.path_from(p?.primary()?.at ?? t, p?.step() ?? [])
     }
 
@@ -78,7 +103,7 @@ export impl AvraLowering {
     fn path_from(root: int, steps: List<AvraStep>) -> AvraPlacePath {
         let whole = AvraPlacePath { root: root, steps: steps }
         if !steps.is_empty() && !reaches_place(steps[0]) { return whole }
-        let inner? = self.grouped_in(root) else { return whole }
+        let inner? = grouped_in(self.file.meant.tree, root) else { return whole }
         let p? = if steps.is_empty() { self.path_of(inner) } else { self.path_read_of(inner) } else { return whole }
         if self.stands_bound(p.root) && p.steps.all(reaches_place) { p with { steps: p.steps.concat(steps) } } else { whole }
     }
@@ -87,7 +112,68 @@ export impl AvraLowering {
     /// lead to a call that writes there; else from what stands in them, a value read once.
     fn path_run(root: int, steps: List<AvraStep>) -> AvraPlacePath {
         let whole = AvraPlacePath { root: root, steps: steps }
-        if self.grouped_in(root) != null && self.write_led(root, self.taken(whole.nodes())) != null { self.path_from(root, steps) } else { whole }
+        if grouped_in(self.file.meant.tree, root) != null && self.write_led(root, self.taken(whole.nodes())) != null { self.path_from(root, steps) } else { whole }
+    }
+
+    /// Whether what stands at the place `p` is there, read in a scope of its own, so no holder the test made stands as the
+    /// place is opened.
+    fn there_at(p: AvraPrefix) -> Reg? {
+        self.ins.push(Ins.ScopeEnter(Level.Application))
+        let v? = self.place_read(AvraReceiverPlace { path: p }) else { return null }
+        let there = self.there(p.steps.last() ?? self.referred(p.root), v)
+        self.ins.push(Ins.ScopeExit(there))
+        there
+    }
+
+    /// This walk with the root `root` of its path read as it stands now, each index along it as it was read — and a root no
+    /// binding holds, which nothing else writes, as it was.
+    fn read_anew(root: int) -> AvraLowering {
+        if !self.stands_bound(root) { return self }
+        let kept? = self.path_reads else { return self }
+        mut reads = kept.get()
+        let _ = reads.remove(self.referred(root))
+        self with { path_reads: Cell.new(reads) }
+    }
+
+    /// `a?.n = v`: `given` written at the `n` of what `a` holds — the target `target`, the path `p` — where `a` is present, and
+    /// worked out only there.
+    fn stored_where_there(e: int, target: int, p: AvraPlacePath, given: int) -> Reg? {
+        let refusal = self.root_unwritten(p.root, target, p.nodes())
+        if refusal != null { return self.refuse(target, refusal!) }
+        let none: Map<int, Reg> = {}
+        let walk = self with { path_reads: Cell.new(none) }
+        let steps = p.nodes()
+        let before = AvraPrefix { root: p.root, steps: steps.take(steps.length - 1) }
+        if !walk.indexes_read(before.steps) { return null }
+        let there? = walk.there_at(before) else { return null }
+        walk
+            .void_region(there, (cx) -> { cx.stored_if_still(e, before, steps, given) }, (_cx) -> {})
+        null
+    }
+
+    /// The value `given` worked out, then written at the place the steps `steps` reach, where what stands at `before` is there
+    /// still: the value may have cleared it.
+    fn stored_if_still(e: int, before: AvraPrefix, steps: List<int>, given: int) {
+        let v? = self.lowered(given) else { return }
+        let now = self.read_anew(before.root)
+        let there? = now.there_at(before) else { return }
+        now
+            .void_region(
+                there,
+                (cx) -> {
+                    let place = cx.place_along(before.root, steps, false)
+                    let filled = if place == null { null } else { cx.as_written(given, v, place!.t) }
+                    if filled != null { cx.wrote(e, place!, filled!) }
+                },
+                (_cx) -> {},
+            )
+    }
+
+    /// `v`, node `given`'s value, as the `t` a write through a `?.` lands it at: typing reads that place as what may be absent,
+    /// so a value laid out so gives what it holds.
+    fn as_written(given: int, v: Reg, t: SyntaxType) -> Reg? {
+        let l? = avra_layout(t, self.laying) else { return self.unlaid_at(given, t) }
+        if self.held_layout(v).same(l) { v } else { self.present_as(given, v, l) }
     }
 
     /// The refusal the step `t` of the path `path` at `e`, a call that writes its receiver, earns: the receiver stands at
@@ -148,26 +234,10 @@ impl AvraLowering {
         p.steps.is_empty() || !self.names_a_type(AvraStepAt { node: p.root, held: false })
     }
 
-    /// The postfix the node `t` stands for: itself, or the one node its single children lead to.
-    fn postfix_of(t: int) -> AvraPostfix? {
-        let p = AvraPostfix { tree: self.file.meant.tree, at: t }
-        if p.primary() != null && !p.step().is_empty() { return p }
-        let kids = self.file.meant.tree.children(t)
-        if kids.length == 1 { self.postfix_of(kids[0]) } else { null }
-    }
-
-    /// The expression the node `n` holds in parentheses, where it is that and nothing more.
-    fn grouped_in(n: int) -> int? {
-        let tree = self.file.meant.tree
-        if tree.rule_of(n) == parse_avra_rule_id_grouped { return tree.nodes_in(n).first() }
-        let kids = tree.children(n)
-        if kids.length == 1 { self.grouped_in(kids[0]) } else { null }
-    }
-
     /// The step into what a test found at the place `p`, the path of the node `t`: `t` itself, in parentheses or out of them,
     /// typed as what is there; no step where the place is read as it is declared.
     fn found_step(t: int, p: AvraPlacePath) -> List<AvraStep> {
-        let inner = self.grouped_in(t)
+        let inner = grouped_in(self.file.meant.tree, t)
         if inner != null { return self.found_step(inner!, p) }
         let last? = p.steps.last() else { return [] }
         let declared = self.type_of(last.at)

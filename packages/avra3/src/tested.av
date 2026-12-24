@@ -29,7 +29,8 @@ use @std.time.{secs}
 use generators.{STD_ROOT, runner}
 use @std.io.{env}
 use named.{named_at}
-use work.{BUILT, COLLECT_ASIDE, absolute, build_asked, over_store, placed_beside, times_for, work_kept}
+use asked.{BuildAsked, LONE, build_asked, told_at}
+use work.{BUILT, COLLECT_ASIDE, absolute, over_store, times_for, work_kept}
 use image.{generators_owed_ahead, image, objects_owed_ahead}
 
 /// The package whose C tests link, and its name a `use` spells.
@@ -47,20 +48,23 @@ const LIMIT_STATUS: int = 124
 
 const SIGNAL_STATUS: int = 128
 
-/// Every test of the package at `dir` going by `word`, made and run, and their count its last word, once what the run learned
-/// is kept: its status 0 where every one held, 1 where one failed or the package was unplaced. `timed` tells what each part took.
-export fn testing(dir: string, word: string, timed: bool) -> int {
-    let root = absolute(dir)
-    let std = env(STD_ROOT) ?? joined_path(root, "..")
+/// Every test of the package or the file at `path` going by `word`, made and run, and their count its last word, once what the
+/// run learned is kept: its status 0 where every one held, 1 where one failed or the package was unplaced. `timed` tells what each part took.
+export fn testing(path: string, word: string, timed: bool) -> int {
+    let asked = build_asked(path) catch why -> {
+        eprintln("avra3: ${why}")
+        return 1
+    }
+    let std = asked.std()
     let times = times_for(timed)
     let answer = over_store(
-        root,
+        asked.root,
         std,
         BUILT,
         times,
-        () -> held_in(root, std, word),
+        () -> held_in(asked, std, word),
         () -> [COLLECT_ASIDE],
-        () -> work_kept(root),
+        () -> work_kept(asked.root),
     )
     if times != null { eprintln(times!.told()) }
     match answer {
@@ -76,7 +80,10 @@ export fn testing(dir: string, word: string, timed: bool) -> int {
 /// held, 1 where one failed or none stands there, and that of a run cut off from outside, where one was. What a failed run
 /// wrote to its standard error is written there whole. Who asked reads both for a machine that had no room, which is no verdict.
 export fn testing_built(entry: string, binary: string) -> int {
-    let asked = build_asked(entry)
+    let asked = build_asked(entry) catch why -> {
+        eprintln("avra3: ${why}")
+        return 1
+    }
     let path = asked.file ?? entry
     let whole = joined_path(asked.dir, path)
     let proofs = Proof.beside(whole)
@@ -84,7 +91,7 @@ export fn testing_built(entry: string, binary: string) -> int {
         eprintln(unproven(path))
         return 1
     }
-    let std = absolute(env(STD_ROOT) ?? joined_path(asked.dir, ".."))
+    let std = absolute(asked.std())
     let image = TestImage {
         binary: absolute(binary),
         root: asked.dir,
@@ -109,8 +116,12 @@ fn status_of(failed: int, passed: int, name: string) -> int {
     if failed == 0 && passed > 0 { 0 } else { 1 }
 }
 
-/// What every test of the package placed at `root` going by `word` came to, or why it could not be placed.
-fn held_in(root: string, std: string, word: string) -> Result<TestsRun, string> { tests_held(placed_beside(root, std)?, word, std) }
+/// What every test of what `asked` names going by `word`, the file it names where no word is said, came to, or why it could
+/// not be placed.
+fn held_in(asked: BuildAsked, std: string, word: string) -> Result<TestsRun, string> {
+    let goes_by = if word.is_empty() { asked.file ?? word } else { word }
+    tests_held(asked.placed_beside(std)?, goes_by, std)
+}
 
 /// What the tests of `package` came to: how many cases failed, and how many passed.
 export type TestsRun = { package: string, failed: int, passed: int }
@@ -118,7 +129,8 @@ export type TestsRun = { package: string, failed: int, passed: int }
 /// Every test of `package` that goes by `word`, made and run: what they came to, every failure said on stdout. A package with
 /// no test going by `word` is refused.
 export fn tests_held(package: AvraPackage, word: string, std: string) -> Result<TestsRun, string> {
-    let tests = package.tests().filter(it.goes_by(word))
+    let held = if package.name == LONE { package.own_tests() } else { package.tests() }
+    let tests = held.filter(it.goes_by(word))
     if tests.is_empty() { fail untested(package.name, word) }
     let _ = AvraPackage.lying_at(TESTS_C, joined_path(std, "std-test"))
     for p in tests.map(it.package).distinct_by(it.name) { p.place_reached(std) }
@@ -159,7 +171,8 @@ fn tally_of(t: AvraHeldTest, std: string, run: fn(TestImage) -> Tally) -> Tally 
         return failed_one("`${t.package.name}` stands nowhere")
     }
     if HostKind.elsewhere(joined_path(root, t.path)) { return not_here(t.path) }
-    ctx generating = runner(root, std)
+    let program = if t.package.name == LONE { joined_path(root, t.path) } else { root }
+    ctx generating = runner(told_at(program), std)
     generators_owed_ahead(t.package.name, t.path, LinkKind.Development)
     objects_owed_ahead(t.package.name, t.path, LinkKind.Development)
     let at = match image(t.package.name, t.path, LinkKind.Development) {
@@ -170,7 +183,8 @@ fn tally_of(t: AvraHeldTest, std: string, run: fn(TestImage) -> Tally) -> Tally 
         },
     }
     let binary? = in_force().on_disk(at) else { return failed_one("no image stood for `${t.path}`") }
-    run(TestImage { binary: binary, root: root, stand: TestStand { compiler: this_program().path, std: absolute(std) } })
+    let stand = TestStand { compiler: this_program().path, std: absolute(std) }
+    run(TestImage { binary: binary, root: root, stand: stand })
 }
 
 /// Why the test at `path` fails where its run gave no end of its own: it did not start, or was stopped at its limit.
