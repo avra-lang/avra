@@ -331,6 +331,107 @@ fn coming_word(fails: bool) -> string {
     "${made}; ${beside}; ${lies}; ${came} ${takes("p3")}"
 }
 
+/// What `at` came to on `on`, by a run that ended by `status`.
+fn told_on(on: string, status: int, at: int = 0) -> LineTold {
+    let told = heard(at)
+    told with { told: told.told with { status: status }, seat: seat(on) }
+}
+
+/// A line whose one file runs on `p1` and is late there, each verdict of it said by its runner and its status.
+fn late_line(said: Cell<List<string>>) -> RemoteLine {
+    let line = RemoteLine { most: 4 }
+    let files = package("a", [1000], said) with { hears: (at, t) -> {
+        said.push("${at} ${t.told.status} by ${t.seat.runner.name.of}")
+        .Ok(true)
+    } }
+    line.enters(files)
+    let _ = line.taken(seat("p1"), 3)
+    for at, all in files.running.get() { files.running.put(at, all.map((r) -> r with { late_ms: now_ms() - 1 })) }
+    line
+}
+
+/// What is said of the late file of a line that `p2` took too, where `then` was told of it in turn, and how many of its files are told of.
+fn both_told(then: List<LineTold>) -> string {
+    let said: Cell<List<string>> = Cell.new([])
+    let line = late_line(said)
+    let files = line.packages.get()[0]
+    let file = line.taken(seat("p2"), 3)!.file
+    let heard = [files.heard(file, t) catch false for t in then]
+    "${heard.map("${it}").join(" ")}; ${said.get().join(", ")}; ${files.ended.get()}"
+}
+
+spec "a file that runs far past its time" {
+    let said: Cell<List<string>> = Cell.new([])
+    then "is taken once more, by another runner alone" {
+        let line = late_line(said)
+        let by = ["p1", "p2", "p3"].map((r) -> taken_word(line.taken(seat(r), 3)))
+        same("${by.join(", ")}; ${line.again.get().length}", "none, 0 first, none; 1")
+    }
+    then "is left to its runner while a file waits that nobody has, and while it is not late" {
+        let line = late_line(said)
+        line.enters(package("b", [1000], said))
+        let other = line.taken(seat("p2"), 3)
+        same("${other?.package?.name ?? ""} ${line.late("p2", now_ms() - 5000) == null}", "b true")
+    }
+    then "keeps a worker that has nothing else to do until it is begun again or told of" {
+        let line = late_line(said)
+        let one = line.may_be_late()
+        let _ = line.taken(seat("p2"), 3)
+        let told = late_line(said)
+        let files = told.packages.get()[0]
+        let _ = files.heard(files.running.get().get(0)![0].file, told_on("p1", 0)) catch false
+        same("${one} ${line.may_be_late()} ${told.may_be_late()}", "true false false")
+    }
+    then "asks for a runner where the one that has it is all the line holds, and for one alone" {
+        let line = late_line(said)
+        line.seated(seat("p1").runner)
+        let one = "${line.left_ms(3) > 0} ${line.pays_for_more(3)}"
+        line.asked.set(1)
+        let asked = line.pays_for_more(3)
+        line.asked.set(0)
+        line.seated(seat("p2").runner)
+        same("${one} ${asked} ${line.pays_for_more(3)}", "true true false false")
+    }
+    then "has its first green as its verdict, and what the other says after it changes nothing" {
+        same(
+            "${both_told([told_on("p2", 0), told_on("p1", 0)])} | ${both_told([told_on("p1", 0), told_on("p2", 1)])}",
+            "true true; 0 0 by p2; 1 | true true; 0 0 by p1; 1",
+        )
+    }
+    then "is red where either is, once both are told" {
+        same(
+            "${both_told([told_on("p1", 1)])} | ${both_told([told_on("p1", 1), told_on("p2", 0)])} | ${both_told([told_on("p2", 1), told_on("p1", 2)])}",
+            "true; ; 0 | true true; 0 1 by p1; 1 | true true; 0 1 by p2; 1",
+        )
+    }
+    then "is red where the other is gone, or was waited for as long as it may take" {
+        let gone: Cell<List<string>> = Cell.new([])
+        let line = late_line(gone)
+        let files = line.packages.get()[0]
+        let file = line.taken(seat("p2"), 3)!.file
+        let _ = files.heard(file, told_on("p1", 1)) catch false
+        files.untold(file, seat("p2").runner)
+        let waited: Cell<List<string>> = Cell.new([])
+        let long = late_line(waited)
+        let its = long.packages.get()[0]
+        let _ = its.heard(long.taken(seat("p2"), 3)!.file, told_on("p1", 1)) catch false
+        let _ = its.reds_due(now_ms()) catch false
+        let before = waited.get().length
+        let _ = its.reds_due(now_ms() + 10000000) catch false
+        same(
+            "${gone.get().join(", ")}; ${before} ${waited.get().join(", ")}",
+            "0 1 by p1; 0 0 1 by p1",
+        )
+    }
+    then "is given to nobody else where one of the two is gone" {
+        let line = late_line(said)
+        let files = line.packages.get()[0]
+        let file = line.taken(seat("p2"), 3)!.file
+        files.untold(file, seat("p1").runner)
+        same("${files.left.get().length} ${files.on_runners(0).map(it.on).join(" ")}", "0 p2")
+    }
+}
+
 spec "a line that runs while what its runners begin from is still made" {
     then "has two of them work on the packages that is of, any on the others, and each other once it came there" {
         same(coming_word(false), "a a none; other none true; none; true a")

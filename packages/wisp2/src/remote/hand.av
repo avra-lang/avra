@@ -145,8 +145,11 @@ export fn hand_entry(at: int, test: HandTest, first: bool = false) -> string {
     "${at} ${flags} ${test.ends} ${said} .\n"
 }
 
+/// The line that ends the `at`th test, whose verdict another hand told: nothing is told of it.
+export fn hand_drop(at: int) -> string { "drop ${at} .\n" }
+
 /// The line that runs the tests it reads, `width` at once, from the tree's root: `before` first, then each as its `hand_entry` comes, one
-/// that came before passed over, until `HAND_END`. A test compiles no longer than `build_secs`, which is said where it does, and what it
+/// that came before passed over, until `HAND_END`, and one it is given while every place is taken kept until one is free. A test compiles no longer than `build_secs`, which is said where it does, and what it
 /// made runs no longer than `secs`, whatever its compile took. Each is told as it ends, with the hash of the compiler
 /// that judged it. One the machine had no memory for, or that ran out its time where another had none, is no verdict: it waits
 /// until the others there have ended and runs once more, alone and with the machine's whole room, over the store that kept what
@@ -158,7 +161,7 @@ export fn hand_entry(at: int, test: HandTest, first: bool = false) -> string {
 export fn hand_line(width: int, secs: int, before: string, build_secs: int) -> string {
     let words = MEMORY_WORDS.map((w) -> "-e \"${w}\"").join(" ")
     [
-        "${before}B=\$(mktemp -d); p=; f=\" \"; t=\$SECONDS; : > \"\$B/roomy\"",
+        "${before}B=\$(mktemp -d); p=; E=; Q=(); P=(); f=\" \"; t=\$SECONDS; : > \"\$B/roomy\"",
         "full() { ! df -Pm \"\$B\" / 2>/dev/null | awk 'NR > 1 && \$4 < ${FULL_MB} { f = 1 } END { exit !f }' || find \"\$B/roomy\" -delete 2>/dev/null; [ ! -e \"\$B/roomy\" ]; }",
         "(while kill -0 \$\$ 2>/dev/null; do full; sleep 1; done) > /dev/null 2>&1 < /dev/null & L=\$!; disown",
         "I=\$(echo \"\$ImageVersion \$(clang --version 2>/dev/null | head -n 1) \$(ldd --version 2>/dev/null | head -n 1)\" | sha256sum | cut -c1-12); V=\$(${LLVM_TOLD})",
@@ -184,20 +187,36 @@ export fn hand_line(width: int, secs: int, before: string, build_secs: int) -> s
         "  [ \$s != 124 ] || [ -e \"\$B/\$1.made\" ] || [[ \$3 != *${HAND_BUILDS}* ]] || echo \"the compile took \$(((e - b) / 1000)) s, and may take ${build_secs}\" >> \"\$B/\$1.err\"",
         "  { flock 6; printf '{\"at\":%s,\"status\":%s,\"compile_ms\":%s,\"run_ms\":%s,\"compiler\":\"%s\",\"root\":\"%s\",\"out\":\"%s\",\"err\":\"%s\",\"again\":%s,\"file\":\"%s\",\"full\":%s,\"apart\":%s,\"missed\":\"%s\",\"image\":\"%s\",\"llvm\":\"%s\"}\\n' \"\$1\" \"\$s\" \$((m - b)) \$((e - m)) \"\$C\" \"\$R\" \"\$(base64 -w0 \"\$B/\$1.out\")\" \"\$(base64 -w0 \"\$B/\$1.err\")\" \$((n - \$5)) \"\$4\" \$l \$v \"\$h\" \"\$I\" \"\$V\"; } 6>> \"\$B/telling\"",
         "}",
-        // the next line given, a part of one kept until the rest of it comes; none once nothing ran or came for long
+        "at_work() { jobs -rp | wc -l; }",
+        "tree() { local c; for c in \$(pgrep -P \"\$1\"); do tree \"\$c\"; done; echo \"\$1\"; }",
+        // the lock is held meanwhile, so no line of it is cut in two
+        "drop() {",
+        "  [ ! -e \"\$B/\$1.dropped\" ] || return 0; : > \"\$B/\$1.dropped\"; local g=\${P[\$1]:-}",
+        "  [ -n \"\$g\" ] && [[ \" \"\$(jobs -rp)\" \" == *[[:space:]]\$g[[:space:]]* ]] || return 0",
+        "  (flock 6; kill -STOP \"\$g\"; g=\$(tree \"\$g\"); kill -9 \$g; sudo -n kill -9 \$g) 6>> \"\$B/telling\" 2>/dev/null",
+        "}",
+        // the next line given, a part of one kept until the rest of it comes, or one kept for want of a place; none once nothing ran or
+        // came for long
         "next() {",
-        "  while :; do",
+        "  o=0; while :; do",
+        "    if [ \${#Q[@]} -gt 0 ] && [ \"\$(at_work)\" -lt ${width} ]; then l=\${Q[0]}; Q=(\"\${Q[@]:1}\"); o=1; return 0; fi",
+        "    [ -z \"\$E\" ] || [ \${#Q[@]} -gt 0 ] || return 1",
         "    if IFS= read -r l; then l=\$p\$l; p=; t=\$SECONDS; return 0; fi; p=\$p\$l",
         "    for i in \$f; do [ ! -s \"\$B/\$i.made\" ] || { f=\${f/ \$i / }; flock \"\$B/telling\" echo \"${BUILT}\$i\"; }; done",
         "    [ -z \"\$(jobs -rp)\" ] || t=\$SECONDS; [ \$((SECONDS - t)) -lt ${IDLE_S} ] || return 1; sleep 0.05",
         "  done",
         "}",
         "while next; do",
-        "  read -r at a s q w k d x n h r z <<< \"\$l\"; [ \"\$at\" != end ] || break; [ \"\$z\" = . ] && [ ! -e \"\$B/\$at.seen\" ] || continue; : > \"\$B/\$at.seen\"",
+        "  read -r at a s q w k d x n h r z <<< \"\$l\"; [ \"\$at\" != end ] || { E=1; continue; }",
+        "  [ \"\$at\" != drop ] || { [ \"\$s\" != . ] || drop \"\$a\"; continue; }",
+        "  if [ \$o = 0 ]; then",
+        "    [ \"\$z\" = . ] && [ ! -e \"\$B/\$at.seen\" ] || continue; : > \"\$B/\$at.seen\"",
+        "    [ \${#Q[@]} = 0 ] && [ \"\$(at_work)\" -lt ${width} ] || { Q+=(\"\$l\"); continue; }",
+        "  fi; [ ! -e \"\$B/\$at.dropped\" ] || continue",
         "  eval \"K=\\\"\$(un \"\$k\")\\\"\"; c=\$B/by\${K//\\//_}; [ -s \"\$c\" ] || by \$q > \"\$c\"; read -r C R < \"\$c\"",
         "  h=\$(un \"\$h\"); A=; [ -z \"\$h\" ] || apart \"\$h\"",
-        "  while [ \"\$(jobs -rp | wc -l)\" -ge ${width} ]; do wait -n; done; [ \$s = 0 ] || f=\"\$f\$at \"",
-        "  one \"\$at\" \"\$(un \"\$d\")\" \"\$(un \"\$x\")\" \"\$(un \"\$n\")\" \"\$a\" \"\$A\" \"\$w\" \"\$(un \"\$r\")\" &",
+        "  [ \$s = 0 ] || f=\"\$f\$at \"",
+        "  one \"\$at\" \"\$(un \"\$d\")\" \"\$(un \"\$x\")\" \"\$(un \"\$n\")\" \"\$a\" \"\$A\" \"\$w\" \"\$(un \"\$r\")\" & P[\$at]=\$!",
         "done",
         "wait; kill \$L 2>/dev/null; :",
     ]

@@ -44,6 +44,7 @@ use commands.land_kept.{
     LandStore,
     land_kept,
     proof_cleared,
+    row_lock,
     table_by,
     table_cleared,
     table_wanted,
@@ -901,7 +902,7 @@ fn row_proven(
     let proof_at = LandProofAt {}
     let kept = land_kept(".", WispCommit(base))
     // a landing of the same two trees goes on from what the one that stands comes to; the lock is let go with this process
-    let lock = "${kept?.at ?? joined_path(".", "build/remote")}/row.lock"
+    let lock = row_lock(".", WispCommit(base))
     let _ = make_dirs(dir_of(lock)) catch { fail "${dir_of(lock)} could not be made" }
     alone_at(
         lock,
@@ -1314,7 +1315,9 @@ fn proof_run(
     at: LandProofAt,
     holds: fn(),
 ) -> int {
-    match compiler_proof_run(tip, dry, kept, at, holds) {
+    let proof = compiler_proof_run(tip, dry, kept, at, holds)
+    if kept != null { lock_let_go(kept!.proof_lock()) }
+    match proof {
         .Ok(_) -> {},
         .Err(why) -> {
             refused.set(why)
@@ -1323,6 +1326,14 @@ fn proof_run(
     }
     ended.set(true)
     0
+}
+
+/// What `known` says, asked again once `alone` where it does not stand yet: another may have made it stand meanwhile.
+export fn known_first<K>(known: fn() -> K, stands: fn(K) -> bool, alone: fn()) -> K {
+    let said = known()
+    if stands(said) { return said }
+    alone()
+    known()
 }
 
 /// The composed tree's compiler proven on two runners at once: on the one built by the trunk's, and by itself until two come out
@@ -1336,11 +1347,22 @@ fn compiler_proof_run(tip: string, dry: bool, kept: LandKept?, at: LandProofAt, 
     string,
 > {
     let key = settled_key(tip)?
-    let before = proof_before(
+    let known = () -> proof_before(
         kept?.stored(),
         kept?.llvm ?? "",
         (held) -> claimed(held, WispCommit(tip), dry),
         (held) -> answers_proven(held, key),
+    )
+    let before = known_first(
+        known,
+        (known) -> known.stands(),
+        () -> if kept != null {
+            let _ = make_dirs(kept!.own)
+            alone_at(
+                kept!.proof_lock(),
+                "the same compiler is being proven for another tree; it is waited for, and what it comes to is taken",
+            )
+        },
     )
     if before.said() != "" { println("    the compiler's proof: ${before.said()}") }
     if before.stands() {

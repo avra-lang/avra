@@ -878,6 +878,7 @@ impl RemoteRound {
                     } for i, f in files],
                 ),
             hears: (at, told) -> self.heard(files[at], told),
+            is_green: (at, told) -> told_green(files[at], told, self.compile_only),
             lost: (at, runner) -> self.told(lost(files[at], runner, ""), 0, runner.name.of),
             elsewhere: (at, host) -> self
                 .told(
@@ -1090,7 +1091,12 @@ impl RemoteRound {
     fn waits_for() -> string {
         if self.builds_in_place() && self.built.get().is_empty() { return "this tree's own avra3 to build" }
         let running = self.lined.get()?.running?.get() ?? {}
-        if running.is_empty() { "a runner" } else { ["${self.files[at].file.of} on ${r.on}" for at, r in running].join(", ") }
+        if running.is_empty() {
+            "a runner"
+        } else {
+            ["${self.files[at].file.of} on ${r.map(it.on).join(" and ")}" for at, r in running]
+                .join(", ")
+        }
     }
 
     /// What the round's time went to: the tree's own avra3, the slowest file by its compile and its run, and the store root
@@ -1813,10 +1819,10 @@ impl RemoteRound {
         .Ok(null)
     }
 
-    /// Whether it asks for no runner now and may have to later: nothing is left for one more while some of its line is still to come,
-    /// or those that are asked for are enough for what is left.
+    /// Whether it asks for no runner now and may have to later: nothing is left for one more while some of its line is still to come or
+    /// may be begun again, or those that are asked for are enough for what is left.
     fn waits() -> bool {
-        if self.left_ms() == 0 { return !self.line.coming.get().is_empty() }
+        if self.left_ms() == 0 { return !self.line.coming.get().is_empty() || self.line.may_be_late() }
         !self.elected.get() && !self.line.is_unused() && !self.line.pays_for_more(self.width())
     }
 
@@ -1843,17 +1849,17 @@ impl RemoteRound {
         )
     }
 
-    /// Files judged on the runner of `seat` as its places come free: true once none is left for it, false where it stopped answering and is
-    /// left out.
+    /// Files judged on the runner of `seat` as its places come free: true once none is left for it, false where this worker is to look for
+    /// another, since that one stopped answering and is left out, or since a file another has may still be late.
     fn shared_on(seat: ReadySeat) -> Result<bool, string> {
         let on = seat.runner.name.of
         while true {
             // what the others wait for is built whether or not they leave this one a file
             let built = !self.elected.get() || self.built_for_all(seat.runner)?
-            if built && self.line.next(on, self.width()) == null {
+            if built && !self.line.has_next(on, self.width()) {
                 if !self.line.may_come(on) {
                     self.gives_back(seat)
-                    return .Ok(true)
+                    return .Ok(!self.line.may_be_late())
                 }
                 sleep(ms(100))
                 continue
