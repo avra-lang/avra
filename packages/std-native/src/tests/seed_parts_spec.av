@@ -1,0 +1,59 @@
+// A whole program written as parts one link takes together, as a seed's text is: each part lays the data its own bodies read.
+use @std.c.{BuildTarget}
+use @std.io.{env_or, read_text, remove, this_process}
+use @std.ir.{BoxKind, Ins, Layout, Reg, Slot, Static, StaticBox}
+use @std.path.{joined_path}
+use @std.test.{same}
+use llvm.{emit_buckets}
+use native.{Body, Lowered}
+
+/// A body that reads the first of the list `told`.
+fn reader(name: string) -> Body {
+    let word = Layout.Word
+    Body {
+        name: name,
+        gives: null,
+        ins: [
+            Ins.StaticAddr(Reg { index: 0 }, "told"),
+            Ins.ConstInt(Reg { index: 1 }, 0),
+            Ins.CallRt(Reg { index: 2 }, "avra_array_get", [Reg { index: 0 }, Reg { index: 1 }]),
+            Ins.RetVal(Reg { index: 2 }),
+        ],
+        layouts: [Layout.Boxed(BoxKind.List), word, word],
+        seats: [],
+        answer: word,
+    }
+}
+
+/// The lines of the LLVM text `text` that lay the list.
+fn told_in(text: string) -> List<string> { text.split("\n").filter(it.starts_with("@") && it.contains("told") && it.contains(" = ")) }
+
+/// Of eight readers written as four parts, how many parts lay a list the body `laid_by` lays for others, and how many
+/// offer it to the other parts.
+fn laid_in_parts(laid_by: string?) -> string {
+    let names = ["a", "b", "c", "d", "e", "f", "g", "h"]
+    let l = Lowered {
+        fns: names.map((n) -> reader(n)),
+        entry: Body { name: "main", gives: null, ins: [Ins.Ret(0)], answer: Layout.Void },
+        externs: [],
+        statics: [Static { name: "told", boxes: [StaticBox.Slots([Slot.Int(7)])], laid_by: laid_by }],
+    }
+    let at = joined_path(
+        env_or("TMPDIR", "/tmp"),
+        "avra-parts-${this_process()}-${laid_by ?? "each"}",
+    )
+    let paths = ["${at}-${i}.ll" for i in 0..4]
+    let failure = emit_buckets(l, paths, BuildTarget.Host)
+    if failure != null { return "FAILED: ${failure!}" }
+    let texts = [read_text(p) catch { "" } for p in paths]
+    let laid = [told_in(t) for t in texts]
+    for p in paths { let _ = remove(p) }
+    let offered = laid
+        .filter((lines) -> lines.any(!it.contains(" private ") && !it.contains(" internal ")))
+    "laid by several ${laid.filter(!it.is_empty()).length > 1}, offered by ${offered.length}"
+}
+
+spec "llvm — a program written as parts" {
+    then "each lays the list its bodies read, and offers it to no other" { same(laid_in_parts(null), "laid by several true, offered by 0") }
+    then "a list one body lays for others too, so the parts link" { same(laid_in_parts("a"), "laid by several true, offered by 0") }
+}
