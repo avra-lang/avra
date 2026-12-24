@@ -28,6 +28,7 @@ use remote.hand.{
     whole_lines,
 }
 use remote.job.{RemoteEars, RemoteJob}
+use remote.openers.{LineOpeners}
 use remote.places.{PlaceWait, PlacesWaited}
 use remote.room.{RemoteRoom}
 use remote.runner.{Runner}
@@ -150,6 +151,7 @@ export type RemoteLine = {
     // whether the answers of those are handed on, and the runners held for it, by name
     hands: bool = false,
     seats: Cell<Map<string, Runner>> = Cell.new({}),
+    openers: LineOpeners = LineOpeners {},
     // what its runners begin from, worked out ahead
     ahead: LineAhead? = null,
     // how long one may stand idle while files wait, since when each does, and those that did for that long, which wait for nothing
@@ -476,9 +478,22 @@ impl RemoteLine {
         let on? = runner else { return of(waiting) }
         if self.hurried.get().contains(on) { return of(waiting) }
         let free = waiting.filter((p) -> !self.finds_soon(p, on) && !self.waits_ahead(p, on))
-        of(free.filter((p) -> self.handed_there(p, on, now) == null)) ?? of(
-            free.filter((p) -> (self.handed_there(p, on, now) ?? 0) - now >= p.alone_ms()),
-        )
+        let tried = self
+            .openers
+            .tried(
+                free.filter((p) -> self.handed_there(p, on, now) == null),
+                self.alike,
+                self.packages.get(),
+                on,
+                self.seats.get().length + self.asked.get(),
+                !self.files_at(on).is_empty(),
+            )
+            .concat([free.filter((p) -> (self.handed_there(p, on, now) ?? 0) - now >= p.alone_ms())])
+        for some in tried {
+            let p? = of(some) else { continue }
+            return p
+        }
+        null
     }
 
     /// Whether a free place on `runner`, or one on one more runner, has a file to take.
@@ -901,8 +916,9 @@ impl RemoteLine {
     /// `runner` has what it judges by, so a file can begin there.
     fn equips(runner: string) { if !self.equipped.get().contains(runner) { self.equipped.push(runner) } }
 
-    /// `runner` is held for the line from now.
-    fn seated(runner: Runner) {
+    /// `runner`, which builds at `pace`, is held for the line from now.
+    fn seated(runner: Runner, pace: int = 1) {
+        self.openers.joins(runner.name.of, pace)
         self.held.put(runner.name.of, now_ms())
         self.seats.put(runner.name.of, runner)
     }
@@ -915,6 +931,7 @@ impl RemoteLine {
         self.hurried.set(self.hurried.get().filter(it != runner))
         self.equipped.set(self.equipped.get().filter(it != runner))
         self.ahead?.left_by(runner)
+        self.openers.leaves(runner)
         let since? = self.held.get().get(runner) else { return }
         self.held_ms.set(self.held_ms.get() + (now_ms() - since) * width)
         self.held.set(self.held.get().filter(it.key != runner))
@@ -951,12 +968,6 @@ impl RemoteLine {
 
     /// Whether no package was ever to come into it.
     fn is_unused() -> bool { self.coming.get().is_empty() && !self.used.get() }
-}
-
-/// What a run of `files` files says where more than a tenth of them, `twice`, were each judged a second time with nothing hidden and are
-/// kept for nobody; nothing where no more were.
-export fn twice_told(twice: int, files: int) -> string {
-    if twice * 10 <= files { "" } else { "!! ${twice} OF ${files} FILES ARE GREEN ONLY WITH WHAT THEIR KEY LEAVES OUT: each ran twice, and no verdict of theirs is kept. The first words of each package say what was missing" }
 }
 
 /// Places held for `held` ms that worked for `worked`, and packages that `waited`, in words.
