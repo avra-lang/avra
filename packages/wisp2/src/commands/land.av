@@ -38,6 +38,7 @@ use commands.land_apart.{
     ran_at,
     runs_ended,
 }
+use commands.land_growth.{growth_held}
 use commands.land_kept.{
     PROVEN_BY,
     LandKept,
@@ -128,28 +129,6 @@ export enum Compose {
     Nothing
     Conflict(files: List<string>, why: string)
 }
-
-/// The compiler's shared stage files the CODING_GUIDELINES §15 gate keeps from growing: a feature's part of a stage stands
-/// beside the feature, not in these.
-export const LOWERING_TABLES: List<string> = [
-    "packages/std-avra/src/lowers.av",
-    "packages/std-avra/src/avra.av",
-    "packages/std-avra/src/types.av",
-    "packages/std-avra/src/items.av",
-    "packages/std-avra/src/package.av",
-    "packages/std-syntax/src/typing.av",
-    "packages/std-engine/src/engine.av",
-]
-
-/// How many lines each lowering table holds on one composed tree after a READY branch.
-export type ComposedTables = { label: string, counts: List<int> }
-
-/// One READY branch that grew a lowering table, and the table's count on the composed tree after it.
-export type BranchGrowth = { label: string, count: int }
-
-/// One lowering table file that the composed batch grew beyond the trunk, with its counts before and after and the
-/// READY branches that grew it.
-export type TableGrowth = { file: string, before: int, after: int, grew: List<BranchGrowth> }
 
 /// What a git command came to, both streams kept.
 type GitOut = { ok: bool, out: string, err: string }
@@ -457,22 +436,12 @@ fn land_composed(
     let main = main_checkout(tree)?
     let unlooked = if dry { "" } else { unlooked_told(looks_at(main).standing(.Owed), () -> looks_begun(tree, task)) }
     if !unlooked.is_empty() { println("    ${unlooked}") }
-    let before = match tables_at(at, base) {
-        .Ok(counts) -> counts,
-        .Err(why) -> { fail "counting the lowering tables on the trunk: ${why}" },
-    }
-    mut composed: List<ComposedTables> = []
     mut conflicts: List<string> = []
     mut applied: int = 0
     mut touched: int = 0
     for r in readies {
         match compose_one(at, base, r) {
             .Ok(.Applied(n)) -> {
-                let counts = match tables_at(at, "HEAD") {
-                    .Ok(c) -> c,
-                    .Err(why) -> { fail "counting the lowering tables after ${r.label}: ${why}" },
-                }
-                composed.push(ComposedTables { label: r.label, counts: counts })
                 println("    ✓ ${r.label}  ${n} commit(s)")
                 applied = applied + n
                 touched = touched + 1
@@ -495,11 +464,8 @@ fn land_composed(
             "nothing to land: no READY branch has a commit off ${short(base)}; the trunk is unchanged",
         )
     }
-    let growth = table_growth(before, composed)
-    if !growth.is_empty() {
-        let lines = [growth_words(g) for g in growth]
-        fail "the batch grows a shared stage file (CODING_GUIDELINES §15):\n    ${lines.join("\n    ")}\nthe trunk is unchanged"
-    }
+    let growth = growth_held(at, base, "HEAD")?
+    if !growth.is_empty() { println("    ${growth}") }
     let owed = owed_growth(owed_at(at, base)?, owed_at(at, "HEAD")?)
     if !owed.is_empty() {
         fail "the batch owes more than the trunk, and what is owed only shrinks:\n    ${owed.join("\n    ")}\nthe trunk is unchanged"
@@ -873,6 +839,8 @@ fn land_row(args: CliResult) -> Result<string, string> {
     let budget = runner_budget(args.option("runners"))?
     // a line written wrong is known before anything runs
     let _ = causes_between(".", base, "HEAD")?
+    let growth = growth_held(".", base, "HEAD")?
+    if !growth.is_empty() { println("    ${growth}") }
     let owed = suites_owed(base)?
     lands_here().set(true)
     let tip = git_told(["rev-parse", "HEAD"])?
@@ -1786,49 +1754,6 @@ export fn shell_quoted(text: string) -> string { "'${text.replace("'", "'\"'\"'"
 
 fn lines_of(text: string) -> List<string> { text.trim().split("\n").filter(!it.is_empty()) }
 
-/// How many lines one of the lowering tables holds on the tree at `ref`. A table absent from that tree counts as none.
-export fn tables_at(at: string, ref: string) -> Result<List<int>, string> {
-    mut counts: List<int> = []
-    for file in LOWERING_TABLES {
-        let shown = git_at(at, ["show", "${ref}:${file}"])?
-        counts.push(if shown.ok { line_count(shown.out) } else { 0 })
-    }
-    .Ok(counts)
-}
-
-/// How many lines `text` holds: newline-terminated lines, plus a final line that has no newline of its own. `split`
-/// drops a trailing empty segment, so its count is exactly the lines.
-export fn line_count(text: string) -> int { text.split("\n").length }
-
-/// The lowering tables the composed batch grew beyond the trunk, with the branch and count on the composed tree
-/// after each branch that raised the table's count.
-export fn table_growth(before: List<int>, steps: List<ComposedTables>) -> List<TableGrowth> {
-    if steps.is_empty() { return [] }
-    let after = steps.last()!.counts
-    mut growth: List<TableGrowth> = []
-    for i in 0..before.length {
-        if after[i] <= before[i] { continue }
-        mut grew: List<BranchGrowth> = []
-        mut previous = before[i]
-        for step in steps {
-            if step.counts[i] > previous {
-                grew.push(BranchGrowth { label: step.label, count: step.counts[i] })
-            }
-            previous = step.counts[i]
-        }
-        growth
-            .push(
-                TableGrowth {
-                    file: LOWERING_TABLES[i],
-                    before: before[i],
-                    after: after[i],
-                    grew: grew,
-                },
-            )
-    }
-    growth
-}
-
 /// A land driver built from a tree that does not contain `base` runs old land rules: refuse it before it judges the
 /// batch by a stale baseline record (the L10 false alarm ran a lane's wisp2 built before the trunk's fix).
 export fn driver_base_error(built: string, base: string) -> Result<string, string> {
@@ -1841,12 +1766,6 @@ export fn driver_base_error(built: string, base: string) -> Result<string, strin
             "this wisp2 was built from ${short(head)}, which does not contain the trunk base ${short(base)}; a stale land driver judges by old rules (such as the avra2 trunk baseline) — run a wisp2 built on a tree that contains the trunk",
         )
     }
-}
-
-/// One grown lowering table said with its trunk count, its composed count and the branches that grew it.
-export fn growth_words(growth: TableGrowth) -> string {
-    let grew = ["${b.label} (${b.count} lines)" for b in growth.grew].join(", ")
-    "${growth.file}: ${growth.before} lines on the trunk, ${growth.after} on the composed tree; grew on ${grew}"
 }
 
 fn short(sha: string) -> string { if sha.length > 10 { sha.substring(0, 10) } else { sha } }

@@ -1,0 +1,184 @@
+// Which files a branch may not grow: those too large already, and a package's stages taken together.
+use @std.io.{env, make_dirs, removed_tree}
+use @std.test.{same}
+use commands.land_growth.{
+    MovedFile,
+    StageCause,
+    featured,
+    growth_between,
+    large_grown,
+    moves_in,
+    stage_causes,
+    stages_grown,
+}
+use commands.steps.{printed, run_of}
+
+/// The file at `path` that held `had` lines and holds `has`.
+fn grew(path: string, had: int, has: int) -> MovedFile { MovedFile { path: path, was: path, had: had, has: has } }
+
+/// The stages of the package `p` grown by `files` where the commits say `causes`, in one line.
+fn stages(files: List<MovedFile>, causes: List<StageCause> = []) -> string { stages_grown(files, ["p"], causes).join(" / ") }
+
+/// The causes the message `said` gives, or why it gives none.
+fn causes_of(said: string) -> string {
+    match stage_causes(said) {
+        .Ok(all) -> all.map("${it.package} ${it.lines} ${it.why}").join(" / "),
+        .Err(why) -> "no: ${why}",
+    }
+}
+
+/// A repository whose trunk holds a file of 1,001 lines and a stage and a feature of the package `p`, and what the branch that `edits` makes
+/// of it grows.
+fn grown_by(mark: string, edits: string, message: string = "more") -> string {
+    let at = "${env("PWD") ?? "."}/build/growth-spec/${mark}"
+    let _ = removed_tree(at)
+    let _ = make_dirs(at)
+    let script = [
+        "cd '${at}'",
+        "git init -q --initial-branch=trunk",
+        "git config user.email s@example.com",
+        "git config user.name S",
+        "mkdir -p packages/p/src/features/f packages/q/src",
+        "seq 1001 > packages/q/src/large.av",
+        "seq 20 > packages/p/src/stage.av",
+        "seq 5 > packages/p/src/features/f/lowers.av",
+        "git add -A && git commit -q -m one",
+        "git checkout -q -b grown",
+        edits,
+        "git add -A && git commit -q -m '${message}'",
+        "git checkout -q trunk && seq 30 > packages/p/src/stage.av && git commit -q -am after",
+    ]
+        .join(" && ")
+    let said = match run_of("sh", ["-c", script]) {
+        .Ok(c) -> match printed(c) {
+            .Ok(_) -> match growth_between(at, "trunk", "grown", (paths) -> .Ok(paths)) {
+                .Ok(words) -> words.map(it.split(":")[0]).join(" / "),
+                .Err(why) -> why,
+            },
+            .Err(why) -> why,
+        },
+        .Err(why) -> why,
+    }
+    let _ = removed_tree(at)
+    said
+}
+
+spec "what a branch may not grow" {
+    given "a file too large already" {
+        then "is refused one line more, and told how many are to leave it" {
+            same(
+                large_grown([grew("a.av", 1001, 1003)]).join(" / "),
+                "a.av: 1001 lines on the trunk, 1003 here. A file over 1000 never grows: move 2 or more of them out of it on this branch",
+            )
+        }
+        then "may shrink or stay, and one of a thousand lines may still grow" {
+            same(
+                large_grown(
+                    [grew("a.av", 1500, 1500), grew("b.av", 1500, 1400), grew("c.av", 1000, 1200)],
+                )
+                    .join(" "),
+                "",
+            )
+        }
+    }
+    given "a package's stages" {
+        then "are held by their sum, so a line moved from one to another is free, and one that goes to a feature too" {
+            same(
+                stages(
+                    [
+                        grew("packages/p/src/a.av", 10, 4),
+                        grew("packages/p/src/b.av", 10, 16),
+                        grew("packages/p/src/features/f/lowers.av", 10, 90),
+                    ],
+                ),
+                "",
+            )
+        }
+        then "grow by no more than a commit says of them, and why" {
+            let files = [grew("packages/p/src/a.av", 10, 13)]
+            let caused = (lines) -> stages(
+                files,
+                [StageCause { package: "p", lines: lines, why: "w" }],
+            )
+                .is_empty()
+            same(
+                "${stages(files).starts_with("packages/p: its files outside features/ hold 3 more lines (a.av +3)")} ${caused(2)} ${caused(3)}",
+                "true false true",
+            )
+        }
+        then "are those of a package that keeps its features apart" {
+            same(
+                featured(
+                    [
+                        "packages/p/src/a.av",
+                        "packages/q/src/features/f/b.av",
+                        "packages/q/src/features/g/c.av",
+                    ],
+                )
+                    .join(" "),
+                "q",
+            )
+        }
+    }
+    given "what a commit says of them" {
+        then "is a package, its lines and why" {
+            same(
+                causes_of("one\n\nStage-lines: std-avra +133 | a law | of all"),
+                "std-avra 133 a law | of all",
+            )
+        }
+        then "is refused where it is written wrong" {
+            [
+                "Stage-lines: std-avra 133 | why",
+                "Stage-lines: std-avra +133",
+                "Stage-lines: +133 | why",
+            ]
+                .all(causes_of(it).starts_with("no: `Stage-lines:"))
+        }
+    }
+    given "a branch beside the trunk it parts from" {
+        then "is judged by what it moved itself" {
+            same(
+                grown_by(
+                    "moved",
+                    "seq 1002 > packages/q/src/large.av && seq 22 > packages/p/src/stage.av",
+                ),
+                "packages/q/src/large.av / packages/p",
+            )
+        }
+        then "is held over a file it renames" {
+            same(
+                grown_by(
+                    "renamed",
+                    "git mv packages/q/src/large.av packages/q/src/other.av && echo more >> packages/q/src/other.av",
+                ),
+                "packages/q/src/other.av",
+            )
+        }
+        then "is free to move lines out, and to give a cause" {
+            same(
+                [
+                    grown_by(
+                        "out",
+                        "seq 900 > packages/q/src/large.av && seq 200 > packages/q/src/second.av",
+                    ),
+                    grown_by(
+                        "caused",
+                        "seq 22 > packages/p/src/stage.av",
+                        "Stage-lines: p +2 | why",
+                    ),
+                ]
+                    .join("|"),
+                "|",
+            )
+        }
+    }
+    given "the moves git tells" {
+        then "are each a file's path on either side" {
+            same(
+                moves_in("M\ta.av\nR086\tb.av\tc.av\n").map(it.join(">")).join(" "),
+                "a.av>a.av b.av>c.av",
+            )
+        }
+    }
+}

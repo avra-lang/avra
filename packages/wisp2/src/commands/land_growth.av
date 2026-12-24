@@ -1,0 +1,122 @@
+//! WHICH FILES NEVER GROW (CODING_GUIDELINES §15): a file too large to be read whole takes a line only for one that leaves it, and what is a
+//! language feature's stands beside the feature, not in the stages all share. A tree is judged beside the trunk it parts from, over what the
+//! compiler and its tools are made of, by the one definition of that (`tools/compiler-sources.sh`): a file is held by standing there, and
+//! none is named.
+use @std.text.{parse_int}
+use @std.time.{wall_secs}
+use commands.steps.{printed, run_of}
+
+/// How many lines a file may hold on the trunk and still grow.
+const MOST_LINES = 1000
+
+/// The tool whose sources are held beside the compiler's.
+const TOOL = "wisp2"
+
+/// The word a commit says that a package's stages grow by.
+const STAGE_LINES = "Stage-lines:"
+
+/// The moment growth is refused from, in seconds of the wall; before it, it is told of.
+const REFUSED_FROM: int = 1798228800
+
+/// A file a tree moved: its path there and the one it had on the trunk, and how many lines it holds on either, none where it is not there.
+export type MovedFile = { path: string, was: string, had: int, has: int }
+
+/// That the stages of `package` grow by `lines`, and why.
+export type StageCause = { package: string, lines: int, why: string }
+
+/// What the tree at `tip` grows of the files that never do, beside where it parts from `base` in the repository at `at`: nothing where
+/// it grows none, its words where the moment `now` is before growth is refused, and refused after.
+export fn growth_held(at: string, base: string, tip: string, now: int = wall_secs()) -> Result<
+    string,
+    string,
+> {
+    let grown = growth_between(at, base, tip, (paths) -> held_of(at, paths))?
+    if grown.is_empty() { return .Ok("") }
+    let words = "it grows what never grows (CODING_GUIDELINES §15):\n    ${grown.join("\n    ")}"
+    if now < REFUSED_FROM { .Ok("!! TOLD FOR NOW, AND SOON REFUSED: ${words}") } else { .Err(words) }
+}
+
+/// Each growth of `tip` beside where it parts from `base`, in words, over those of the files it moved that `held` keeps.
+export fn growth_between(
+    at: string,
+    base: string,
+    tip: string,
+    held: fn(List<string>) -> Result<List<string>, string>,
+) -> Result<List<string>, string> {
+    let from = (asked(at, ["merge-base", base, tip])?).trim()
+    let moves = moves_in(asked(at, ["diff", "-M", "--name-status", from, tip])?)
+    let kept = held([p for m in moves for p in m].distinct())?
+    let had = lines_at(at, from)?
+    let has = lines_at(at, tip)?
+    let files = [MovedFile {
+        path: m[1],
+        was: m[0],
+        had: if kept.contains(m[0]) { had.get(m[0]) ?? 0 } else { 0 },
+        has: if kept.contains(m[1]) { has.get(m[1]) ?? 0 } else { 0 },
+    } for m in moves]
+    let causes = stage_causes(asked(at, ["log", "--format=%B", "${from}..${tip}"])?)?
+    .Ok(large_grown(files).concat(stages_grown(files, featured(has.keys()), causes)))
+}
+
+/// The moves `git diff --name-status` tells in `said`, each the path a file had and the one it has.
+export fn moves_in(said: string) -> List<List<string>> { [[w[1], w.last()!] for l in said.split("\n") for w in [l.split("\t")] if w.length > 1] }
+
+/// The files that were too large already and hold more lines now, each with what there is to do.
+export fn large_grown(files: List<MovedFile>) -> List<string> {
+    ["${f.path}: ${f.had} lines on the trunk, ${f.has} here. A file over ${MOST_LINES} never grows: move ${f.has - f.had} or more of them out of it on this branch" for f in files if f.had > MOST_LINES && f.has > f.had]
+}
+
+/// The packages of `paths` that keep their features apart, each in a directory of its own.
+export fn featured(paths: List<string>) -> List<string> { [package_of(p) for p in paths if p.contains("/src/features/")].distinct() }
+
+/// The packages of `staged` whose stages, the files outside their features, grow by more lines together than `causes` say of them.
+export fn stages_grown(files: List<MovedFile>, staged: List<string>, causes: List<StageCause>) -> List<
+    string,
+> {
+    ["packages/${p}: its files outside features/ hold ${lines} more lines (${grown_most(moved)}). What is a feature's goes to its directory; for what is none's, a commit says `${STAGE_LINES} ${p} +${lines} | <why>`" for p in staged for moved in [files.filter(stage_lines(it, p) != 0)] for lines in [moved.map(stage_lines(it, p)).sum()] if lines > 0 && lines > causes.filter(it.package == p).map(it.lines).sum()]
+}
+
+/// How many lines `f` adds to the stages of `package`; fewer than none where it takes some away.
+fn stage_lines(f: MovedFile, package: string) -> int { (if is_stage(f.path, package) { f.has } else { 0 }) - (if is_stage(f.was, package) { f.had } else { 0 }) }
+
+/// Whether the file at `path` is one of the stages of `package`.
+fn is_stage(path: string, package: string) -> bool { path.starts_with("packages/${package}/src/") && !path.contains("/src/features/") }
+
+/// The files of `moved` that grow, in words.
+fn grown_most(moved: List<MovedFile>) -> string { [f.path.split("/").last()! + " +${f.has - f.had}" for f in moved if f.has > f.had].join(", ") }
+
+/// The package a path under `packages/` is in.
+fn package_of(path: string) -> string { path.split("/").get(1) ?? "" }
+
+/// What the lines of the commit messages `said` say the stages of packages grow by; refused where one is written wrong.
+export fn stage_causes(said: string) -> Result<List<StageCause>, string> { .Ok([cause_in(l)? for l in said.split("\n") if l.starts_with(STAGE_LINES)]) }
+
+fn cause_in(line: string) -> Result<StageCause, string> {
+    let wrong = "`${line}` is read as nothing: write `${STAGE_LINES} <package> +<lines> | <why>`"
+    let halves = line.substring(STAGE_LINES.length, line.length).split("|")
+    let words = halves[0].split(" ").filter(!it.is_empty())
+    let why = halves.drop(1).join("|").trim()
+    if words.length != 2 || !words[1].starts_with("+") || why.is_empty() { fail wrong }
+    let lines? = parse_int(words[1].substring(1, words[1].length)) else { fail wrong }
+    .Ok(StageCause { package: words[0], lines: lines, why: why })
+}
+
+/// Those of `paths` that the compiler or its tools are made of, in the tree at `root`.
+fn held_of(root: string, paths: List<string>) -> Result<List<string>, string> {
+    let words = ["${root}/tools/compiler-sources.sh", "filter", root, TOOL]
+    let said = printed(run_of("sh", words)? with { stdin: .Text(paths.join("\n") + "\n") })?
+    .Ok(said.split("\n").filter(!it.is_empty()))
+}
+
+/// How many lines each file holds at `commit`.
+fn lines_at(at: string, commit: string) -> Result<Map<string, int>, string> {
+    mut held: Map<string, int> = {}
+    for line in (asked(at, ["grep", "-I", "-c", "", commit])?).split("\n") {
+        let words = line.split(":")
+        if words.length > 2 { held.set(words.drop(1).take(words.length - 2).join(":"), parse_int(words.last()!) ?? 0) }
+    }
+    .Ok(held)
+}
+
+/// What git says to `words` in the tree at `at`.
+fn asked(at: string, words: List<string>) -> Result<string, string> { printed(run_of("git", ["-C", at].concat(words))?) }

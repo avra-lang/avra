@@ -69,8 +69,6 @@ use commands.land.{
     table_refusal,
     locks_since,
     Compose,
-    ComposedTables,
-    LOWERING_TABLES,
     LandHalf,
     ReadyRef,
     cap_ms,
@@ -80,14 +78,10 @@ use commands.land.{
     conflict_words,
     driver_base_error,
     every_refusal,
-    growth_words,
     land_clash,
-    line_count,
     moving_words,
     ready_ref,
     shell_quoted,
-    table_growth,
-    tables_at,
     unmoved_told,
     unproven_told,
     unsaid_told,
@@ -193,80 +187,8 @@ spec "wisp2/land" {
             said_at(env("PWD") ?? ".", "printf '%s' ${shell_quoted(cause)}") == cause
         }
     }
-    given "the lowering tables a batch may not grow" {
-        then "counts newline-terminated lines and a final unterminated line" {
-            line_count("") == 0 &&
-                line_count("a\n") == 1 &&
-                line_count("a\nb\n") == 2 &&
-                line_count("a\nb") == 2 &&
-                line_count("\n") == 1
-        }
-        then "names every branch that raised a table and ignores tables equal or lower on the composed tree" {
-            let before = [10, 4, 3, 2]
-            let steps = [
-                ComposedTables { label: "a", counts: [12, 4, 3, 2] },
-                ComposedTables { label: "b", counts: [12, 4, 2, 2] },
-                ComposedTables { label: "c", counts: [15, 4, 2, 2] },
-                ComposedTables { label: "d", counts: [15, 5, 2, 2] },
-            ]
-            let growth = table_growth(before, steps)
-            growth.length == 2 &&
-                growth[0].file == LOWERING_TABLES[0] &&
-                growth[0].before == 10 &&
-                growth[0].after == 15 &&
-                growth[0].grew.length == 2 &&
-                growth[0].grew[0].label == "a" &&
-                growth[0].grew[0].count == 12 &&
-                growth[0].grew[1].label == "c" &&
-                growth[0].grew[1].count == 15 &&
-                growth[1].file == LOWERING_TABLES[1] &&
-                growth[1].before == 4 &&
-                growth[1].after == 5 &&
-                growth[1].grew.length == 1 &&
-                growth[1].grew[0].label == "d" &&
-                growth_words(growth[0])
-                    .contains("${LOWERING_TABLES[0]}: 10 lines on the trunk, 15 on the composed tree") &&
-                growth_words(growth[0]).contains("a (12 lines), c (15 lines)")
-        }
-        then "allows a table that returns to or falls below the trunk's count" {
-            table_growth(
-                    [10, 4],
-                    [
-                        ComposedTables { label: "a", counts: [12, 4] },
-                        ComposedTables { label: "b", counts: [10, 4] },
-                    ],
-                )
-                    .is_empty() &&
-                table_growth([10, 4], [ComposedTables { label: "a", counts: [9, 4] }]).is_empty()
-        }
-        then "counts the trunk and composed tree and names the READY branch that grew the table" {
-            with_table_repo(
-                "growth",
-                (at) -> {
-                    let base = said_at(at, "git rev-parse trunk")
-                    let grow = said_at(at, "git rev-parse grow")
-                    let before = match tables_at(at, base) { .Ok(c) -> c, .Err(_) -> [] }
-                    let composed = compose_one(at, base, ReadyRef { label: "grow", tip: grow })
-                    let after = match tables_at(at, "HEAD") { .Ok(c) -> c, .Err(_) -> [] }
-                    let growth = table_growth(
-                        before,
-                        [ComposedTables { label: "grow", counts: after }],
-                    )
-                    before == [3, 2, 4, 1, 0, 0, 0] &&
-                        after == [5, 2, 4, 1, 0, 0, 0] &&
-                        match composed { .Ok(.Applied(1)) -> true, _ -> false } &&
-                        growth.length == 1 &&
-                        growth[0].file == LOWERING_TABLES[0] &&
-                        growth[0].before == 3 &&
-                        growth[0].after == 5 &&
-                        growth[0].grew.length == 1 &&
-                        growth[0].grew[0].label == "grow" &&
-                        growth[0].grew[0].count == 5 &&
-                        growth_words(growth[0]).contains("grow (5 lines)")
-                },
-            )
-        }
-        then "a branch that stands on the trunk lands under its own commits, so what was built on it still stands there" {
+    given "a branch that stands on the trunk" {
+        then "lands under its own commits, so what was built on it still stands there" {
             with_table_repo(
                 "kept-commits",
                 (at) -> {
@@ -277,21 +199,6 @@ spec "wisp2/land" {
                         ReadyRef { label: "grow", tip: grow },
                     )
                     said_at(at, "git rev-parse HEAD") == grow
-                },
-            )
-        }
-        then "sees a table that shrinks as no growth" {
-            with_table_repo(
-                "shrink",
-                (at) -> {
-                    let base = said_at(at, "git rev-parse trunk")
-                    let shrink = said_at(at, "git rev-parse shrink")
-                    let before = match tables_at(at, base) { .Ok(c) -> c, .Err(_) -> [] }
-                    let _ = compose_one(at, base, ReadyRef { label: "shrink", tip: shrink })
-                    let after = match tables_at(at, "HEAD") { .Ok(c) -> c, .Err(_) -> [] }
-                    table_growth(before, [ComposedTables { label: "shrink", counts: after }])
-                            .is_empty() &&
-                        after == [2, 2, 4, 1, 0, 0, 0]
                 },
             )
         }

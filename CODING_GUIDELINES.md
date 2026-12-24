@@ -192,6 +192,9 @@ Source: N = 306 owner-typed messages (2026-11-30 to 2026-12-08), extracted from 
   - "I want this code to be INCREDIBLY declarative" (2026-12-14)
 - A rule a reviewer can't check rots: the layout is held by a check (a stage file holding a feature's rule is refused),
   not by review.
+- A source file of the compiler or its tools that holds over 1,000 lines never grows: a branch that adds to one moves as
+  many lines out of it. The files a package keeps outside `features/` grow together only where a commit says so,
+  `Stage-lines: <package> +<lines> | <why>`. `wisp2 land --row` says both before anything runs.
 
 ## 16. Errors are first-class and world class
 
