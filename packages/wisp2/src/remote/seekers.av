@@ -1,0 +1,64 @@
+//! THE LINE OF THOSE THAT SEEK A RUNNER HERE: how many look at once, and whose turn it is by what each has left to do.
+use @std.time.{ms, sleep}
+use remote.pool.{helper_line, helper_seekers, share_line, share_seekers, whole_line, whole_seekers}
+use remote.room.{RemoteRoom}
+use remote.wire.{RemoteToken}
+
+/// How many of one process look at once for a place of one room.
+export const SEEKERS = 4
+
+/// How many of this process look for a place of `room` now. A room's own, so none waits behind those that look for more.
+export fn seekers_in(room: RemoteRoom) -> Cell<int> {
+    match room {
+        .Share -> share_seekers(),
+        .Helper or .Maker or .Left(_) -> helper_seekers(),
+        .Whole -> whole_seekers(),
+    }
+}
+
+/// One in line for a place: whose, the work its round has left for one more runner, in milliseconds, and whether it may have
+/// one now, by the runners its own run holds.
+export type RemoteInLine = { token: RemoteToken, left: fn() -> int, may: fn() -> bool }
+
+/// Those of this process in line to look for a place of `room`.
+export fn line_of(room: RemoteRoom) -> Cell<List<RemoteInLine>> {
+    match room {
+        .Share -> share_line(),
+        .Helper or .Maker or .Left(_) -> helper_line(),
+        .Whole -> whole_line(),
+    }
+}
+
+/// Why one that looks for a place stops: the others of its round did what was left meanwhile.
+export const NOTHING_LEFT = "nothing is left to do on one more runner"
+
+/// How often a runner being made ready is held against what its round has left.
+const LEFT_LOOKED = ms(50)
+
+/// What `work` answers, or nothing left where its round comes to have none `left` before: it is let go of then, not waited for.
+export fn while_left<T>(left: fn() -> int, work: fn() -> Result<T, string>) -> Result<T, string> {
+    let over: Cell<bool> = Cell.new(false)
+    let doing = spawn worked_until(over, work)
+    while !over.get() {
+        if left() == 0 {
+            doing.cancel()
+            fail NOTHING_LEFT
+        }
+        sleep(LEFT_LOOKED)
+    }
+    doing.await
+}
+
+/// `work`, and `over` once it ended, however it did.
+fn worked_until<T>(over: Cell<bool>, work: fn() -> Result<T, string>) -> Result<T, string> {
+    defer over.set(true)
+    work()
+}
+
+/// Whose turn it is of those that have `left` to do: the one with the most, the first come of two alike.
+export fn next_in_line(left: List<int>) -> int { left.index_of(left.max() ?? 0) }
+
+/// What each more runner of a round has to do where it has `left` and `beside` runners are at it.
+export fn left_for_one_more(left: int, beside: int) -> int {
+    if left <= 0 { 0 } else { [left / (beside + 1), 1].max()! }
+}

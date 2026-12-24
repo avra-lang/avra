@@ -1,0 +1,136 @@
+//! WHICH RUNNERS ARE FORGOTTEN: those that have answered nobody for long, by the silence kept of each.
+use @std.io.{cleared, env, exists, is_dir, list_dir, make_dirs, text_at}
+use @std.path.{joined_path}
+use @std.text.{parse_int}
+use @std.time.{now_ms, secs}
+use remote.github.{RemoteName}
+use remote.runner.{DIAL_SECS, Runner, kept}
+use runs.unkept.{gone, kept_or_told, not_kept}
+
+/// How many seconds a standing runner may go without answering before its ref is forgotten: a runner that stands in
+/// its ref but never answers (a killed job, a lost VM) is not a place, and its name must not shrink the pool forever.
+export const GONE_AFTER = 300
+
+/// How often one driver's seeker reaps standing-but-unlinked names, at most, so a full pool that is short of places
+/// dials its silent names at DIAL_SECS each in parallel without every waiter doing it every turn.
+export const REAP_AGAIN_MS = 30000
+
+/// Whether a reaper round is due at `now`, `last` being when the last one began: re-asks on a bounded interval, never once.
+export fn reap_due(last: int, now: int) -> bool { now - last >= REAP_AGAIN_MS }
+
+/// Driver-wide silence of standing runners, shared by every seeker as grown_at is, so a dead name is released once
+/// rather than once per seeker and a new seeker does not reap at once.
+export once fn silenced() -> Cell<List<RemoteSilence>> { Cell.new([]) }
+
+/// Whether the silence first-seen times were read back from the warm home yet.
+export once fn silence_loaded() -> Cell<bool> { Cell.new(false) }
+
+/// Where the first time each silent runner was seen is kept across drivers, one file per name so drivers never race a
+/// whole-file rewrite and each keeps the other drivers' entries.
+fn silence_dir() -> string? {
+    let home? = env("HOME") else { return null }
+    joined_path(home, ".avra/warm/silent")
+}
+
+/// The silence directory, replacing a file an earlier driver left at that path.
+fn silence_ready() -> string? {
+    let dir? = silence_dir() else { return null }
+    if exists(dir) && !is_dir(dir) { cleared(dir) }
+    let _ = make_dirs(dir) catch _ -> ""
+    dir
+}
+
+/// The silence first-seen times a prior driver kept.
+export fn silence_kept() -> List<RemoteSilence> {
+    let dir? = silence_ready() else { return [] }
+    if dir.is_empty() { return [] }
+    let entries = list_dir(dir) catch { return [] }
+    mut kept: List<RemoteSilence> = []
+    for entry in entries {
+        let since = parse_int((text_at(joined_path(dir, entry)) ?? "").trim()) ?? 0
+        if since > 0 && since <= now_ms() {
+            kept.push(RemoteSilence { name: RemoteName(entry), since_ms: since })
+        }
+    }
+    kept
+}
+
+/// Keeps the silence first-seen times for the next driver and drops names cleared since `was`.
+export fn silence_said(was: List<RemoteSilence>, rows: List<RemoteSilence>) {
+    let dir? = silence_ready() else { return }
+    if dir.is_empty() { return }
+    for s in rows { let _ = kept_or_told(joined_path(dir, s.name.of), "${s.since_ms}") }
+    let held = [s.name.of for s in rows]
+    for old in was {
+        if !held.contains(old.name.of) {
+            let _ = gone(joined_path(dir, old.name.of)) catch why -> not_kept(
+                "that ${old.name.of} answers again: ${why}",
+            )
+        }
+    }
+}
+
+/// Driver-wide turn of the last reaper round, shared by every seeker as grown_at is.
+export once fn reaped_at() -> Cell<int> { Cell.new(0) }
+
+/// A runner that did not answer the reaper, and when it was first seen silent.
+export type RemoteSilence = { name: RemoteName, since_ms: int }
+
+/// What one reaper dial heard from one name.
+export type RemoteAnswer = { name: RemoteName, answered: bool }
+
+/// What a reaper round keeps of the silent names, and which names it forgets.
+export type RemoteReap = { kept: List<RemoteSilence>, forget: List<RemoteName> }
+
+/// The standing names the reaper dials: still wanted, not this seeker's own, not avoided, and with no open connection.
+export fn reap_names(
+    wanted: List<RemoteName>,
+    standing: List<RemoteName>,
+    taken: List<RemoteName>,
+    avoid: List<RemoteName>,
+    linked: List<RemoteName>,
+) -> List<RemoteName> {
+    [n for n in wanted if standing.contains(n) && !linked.contains(n) && !taken.contains(n) && !avoid.contains(n)]
+}
+
+/// What a round of `heard` answers makes of the `silent` names at `now`, keeping only names still in `standing`: a
+/// name forgotten elsewhere and re-pushed by grown() starts fresh, never inheriting an older silence. An answer clears
+/// the name, a silence stands from its first turn, and a name silent past GONE_AFTER is forgotten and let go.
+export fn reaped(
+    silent: List<RemoteSilence>,
+    standing: List<RemoteName>,
+    heard: List<RemoteAnswer>,
+    now: int,
+) -> RemoteReap {
+    mut kept = silent.filter((s) -> standing.contains(s.name))
+    mut forget: List<RemoteName> = []
+    for h in heard {
+        if h.answered {
+            kept = kept.filter(it.name != h.name)
+            continue
+        }
+        let before = kept.find(it.name == h.name)
+        let since = before?.since_ms ?? now
+        if before == null { kept.push(RemoteSilence { name: h.name, since_ms: since }) }
+        if now - since > secs(GONE_AFTER).ms() {
+            forget.push(h.name)
+            kept = kept.filter(it.name != h.name)
+        }
+    }
+    RemoteReap { kept: kept, forget: forget }
+}
+
+/// Whether a connection to `name` is held open here.
+export fn linked_name(name: RemoteName) -> bool {
+    match Runner.named(name) { .Ok(r) -> r.linked(), .Err(_) -> false }
+}
+
+/// One reaper dial to `name`, bounded by DIAL_SECS: whether it answered and now holds an open connection.
+export fn reap_dialed(name: RemoteName) -> RemoteAnswer {
+    let runner = match Runner.named(name) {
+        .Ok(r) -> r,
+        .Err(_) -> { return RemoteAnswer { name: name, answered: false } },
+    }
+    let answered = match runner.reached(secs(DIAL_SECS)) { .Ok(yes) -> yes, .Err(_) -> false }
+    RemoteAnswer { name: name, answered: answered }
+}

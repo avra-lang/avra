@@ -12,7 +12,8 @@ use remote.infra.{InfraFault, infra_fault, no_room_on, tree_lost_on}
 use remote.job.{RemoteEars, RemoteJob}
 use remote.lane.{RemoteLane}
 use remote.net.{ClientsEnded, clients_ended}
-use remote.pool.{ONLY_WAIT_MS, RemoteSeeker}
+use remote.pool.{RemoteSeeker}
+use remote.waits.{ONLY_WAIT_MS}
 use remote.queue_sweep.{lane_asks_let_go, own_asks_let_go}
 use remote.room.{RemoteRoom, RemoteStore}
 use remote.dealing.{BEGUN}
@@ -60,6 +61,8 @@ export type RemoteAsked = {
     // the token its place there is held by
     held: Cell<RemoteToken> = Cell.new(RemoteToken("")),
     avoid: Cell<List<RemoteName>> = Cell.new([]),
+    // the runners it and the others beside it that share this have, none of which another of them takes
+    taken: Cell<List<RemoteName>> = Cell.new([]),
     // what is done where it says nothing, the runner it stood still on, and the two it is run as where another may be begun beside it
     quiet: RemoteQuiet? = null,
     stilled: Cell<RemoteName?> = Cell.new(null),
@@ -335,20 +338,26 @@ impl RemoteAsked {
         )
     }
 
-    /// The line run once, on a runner sought for it: its own status, or none where that runner is gone.
-    fn begun(lane: RemoteLane, given: string, commit: WispCommit?) -> Result<RemoteExit?, string> {
-        if self.stopped.get() { return .Ok(STOPPED) }
-        self.at.set(null)
-        self.now.set(null)
-        let seeker = RemoteSeeker {
+    /// What seeks a runner for it, of those that it does not avoid and nothing beside it has.
+    fn seeker(lane: RemoteLane) -> RemoteSeeker {
+        RemoteSeeker {
             lane: lane,
             room: self.room,
             only: self.on,
             only_wait_ms: self.only_wait_ms,
             avoid: self.avoid,
+            taken: self.taken,
             follow: self.follow,
             left: () -> if self.stopped.get() { 0 } else { 1 },
         }
+    }
+
+    /// The line run once, on a runner sought for it: its own status, or none where that runner is gone.
+    fn begun(lane: RemoteLane, given: string, commit: WispCommit?) -> Result<RemoteExit?, string> {
+        if self.stopped.get() { return .Ok(STOPPED) }
+        self.at.set(null)
+        self.now.set(null)
+        let seeker = self.seeker(lane)
         let runner = RemoteTree { lane: lane }.placed(seeker)?
         self.at.set(runner.name)
         self.held.set(seeker.token)

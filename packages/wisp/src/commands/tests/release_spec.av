@@ -1,16 +1,14 @@
-use @std.io.{make_dirs, write_text, read_text, text_at, append_bytes, env_or}
-use @std.time.{stamp}
+use @std.test.{case_dir, write_file}
+use @std.io.{make_dirs, read_text, text_at, append_bytes}
 use commands.{Api, Ask, Heard, publish, carries, heard_of, dry, tag_of}
 use @std.json.{parse, Json}
-
-once fn root() -> string { "${env_or("TMPDIR", "/tmp")}/wisp-release-${stamp()}" }
 
 /// A fake releases API over files under `dir`: `tag` is the release that stands (null for none), `race`
 /// makes a create answer 422 as though another run made the release, with its asset, first; `status`
 /// answers every request when it is not 0. Every request is logged to `dir/log`, a line each.
 fn fake(dir: string, tag: string?, status: int, race: bool) -> Api {
     let _ = make_dirs(dir)
-    if tag != null { let _ = write_text("${dir}/release", tag!) }
+    if tag != null { write_file("${dir}/release", tag!) }
     (a) -> answered_by(dir, a, status, race)
 }
 
@@ -23,10 +21,10 @@ fn answered_by(dir: string, a: Ask, status: int, race: bool) -> Heard {
     }
     if a.url.ends_with("/releases") {
         if race {
-            let _ = write_text("${dir}/release", WITH_ASSET)
+            write_file("${dir}/release", WITH_ASSET)
             return Heard { status: 422, body: "{\"message\": \"Validation Failed\"}" }
         }
-        let _ = write_text("${dir}/release", BARE)
+        write_file("${dir}/release", BARE)
         return Heard { status: 201, body: BARE }
     }
     Heard { status: 201, body: "{\"name\": \"avra\"}" }
@@ -47,30 +45,30 @@ fn published(api: Api) -> string {
 
 spec "release — a key's compiler, published once" {
     then "a key with no release is created, then its asset uploaded" {
-        let d = "${root()}/fresh"
+        let d = "${case_dir()}/fresh"
         published(fake(d, null, 0, false)) == "compiler-release: avrac-aa: published 10 bytes" &&
             log_of(d) == "GET https://api/repos/o/r/releases/tags/avrac-aa\nPOST https://api/repos/o/r/releases\nPOST https://up/r/1/assets?name=avra\n"
     }
     then "a key that already answers is left as is, asked once" {
-        let d = "${root()}/there"
+        let d = "${case_dir()}/there"
         published(fake(d, WITH_ASSET, 0, false)) == "compiler-release: avrac-aa: already published — left as is" &&
             log_of(d) == "GET https://api/repos/o/r/releases/tags/avrac-aa\n"
     }
     then "a release with no asset takes the upload alone" {
-        let d = "${root()}/bare"
+        let d = "${case_dir()}/bare"
         published(fake(d, BARE, 0, false)).contains("published 10 bytes") &&
             log_of(d) == "GET https://api/repos/o/r/releases/tags/avrac-aa\nPOST https://up/r/1/assets?name=avra\n"
     }
     then "a release another run created meanwhile is read back, and its asset stands" {
-        let d = "${root()}/race"
+        let d = "${case_dir()}/race"
         published(fake(d, null, 0, true)) == "compiler-release: avrac-aa: already published — left as is" &&
             log_of(d) == "GET https://api/repos/o/r/releases/tags/avrac-aa\nPOST https://api/repos/o/r/releases\nGET https://api/repos/o/r/releases/tags/avrac-aa\n"
     }
     then "an API that answers an error refuses, naming the status" {
-        published(fake("${root()}/down", null, 500, false)) == "ERR the release: the release API answered HTTP 500"
+        published(fake("${case_dir()}/down", null, 500, false)) == "ERR the release: the release API answered HTTP 500"
     }
     then "a dry run reads, and every write is printed, never sent" {
-        let d = "${root()}/dry"
+        let d = "${case_dir()}/dry"
         published(dry(fake(d, null, 0, false))).contains("published 10 bytes") &&
             log_of(d) == "GET https://api/repos/o/r/releases/tags/avrac-aa\n"
     }

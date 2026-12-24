@@ -21,6 +21,7 @@ use remote.dealing.{
 }
 use remote.github.{RemoteName}
 use remote.hand.{HandTest, HandTold}
+use remote.places.{PlacesWaited}
 use remote.runner.{Runner}
 
 /// A package with files of these times, and what it has where.
@@ -432,6 +433,67 @@ spec "a file that runs far past its time" {
     }
 }
 
+/// What the third of three runners takes, held in the line as a round holds one, where the two others work on `a`, which is worked out
+/// ahead, and it has no run of its own: the making ends `after` some milliseconds, by what lies in the pool then or, where `fails`, by
+/// nothing; its laying there takes `lays_ms`, and none may stand idle for longer than `most`. Each file is built there before the next is
+/// asked for. And how often it was laid there, and what it goes on by.
+fn waiting_word(after: int, most: int, fails: bool = false, lays_ms: int = 0) -> string {
+    let ahead = LineAhead { key: "k", packages: ["a"], put: Cell.new(null), coming: Cell.new(true) }
+    let line = RemoteLine { ahead: ahead, idle_most_ms: most }
+    line.enters(package("a", [900000 for _k in 0..8], Cell.new([])))
+    for on in ["p1", "p2", "p3"] { line.seated(seat(on).runner) }
+    for on in ["p1", "p2"] { let _ = line.taken(seat(on), 3) }
+    let laid: Cell<int> = Cell.new(0)
+    let took: Cell<List<string>> = Cell.new([])
+    let comes = spawn made_after(ahead, after, fails)
+    let held = line
+        .held_for(
+            "p3",
+            3,
+            (_p) -> {
+                sleep(wait_ms(lays_ms))
+                laid.set(laid.get() + 1)
+                true
+            },
+            () -> {},
+            () -> {
+                while took.get().length < 2 && line.comes_to("p3", 3) {
+                    let t? = line.taken(seat("p3"), 3) else { break }
+                    took.push(t.package.name)
+                    t.package.stood("p3")
+                }
+                .Ok(true)
+            },
+        )
+    comes.cancel()
+    let _ = comes.await catch _c -> false
+    "${held is .Ok(_)} ${took.get().join(" ")}, laid ${laid.get()}, ${if line.hurried.get().contains("p3") { "idle too long" } else { "in time" }}"
+}
+
+/// The making of `ahead` at its end `after` that many milliseconds, by what lies in the pool or, where it `fails`, by nothing.
+fn made_after(ahead: LineAhead, after: int, fails: bool) -> bool {
+    sleep(wait_ms(after))
+    if !fails { ahead.put.set(LinePut { name: "n", root: "r", mb: 9 }) }
+    ahead.coming.set(false)
+    true
+}
+
+spec "a runner held in the line with no run of its own" {
+    then "is laid what comes while it waits, and goes on by that" { same(waiting_word(50, 20000), "true a a, laid 1, in time") }
+    then "waits for that as long as it is made, however long one may stand idle" { same(waiting_word(1000, 500), "true a a, laid 1, in time") }
+    then "takes files by itself as soon as the making failed" { same(waiting_word(50, 20000, true), "true a a, laid 0, in time") }
+    then "takes files by itself where it lies in the pool and does not come, once it stood idle for as long as one may" {
+        same(waiting_word(50, 100, false, 60000), "true a a, laid 0, idle too long")
+    }
+    then "is let go where nothing is left that pays there, however long it stood" {
+        let line = RemoteLine { idle_most_ms: 0 }
+        line.enters(package("a", [1000], Cell.new([])))
+        line.seated(seat("p1").runner)
+        let _ = line.taken(seat("p1"), 3)
+        same("${line.comes_to("p2", 3)} ${line.hurried.get().length}", "false 0")
+    }
+}
+
 spec "a line that runs while what its runners begin from is still made" {
     then "has two of them work on the packages that is of, any on the others, and each other once it came there" {
         same(coming_word(false), "a a none; other none true; none; true a")
@@ -445,7 +507,7 @@ spec "a line begun from what was worked out ahead" {
     then "has a runner it came to find a package's answers, one that enters later too, and one it did not come to work them out" {
         same(
             ahead_word(),
-            "0, 1, 2 first, none; other0 first, late0; 3; 3; 9 MB worked out ahead came to 1 of the runners held at its end, in 0 s at the most, and not to p2",
+            "0, 1, 2 first, none; other0 first, late0; 3; 3; 9 MB worked out ahead came to 2 runner(s), in 0 s at the most, and not to p2",
         )
     }
 }
@@ -505,6 +567,154 @@ spec "answers handed on" {
         )
     }
     then "are put by another that has them where one cannot, which the line's words count" { same(other_word(), "p1, p2: n; answers not handed on 1 times, by p1") }
+}
+
+/// What a free place of p1 waits for at each step of a line: before it can judge; with one file still to come and then to give; beside a
+/// first file still built, and one built alone; with all told of or taken; and, on p2 and then p3, while what is worked out ahead is made, and
+/// once it lies in the pool.
+fn waits_word() -> string {
+    let ahead = LineAhead { key: "k", packages: ["b"], put: Cell.new(null), coming: Cell.new(true) }
+    let line = RemoteLine { coming: Cell.new(["a", "b"]), ahead: ahead }
+    let a = package("a", [9000, 8000, 7000, 6000], Cell.new([]))
+    let waits = (on: string) -> line.waits_for(on, line.files_at(on), 3).word()
+    for on in ["p1", "p2", "p3"] { line.seated(seat(on).runner) }
+    let bare = waits("p1")
+    for on in ["p1", "p2", "p3"] { line.equips(on) }
+    let empty = waits("p1")
+    line.enters(a)
+    let given = waits("p1")
+    let _ = line.taken(seat("p1"), 3)
+    let first = waits("p1")
+    a
+        .running
+        .put(
+            0,
+            a
+                .on_runners(0)
+                .map((r) -> r with { file: r.file with { test: r.file.test with { alone: true } } }),
+        )
+    let alone = waits("p1")
+    a.running.set({})
+    a.left.set([])
+    line.enters(package("b", [900000 for _k in 0..8], Cell.new([])))
+    for on in ["p2", "p1"] { let _ = line.taken(seat(on), 3) }
+    let made = waits("p3")
+    ahead.put.set(LinePut { name: "n", root: "r", mb: 9 })
+    let laid = waits("p3")
+    line.packages.set([a])
+    "${[bare, empty, given, first, alone, made, laid, waits("p1")].join("; ")}"
+}
+
+/// What a line says its places waited for, where one runner of three places was held for `held` milliseconds with one file at work.
+fn looked_word(held: int) -> string {
+    let line = RemoteLine {}
+    line.enters(package("a", [900000], Cell.new([])))
+    line.seated(seat("p1").runner)
+    line.equips("p1")
+    let _ = line.taken(seat("p1"), 3)
+    let _ = line
+        .held_for(
+            "p1",
+            3,
+            (_p) -> true,
+            () -> {},
+            () -> {
+                sleep(wait_ms(held))
+                .Ok(true)
+            },
+        )
+    let waited = line.places.of.get()
+    let ms = waited.get("with nothing left to take") ?? 0
+    "${waited.keys().join(", ")} ${ms >= held && ms <= held * 2 + 200}"
+}
+
+/// The packages of the first three files dealt to a runner on which the answers of two packages stand, `b` with the longer files and `a`
+/// with the more, where they are alike or not.
+fn dealt_word(alike: bool) -> string {
+    let line = RemoteLine { alike: if alike { {"a": ["b"], "b": ["a"]} } else { {} } }
+    line.enters(package("a", [9000 for _k in 0..60], Cell.new([])))
+    line.enters(package("b", [20000, 12000, 3000], Cell.new([])))
+    line.seated(seat("p1").runner)
+    for p in line.packages.get() { p.stood("p1") }
+    [line.taken(seat("p1"), 3)?.package?.name ?? "-" for _k in 0..3].join(" ")
+}
+
+/// Of ten runners held while what is worked out ahead is still made, those that are held on, and whether one more is asked
+/// for: with nothing left but files that wait for that, or with those of another package too; and once it is made.
+fn kept_word(other: bool) -> string {
+    let ahead = LineAhead { key: "k", packages: ["a"], put: Cell.new(null), coming: Cell.new(true) }
+    let line = RemoteLine { ahead: ahead, most: 20 }
+    line.enters(package("a", [900000 for _k in 0..60], Cell.new([])))
+    if other { line.enters(package("b", [900000 for _k in 0..60], Cell.new([]))) }
+    let names = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((k) -> "p${k}")
+    for on in names { line.seated(seat(on).runner) }
+    for on in ["p1", "p2"] { let _ = line.taken(seat(on), 3) }
+    let told = () -> "${names.filter((n) -> !line.is_spare(n)).length} ${line.pays_for_more(3)}"
+    let before = told()
+    ahead.put.set(LinePut { name: "own-0123456789abcdef.1-1-answers", root: "noted-1", mb: 7 })
+    "${before}, ${told()}"
+}
+
+spec "the files of two packages whose answers stand on a runner" {
+    then "are dealt the longest first where they are alike, and else by which package would end last" {
+        same("${dealt_word(true)}; ${dealt_word(false)}", "b b a; a a a")
+    }
+}
+
+spec "the runners held for what is still worked out ahead" {
+    then "are eight where nothing else is left, and more are asked for once it is made" {
+        same("${kept_word(false)}; ${kept_word(true)}", "8 false, 10 true; 10 true, 10 true")
+    }
+}
+
+/// How often a runner held for a package whose one file `runs` there, or for none, asked for its place anew before it was given back.
+fn renewed_word(runs: bool) -> string {
+    let line = RemoteLine { renewed_ms: 20 }
+    line.enters(package("a", [900000], Cell.new([])))
+    line.seated(seat("p1").runner)
+    line.equips("p1")
+    if runs { let _ = line.taken(seat("p1"), 3) }
+    let times: Cell<int> = Cell.new(0)
+    let _ = line
+        .held_for(
+            "p1",
+            3,
+            (_p) -> true,
+            () -> times.set(times.get() + 1),
+            () -> {
+                let until = now_ms() + if runs { 300 } else { 20000 }
+                while times.get() < 3 && now_ms() < until { sleep(wait_ms(5)) }
+                .Ok(true)
+            },
+        )
+    if times.get() >= 3 { "again and again" } else { "${times.get()}" }
+}
+
+spec "the place of a held runner" {
+    then "is asked for anew while it runs nothing, so that no other lane has it by the time it is given a file" {
+        same("${renewed_word(false)}; ${renewed_word(true)}", "again and again; 0")
+    }
+}
+
+spec "what the places waited for" {
+    then "is told of a place by what kept it from a file" {
+        same(
+            waits_word(),
+            "for the tree's avra3 and sources; for a package still to come; to be given a file; for a package's first file; beside a file built alone; for what is worked out ahead to be made; for that to be laid; with nothing left to take",
+        )
+    }
+    then "is counted for the places that have no file, as long as their runner is held" { same(looked_word(1700), "with nothing left to take true") }
+    then "is told the longest first, by its share of the time held, and then what none of it accounts for" {
+        let places = PlacesWaited {}
+        places.add(.Alone, 2, 10000)
+        places.add(.Room, 1, 5000)
+        places.add(.Laying, 3, 10000)
+        places.add(.First, 0, 10000)
+        same(
+            places.told(40000, 100000),
+            "not at work: 30% (30 s) for that to be laid, 20% (20 s) beside a file built alone, 5% (5 s) for memory, 5% (5 s) between a file's giving and its telling",
+        )
+    }
 }
 
 spec "how full the places were" {

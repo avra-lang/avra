@@ -10,6 +10,7 @@ use @std.io.{text_at}
 use @std.text.{parse_int}
 use @std.time.{now_ms, wall_secs}
 use remote.dealing.{LineFile, LinePackage, LinePut, line_put}
+use remote.github.{RemoteName}
 use remote.hand.{HAND_TIMED, HandTest, HandTold, told_text}
 use remote.runner.{Runner}
 use runs.unkept.{kept_or_told}
@@ -29,9 +30,12 @@ export type LineAhead = {
     coming: Cell<bool> = Cell.new(false),
     laid: Cell<List<string>> = Cell.new([]),
     unlaid: Cell<List<string>> = Cell.new([]),
+    // the runners of the line and the one it is made on, which wants that to itself: none of them takes another's
+    taken: Cell<List<RemoteName>> = Cell.new([]),
     // the runners it was laid on, each with a package it took a file of
     begun: Cell<List<string>> = Cell.new([]),
-    // the longest a runner took to lay it, in milliseconds
+    // how often it was laid, and the longest a runner took to, in milliseconds
+    came: Cell<int> = Cell.new(0),
     longest_ms: Cell<int> = Cell.new(0),
 }
 
@@ -41,6 +45,9 @@ impl LineAhead {
         if !self.packages.contains(package.name) { return }
         for r in self.laid.get() { package.stood(r) }
     }
+
+    /// Whether it is still made.
+    fn is_made() -> bool { self.put.get() == null && self.coming.get() }
 
     /// Whether nobody has it or is to have it.
     fn is_none() -> bool { self.put.get() == null && !self.coming.get() }
@@ -65,6 +72,7 @@ impl LineAhead {
         let came = lays(put)
         if came {
             self.laid.push(runner)
+            self.came.set(self.came.get() + 1)
             self.longest_ms.set([self.longest_ms.get(), now_ms() - began].max()!)
         } else {
             self.unlaid.push(runner)
@@ -100,7 +108,7 @@ impl LineAhead {
     fn told() -> string {
         let not = self.unlaid.get()
         let put? = self.put.get() else { return "; nothing worked out ahead came while it ran" }
-        "; ${put.mb} MB worked out ahead came to ${self.laid.get().length} of the runners held at its end, in ${self.longest_ms.get() / 1000} s at the most${if not.is_empty() { "" } else { ", and not to ${not.join(", ")}" }}"
+        "; ${put.mb} MB worked out ahead came to ${self.came.get()} runner(s), in ${self.longest_ms.get() / 1000} s at the most${if not.is_empty() { "" } else { ", and not to ${not.join(", ")}" }}"
     }
 }
 
@@ -129,15 +137,17 @@ fn put_at_s(name: string) -> int? {
     if part.ends_with("-answers") { parse_int(part.split("-")[0]) } else { null }
 }
 
-/// What the note at `path` says was worked out ahead, where a line may still begin from it at `now`, in seconds.
-export fn ahead_noted(path: string, now: int = wall_secs()) -> LinePut? {
-    let put? = line_put((text_at(path) ?? "").trim()) else { return null }
+/// What the note at `path` says was worked out ahead for `tree`, where a line may still begin from it at `now`, in seconds.
+export fn ahead_noted(path: string, tree: string, now: int = wall_secs()) -> LinePut? {
+    let said = (text_at(path) ?? "").trim().split("\n")
+    if said.length != 2 || said[0] != tree { return null }
+    let put? = line_put(said[1]) else { return null }
     let at? = put_at_s(put.name) else { return null }
     if now - at < AHEAD_USED_S { put } else { null }
 }
 
-/// `put` noted at `path`, for a line of the same tree begun again.
-export fn ahead_kept(path: string, put: LinePut) { let _ = kept_or_told(path, "${put.json_text()}\n") }
+/// `put` noted at `path`, for a line of the same `tree` begun again.
+export fn ahead_kept(path: string, tree: string, put: LinePut) { let _ = kept_or_told(path, "${tree}\n${put.json_text()}\n") }
 
 export impl Runner {
     /// The answers the pool names `name` let go of there: whether they are gone.

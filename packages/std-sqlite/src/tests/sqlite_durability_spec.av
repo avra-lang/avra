@@ -1,23 +1,14 @@
 // A connection commits at the durability it was opened with, on every journal and after every use, and a level
 // that cannot hold is refused where it is asked.
-use @std.io.{list_dir, make_dirs, remove}
+use @std.test.{case_dir}
 use @std.sqlite.open.{Db, Durability, Journal, OpenConfig}
 use @std.sqlite.sql.{sql}
-use @std.time.{now_ns}
-
-const root: string = "/tmp/avra-sqlite-durability-test"
-
-once fn durability_base() -> string {
-    let d = "${root}/${now_ns()}"
-    let _ = make_dirs(d)
-    d
-}
 
 /// A connection to `name` under the base, with the journal and durability asked for.
 fn opened_as(name: string, journal: Journal, durability: Durability) -> Result<Db, string> {
     match Db
         .open_with(
-            OpenConfig.config_at("${durability_base()}/${name}.db") with { journal: journal, durability: durability },
+            OpenConfig.config_at("${case_dir()}/${name}.db") with { journal: journal, durability: durability },
         ) { .Ok(db) -> .Ok(db), .Err(e) -> .Err(e.cause.kind()) }
 }
 
@@ -109,19 +100,12 @@ fn memory_levels() -> string {
     }
 }
 
-/// Whether the base is gone, its files removed.
-fn tidied() -> bool {
-    for name in list_dir(durability_base()) catch [] { let _ = remove("${durability_base()}/${name}") }
-    let _ = remove(durability_base())
-    let _ = remove(root)
-    (list_dir(durability_base()) catch []).is_empty()
-}
-
 spec "std/sqlite durability" {
     given "a write-ahead log opened without naming a durability" {
         then "commits synced before and after its first write" { levels_of(opened_as("wal", .Wal, .Synced)) == "2/0 2/0" }
         then "a plain open of the same file is synced too" {
-            match Db.open("${durability_base()}/wal.db") {
+            let _wal = levels_of(opened_as("wal", .Wal, .Synced))
+            match Db.open("${case_dir()}/wal.db") {
                 .Ok(db) -> through_a_write(db) == "2/0 2/0" && db.close() == 0,
                 .Err(_) -> false,
             }
@@ -166,8 +150,5 @@ spec "std/sqlite durability" {
         then "the drive's flush is a level of its own" {
             mid_transaction("mid_flush", .Synced, .Flushed) == "sqlite.transaction_open 2"
         }
-    }
-    given "the files these cases made" {
-        then "are removed" { tidied() }
     }
 }

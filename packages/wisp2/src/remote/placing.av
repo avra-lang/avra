@@ -1,0 +1,145 @@
+//! WHETHER A RUNNER FITS WHAT IS ASKED OF IT: its time left, its disk, its places, and what it is kept for.
+use @std.io.{text_at}
+use @std.path.{joined_path}
+use @std.text.{parse_int}
+use remote.github.{RemoteName}
+use remote.room.{RemoteRoom}
+use remote.runner.{Runner}
+use remote.waits.{RemotePassed, passed_over}
+use remote.wire.{RemoteLaneId, RemoteStatus, RemoteToken}
+use runs.unkept.{kept_or_told}
+
+/// How much life a runner must have left to take this lane's place: a whole-runner build needs half an hour, a shared
+/// trivial run five minutes, so a run is never started on a runner that ends under it.
+export const WHOLE_LEFT_SECS: int = 1800
+
+export const SHARE_LEFT_SECS: int = 300
+
+/// Whether a run of `room` leaves the runner `name` at `now` to one of the `waiting` runs of this process that look for a whole one:
+/// no more are left than wait, `left` those that are, and none by a run told its runner.
+export fn left_to_whole(
+    name: RemoteName,
+    room: RemoteRoom,
+    only: RemoteName?,
+    waiting: int,
+    left: List<RemotePassed>,
+    now: int,
+) -> bool {
+    waiting > 0 &&
+        !room.is_whole() &&
+        only == null &&
+        (left.length < waiting && !left.any(it.name == name) || passed_over(left, name, now))
+}
+
+/// The seconds a place for `room` must leave on the runner after its run.
+export fn needed_left_s(room: RemoteRoom) -> int {
+    if room.is_own() { WHOLE_LEFT_SECS } else { SHARE_LEFT_SECS }
+}
+
+/// The disk a runner must have free to be given a run of `room`, in MB: a compiler built whole and its proof fill 14 GB, and
+/// below the least the runner lets go of what no lane uses before it takes a run. A share needs the runner's own `floor`, which
+/// it says itself; one that builds a compiler for others what the last build of one took, and no less than judging by it does.
+export fn needed_disk_mb(room: RemoteRoom, floor: int? = null) -> int {
+    match room {
+        .Share -> floor ?? 0,
+        .Helper -> HELPER_DISK_MB,
+        .Left(mb) -> mb,
+        .Maker -> maker_disk_mb(maker_took().get(), floor),
+        .Whole -> WHOLE_DISK_MB,
+    }
+}
+
+/// The disk a runner must have free to build a compiler for others, in MB, `took` being what the last such build took.
+export fn maker_disk_mb(took: int?, floor: int?) -> int { [HELPER_DISK_MB, (took ?? 0) + (floor ?? 0)].max()! }
+
+/// Where this machine keeps what the last compiler built for others took of a runner's disk, in MB.
+fn maker_took_path() -> string? { joined_path(Runner.home_here() catch { return null }, "maker.took") }
+
+/// That, read once; none where no build said it.
+once fn maker_took() -> Cell<int?> { Cell.new(parse_int((text_at(maker_took_path() ?? "") ?? "").trim())) }
+
+/// `mb` kept as that.
+export fn maker_took_said(mb: int) {
+    maker_took().set(mb)
+    let path? = maker_took_path() else { return }
+    let _ = kept_or_told(path, "${mb}")
+}
+
+/// Whether the next place on the runner that says `status` is another lane's than `lane`'s.
+export fn promised_away(status: RemoteStatus, lane: RemoteLaneId?) -> bool { !(status.promised ?? "").is_empty() && status.promised != lane?.of }
+
+/// Whether the runner that says `status` has too little disk for a run of `room` and is ended for another: only where no lane is on it, and
+/// none was for `LANE_GONE_SECS`, since one between two runs still wants what lies there. One that does not say is left.
+export fn spent_disk(status: RemoteStatus?, room: RemoteRoom) -> bool {
+    let s? = status else { return false }
+    s.lanes.is_empty() && !s.leaving && !has_disk(s, room) && s.idle_s ?? 0 >= LANE_GONE_SECS
+}
+
+/// Whether the disk of the runner that says `status` has room for a run of `room`; one that does not say has.
+export fn has_disk(status: RemoteStatus, room: RemoteRoom) -> bool { status.disk_mb == null || status.disk_mb! >= needed_disk_mb(room, status.floor_mb) }
+
+/// Why `status` cannot hold a run of `room`, or empty where it can; unknown status, or a life a runner still starting has
+/// not yet written, is allowed through, and the runner's own place answer waits it out.
+export fn not_placeable(status: RemoteStatus?, room: RemoteRoom) -> string {
+    let s? = status else { return "" }
+    if s.leaving { return "it is leaving and takes no more runs" }
+    let need = needed_left_s(room)
+    if s.left_s != null && s.left_s! < need { return "${s.left_s!} s left, needs ${need} s" }
+    if !has_disk(s, room) { return "runner disk full (${s.disk_mb!} MB free, needs ${needed_disk_mb(room, s.floor_mb)} MB)" }
+    ""
+}
+
+/// One direct status dial of a standing runner: whether it answered free, when it answered, and whether its next place is
+/// promised to the lane that asked, and how soon it builds, the soonest the least.
+export type RemoteDial = { name: RemoteName, free: bool, at_ms: int, roomy: bool = false, wide: bool = false, mine: bool = false, pace: int = 1, spare: bool = true }
+
+/// `names` by whether each has the disk to spare for what comes after its run, and then by how soon it builds, as `dials` say, those alike in
+/// the order they had.
+export fn swift_first(names: List<RemoteName>, dials: List<RemoteDial>) -> List<RemoteName> {
+    names.sorted_by_key((n) -> dials.find(it.name == n)?.turn() ?? 1)
+}
+
+impl RemoteDial {
+    /// Its turn among those that would do, the least first.
+    fn turn() -> int { if self.spare { self.pace } else { self.pace + SLOWEST + 1 } }
+}
+
+/// The most `RemoteStatus.pace` says.
+const SLOWEST: int = 2
+
+/// Whether the runner that says `status` has room for a landing's table past what a proof there fills; one that does not say has.
+export fn spares_table(status: RemoteStatus?) -> bool { status?.disk_mb == null || status!.disk_mb! >= WHOLE_DISK_MB + TABLE_DISK_MB }
+
+/// The disk a runner of a run's own must have free, and the least a runner nobody is on may stand with, in MB.
+export const WHOLE_DISK_MB: int = 18432
+
+/// The disk a runner must have free to judge its share of a suite by a compiler handed to it, in MB.
+export const HELPER_DISK_MB: int = 12288
+
+/// The disk the put of what a proof left takes on its runner, in MB: what its root holds, compacted, and that packed.
+export const PUT_DISK_MB: int = 8192
+
+/// The disk a landing's table takes on the runner whose proof left the after, in MB: the before laid, and what both build.
+export const TABLE_DISK_MB: int = 13312
+
+/// How long after its last run a lane is taken to be gone from a runner, in seconds.
+export const LANE_GONE_SECS: int = 600
+
+/// Whether a runner can take a place of `room` for `lane` now: nothing on it, its next place promised to no other, and its life and
+/// disk above the floors.
+export fn runner_free(
+    status: RemoteStatus?,
+    room: RemoteRoom,
+    held_by: RemoteToken? = null,
+    lane: RemoteLaneId? = null,
+) -> bool {
+    status != null &&
+        !promised_away(status!, lane) &&
+        status!.lanes.all(held_by != null && it.run == held_by!.of) &&
+        not_placeable(status, room).is_empty()
+}
+
+/// The names of the direct dials that answered free, the first to answer first; ties keep the order asked.
+export fn free_dials(dials: List<RemoteDial>) -> List<RemoteName> {
+    dials.filter(it.free).sorted_by_key((d) -> d.at_ms).map(it.name)
+}

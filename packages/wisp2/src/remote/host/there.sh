@@ -60,6 +60,7 @@
 #                                       runner to lay instead of building: `<MB> MB as <MB> MB in <s> s: <root>`. A runner that
 #                                       builds one puts it by itself; asked again once more is known, it is put anew
 #   trunk-named <commit> <as>           what stands on the pool as <as>'s told as <commit>'s too, and no octet of it sent again: `named`
+#   trunk-headed <commit>               the pool told once that <commit> was the trunk's head: a client asks for the head alone, and a landing says its own
 #   trunk-left <kept>                   what a proof left in the folder <kept>, its compiler as `avra3` and what that answered as `store`, laid as
 #                                       links in <kept>/table, with all a put has its root hold built over it: what a table reads as the
 #                                       pool's, before anything is put
@@ -475,9 +476,14 @@ linked_beside() { # <dir> <root>
 # The newest list of what a trunk's root <root> was laid here as; nothing where none was laid.
 names_of() { ls -t "$TRUNKS"/*/pooled.names 2>/dev/null | while read -r n; do [ "$(head -n 1 "$n" | cut -d' ' -f2)" != "$1" ] || { echo "$n"; break; }; done; }
 # The own store <dir> of a landing's line given links to the trunk's root as the pool laid it here and to nothing else, so all that
-# lies beyond it is what the line worked out. Where no list of that root stands it begins as one beside does, and hands nothing on.
+# lies beyond it is what the line worked out. Where no list of that root stands it begins as one beside does. Its `root` says which one the
+# line's own compiler opens, which is another where that keeps answers in another form than the trunk's.
 begun_line() { # <dir>
-  local r n; [ ! -s "$1/over" ] || return 0
+  local r n k=$STORE/wisp2-build/${1##*/line-}/avra3
+  if [ ! -s "$1/root" ] && [ -x "$k" ]; then
+    r=$(root_of "$k"); [ -z "$r" ] || { mkdir -p "$1/store/engine3/$r/segments" "$1/store/engine3/$r/blobs" && echo "$r" > "$1/root"; }
+  fi
+  [ ! -s "$1/over" ] || return 0
   r=$(root_of "$(given)"); n=$(names_of "$r")
   [ -n "$n" ] && [ ! -e "$1/store/engine3/$r/beside" ] && with_lock "$1/said" "$SELF" linked_line "$1" "$r" "$n" || begun_beside "$1"
 }
@@ -489,7 +495,8 @@ unswept() { # <store> <dir>
     own:line-*) ;;
     *) return 0 ;;
   esac
-  [ ! -s "$2/over" ] || { read -r _ of _ < "$2/over"; echo "exec 9>> \"$2/store/engine3/$of/job\"; flock -ns 9 || :"; }
+  if [ -s "$2/root" ]; then read -r of < "$2/root"; elif [ -s "$2/over" ]; then read -r _ of _ < "$2/over"; fi
+  [ -z "${of:-}" ] || echo "exec 9>> \"$2/store/engine3/$of/job\"; flock -ns 9 || :"
 }
 # All of the shared root <root> that the list <names> of a trunk says linked into the store of <dir>, whose `over` says each trunk so
 # linked by its stamp, its root and its commit, and `names` what the first one is made of; a segment `root_met` gave another name is taken by that. It fails where one of them is gone.
@@ -663,11 +670,11 @@ trunk_put() { # <commit> [<avra3>]
   done < "$TEMP/pool.$$"
   find "$TEMP/pool.$$" "$TEMP/pool.$$.sums" -delete
 }
+headed() { pool_names | cut -d' ' -f2 | grep -qx "trunk-$1.landed" || pool_up <(echo "$1") "trunk-$1.landed"; } # <commit>
 # What the pool holds as <as>'s told as <commit>'s too, whose claim goes: the parts stay under the name they were put by, which it says
 # last. It fails, and names nothing, where one of them is there no more.
 trunk_named() { # <commit> <as>
-  local s n root mb sum as i=0 names
-  pool_there || { echo "trunk-named $1: this runner's boot holds no pool" >&2; return 1; }
+  local s n root mb sum as i=0 names; pool_there || { echo "trunk-named $1: this runner's boot holds no pool" >&2; return 1; }
   read -r s n root mb sum as <<< "$(pool_down "trunk-$2")"; as=${as:-$2}
   [ -n "$sum" ] || { echo "trunk-named $1: the pool holds none of $2" >&2; return 1; }
   names=$(pool_names | cut -d' ' -f2)
@@ -733,16 +740,17 @@ own_got() { # <name> <sha256> <file>
 pooled_names() { echo "$1 $2"; (cd "$3/engine3/$2" && find segments blobs -type f | LC_ALL=C sort); } # <stamp> <root> <dir>
 # What the line's store <store> holds beyond the trunk's root it was begun from, all of it worked out by that line, put for every
 # runner of it, and told as the name it went up by, its root and its MB. A segment still written is left out after ANSWERS_S. It is
-# let go of once no runner lays it any more (answers_let_go).
+# let go of once no runner lays it any more (answers_let_go). A compiler that keeps answers in another form than the trunk's has a root of
+# its own, which no trunk was laid as: that goes up whole, over nothing.
 answers_up() { # <key> <store>
   local o root w mb n stamp of over; o=$(own_dir x "${2:-shared}")
   pool_there || { echo "answers-up $1: this runner's boot holds no pool" >&2; return 1; }
   root=$(root_of "$STORE/wisp2-build/$1/avra3"); [ -n "$root" ] || { echo "answers-up $1: its compiler names no store root" >&2; return 1; }
   [ -s "$o/over" ] && read -r stamp of over < "$o/over"
-  [ "${of:-}" = "$root" ] || { echo "answers-up $1: ${2:-shared} was not begun from a trunk's root as the pool laid it, $root, so nothing says what every runner holds" >&2; return 1; }
   mkdir -p "$TEMP"; w=$(mktemp -d "$TEMP/answers.XXXXXX")
-  STORE=$o/store SETTLED_S=$ANSWERS_S settled "$root" "$w" && (cd "$w/engine3/$root" && pooled_names - "$root" "$w" | tail -n +2 | LC_ALL=C comm -12 - <(tail -n +2 "$o/names") | tr '\n' '\0' | perl -0ne 'chomp; unlink') &&
-    echo "$stamp $root $over" > "$w/over" && cp "$o/names" "$w/names" && mb=$(du -sm "$w/engine3" | cut -f1) &&
+  if [ "${of:-}" = "$root" ]; then cp "$o/names" "$w/names"; else stamp=whole over=-; echo "whole $root" > "$w/names"; fi
+  STORE=$o/store SETTLED_S=$ANSWERS_S settled "$root" "$w" && (cd "$w/engine3/$root" && pooled_names - "$root" "$w" | tail -n +2 | LC_ALL=C comm -12 - <(tail -n +2 "$w/names") | tr '\n' '\0' | perl -0ne 'chomp; unlink') &&
+    { echo "$stamp $root $over"; sha256sum "$STORE/wisp2-build/$1/avra3" | cut -d' ' -f1; } > "$w/over" && mb=$(du -sm "$w/engine3" | cut -f1) &&
     [ "$(free_mb)" -ge $((mb / 3 + 512)) ] || { emptied "$w"; echo "answers-up $1: what $root was given could not be linked, or has no room" >&2; return 1; }
   n=own-$1.$(date +%s)-$$-answers
   ( set -o pipefail; tar cf - -C "$w" over names engine3 | zstd -T0 -3 -q | penc > "$w/pack" ) && pool_up "$w/pack" "$n" || { emptied "$w"; echo "answers-up $1: $mb MB did not go up" >&2; return 1; }
@@ -770,18 +778,19 @@ trunk_aside() { # <commit> <dir>
   [ -n "$sum" ] && [ "$(free_mb)" -ge $((mb + FLOOR)) ] && trunk_unpacked "${as:-$1}" "$s" "$n" "$sum" "$2"
 }
 # What the pool holds as <name>, <mb> MB of the root <root>, laid in the line's store <store> here: `laid`. All of the trunk's root it
-# stands over is linked there first, before the rest is fetched, whichever trunk stands here now. It fails, and lays none of it,
+# stands over, if any, is linked there first, before the rest is fetched, whichever trunk stands here now. It fails, and lays none of it,
 # where either does not come whole: an answer may name what lies in both.
 answers_down() { # <name> <root> <mb> <store>
-  local o w over at=${1#*.}; o=$(own_dir x "${4:-shared}"); [ -n "$o" ] || { echo "answers-down $1: ${4:-shared} is no line's store" >&2; return 1; }
+  local o w over by key at=${1#*.}; o=$(own_dir x "${4:-shared}"); [ -n "$o" ] || { echo "answers-down $1: ${4:-shared} is no line's store" >&2; return 1; }
   [ $(($(date +%s) - ${at%%-*})) -le "$ANSWERS_LAID_S" ] || { echo "answers-down $1: it was put too long ago, so it may be let go of as it is laid" >&2; return 1; }
   [ "$(free_mb)" -ge $(($3 + FLOOR)) ] || { echo "answers-down $1: $(free_mb) MB free, too few to lay $3 MB" >&2; return 1; }
   mkdir -p "$TEMP" "$o/store"; w=$(mktemp -d "$TEMP/answers.XXXXXX")
   # its first two files say what it stands over, and no more of it is read for them
   { pool_down "$1" | penc -d | zstd -dcq | tar xf - -C "$w" --occurrence=1 over names; } 2>/dev/null
   [ -s "$w/over" ] && [ -s "$w/names" ] || { emptied "$w"; echo "answers-down $1: it did not come whole" >&2; return 1; }
-  read -r _ _ over < "$w/over"; mkdir "$w/$over" && mv "$w/names" "$w/$over/pooled.names" &&
-    linked_from_any "$o" "$2" "$w/$over/pooled.names" "$over" || { emptied "$w"; echo "answers-down $1: the root of the trunk's $over it stands over lies whole neither here nor in the pool: $(tail -n 1 "$o/said" 2>/dev/null)" >&2; return 1; }
+  { read -r _ _ over; read -r by || :; } < "$w/over"; key=${1#own-}; key=${key%%.*}; own_down "$key" > /dev/null
+  [ -z "$by" ] || [ ! -x "$STORE/wisp2-build/$key/avra3" ] || [ "$by" = "$(sha256sum "$STORE/wisp2-build/$key/avra3" | cut -d' ' -f1)" ] || { emptied "$w"; echo "answers-down $1: another compiler of $key worked it out than the one that stands here, which would find little of it" >&2; return 1; }
+  [ "$over" = - ] || { mkdir "$w/$over" && mv "$w/names" "$w/$over/pooled.names" && linked_from_any "$o" "$2" "$w/$over/pooled.names" "$over"; } || { emptied "$w"; echo "answers-down $1: the root of the trunk's $over it stands over lies whole neither here nor in the pool: $(tail -n 1 "$o/said" 2>/dev/null)" >&2; return 1; }
   ( set -o pipefail; pool_down "$1" | penc -d | zstd -dcq | tar xf - -C "$w" ) || { emptied "$w"; echo "answers-down $1: it did not come whole" >&2; return 1; }
   STORE=$o/store root_met "$w" "$2" "$$" || { emptied "$w"; echo "answers-down $1: it could not be laid" >&2; return 1; }
   emptied "$w"; echo laid
@@ -817,8 +826,7 @@ trunk_got() { # <commit> [unasked]
   pool_there || return 1
   read -r s n root mb sum as <<< "$(pool_down "trunk-$c")"
   [ -n "$sum" ] || { [ -z "${2:-}" ] || if pool_names | cut -d" " -f2 | grep -qxF "trunk-$c"; then echo "trunk $c: the pool names it, and what tells of it did not come" >&2; else echo "trunk $c: the pool holds none of it" >&2; fi; return 1; }
-  # a client asks for the trunk's head alone, and the pool is told once that this was one
-  [ -n "${2:-}" ] || [ -f "$t.landed" ] || pool_names | cut -d' ' -f2 | grep -qx "trunk-$c.landed" || pool_up <(echo "$c") "trunk-$c.landed" || :; [ -n "${2:-}" ] || : > "$t.landed"
+  [ -n "${2:-}" ] || [ -f "$t.landed" ] || headed "$c" || :; [ -n "${2:-}" ] || : > "$t.landed"
   [ ! -x "$t/avra3" ] || [ "$(cat "$t/pooled" 2>/dev/null)" != "$s" ] || return 0
   # what a lane may still need stays free: roots no compiler opened within the half hour go for it, and where that is not
   # enough the compiler is laid alone
@@ -1438,7 +1446,7 @@ case $1 in
   trunk) trunk_state "$2"; trunk_topped "$2" ;;
   trunk-put) trunk_held .build.lock "$SELF" trunk_put "$2" ${3:+"$(readlink -f "$3")"} ;;
   trunk_put) trunk_put "$2" "${3:-}" ;;
-  trunk-named) trunk_named "$2" "$3" ;;
+  trunk-named) trunk_named "$2" "$3" ;; trunk-headed) headed "$2" ;;
   trunk-left | trunk_left) trunk_left "$2" ;;
   trunk-soon) trunk_soon "$2" "$3" ;;
   trunk-first) trunk_held .build.lock "$SELF" trunk_first ;;

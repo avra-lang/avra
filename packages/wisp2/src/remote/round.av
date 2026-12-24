@@ -29,7 +29,9 @@ use remote.package_tests.{
     TIMED_OUT,
     packages_from,
 }
-use remote.pool.{POOL, RemotePassed, RemoteSeeker, grown_for, want_enter, want_leave, warm_runners}
+use remote.pool.{POOL, RemoteSeeker, warm_runners}
+use remote.pool_grown.{grown_for, want_enter, want_leave}
+use remote.waits.{RemotePassed}
 use remote.progress.{ENDED_MS, watch_progress}
 use remote.queue_sweep.{own_asks_let_go}
 use remote.room.{RemoteRoom, RemoteStore}
@@ -694,20 +696,28 @@ impl RemoteRound {
         )
     }
 
-    /// Files judged on the runner of `seat` as its places come free: true once none is left for it, false where this worker is to look for
-    /// another, since that one stopped answering and is left out, or since a file another has may still be late.
+    /// Files judged on the runner of `seat`, held meanwhile, what is worked out ahead laid there beside them.
     fn shared_on(seat: ReadySeat) -> Result<bool, string> {
+        let line = self.line
+        line
+            .held_for(
+                seat.runner.name.of,
+                self.width(),
+                (put) -> seat.runner.answers_laid(put, self.store),
+                () -> { let _ = seat.runner.place(self.lane.id, self.token, self.room) catch _e -> null },
+                () -> self.files_on(seat),
+            )
+    }
+
+    /// Those files: true once none is left for it, false where this worker is to look for another, that one gone or a file of others late.
+    fn files_on(seat: ReadySeat) -> Result<bool, string> {
         let on = seat.runner.name.of
         while true {
             // what the others wait for is built whether or not they leave this one a file
             let built = !self.elected.get() || self.built_for_all(seat.runner)?
-            if built && !self.line.has_next(on, self.width()) {
-                if !self.line.may_come(on) {
-                    self.gives_back(seat)
-                    return .Ok(!self.line.may_be_late())
-                }
-                sleep(ms(100))
-                continue
+            if built && !self.line.comes_to(on, self.width()) {
+                self.gives_back(seat)
+                return .Ok(!self.line.may_be_late())
             }
             let stays = built &&
                 match self.judged_on(seat) {
@@ -741,11 +751,8 @@ impl RemoteRound {
             !(RemoteJob.on(runner, self.lane)? with { token: self.token })
                 .sent(self.over!, self.room)? { return .Ok(false) }
         let job = RemoteJob.on(runner, self.lane)? with { token: self.token, store: self.store }
-        let laying = spawn self
-            .line
-            .begins_ahead(runner.name.of, (put) -> runner.answers_laid(put, self.store))
-        let over = self
-            .line
+        let line = self.line
+        line
             .judged_on(
                 job,
                 self.hand(published_identity() ?? ""),
@@ -753,9 +760,6 @@ impl RemoteRound {
                 LineSeat { runner: runner, host: seat.host, log: job.log },
                 self.width(),
             )
-        laying.cancel()
-        let _ = laying.await catch _c -> false
-        over
     }
 
     /// What `told` says of `file`, a file of this round's: false where the runner had no room for it, which is no verdict.

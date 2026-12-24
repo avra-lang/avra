@@ -1,7 +1,8 @@
 // `avra check`'s answer, kept across processes: each check is a process of its own, the compiler
 // run as a user runs it on the program layer (`layer_checked`), so two checks over one root share
 // only the store — and a warm check says what a cold one says.
-use @std.io.{make_dirs, write_text, remove}
+use @std.test.{write_file}
+use @std.io.{make_dirs, remove}
 use @std.time.{stamp}
 
 /// One directory per run, so no earlier run's cache answers for this one.
@@ -12,20 +13,18 @@ fn root(name: string) -> string { "${run_base()}/${name}" }
 /// A two-file library, `b` calling `a`'s `f`.
 fn two_file_pkg(name: string) -> string {
     let r = root(name)
-    let _ = make_dirs("${r}/src")
-    let _ = write_text("${r}/avra.toml", "[package]\nname = \"${name}\"\nversion = \"0.0.1\"\n")
-    let _ = write_text("${r}/src/a.av", "export fn f() -> int {\n    1\n}\n")
-    let _ = write_text("${r}/src/b.av", "export fn g() -> int {\n    f() + 1\n}\n")
+    write_file("${r}/avra.toml", "[package]\nname = \"${name}\"\nversion = \"0.0.1\"\n")
+    write_file("${r}/src/a.av", "export fn f() -> int {\n    1\n}\n")
+    write_file("${r}/src/b.av", "export fn g() -> int {\n    f() + 1\n}\n")
     r
 }
 
 /// A library whose `b.av` warns at its one call, `a` the type it writes through.
 fn warned_pkg(name: string) -> string {
     let r = root(name)
-    let _ = make_dirs("${r}/src")
-    let _ = write_text("${r}/avra.toml", "[package]\nname = \"${name}\"\nversion = \"0.0.1\"\n")
-    let _ = write_text("${r}/src/a.av", PAIR)
-    let _ = write_text("${r}/src/b.av", WARNS)
+    write_file("${r}/avra.toml", "[package]\nname = \"${name}\"\nversion = \"0.0.1\"\n")
+    write_file("${r}/src/a.av", PAIR)
+    write_file("${r}/src/b.av", WARNS)
     r
 }
 
@@ -47,9 +46,9 @@ fn warm_and_cold(name: string, files: Map<string, string>, edit: Map<string, str
 > {
     let warm = attacked_pkg("${name}-warm", files)
     let _ = said_at(warm)
-    for path, text in edit { let _ = write_text(in_tree(warm, path), text) }
+    for path, text in edit { write_file(in_tree(warm, path), text) }
     let cold = attacked_pkg("${name}-cold", files)
-    for path, text in edit { let _ = write_text(in_tree(cold, path), text) }
+    for path, text in edit { write_file(in_tree(cold, path), text) }
     [said_at(warm), said_at(cold)]
 }
 
@@ -58,8 +57,8 @@ fn in_tree(root: string, path: string) -> string { if path == "avra.toml" { "${r
 fn attacked_pkg(name: string, files: Map<string, string>) -> string {
     let r = root(name)
     let _ = make_dirs("${r}/src/m")
-    let _ = write_text("${r}/avra.toml", "[package]\nname = \"app\"\nversion = \"0.0.1\"\n")
-    for path, text in files { let _ = write_text("${r}/src/${path}", text) }
+    write_file("${r}/avra.toml", "[package]\nname = \"app\"\nversion = \"0.0.1\"\n")
+    for path, text in files { write_file("${r}/src/${path}", text) }
     r
 }
 
@@ -232,27 +231,27 @@ spec "cli check_reuse" {
         then "its warning prints on the line it moved to" {
             let r = warned_pkg("comment-above")
             let _ = layer_checked(r)
-            let _ = write_text("${r}/src/b.av", "// note\n// note\n${WARNS}")
+            write_file("${r}/src/b.av", "// note\n// note\n${WARNS}")
             saying(r, "b.av:3")
         }
         then "a comment in another file leaves the warning on its line" {
             let r = warned_pkg("comment-beside")
             let _ = layer_checked(r)
-            let _ = write_text("${r}/src/a.av", "// note\n${PAIR}")
+            write_file("${r}/src/a.av", "// note\n${PAIR}")
             saying(r, "b.av:1")
         }
         then "a comment at a clean file's end leaves it clean" {
             let r = two_file_pkg("comment-end")
             let _ = layer_checked(r)
-            let _ = write_text("${r}/src/a.av", "export fn f() -> int {\n    1\n}\n// note\n")
+            write_file("${r}/src/a.av", "export fn f() -> int {\n    1\n}\n// note\n")
             match layer_checked(r) { .Ok(c) -> c.warnings == "", .Err(_) -> false }
         }
         then "a second comment edit moves its warning again" {
             let r = warned_pkg("comment-twice")
             let _ = layer_checked(r)
-            let _ = write_text("${r}/src/b.av", "// one\n${WARNS}")
+            write_file("${r}/src/b.av", "// one\n${WARNS}")
             let _ = layer_checked(r)
-            let _ = write_text("${r}/src/b.av", "// one\n// two\n// three\n${WARNS}")
+            write_file("${r}/src/b.av", "// one\n// two\n// three\n${WARNS}")
             saying(r, "b.av:4")
         }
     }
@@ -260,7 +259,7 @@ spec "cli check_reuse" {
         then "a commented-out call is no comment edit: the check reads the file again" {
             let r = warned_pkg("comment-out")
             let _ = layer_checked(r)
-            let _ = write_text("${r}/src/b.av", "export fn u(p: P) -> int { // p.w()\n    1\n}\n")
+            write_file("${r}/src/b.av", "export fn u(p: P) -> int { // p.w()\n    1\n}\n")
             match layer_checked(r) {
                 .Ok(c) -> !c.reused && !c.warnings.contains("writes through"),
                 .Err(_) -> false,
@@ -279,14 +278,14 @@ spec "cli check_reuse" {
             let r = two_file_pkg("one-edited")
             let _ = layer_checked(r)
             let _ = layer_checked(r)
-            let _ = write_text("${r}/src/b.av", "export fn g() -> int {\n    f() + 2\n}\n")
+            write_file("${r}/src/b.av", "export fn g() -> int {\n    f() + 2\n}\n")
             match layer_checked(r) { .Ok(c) -> c.warnings == "", .Err(_) -> false }
         }
         then "a further, truly unchanged check reuses the whole program again" {
             let r = two_file_pkg("one-edited-again")
             let _ = layer_checked(r)
             let _ = layer_checked(r)
-            let _ = write_text("${r}/src/b.av", "export fn g() -> int {\n    f() + 2\n}\n")
+            write_file("${r}/src/b.av", "export fn g() -> int {\n    f() + 2\n}\n")
             let _ = layer_checked(r)
             match layer_checked(r) { .Ok(c) -> c.reused, .Err(_) -> false }
         }

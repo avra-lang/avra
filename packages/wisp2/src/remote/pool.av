@@ -1,23 +1,77 @@
 //! WHICH RUNNER: the lane's own where it stands and has room, else another that has, else one more started, else waited
 //! for. A place is taken on the runner, which alone knows who it holds, so no table is kept of who is where.
-use @std.io.{cleared, env, exists, is_dir, list_dir, make_dirs, read_text, text_at, this_process}
+use @std.io.{cleared, text_at}
 use @std.path.{joined_path}
-use @std.text.{parse_int}
 use @std.time.{ms, now_ms, now_ns, secs, sleep, wall_secs}
 use commands.children.{room_for}
-use commands.steps.{printed, run_of}
 use remote.github.{RemoteCommit, RemoteName, RemoteStanding}
 use remote.lane.{RemoteLane}
 use remote.net.{asks_for}
+use remote.placing.{
+    RemoteDial,
+    WHOLE_DISK_MB,
+    free_dials,
+    left_to_whole,
+    needed_disk_mb,
+    not_placeable,
+    runner_free,
+    spares_table,
+    spent_disk,
+    swift_first,
+}
+use remote.pool_grown.{grown, start_claim}
 use remote.pull.{claim_of, release, submit}
 use remote.queue_sweep.{sweep_queue, sweeping}
 use remote.quiet.{hushed}
+use remote.reaping.{
+    GONE_AFTER,
+    RemoteAnswer,
+    RemoteSilence,
+    linked_name,
+    reap_dialed,
+    reap_due,
+    reap_names,
+    reaped,
+    reaped_at,
+    silence_kept,
+    silence_loaded,
+    silence_said,
+    silenced,
+}
 use remote.room.{RemoteRoom}
 use remote.runner.{DIAL_SECS, Runner, kept}
-use remote.trunk.{TRUNK, TrunkFollow, TrunkGiven, TrunkLack}
-use remote.wire.{RemoteHolds, RemoteLaneId, RemotePlace, RemoteStatus, RemoteToken}
+use remote.seekers.{
+    NOTHING_LEFT,
+    RemoteInLine,
+    SEEKERS,
+    left_for_one_more,
+    line_of,
+    next_in_line,
+    seekers_in,
+}
+use remote.trunk.{TRUNK, TrunkFollow, TrunkLack}
+use remote.waits.{
+    LEFT_FOR_MS,
+    ONLY_WAIT_MS,
+    PASSED_FOR_MS,
+    RemotePassed,
+    WAIT_TOLD_S,
+    busy_wait,
+    end_taken,
+    ended_last,
+    first_home,
+    full_next,
+    full_wait,
+    only_given_up,
+    own_home_of,
+    passed_over,
+    refusal_fatal,
+    waits_home,
+    waits_told,
+}
+use remote.wire.{RemoteHolds, RemoteLaneId, RemotePlace, RemoteToken}
 use runs.commit.{WispCommit}
-use runs.unkept.{gone, kept_or_told, not_kept}
+use runs.unkept.{gone, kept_or_told}
 
 /// Every runner there may be, in the order they are started: the first is the one that puts by what it learned. All
 /// sixty jobs the account's plan runs at once; landing no longer spends them on GitHub gates.
@@ -25,6 +79,7 @@ export const POOL: List<RemoteName> = [RemoteName("main")]
     .concat([RemoteName("p${i}") for i in 1..60])
 
 /// What is said of the runner `name` told to end: the first of the pool puts by what it learned, every other keeps nothing.
+
 export fn ending_said(name: RemoteName) -> string {
     "${name.of} is ending${if name == POOL[0] { "; what it learned is put by meanwhile" } else { "" }}"
 }
@@ -40,9 +95,13 @@ const STARTS_WITHIN = 240
 /// How long a direct place search may spend dialling every wanted standing runner before the queue is used instead,
 /// how long one runner's status dial may take, how many dials run at once, and how long a cold runner is passed over.
 export const DIRECT_DIAL_MS: int = 12000
+
 const DIAL_WITHIN_MS: int = 2500
+
 const DIRECT_DIAL_WIDTH: int = 16
+
 const HOME_DIAL_MS: int = 1500
+
 const COLD_GRACE_MS: int = 1200
 
 /// How long a runner of the lane's last round is waited for before one that holds nothing of it is taken: the first file on
@@ -55,402 +114,12 @@ const LATELY_SECS = 1800
 /// `at`, a time in wall seconds, where that is lately at `now`; none where it is not, or there is none.
 export fn lately(at: int?, now: int) -> int? { if at != null && now - at! <= LATELY_SECS { at } else { null } }
 
-/// How much life a runner must have left to take this lane's place: a whole-runner build needs half an hour, a shared
-/// trivial run five minutes, so a run is never started on a runner that ends under it.
-export const WHOLE_LEFT_SECS: int = 1800
-export const SHARE_LEFT_SECS: int = 300
-
 /// How many milliseconds a request waits on the queue before linked runners are asked directly too, and the pool is
 /// grown where its standing runners are not enough.
 const DIRECT_AFTER = 6000
 
-/// How many seconds a standing runner may go without answering before its ref is forgotten: a runner that stands in
-/// its ref but never answers (a killed job, a lost VM) is not a place, and its name must not shrink the pool forever.
-export const GONE_AFTER = 300
-
-/// How often one driver's seeker reaps standing-but-unlinked names, at most, so a full pool that is short of places
-/// dials its silent names at DIAL_SECS each in parallel without every waiter doing it every turn.
-export const REAP_AGAIN_MS = 30000
-
-/// Whether a reaper round is due at `now`, `last` being when the last one began: re-asks on a bounded interval, never once.
-export fn reap_due(last: int, now: int) -> bool { now - last >= REAP_AGAIN_MS }
-
-/// Driver-wide silence of standing runners, shared by every seeker as grown_at is, so a dead name is released once
-/// rather than once per seeker and a new seeker does not reap at once.
-once fn silenced() -> Cell<List<RemoteSilence>> { Cell.new([]) }
-
-/// Whether the silence first-seen times were read back from the warm home yet.
-once fn silence_loaded() -> Cell<bool> { Cell.new(false) }
-
-/// Where the first time each silent runner was seen is kept across drivers, one file per name so drivers never race a
-/// whole-file rewrite and each keeps the other drivers' entries.
-fn silence_dir() -> string? {
-    let home? = env("HOME") else { return null }
-    joined_path(home, ".avra/warm/silent")
-}
-
-/// The silence directory, replacing a file an earlier driver left at that path.
-fn silence_ready() -> string? {
-    let dir? = silence_dir() else { return null }
-    if exists(dir) && !is_dir(dir) { cleared(dir) }
-    let _ = make_dirs(dir) catch _ -> ""
-    dir
-}
-
-/// The silence first-seen times a prior driver kept.
-fn silence_kept() -> List<RemoteSilence> {
-    let dir? = silence_ready() else { return [] }
-    if dir.is_empty() { return [] }
-    let entries = list_dir(dir) catch { return [] }
-    mut kept: List<RemoteSilence> = []
-    for entry in entries {
-        let since = parse_int((text_at(joined_path(dir, entry)) ?? "").trim()) ?? 0
-        if since > 0 && since <= now_ms() {
-            kept.push(RemoteSilence { name: RemoteName(entry), since_ms: since })
-        }
-    }
-    kept
-}
-
-/// Keeps the silence first-seen times for the next driver and drops names cleared since `was`.
-fn silence_said(was: List<RemoteSilence>, rows: List<RemoteSilence>) {
-    let dir? = silence_ready() else { return }
-    if dir.is_empty() { return }
-    for s in rows { let _ = kept_or_told(joined_path(dir, s.name.of), "${s.since_ms}") }
-    let held = [s.name.of for s in rows]
-    for old in was {
-        if !held.contains(old.name.of) {
-            let _ = gone(joined_path(dir, old.name.of)) catch why -> not_kept(
-                "that ${old.name.of} answers again: ${why}",
-            )
-        }
-    }
-}
-
-/// Driver-wide turn of the last reaper round, shared by every seeker as grown_at is.
-once fn reaped_at() -> Cell<int> { Cell.new(0) }
-
-/// How often one driver pushes a start, and how long a name this driver tried is left alone before trying it again.
-const GROW_AGAIN_MS = 60000
-
-/// Warm runners a round keeps spare beyond its ask, so a trivial probe does not wait for a runner the round holds.
-const WANT_HEADROOM = 12
-
-/// A runner this driver pushed a start for, and when, so a still-missing name is retried after the window, never
-/// starved forever and never pushed again inside it.
-export type RemoteTried = { name: RemoteName, at_ms: int }
-
-once fn grown_at() -> Cell<int> { Cell.new(0) }
-
-once fn started_when() -> Cell<List<RemoteTried>> { Cell.new([]) }
-
-/// The one missing runner this driver starts now, or null while the backoff holds or every missing name was tried
-/// inside the window. One push per backoff per driver; a tried name becomes eligible again after GROW_AGAIN_MS.
-export fn start_choice(
-    missing: List<RemoteName>,
-    tried: List<RemoteTried>,
-    last_ms: int,
-    now: int,
-    salt: int,
-) -> RemoteName? {
-    if now - last_ms < GROW_AGAIN_MS { return null }
-    let left = missing
-        .filter((n) -> !tried.any((t) -> t.name == n && now - t.at_ms < GROW_AGAIN_MS))
-    if left.is_empty() { return null }
-    let at = if salt < 0 { -salt % left.length } else { salt % left.length }
-    left[at]
-}
-
-/// Reserves this driver's one start for `name` at `now`, or false while the backoff holds or the name is in its window.
-/// Records the attempt before the push, so a failed or Taken push still backs off and cannot flood.
-fn start_claim(name: RemoteName, now: int) -> bool {
-    if now - grown_at().get() < GROW_AGAIN_MS { return false }
-    let tried = started_when().get()
-    if tried.any((t) -> t.name == name && now - t.at_ms < GROW_AGAIN_MS) { return false }
-    grown_at().set(now)
-    started_when().push(RemoteTried { name: name, at_ms: now })
-    true
-}
-
-/// One live driver's round ask: its pid and how many runners it wants started.
-export type Want = { pid: string, count: int }
-
-fn wanting_dir() -> string? {
-    let home? = env("HOME") else { return null }
-    joined_path(home, ".avra/warm/wanting")
-}
-
-fn want_path(pid: string) -> string? {
-    let dir? = wanting_dir() else { return null }
-    joined_path(dir, pid)
-}
-
-fn want_alive(pid: string) -> bool {
-    match run_of("kill", ["-0", pid]) {
-        .Ok(c) -> match printed(c) { .Ok(_) -> true, .Err(_) -> false },
-        .Err(_) -> false,
-    }
-}
-
-/// Records this driver's round ask for every live driver to sum; a dead pid's file is dropped on read.
-export fn want_enter(count: int) {
-    let path? = want_path("${this_process()}") else { return }
-    let _ = kept_or_told(path, "${count}")
-}
-
-/// Removes this driver's ask when its round ends.
-export fn want_leave() {
-    let path? = want_path("${this_process()}") else { return }
-    cleared(path)
-}
-
-fn live_wants() -> List<Want> {
-    let dir? = wanting_dir() else { return [] }
-    if !exists(dir) { return [] }
-    mut wants: List<Want> = []
-    for entry in list_dir(dir) catch { [] } {
-        let path = joined_path(dir, entry)
-        if !want_alive(entry) {
-            cleared(path)
-            continue
-        }
-        let count = parse_int((text_at(path) ?? "").trim()) ?? 0
-        if count > 0 { wants.push(Want { pid: entry, count: count }) }
-    }
-    wants
-}
-
-/// `wanted` missing runners started at once, those a round wants beyond the ones that stand free for it: one that is
-/// busy is no runner of its. Each live driver starts its own slice of the missing names, so rounds that ask together
-/// get what they ask, while the waiting path's grown() still starts at most one a minute.
-export fn grown_for(wanted: int) {
-    if wanted <= 0 || now_ms() - grown_at().get() < GROW_AGAIN_MS { return }
-    let now = match RemoteStanding.fresh() { .Ok(n) -> n, .Err(_) -> { return } }
-    let me = "${this_process()}"
-    mut wants = live_wants()
-    if !wants.any((w) -> w.pid == me) { wants.push(Want { pid: me, count: wanted }) }
-    grow_list(now, want_slice(wants, me, missing_runners(now.names)))
-}
-
-/// This driver's slice of the missing names: its own count, at the offset of the asks before it in pid order, and at the
-/// list's end where those before it had theirs already.
-export fn want_slice(wants: List<Want>, me: string, missing: List<RemoteName>) -> List<RemoteName> {
-    let total = wants.map(it.count).sum() ?? 0
-    if total <= 0 || missing.is_empty() { return [] }
-    // A round asking more than a probe's worth keeps HEADROOM warm runners spare, so a trivial job does not wait on
-    // runners a round holds; tiny asks add none, so ten waiting drivers still push at most ten starts a minute.
-    let extra = if total > 12 { WANT_HEADROOM } else { 0 }
-    let need = [missing.length, total + extra].min()!
-    let sorted = wants.sorted_by_key((w) -> parse_int(w.pid) ?? 0)
-    mut mine = 0
-    mut before = 0
-    for w in sorted {
-        if w.pid == me {
-            mine = w.count
-            break
-        }
-        before = before + w.count
-    }
-    let lo = need * before / total
-    let hi = need * (before + mine) / total
-    let cap = hi - lo
-    if cap <= 0 { return [] }
-    missing.drop(lo).take(cap)
-}
-
-/// Pushes the start ref of each name in `names` once, backoff once for the slice.
-fn grow_list(now: RemoteStanding, names: List<RemoteName>) {
-    let at = now_ms()
-    if at - grown_at().get() < GROW_AGAIN_MS { return }
-    let tried = started_when().get()
-    let due = names.filter((n) -> !tried.any((t) -> t.name == n && at - t.at_ms < GROW_AGAIN_MS))
-    if due.is_empty() { return }
-    grown_at().set(at)
-    for name in due {
-        started_when().push(RemoteTried { name: name, at_ms: at })
-        start_asked(name, now.starts)
-    }
-    RemoteStanding.moved()
-}
-
-/// `name` asked to start from `starts`; why it was not is said, since none waits on this one.
-fn start_asked(name: RemoteName, starts: RemoteCommit) {
-    let _ = name.started(starts) catch why -> {
-        if !hushed() { eprintln("remote: ${name.of} was not started: ${why.trim().split("\n")[0]}") }
-        return
-    }
-}
-
-/// Starts one missing runner of the pool when the backoff passed. Demand that outgrows what stands fills the pool over
-/// a minute a name per driver; starts never wait for one boot before beginning the next.
-export fn grown() {
-    if now_ms() - grown_at().get() < GROW_AGAIN_MS { return }
-    let now = match RemoteStanding.fresh() { .Ok(n) -> n, .Err(_) -> { return } }
-    grow_missing(now)
-}
-
-/// The pool's runners whose refs are not in `standing`.
-export fn missing_runners(standing: List<RemoteName>) -> List<RemoteName> {
-    POOL.filter((n) -> !standing.contains(n))
-}
-
-/// Pushes the start ref of one missing runner this driver never tried, once per backoff. A start another caller won is
-/// `.Taken` and stands in its own time; this driver does not ask for that name again.
-fn grow_missing(now: RemoteStanding) {
-    let at = now_ms()
-    let name? = start_choice(
-        missing_runners(now.names),
-        started_when().get(),
-        grown_at().get(),
-        at,
-        now_ns(),
-    ) else {
-        return
-    }
-    if !start_claim(name, at) { return }
-    start_asked(name, now.starts)
-    RemoteStanding.moved()
-}
-
-/// How long a lane waits for its own warm runner to free when a whole-runner request finds another lane there before
-/// another runner is asked.
-const WARM_WAIT_MS = 120000
-
 /// A place: the runner, and what it said of the tree it holds of the lane's.
 export type RemoteSeat = { runner: Runner, place: RemotePlace }
-
-/// Whether a whole-runner request keeps waiting for its warm runner: bounded at WARM_WAIT_MS.
-export fn whole_wait_for(warm: bool, waited_ms: int) -> bool { warm && waited_ms < WARM_WAIT_MS }
-
-/// Whether a runner's refusal is fatal: only when it is the one runner this seeker was told to use.
-export fn refusal_fatal(only: RemoteName?, name: RemoteName) -> bool { only != null && only! == name }
-
-/// How long a runner on which this lane's own run stands is asked again before another is looked for, in milliseconds: its runs
-/// may follow one another there for as long as a whole landing.
-export const BUSY_WAIT_MS = 20000
-
-/// How long the one runner a run was told is waited for, in milliseconds: who told it may ask another by then.
-export const ONLY_WAIT_MS = 600000
-
-/// Whether a Busy answer is waited out: on the one runner named for as long as that is waited for, `most_ms`, else for a while.
-export fn busy_wait(
-    only: RemoteName?,
-    name: RemoteName,
-    waited_ms: int,
-    most_ms: int = ONLY_WAIT_MS,
-) -> bool { waited_ms < if refusal_fatal(only, name) { most_ms } else { BUSY_WAIT_MS } }
-
-/// Why the one runner `only` is waited for no longer, after `waited_ms` of `most_ms`; nothing where it still is, or none was named.
-export fn only_given_up(only: RemoteName?, waited_ms: int, most_ms: int = ONLY_WAIT_MS) -> string {
-    if only == null || waited_ms < most_ms { return "" }
-    "${only!.of} was not free${if most_ms == 0 { "" } else { " within ${most_ms / 60000} min" }}, and is waited for no longer"
-}
-
-/// How long a runner that could not take a run as it stood is passed over, in milliseconds: its disk may be cleared, its lane
-/// gone, or another stand by its name, by then.
-export const PASSED_FOR_MS = 60000
-
-/// A runner passed over, and until when.
-export type RemotePassed = { name: RemoteName, until_ms: int }
-
-/// Whether `name` is passed over at `now`.
-export fn passed_over(passed: List<RemotePassed>, name: RemoteName, now: int) -> bool {
-    passed.any((p) -> p.name == name && now < p.until_ms)
-}
-
-/// How long a runner stands left to a run that waits for a whole one, in milliseconds: one that does not ask there by then
-/// waits elsewhere.
-export const LEFT_FOR_MS = 20000
-
-/// Whether a run of `room` leaves the runner `name` at `now` to one of the `waiting` runs of this process that look for a whole one:
-/// no more are left than wait, `left` those that are, and none by a run told its runner.
-export fn left_to_whole(
-    name: RemoteName,
-    room: RemoteRoom,
-    only: RemoteName?,
-    waiting: int,
-    left: List<RemotePassed>,
-    now: int,
-) -> bool {
-    waiting > 0 &&
-        !room.is_whole() &&
-        only == null &&
-        (left.length < waiting && !left.any(it.name == name) || passed_over(left, name, now))
-}
-
-/// Whether a Full answer is waited out: only a waiting ask (not the direct wave), a whole room, and a warm home.
-export fn full_wait(room: RemoteRoom, wait_busy: bool, warm: bool, waited_ms: int) -> bool {
-    wait_busy && room.is_own() && whole_wait_for(warm, waited_ms)
-}
-
-/// The seconds a place for `room` must leave on the runner after its run.
-export fn needed_left_s(room: RemoteRoom) -> int {
-    if room.is_own() { WHOLE_LEFT_SECS } else { SHARE_LEFT_SECS }
-}
-
-/// The disk a runner must have free to be given a run of `room`, in MB: a compiler built whole and its proof fill 14 GB, and
-/// below the least the runner lets go of what no lane uses before it takes a run. A share needs the runner's own `floor`, which
-/// it says itself; one that builds a compiler for others what the last build of one took, and no less than judging by it does.
-export fn needed_disk_mb(room: RemoteRoom, floor: int? = null) -> int {
-    match room {
-        .Share -> floor ?? 0,
-        .Helper -> HELPER_DISK_MB,
-        .Left(mb) -> mb,
-        .Maker -> maker_disk_mb(maker_took().get(), floor),
-        .Whole -> WHOLE_DISK_MB,
-    }
-}
-
-/// The disk a runner must have free to build a compiler for others, in MB, `took` being what the last such build took.
-export fn maker_disk_mb(took: int?, floor: int?) -> int { [HELPER_DISK_MB, (took ?? 0) + (floor ?? 0)].max()! }
-
-/// Where this machine keeps what the last compiler built for others took of a runner's disk, in MB.
-fn maker_took_path() -> string? { joined_path(Runner.home_here() catch { return null }, "maker.took") }
-
-/// That, read once; none where no build said it.
-once fn maker_took() -> Cell<int?> { Cell.new(parse_int((text_at(maker_took_path() ?? "") ?? "").trim())) }
-
-/// `mb` kept as that.
-export fn maker_took_said(mb: int) {
-    maker_took().set(mb)
-    let path? = maker_took_path() else { return }
-    let _ = kept_or_told(path, "${mb}")
-}
-
-/// Whether the next place on the runner that says `status` is another lane's than `lane`'s.
-export fn promised_away(status: RemoteStatus, lane: RemoteLaneId?) -> bool { !(status.promised ?? "").is_empty() && status.promised != lane?.of }
-
-/// Whether the runner that says `status` has too little disk for a run of `room` and is ended for another: only where no lane is on it, and
-/// none was for `LANE_GONE_SECS`, since one between two runs still wants what lies there. One that does not say is left.
-export fn spent_disk(status: RemoteStatus?, room: RemoteRoom) -> bool {
-    let s? = status else { return false }
-    s.lanes.is_empty() && !s.leaving && !has_disk(s, room) && s.idle_s ?? 0 >= LANE_GONE_SECS
-}
-
-/// Whether the disk of the runner that says `status` has room for a run of `room`; one that does not say has.
-export fn has_disk(status: RemoteStatus, room: RemoteRoom) -> bool { status.disk_mb == null || status.disk_mb! >= needed_disk_mb(room, status.floor_mb) }
-
-/// Why `status` cannot hold a run of `room`, or empty where it can; unknown status, or a life a runner still starting has
-/// not yet written, is allowed through, and the runner's own place answer waits it out.
-export fn not_placeable(status: RemoteStatus?, room: RemoteRoom) -> string {
-    let s? = status else { return "" }
-    if s.leaving { return "it is leaving and takes no more runs" }
-    let need = needed_left_s(room)
-    if s.left_s != null && s.left_s! < need { return "${s.left_s!} s left, needs ${need} s" }
-    if !has_disk(s, room) { return "runner disk full (${s.disk_mb!} MB free, needs ${needed_disk_mb(room, s.floor_mb)} MB)" }
-    ""
-}
-
-/// Whether a whole-runner claim for another runner is let go because this worker has a standing warm home.
-export fn keeps_home(room: RemoteRoom, home: RemoteName?, claimed: RemoteName) -> bool {
-    room.is_own() && home != null && claimed != home!
-}
-
-/// Whether a whole-runner claim is let go to wait for `home` as well as `keeps_home` says: only where `home` is linked
-/// here, never for a home whose ref merely stands while nothing answers there.
-export fn waits_home(room: RemoteRoom, home: RemoteName?, claimed: RemoteName, home_linked: bool) -> bool {
-    keeps_home(room, home, claimed) && home_linked
-}
 
 /// Whether a runner's host protocol is one this driver can drive; an old host answers none, 0.
 export fn protocol_ok(answered: int, needed: int) -> bool {
@@ -467,195 +136,8 @@ export fn stale_release(answered: int, needed: int, lanes: List<RemoteHolds>) ->
     !protocol_ok(answered, needed) && lanes.is_empty()
 }
 
-/// The runner a worker asks first: an explicit `--on`, else its own worker home, else the lane's last.
-export fn first_home(only: RemoteName?, worker_home: RemoteName?, lane_home: RemoteName?) -> RemoteName? {
-    only ?? worker_home ?? lane_home
-}
-
-/// The home this worker may offer before any queue request: an explicit `--on`, else this worker's own last runner,
-/// never another worker's home (a whole lane's shared tree is the fallback only for ordering and warm-wait rules).
-export fn own_home_of(only: RemoteName?, worker_home: RemoteName?) -> RemoteName? { only ?? worker_home }
-
-/// Whether the warm home is offered before any queue request: held open in this driver, or standing so it is dialled now.
-export fn home_offered(linked: bool, standing: bool) -> bool { linked || standing }
-
-/// Whether the home's dial answered: an error reading it is not an answer, since the home is only an optimization and the
-/// queue is always there.
-export fn home_answered(reached: Result<bool, string>) -> bool {
-    match reached { .Ok(yes) -> yes, .Err(_) -> false }
-}
-
-/// One direct status dial of a standing runner: whether it answered free, when it answered, and whether its next place is
-/// promised to the lane that asked, and how soon it builds, the soonest the least.
-export type RemoteDial = { name: RemoteName, free: bool, at_ms: int, roomy: bool = false, wide: bool = false, mine: bool = false, pace: int = 1, spare: bool = true }
-
-/// `names` by whether each has the disk to spare for what comes after its run, and then by how soon it builds, as `dials` say, those alike in
-/// the order they had.
-export fn swift_first(names: List<RemoteName>, dials: List<RemoteDial>) -> List<RemoteName> {
-    names.sorted_by_key((n) -> dials.find(it.name == n)?.turn() ?? 1)
-}
-
-impl RemoteDial {
-    /// Its turn among those that would do, the least first.
-    fn turn() -> int { if self.spare { self.pace } else { self.pace + SLOWEST + 1 } }
-}
-
-/// The most `RemoteStatus.pace` says.
-const SLOWEST: int = 2
-
-/// Whether the runner that says `status` has room for a landing's table past what a proof there fills; one that does not say has.
-fn spares_table(status: RemoteStatus?) -> bool { status?.disk_mb == null || status!.disk_mb! >= WHOLE_DISK_MB + TABLE_DISK_MB }
-
-/// The disk a runner of a run's own must have free, and the least a runner nobody is on may stand with, in MB.
-export const WHOLE_DISK_MB: int = 18432
-
-/// The disk a runner must have free to judge its share of a suite by a compiler handed to it, in MB.
-export const HELPER_DISK_MB: int = 12288
-
-/// The disk the put of what a proof left takes on its runner, in MB: what its root holds, compacted, and that packed.
-export const PUT_DISK_MB: int = 8192
-
-/// The disk a landing's table takes on the runner whose proof left the after, in MB: the before laid, and what both build.
-export const TABLE_DISK_MB: int = 13312
-
-/// How long after its last run a lane is taken to be gone from a runner, in seconds.
-export const LANE_GONE_SECS: int = 600
-
-/// Whether a runner can take a place of `room` for `lane` now: nothing on it, its next place promised to no other, and its life and
-/// disk above the floors.
-export fn runner_free(
-    status: RemoteStatus?,
-    room: RemoteRoom,
-    held_by: RemoteToken? = null,
-    lane: RemoteLaneId? = null,
-) -> bool {
-    status != null &&
-        !promised_away(status!, lane) &&
-        status!.lanes.all(held_by != null && it.run == held_by!.of) &&
-        not_placeable(status, room).is_empty()
-}
-
-/// The names of the direct dials that answered free, the first to answer first; ties keep the order asked.
-export fn free_dials(dials: List<RemoteDial>) -> List<RemoteName> {
-    dials.filter(it.free).sorted_by_key((d) -> d.at_ms).map(it.name)
-}
-
-/// A runner that did not answer the reaper, and when it was first seen silent.
-export type RemoteSilence = { name: RemoteName, since_ms: int }
-
-/// What one reaper dial heard from one name.
-export type RemoteAnswer = { name: RemoteName, answered: bool }
-
-/// What a reaper round keeps of the silent names, and which names it forgets.
-export type RemoteReap = { kept: List<RemoteSilence>, forget: List<RemoteName> }
-
-/// The standing names the reaper dials: still wanted, not this seeker's own, not avoided, and with no open connection.
-export fn reap_names(
-    wanted: List<RemoteName>,
-    standing: List<RemoteName>,
-    taken: List<RemoteName>,
-    avoid: List<RemoteName>,
-    linked: List<RemoteName>,
-) -> List<RemoteName> {
-    [n for n in wanted if standing.contains(n) && !linked.contains(n) && !taken.contains(n) && !avoid.contains(n)]
-}
-
-/// What a round of `heard` answers makes of the `silent` names at `now`, keeping only names still in `standing`: a
-/// name forgotten elsewhere and re-pushed by grown() starts fresh, never inheriting an older silence. An answer clears
-/// the name, a silence stands from its first turn, and a name silent past GONE_AFTER is forgotten and let go.
-export fn reaped(
-    silent: List<RemoteSilence>,
-    standing: List<RemoteName>,
-    heard: List<RemoteAnswer>,
-    now: int,
-) -> RemoteReap {
-    mut kept = silent.filter((s) -> standing.contains(s.name))
-    mut forget: List<RemoteName> = []
-    for h in heard {
-        if h.answered {
-            kept = kept.filter(it.name != h.name)
-            continue
-        }
-        let before = kept.find(it.name == h.name)
-        let since = before?.since_ms ?? now
-        if before == null { kept.push(RemoteSilence { name: h.name, since_ms: since }) }
-        if now - since > secs(GONE_AFTER).ms() {
-            forget.push(h.name)
-            kept = kept.filter(it.name != h.name)
-        }
-    }
-    RemoteReap { kept: kept, forget: forget }
-}
-
-/// Whether a connection to `name` is held open here.
-fn linked_name(name: RemoteName) -> bool {
-    match Runner.named(name) { .Ok(r) -> r.linked(), .Err(_) -> false }
-}
-
-/// One reaper dial to `name`, bounded by DIAL_SECS: whether it answered and now holds an open connection.
-fn reap_dialed(name: RemoteName) -> RemoteAnswer {
-    let runner = match Runner.named(name) {
-        .Ok(r) -> r,
-        .Err(_) -> { return RemoteAnswer { name: name, answered: false } },
-    }
-    let answered = match runner.reached(secs(DIAL_SECS)) { .Ok(yes) -> yes, .Err(_) -> false }
-    RemoteAnswer { name: name, answered: answered }
-}
-
-/// How often a run that waits for a runner says for what, in seconds.
-const WAIT_TOLD_S = 60
-
-/// What a run of `room` waits for, `minutes` long: `only` where it is one runner, else one of the `standing` that has what the
-/// run needs, by what each said when it was dialled.
-export fn waits_told(
-    room: RemoteRoom,
-    only: RemoteName?,
-    dials: List<RemoteDial>,
-    standing: int,
-    minutes: int,
-) -> string {
-    if only != null { return "waits for ${only!.of}, which is ${if standing == 0 { "not up" } else { "taken" }}, ${minutes} min" }
-    let roomy = dials.filter(it.roomy)
-    let free = roomy.filter(it.free).length
-    let what = if room.is_own() { "a runner of its own with ${needed_disk_mb(room) / 1024} GB free" } else { "a place on a runner" }
-    "waits for ${what}: ${roomy.length} of ${standing} have it, ${if free == 0 { "all taken" } else { "${free} not taken" }}, ${minutes} min"
-}
-
 /// Where this machine keeps why it ended the runner `name`, for the lanes that had it last.
 fn ended_note(home: string, name: RemoteName) -> string { joined_path(home, "ended/${name.of}") }
-
-/// How long after one runner is ended for want of disk this process ends no other, in milliseconds: a run looks at many at once,
-/// and wants one.
-export const ENDS_EVERY_MS = 20000
-
-once fn ended_last() -> Cell<int> { Cell.new(-ENDS_EVERY_MS) }
-
-/// Whether one more may be ended at `now`, in milliseconds, where the last was at `last`: said as taken where it may.
-export fn end_taken(last: Cell<int>, now: int) -> bool {
-    if now - last.get() < ENDS_EVERY_MS { return false }
-    last.set(now)
-    true
-}
-
-/// How long a runner asked to clear its disk is waited for before it is ended, and how long that ask counts, in seconds.
-export const CLEARS_SECS = 90
-export const CLEARED_SECS = 1800
-
-/// What is done of a runner whose disk is too full for what is asked of it.
-export enum RemoteFull {
-    /// It is asked to clear first.
-    Clears
-    /// It is clearing.
-    Waits
-    /// It cleared, and that was too little.
-    Ends
-}
-
-/// What is done at `now` of a too full runner asked at `asked` to clear, none where it was not, in seconds.
-export fn full_next(asked: int?, now: int) -> RemoteFull {
-    let at? = asked else { return .Clears }
-    if now - at >= CLEARED_SECS { .Clears } else if now - at >= CLEARS_SECS { .Ends } else { .Waits }
-}
 
 /// One direct status dial to `name`, bounded by DIRECT_DIAL_MS: free only when it answered free; when it answered tells
 /// the first-answer race.
@@ -714,7 +196,9 @@ export once fn lands_here() -> Cell<bool> { Cell.new(false) }
 /// How many taken runners a landing has the next place of promised to it at once, so the first of them to be free is its own, how
 /// long a promise stands, in seconds, and how often it is said again.
 export const PROMISED = 8
+
 const PROMISED_S = 60
+
 const PROMISED_AGAIN_MS = 20000
 
 /// Those of `names` that `gives` a place, `most` of them: one that does not is passed over for the next, until four times as many were asked.
@@ -753,79 +237,20 @@ export fn landing_announced(lane: RemoteLaneId) -> Result<RemoteName, string> {
     fail "no runner of ${names.length} has ${WHOLE_DISK_MB} MB free and a next place to give"
 }
 
-/// How many of one process look at once for a place of one room.
-export const SEEKERS = 4
+export once fn share_seekers() -> Cell<int> { Cell.new(0) }
 
-once fn share_seekers() -> Cell<int> { Cell.new(0) }
+export once fn helper_seekers() -> Cell<int> { Cell.new(0) }
 
-once fn helper_seekers() -> Cell<int> { Cell.new(0) }
-
-once fn whole_seekers() -> Cell<int> { Cell.new(0) }
+export once fn whole_seekers() -> Cell<int> { Cell.new(0) }
 
 /// The runners this process's other runs left to those that look for a whole one, until one of these asks there.
 once fn left_runners() -> Cell<List<RemotePassed>> { Cell.new([]) }
 
-/// How many of this process look for a place of `room` now. A room's own, so none waits behind those that look for more.
-fn seekers_in(room: RemoteRoom) -> Cell<int> {
-    match room {
-        .Share -> share_seekers(),
-        .Helper or .Maker or .Left(_) -> helper_seekers(),
-        .Whole -> whole_seekers(),
-    }
-}
+export once fn share_line() -> Cell<List<RemoteInLine>> { Cell.new([]) }
 
-/// One in line for a place: whose, the work its round has left for one more runner, in milliseconds, and whether it may have
-/// one now, by the runners its own run holds.
-type RemoteInLine = { token: RemoteToken, left: fn() -> int, may: fn() -> bool }
+export once fn helper_line() -> Cell<List<RemoteInLine>> { Cell.new([]) }
 
-once fn share_line() -> Cell<List<RemoteInLine>> { Cell.new([]) }
-
-once fn helper_line() -> Cell<List<RemoteInLine>> { Cell.new([]) }
-
-once fn whole_line() -> Cell<List<RemoteInLine>> { Cell.new([]) }
-
-/// Those of this process in line to look for a place of `room`.
-fn line_of(room: RemoteRoom) -> Cell<List<RemoteInLine>> {
-    match room {
-        .Share -> share_line(),
-        .Helper or .Maker or .Left(_) -> helper_line(),
-        .Whole -> whole_line(),
-    }
-}
-
-/// Why one that looks for a place stops: the others of its round did what was left meanwhile.
-export const NOTHING_LEFT = "nothing is left to do on one more runner"
-
-/// How often a runner being made ready is held against what its round has left.
-const LEFT_LOOKED = ms(50)
-
-/// What `work` answers, or nothing left where its round comes to have none `left` before: it is let go of then, not waited for.
-export fn while_left<T>(left: fn() -> int, work: fn() -> Result<T, string>) -> Result<T, string> {
-    let over: Cell<bool> = Cell.new(false)
-    let doing = spawn worked_until(over, work)
-    while !over.get() {
-        if left() == 0 {
-            doing.cancel()
-            fail NOTHING_LEFT
-        }
-        sleep(LEFT_LOOKED)
-    }
-    doing.await
-}
-
-/// `work`, and `over` once it ended, however it did.
-fn worked_until<T>(over: Cell<bool>, work: fn() -> Result<T, string>) -> Result<T, string> {
-    defer over.set(true)
-    work()
-}
-
-/// Whose turn it is of those that have `left` to do: the one with the most, the first come of two alike.
-export fn next_in_line(left: List<int>) -> int { left.index_of(left.max() ?? 0) }
-
-/// What each more runner of a round has to do where it has `left` and `beside` runners are at it.
-export fn left_for_one_more(left: int, beside: int) -> int {
-    if left <= 0 { 0 } else { [left / (beside + 1), 1].max()! }
-}
+export once fn whole_line() -> Cell<List<RemoteInLine>> { Cell.new([]) }
 
 /// Takes one of the direct dial slots, waiting while they are full.
 fn dial_take() {
