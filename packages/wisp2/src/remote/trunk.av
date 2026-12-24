@@ -5,7 +5,7 @@ use @std.io.{read_bytes}
 use @std.meta.{source}
 use @std.path.{joined_path}
 use @std.text.{parse_int}
-use @std.time.{Duration, ms, now_ns, secs}
+use @std.time.{Duration, ms, now_ms, now_ns, secs, sleep}
 use commands.steps.{git_said_over, printed, tenths, tree_root}
 use remote.github.{RemoteName}
 use remote.room.{RemoteStore}
@@ -298,6 +298,49 @@ impl TrunkFollow {
     }
 }
 
+/// The compiler of one commit waited for, where a run can go on with no other: how it stands, how it is begun where it is missing, and
+/// how the wait is said, at once and then every `told_ms`.
+export type TrunkComing = {
+    called: string,
+    on: RemoteName,
+    stands: fn() -> Result<TrunkStanding, string>,
+    begins: fn() -> Result<string, string>,
+    says: fn(string),
+    looked_ms: int = 2000,
+    told_ms: int = 30000,
+    most_ms: int = 900000,
+}
+
+impl TrunkComing {
+    /// How long it took to stand, in milliseconds; or why it does not: it did not build, its runner knows of none, or it did not come
+    /// in `most_ms`.
+    fn comes() -> Result<int, string> {
+        let began = now_ms()
+        mut told = 0
+        mut known = false
+        while true {
+            let head = (self.stands()?).head
+            match head {
+                .Stands -> { return .Ok(now_ms() - began) },
+                .Failed(log) -> { fail "${self.called} did not build on ${self.on.of} (${log})" },
+                .Missing -> { let _ = self.begins()? },
+                .Building or .Put -> {},
+                // one answer that did not come is no answer; none at all is a runner that has no such store
+                .Unknown -> { if !known { fail "${self.on.of} predates the store of ${self.called}" } },
+            }
+            known = true
+            let waited = now_ms() - began
+            if waited >= self.most_ms { fail "${self.called} did not come on ${self.on.of} in ${self.most_ms / 1000} s" }
+            if waited >= told * self.told_ms {
+                self.says("waits for ${self.called}, ${waited / 1000} s so far")
+                told = waited / self.told_ms + 1
+            }
+            sleep(ms(self.looked_ms))
+        }
+        .Ok(0)
+    }
+}
+
 /// How long a runner is given to say how the trunk stands there, how long to wait there for one the pool lays, past the
 /// time its script takes for it, and how many lines of a failed build's log are shown.
 const ASKED_WITHIN = 20
@@ -343,6 +386,22 @@ impl Runner {
         let standing = trunk_standing_of(printed(asked) catch "")
         if standing.gives(head) { self.said("waited ${tenths(now_ns() - began)} for the trunk's compiler") }
         .Ok(standing)
+    }
+
+    /// The compiler of `commit` standing here, begun where it is missing and waited for: what is judged beside that commit is judged by
+    /// no other. `holds` keeps the run's place each time the wait is said.
+    fn trunk_had(commit: WispCommit, holds: fn() -> int = () -> 0) -> Result<int, string> {
+        TrunkComing {
+            called: "the trunk's compiler of ${commit.short()}",
+            on: self.name,
+            stands: () -> self.trunk_asked(commit),
+            begins: () -> self.trunk_begun(commit),
+            says: (words) -> {
+                self.said(words)
+                let _ = holds()
+            },
+        }
+            .comes()
     }
 
     /// How the trunk's compiler of `head` stands here, and what a line is given; a host that refuses the ask predates it,
