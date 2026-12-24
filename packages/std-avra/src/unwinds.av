@@ -1,7 +1,241 @@
-//! A CALL THROUGH A VALUE MAY UNWIND: its callee is not known where it is lowered, so in a program that can cancel the
-//! running task's unwinding flag is read after it.
-use @std.ir.{Reg}
-use lowers.{AvraLowering}
+//! WHO MAY LEAVE AT A CANCEL: a body that hears one — waiting in a row, turning a loop, calling a value, or running a body
+//! that does — leaves there with nothing worked out, so whoever ran it tests for that before it reads the answer.
+//!
+//! THE LAW IS HELD TWICE: every call is tested by what the body it calls says here (`AvraLowering.leaves`), and a body that
+//! holds a test and is not said to leave here is refused, so a new way to wait cannot be added untold.
+//!
+//! COST: one load and one branch a call of a body that may leave, or through a value; nothing for any other, nor in the entry
+//! file of a program that reaches no task.
+use @std.engine.encoding.{Encoded}
+use @std.engine.marks.{least, question, whole}
+use @std.ir.{Ins, Reg, RtFlag, rt_waits}
+use @std.syntax.{FN, SyntaxHead, SyntaxRuleId, SyntaxTree}
+use avra.{parse_avra_rule_id_produce_, parse_avra_rule_id_spawn_, parse_avra_rule_id_within_}
+use calls.{AvraCallee}
+use features.asset.lowers.{is_provided}
+use features.ctxs.parks.{AvraBodyCalls, AvraReach}
+use features.lists.planning.{PLANS_ALL}
+use items.{
+    AvraCause,
+    AvraItemKind,
+    AvraSourceFile,
+    AvraSymbol,
+    AvraVoice,
+    avra_home_of,
+    avra_lowering,
+}
+use lowers.{AvraLowering, waiting_rules, waits_of}
+use members_known.{AvraLayers as KnownLayers}
+use names.{avra_resolved}
+use package.{AvraPackage, body_calls_of, defining}
+use tasks_held.{TASK}
+use types.{AvraLayers, SUPPLY}
+use walks.{walked}
+
+/// The row a loop's back edge hears a cancel in.
+export const TICK: string = "avra_tick_cold"
+
+/// The row `row` waited in at the node `at`.
+@Encoded
+type AvraWaitAt = { at: int, row: string }
+
+/// The declaration `symbol` names, read at the node `at`, that a read may run: a value the process keeps, a type's defaults.
+@Encoded
+type AvraRunAt = { at: int, symbol: AvraSymbol }
+
+/// What the nodes of a definition wait in that no call site of it names: rows, and declarations a read runs.
+@Encoded
+type AvraWaits = { rows: List<AvraWaitAt>, runs: List<AvraRunAt> }
+
+/// What one body waits in, and what it calls.
+type AvraWaiting = { rows: List<string>, calls: AvraBodyCalls, runs: List<AvraReach> }
+
+impl AvraWaiting {
+    /// Whether it runs a body its text does not name: a value of fn type called, or a kind's `provide`.
+    fn runs_unnamed() -> bool {
+        self.calls.closure ||
+            self.calls.defined.any((r) -> is_provided(AvraCallee.Defined(r.symbol)))
+    }
+
+    /// Whether a body it runs — called, or run by a read — answers `test`.
+    fn any_run(test: fn(AvraReach) -> bool) -> bool { self.calls.defined.any(test) || self.runs.any(test) }
+}
+
+export impl AvraPackage {
+    /// Whether the body `symbol` names, as this package reads it, may leave at a cancel: where it — or a body it runs — waits
+    /// in a row, turns a loop, holds a task its frame joins, or calls a value of fn type.
+    @least
+    fn parks(symbol: AvraSymbol) -> bool {
+        let w = self.waits_and_calls(symbol)
+        w.runs_unnamed() ||
+            !w.rows.is_empty() ||
+            w.any_run((r) -> AvraPackage { name: r.package }.parks(r.symbol))
+    }
+
+    /// Whether the body `symbol` names, as this package reads it, reaches a wait of its own: where it — or a body it runs —
+    /// waits in a row or holds a task its frame joins. A loop is none, nor a value of fn type called: a deferred body, whose
+    /// run no cancel cuts, may do both.
+    @least
+    fn waits(symbol: AvraSymbol) -> bool {
+        let w = self.waits_and_calls(symbol)
+        w.rows.any(it != TICK) || w.any_run((r) -> AvraPackage { name: r.package }.waits(r.symbol))
+    }
+
+    /// What the body `asked` names waits in and calls: that fn's own nodes, or its whole definition's where it is no fn. An
+    /// `@unbroken` fn's loops hear nothing. A trait's default is one body, whatever the trait is filled with. What no
+    /// definition declares may run any body, and so may a set a comprehension walks a lookup of.
+    fn waits_and_calls(asked: AvraSymbol) -> AvraWaiting {
+        let symbol = if defining(asked, self.name).is_empty() { asked with { filled: [] } } else { asked }
+        let calls = body_calls_of(AvraReach { symbol: symbol, package: self.name })
+        let own = calls with { defined: calls.defined.map((r) -> r with { symbol: body_of(r.symbol) }) }
+        let kept = calls.contexts.map((s) -> AvraReach { symbol: s, package: self.name })
+        let waited = calls.rows.filter(rt_waits)
+        let unnamed = AvraWaiting { rows: waited, calls: own with { closure: true }, runs: kept }
+        let d? = defining(symbol, self.name).first() else { return unnamed }
+        let owner = AvraPackage { name: d.package }
+        let texts = owner.definition_texts(d)
+        let named = symbol.member ?? symbol.head?.name() ?? ""
+        if owner.definition_marked(d.file, texts, PLANS_ALL).contains(named) { return unnamed }
+        let all = owner.waits_written(d.file, texts)
+        if all.rows.is_empty() && all.runs.is_empty() { return AvraWaiting { rows: waited, calls: own, runs: kept } }
+        let t = owner.typed_file(d.file, texts).meant.tree
+        let f = owner.fn_of(d, symbol, t)
+        let from = if f == null { -1 } else { f!.f.at - t.size(f!.f.at) }
+        let to = if f == null { t.count() } else { f!.f.at }
+        let deaf = f != null && owner.definition_unbroken_names(d.file, texts).contains(named)
+        AvraWaiting {
+            rows: [w.row for w in all.rows if w.at > from && w.at <= to && !(deaf && w.row == TICK)]
+                .concat(waited),
+            calls: own,
+            runs: [AvraReach { symbol: r.symbol, package: d.package } for r in all.runs if r.at > from && r.at <= to]
+                .concat(kept),
+        }
+    }
+
+    /// What the definition made of the item texts `texts` of the file `file` waits in that no call site of it names: the rows
+    /// each rule standing at a node is marked to wait in, a source pulled, and each declaration a read of its name runs.
+    @question
+    @whole("a definition is typed by all its texts, and what it waits in is read off that")
+    fn waits_written(file: AvraSourceFile, texts: List<string>) -> AvraWaits {
+        let read = self.typed_file(file, texts)
+        let t = read.meant.tree
+        let layers = self.file_layers(file)
+        let heads = [h! for _e, ty in read.types.at for h in [ty.head()] if h != null].distinct()
+        let supplies = heads.filter((h) -> layers.any(h, it.type_marks.has(SUPPLY)))
+        let pulled = [AvraWaitAt { at: e, row: TICK } for e, ty in read.types.at for h in [ty.head()] if h != null && supplies.contains(h!)]
+        AvraWaits { rows: rule_waits(t).concat(pulled), runs: self.runs_read(file, texts, t) }
+    }
+
+    /// Each read of the name of a declaration a read may run, in the tree `t` the item texts `texts` of the file `file`
+    /// make: where each stands is worked out only where they name one.
+    fn runs_read(file: AvraSourceFile, texts: List<string>, t: SyntaxTree) -> List<AvraRunAt> {
+        let layers = self.file_layers(file)
+        mut named: Map<string, List<AvraSymbol>> = {}
+        for name in self.names_read(file, texts) {
+            let run = self.run_by_reading(layers, self.head_in(file, name))
+            if !run.is_empty() { named.set(name, run) }
+        }
+        if named.is_empty() { return [] }
+        [AvraRunAt { at: r.reference.at, symbol: s } for r in avra_resolved(t) if r.signed() for s in named.get(r.reference.name) ?? []]
+    }
+
+    /// The declarations a read of the head `h` may run: its own, and that of each record it spreads (`..S`), whose defaults a
+    /// literal of `h` takes though `h` gives none.
+    fn run_by_reading(layers: AvraLayers, h: SyntaxHead) -> List<AvraSymbol> {
+        let kind = defining(run_under(h), self.name).first()?.item?.declared?.kind
+        if kind != null && !FIELDED.contains(kind!) { return if KEPT.contains(kind!) { [run_under(h)] } else { [] } }
+        [s for of in walked([h], layers.spread_heads).keys() for s in [run_under(of)] if !defining(s, self.name).is_empty()]
+    }
+
+    /// Whether a cancel may cut the code of the file `file`: never in a program's own entry where that program reaches no task
+    /// and no deadline. Any other file is read by programs its package does not know.
+    fn armed(file: AvraSourceFile) -> bool {
+        let path = file.origin().path()
+        self.entry_path() != path || self.tree_armed(file) || self.program_armed(path)
+    }
+
+    /// Whether the program whose entry is the file at `entry` reaches a task or a deadline: a `spawn`, a `produce` or a
+    /// `within`. A program that reaches none can hold no unwind.
+    @question
+    fn program_armed(entry: string?) -> bool {
+        [p for p in self.linked_packages(entry) for f in self.linked_files(p, entry) if AvraPackage { name: p }.tree_armed(f)]
+            .length > 0
+    }
+
+    /// Whether the file `file` holds a `spawn`, a `produce` or a `within`, read off its parsed tree: a name, a text or a
+    /// comment naming one is no such node.
+    @question
+    fn tree_armed(file: AvraSourceFile) -> bool {
+        self
+            .item_trees(file)
+            .any((t) -> (0..t.count()).any((e) -> ARMING.contains(t.rule_of(e) ?? -1)))
+    }
+}
+
+/// The rules that begin a task or a deadline.
+const ARMING: List<SyntaxRuleId> = [
+    parse_avra_rule_id_spawn_,
+    parse_avra_rule_id_produce_,
+    parse_avra_rule_id_within_,
+]
+
+/// The kinds of item whose value the process keeps, worked out by the first read of its name.
+const KEPT: List<AvraItemKind> = [
+    AvraItemKind.Const,
+    AvraItemKind.Collect,
+    AvraItemKind.Instance,
+    AvraItemKind.State,
+]
+
+/// The kinds of item that declare fields, whose defaults a literal runs: their own and those of each record they spread.
+const FIELDED: List<AvraItemKind> = [AvraItemKind.Type, AvraItemKind.Component]
+
+/// The declaration the head `h` names, as what a read of it runs.
+fn run_under(h: SyntaxHead) -> AvraSymbol { AvraSymbol { head: h, package: avra_home_of(h)?.package } }
+
+/// The rows each rule standing at a node of `t` waits in, by its `@rows` mark.
+fn rule_waits(t: SyntaxTree) -> List<AvraWaitAt> {
+    let l = avra_lowering()
+    let waiting = waiting_rules()
+    [AvraWaitAt { at: e, row: row } for e in 0..t.count() for r in [t.rule_of(e)] if r != null && waiting[r!] for row in waits_of(t.lowering_at(e, l)?.verb ?? "")]
+}
+
+export impl AvraLowering {
+    /// Whether a cancel may cut the body `symbol` names where it runs here.
+    fn hears(symbol: AvraSymbol) -> bool { self.armed && (self.parks)(body_of(symbol)) }
+
+    /// Whether a call of `symbol` is tested for a cancel its body left at: in a deferred body, for a wait of its own alone.
+    fn leaves(symbol: AvraSymbol) -> bool {
+        if self.cleaning == null { self.hears(symbol) } else { (self.waits)(body_of(symbol)) }
+    }
+
+    /// Whether the body tests for an unwind anywhere from its instruction `from` on: where it tests nowhere, none can begin there.
+    fn tests_since(from: int) -> bool { self.ins.get().drop(from).any((i) -> match i { .FlagRead(_, f) -> f == RtFlag.Unwinding, rest -> false }) }
+
+    /// Why the body being lowered may hold no unwind test: its callers are not told it leaves, and would read an answer it
+    /// never worked out — the compiler's own defect. None where they are, nor for one run through a value alone, whose every
+    /// call is tested.
+    fn untold_leaving() -> AvraVoice? {
+        let own? = self.definer else { return null }
+        let told = if own.into == null {
+            !own.lambdas.is_empty() || own.value || own.dispatched != null || (self.parks)(body_of(own))
+        } else {
+            RUN_AS_VALUES.contains(own.head)
+        }
+        if told { return null }
+        AvraVoice {
+            said: "`${own.spelled()}` may leave at a cancel, and its callers are not told so",
+            cause: AvraCause.Defect,
+        }
+    }
+}
+
+/// The heads whose value is made to fill a seat of another type by a closure made around it, whose every call is tested as any
+/// value's is. A value of any other head is made anew by a call no test follows.
+const RUN_AS_VALUES: List<SyntaxHead?> = [FN, TASK]
+
+/// The body a file writes that `s` is code of: its filling, its closures and the code made around it aside.
+fn body_of(s: AvraSymbol) -> AvraSymbol { s.declaring() with { args: [], lambdas: [], value: false, into: null, ran: false, dispatched: null } }
 
 /// `v`, after the running task's unwinding flag is read where the call at `e` is through a value: its callee is not
 /// known here, so outside a deferred body, in a program that can cancel, it may reach a cancel point. It parks

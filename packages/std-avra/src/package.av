@@ -28,9 +28,7 @@ use avra.{
     AVRA,
     avra_printer,
     AvraFn_,
-    parse_avra_rule_id_spawn_,
     parse_avra_rule_id_table_,
-    parse_avra_rule_id_within_,
     parse_avra_rule_id_worded,
     parsed,
     parsed_with,
@@ -99,7 +97,6 @@ use features.ctxs.parks.{
     AvraReach,
     body_calls,
     body_reaches,
-    parks_here,
     reads_here,
     reads_it_here,
     rows_called,
@@ -159,7 +156,6 @@ use items.{
     instance_binding,
     state_binding,
     statements,
-    fns_held,
     AvraDeclared,
     AvraSpan,
     AvraImport,
@@ -208,6 +204,7 @@ use names_apart.{AvraPackage as NamedPackage}
 use run_order.{in_file_order, in_run}
 use walks.{walked}
 use passing.{AvraPackage as PassingPackage}
+use unwinds.{AvraPackage as UnwindsPackage}
 use instance_homes.{AvraPackage as HomesPackage, home_layer}
 use types.{
     directory_of,
@@ -1950,45 +1947,17 @@ impl AvraPackage {
     ) -> AvraPiece {
         let own = self.resolution(file, texts, null)
         let over = if instance == null { own } else { self.resolution(file, texts, instance) }
-        let sites = own.sites.concat(over.sites)
         avra_piece(
             self.lowering_read(file, texts),
             self.piece_seen(file, texts, instance, linking, (s) -> self.structural_reads(s), item),
             instance,
             own,
             over,
-            [s.node for s in sites if self.site_parks(s.resolved.reaches())]
-                .concat(self.once_parked(file, texts, own.sites)),
-            (e) -> sites.any((s) -> s.node == e && self.site_waits(s.resolved.reaches())),
             self.framed(over.sites),
             self.sets_unread(file, texts, over.sites),
             entry,
-            armed: self.tree_armed(file) || self.program_armed(linking?.path),
+            armed: self.armed(file),
         )
-    }
-
-    /// Whether the program whose entry is the file at `entry` reaches a task or a deadline: a `spawn` or a `within`.
-    /// A program that reaches neither can hold no unwind, so no call through a value can land one there. A token of the
-    /// source is read, never its text, so a comment or a text naming `spawn` does not arm it.
-    @question
-    fn program_armed(entry: string?) -> bool {
-        [p for p in self.linked_packages(entry) for f in self.linked_files(p, entry) if AvraPackage { name: p }.tree_armed(f)]
-            .length > 0
-    }
-
-    /// Whether the file `file` holds a `spawn` or a `within`, read off its parsed tree: a name, a text or a comment naming
-    /// one is no such node.
-    @question
-    fn tree_armed(file: AvraSourceFile) -> bool {
-        self
-            .item_trees(file)
-            .any(
-                (t) -> (0..t.count())
-                    .any(
-                        (e) -> t.rule_of(e) == parse_avra_rule_id_spawn_ ||
-                            t.rule_of(e) == parse_avra_rule_id_within_,
-                    ),
-            )
     }
 
     /// The lambdas whose bodies, among the call sites `sites`, can read a context — each by its node: what carries the
@@ -2035,63 +2004,6 @@ impl AvraPackage {
             reads_here,
             (r: AvraReach) -> AvraPackage { name: r.package }.reads_context(r.symbol),
         )
-    }
-
-    /// Whether a call reaching `c` is tested for its fn parking the running task. A row and a verb are tested where they
-    /// are lowered, by the rows they call; a closure's callee is not known here, so its call is tested nowhere.
-    fn site_parks(c: AvraCallee?) -> bool {
-        let callee? = c else { return false }
-        match callee {
-            .Defined(s) -> self.parks(s),
-            .Chosen(members) -> members.any((s) -> self.parks(s)),
-            .Row(_) or .Verb(_, _) or .Closure or .Dispatched(_, _) or .Context(_) -> false,
-        }
-    }
-
-    /// The `once fn`s of the file `file` whose body parks, each by its declaration's node: the call of its first run is
-    /// tested as a call of a fn that parks is — the fn its body's own calls, among `sites`, are made from.
-    fn once_parked(file: AvraSourceFile, texts: List<string>, sites: List<AvraCallSite>) -> List<
-        int,
-    > {
-        let t = self.typed_file(file, texts).meant.tree
-        [f.at for s in statements(t) for f in fns_held(s.decl()) if f.kept() != null && self.body_parks(t, f.at, sites)]
-    }
-
-    /// Whether the fn declared at node `at` of `t` parks: the fn any call among `sites` made inside it is made from, the
-    /// closures that call stands in aside — none where its body makes no call.
-    fn body_parks(t: SyntaxTree, at: int, sites: List<AvraCallSite>) -> bool {
-        let caller? = sites.find((s) -> s.node > at - t.size(at) && s.node < at)?.caller else { return false }
-        self.parks(caller with { lambdas: [] })
-    }
-
-    /// Whether a call reaching `c` reaches a wait of its own, not only through a value of fn type: a row and a verb are
-    /// tested where they are lowered, so only a fn's own body is read here.
-    fn site_waits(c: AvraCallee?) -> bool {
-        let callee? = c else { return false }
-        match callee {
-            .Defined(s) -> self.waits(s),
-            .Chosen(members) -> members.any((s) -> self.waits(s)),
-            .Row(_) or .Verb(_, _) or .Closure or .Dispatched(_, _) or .Context(_) -> false,
-        }
-    }
-
-    /// Whether the fn `symbol` names, as this package reads it, can park the running task: where its body — or a fn it
-    /// reaches — waits in a row, holds a task its frame joins, or calls a value of fn type.
-    @least
-    fn parks(symbol: AvraSymbol) -> bool {
-        body_reaches(
-            body_calls_of(AvraReach { symbol: symbol, package: self.name }),
-            parks_here,
-            (r) -> AvraPackage { name: r.package }.parks(r.symbol),
-        )
-    }
-
-    /// Whether the fn `symbol` names, as this package reads it, reaches a wait of its own: where its body — or a fn it
-    /// reaches — waits in a row or holds a task its frame joins, never only by calling a value of fn type.
-    @least
-    fn waits(symbol: AvraSymbol) -> bool {
-        let body = body_calls_of(AvraReach { symbol: symbol, package: self.name })
-        parks_here(body) || body.defined.any((r) -> AvraPackage { name: r.package }.waits(r.symbol))
     }
 
     /// Whether the fn `symbol` names, as this package reads it, can read a context: where its body — or a fn it reaches
@@ -2260,6 +2172,8 @@ impl AvraPackage {
             embed: (rel: string) -> self.embed_text(file, rel),
             plans: (h: SyntaxHead, f: string) -> self.plan_lookup(file, h, f),
             structural: structural,
+            parks: self.parks,
+            waits: self.waits,
         }
     }
 
@@ -2286,11 +2200,16 @@ impl AvraPackage {
     /// Each fn, method or static among the definition made of `texts` of `file` that carries the `@unbroken` mark:
     /// `@std/meta`'s, never another fn of that name.
     fn definition_unbroken_names(file: AvraSourceFile, texts: List<string>) -> List<string> {
-        let words = self.words(file)
-        let marked = [n for t in texts for f in self.signature(t, words).items.map(it.face) for n in [if f.marks.has(UNBROKEN) { f.declared.name ?? "" } else { "" }]
-            .concat([m.name for m in f.members if m.marks.has(UNBROKEN)]) if n != ""]
-            .distinct()
+        let marked = self.definition_marked(file, texts, UNBROKEN)
         if marked.is_empty() || !self.placed(file).reads_mark(UNBROKEN) { [] } else { marked }
+    }
+
+    /// Each fn, method or static among the definition made of `texts` of `file` that wears a mark written `mark`.
+    fn definition_marked(file: AvraSourceFile, texts: List<string>, mark: string) -> List<string> {
+        let words = self.words(file)
+        [n for t in texts for f in self.signature(t, words).items.map(it.face) for n in [if f.marks.has(mark) { f.declared.name ?? "" } else { "" }]
+            .concat([m.name for m in f.members if m.marks.has(mark)]) if n != ""]
+            .distinct()
     }
 
     /// The package of the program whose entry is `entry`: this one where it names none.
@@ -3871,13 +3790,13 @@ impl AvraPackage {
 }
 
 /// What the body of the fn `r` reaches calls, read from its definition's call sites — those it makes itself, never a
-/// closure's inside it — and its types: nothing for a fn no package defines.
-fn body_calls_of(r: AvraReach) -> AvraBodyCalls {
+/// closure's inside it, a `state`'s those its item makes — and its types: nothing for a fn no package defines.
+export fn body_calls_of(r: AvraReach) -> AvraBodyCalls {
     let d? = defining(r.symbol, r.package).first() else { return body_calls([], r.package, false) }
     let owner = AvraPackage { name: d.package }
     let texts = owner.definition_texts(d)
     let sites = owner.resolution(d.file, texts, null).sites
-    let own = sites.filter((s) -> s.caller?.same(r.symbol) ?? false)
+    let own = sites.filter((s) -> (s.caller ?? r.symbol).declaring().same(r.symbol))
     body_calls(
         own.map((s) -> s.resolved.reaches()),
         d.package,

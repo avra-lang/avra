@@ -1,6 +1,7 @@
 //! A PROGRAM WHOSE STORE LOST SOME OF WHAT IT LINKS IS MADE AGAIN, never refused: a blob an answer names and the store no
 //! longer holds is work not done, whoever took it away.
 use image.{image, image_ask}
+use objects.{ObjectKind, home_unit_file, own_unit_file, units_chunked}
 use tested.{standing}
 use work.{placed}
 use @std.engine.engine.{Engine, engine, in_force}
@@ -8,6 +9,7 @@ use @std.engine.hash.{EngineHash}
 use @std.engine.marks.{definitions}
 use @std.engine.store.{EngineMemoryStore, memory_store}
 use @std.io.{make_dirs, removed_tree, this_process, write_text}
+use @std.avra.package.{AvraPackage}
 use @std.link.{LinkAsk, LinkKind}
 use @std.process.{cmd, tool_at}
 use @std.test.{same}
@@ -15,12 +17,12 @@ use @std.time.{now_ms}
 
 let _ = standing()
 
-/// A program of two files, standing at a fresh directory: its root.
-fn laid() -> string {
+/// A program of two files, `lib` one of them, standing at a fresh directory: its root.
+fn laid(lib: string = LIB) -> string {
     let root = "/tmp/avra3-lost-${this_process()}-${now_ms()}"
     let _ = make_dirs("${root}/src") catch ""
     let _ = write_text("${root}/avra.toml", "[package]\nname = \"p\"\nversion = \"0.0.1\"\n") catch ""
-    let _ = write_text("${root}/src/lib.av", "export fn twice(n: int) -> int { n + n }\n") catch ""
+    let _ = write_text("${root}/src/lib.av", lib) catch ""
     let _ = write_text("${root}/src/main.av", "use lib.{twice}\n\nprintln(\"\${twice(21)}\")\n") catch ""
     root
 }
@@ -65,6 +67,101 @@ spec "avra3 — a store that lost some of what a program links" {
         same(
             built_without((ask) -> ask.parts.concat((ask.program().units() ?? []).map(it.object))),
             "42 42 true",
+        )
+    }
+}
+
+/// The blobs that tell the units of the file `home` of that program, or of its own where none is named.
+fn units_told(home: string?) -> List<EngineHash> {
+    let entry = "src/main.av"
+    if home == null { return [own_unit_file("p", entry, ObjectKind.developed()) catch { return [] }] }
+    let homes = AvraPackage { name: "p" }.homes_reached(entry).filter(it.shown().contains(home!))
+    [home_unit_file("p", entry, h, ObjectKind.developed()) catch { return [] } for h in homes]
+}
+
+/// The blobs of the chunks of its units.
+fn chunks_told() -> List<EngineHash> {
+    let chunks = units_chunked("p", "src/main.av", ObjectKind.developed()) catch { return [] }
+    chunks.map(it.units)
+}
+
+/// The blobs of the parts its link was asked with, those made of the chunks among them.
+fn parts_told() -> List<EngineHash> {
+    let ask = image_ask("p", "src/main.av", LinkKind.Development) catch { return [] }
+    ask.parts
+}
+
+/// What the program prints; then what it prints, twice over, once `file` of it is `now`, its image no longer stands and the
+/// store lost the blobs `named` tells; and whether that was any.
+fn edited_without(file: string, now: string, named: fn() -> List<EngineHash>, lib: string = LIB) -> string {
+    let store = memory_store()
+    let root = laid(lib)
+    let gone: Cell<List<EngineHash>> = Cell.new([])
+    let first = built(store, root, (_ask) -> gone.set(named()))
+    for h in gone.get() { store.let_go(h) }
+    let _ = write_text("${root}/${file}", now) catch ""
+    let _ = removed_tree("${root}/build")
+    let again = built(store, root, (_ask) -> {})
+    let last = built(store, root, (_ask) -> {})
+    let _ = removed_tree(root)
+    "${first} ${again} ${last} ${gone.get().length > 0}"
+}
+
+/// The program's other file as it first stands, and with so many fns that its units stand in several chunks,
+/// each calling itself, so none is laid into its caller.
+const LIB: string = "export fn twice(n: int) -> int { n + n }\n"
+fn many() -> string {
+    let each = ["fn f${i}(n: int) -> int { if n > ${i} { f${i}(n - 1) } else { n } }\n" for i in 0..MANY]
+        .join("")
+    let all = ["f${i}(1)" for i in 0..MANY].join(" + ")
+    "${each}fn all() -> int { ${all} }\nexport fn twice(n: int) -> int { n + n + all() - all() }\n"
+}
+const MANY: int = 900
+
+/// The program's entry and its other file, each edited.
+const MAIN_NOW: string = "use lib.{twice}\n\nfn one() -> int { 1 }\n\nprintln(\"\${twice(21) + one()}\")\n"
+const LIB_NOW: string = "export fn twice(n: int) -> int { n + n + 1 }\n"
+
+spec "avra3 — a store that lost some of what tells the units of a program" {
+    then "a lost blob of a file no edit moved is made again" {
+        same(
+            edited_without("src/main.av", MAIN_NOW, () -> units_told("lib").concat(chunks_told())),
+            "42 43 43 true",
+        )
+    }
+    then "that of the file edited is made again" { same(edited_without("src/lib.av", LIB_NOW, () -> units_told("lib")), "42 43 43 true") }
+    then "that of its own units is made again" { same(edited_without("src/lib.av", LIB_NOW, () -> units_told(null)), "42 43 43 true") }
+    then "a lost chunk of them is made again" { same(edited_without("src/lib.av", LIB_NOW, chunks_told), "42 43 43 true") }
+    then "a lost chunk is made again with the part that was made of it" {
+        same(
+            edited_without("src/lib.av", LIB_NOW, () -> chunks_told().concat(parts_told())),
+            "42 43 43 true",
+        )
+    }
+    then "so is one no edit falls in, of a program of many: of the first and the last, one at least is such" {
+        let without = (chunk: fn(List<EngineHash>) -> EngineHash?) -> edited_without(
+            "src/main.av",
+            MAIN_NOW,
+            () -> {
+                let chunks = chunks_told()
+                if chunks.length < 3 { return [] }
+                [h! for h in [chunk(chunks)] if h != null].concat(parts_told())
+            },
+            many(),
+        )
+        same(
+            "${without((c) -> c.first())}, ${without((c) -> c.last())}",
+            "42 43 43 true, 42 43 43 true",
+        )
+    }
+    then "all of them lost are made again" {
+        same(
+            edited_without(
+                "src/main.av",
+                MAIN_NOW,
+                () -> units_told("").concat(units_told(null)).concat(chunks_told()),
+            ),
+            "42 43 43 true",
         )
     }
 }

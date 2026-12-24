@@ -99,6 +99,7 @@ use features.trailing_block.lowers.{
     trailing_nodes,
 }
 use features.ctxs.lowers.{context_key, context_named}
+use features.declarations.keeping.{AvraLowering as Keeping}
 use features.state.lower.{AvraLowering as StateLowering}
 use traps.{AvraLowering as TrapsLowering, AvraUnmatched}
 use tasks_held.{AvraLaying as TasksLaying, task_unheld}
@@ -106,6 +107,7 @@ use unsaid.{AvraLowering as UnsaidLowering}
 use placing.{AvraLowering as PlacingLowering}
 use converted.{AvraLowering as ConvertedLowering}
 use features.tasks.voices.{task_outlives}
+use unwinds.{AvraLowering as Unwinds, TICK}
 use features.ctxs.mod.{CONTEXT_ROLE, CONTEXT_SET_ROLE}
 use features.ctxs.voices.{context_called}
 use features.consts.folds.{AvraFold}
@@ -121,7 +123,6 @@ use features.components.voices.{unread_instance}
 use voices.{UNLEARNED}
 use features.absence.voices.{NULLABLE_COMPARED, NULLABLE_MEMBER}
 use gate.{gate_refused, unread_of}
-use kept.{kept_read, kept_written}
 use layouts.{
     AvraLaidField,
     AvraLaidReads,
@@ -419,10 +420,9 @@ export type AvraLowering = {
     roots: List<int>? = null,
     /// What the fn a symbol names reads at paint time, its callees folded in.
     structural: fn(AvraSymbol) -> AvraFrameReads = no_frame_reads,
-    /// The call sites whose callee can park the running task, by their nodes: each reads the unwinding flag after.
-    tested: List<int> = [],
-    /// Whether the callee of the call site at a node reaches a wait of its own: asked of a deferred body's calls alone.
-    waited: fn(int) -> bool = (_e) -> false,
+    /// Whether the body a symbol names may leave at a cancel, and whether it reaches a wait of its own (unwinds.av).
+    parks: fn(AvraSymbol) -> bool = (_s) -> true,
+    waits: fn(AvraSymbol) -> bool = (_s) -> true,
     /// Whether the program reaches a task or a deadline (a `spawn` or a `within`): only then can an unwind happen.
     armed: bool = false,
     /// The lambdas that carry the frame of contexts they were made under, by node: each whose body can read one.
@@ -483,7 +483,8 @@ impl AvraSubject {
 @Encoded
 export type AvraNameCalled = { symbol: AvraSymbol, unanswered: AvraSaid }
 
-/// What `text` lowers to: its tree, its first value lowered — `hosts` the fns other files leave to the host.
+/// What `text` lowers to: its tree, its first value lowered — `hosts` the fns other files leave to the host; no
+/// package is asked who waits, so no deferred body of it is refused for a call.
 export fn avra_lowered(
     text: string,
     hosts: List<string> = [],
@@ -492,7 +493,12 @@ export fn avra_lowered(
 ) -> AvraLowered {
     let started = started_typed(
         typed_in(text, layers).as_read(),
-        AvraPieceSeen { layers: layered(layers), hosts: hosts, known: (n) -> known.contains(n) },
+        AvraPieceSeen {
+            layers: layered(layers),
+            hosts: hosts,
+            known: (n) -> known.contains(n),
+            waits: (_s) -> false,
+        },
         on_call_none(),
     )
     let cx? = started.cx else { return AvraLowered { ins: [], layouts: [], units: [], refused: started.refused } }
@@ -509,15 +515,13 @@ type AvraStarted = { cx: AvraLowering?, refused: List<AvraSaid> = [] }
 /// One definition lowered, its tree and types `typed`, under what it sees `seen`:
 /// `instance` a generic member of it lowered over its filling, none for the definition itself. Its units, and each
 /// instance its calls want, given back as data. Each call site reaches what `own` decides for the definition, and — in
-/// the instance — what `over` decides over its filling; each site `tested` names reads the unwinding flag after its call.
+/// the instance — what `over` decides over its filling.
 export fn avra_piece(
     typed: AvraTypedRead,
     seen: AvraPieceSeen,
     instance: AvraInstanced?,
     own: AvraResolution,
     over: AvraResolution,
-    tested: List<int>,
-    waited: fn(int) -> bool,
     framed: List<int>,
     unread: List<int>,
     entry: bool = false,
@@ -527,7 +531,7 @@ export fn avra_piece(
     let started = started_typed(typed, seen, wanted, own.refused)
     let made? = started.cx else { return AvraPiece { lowered: lowered_none(started.refused), wanted: [] } }
     let root = made.file.meant.tree.root()
-    let cx = made.resolved_by(own) with { tested: tested, waited: waited, carrying: framed, sets_unread: unread, armed: armed, roots: [root], entry: entry }
+    let cx = made.resolved_by(own) with { carrying: framed, sets_unread: unread, armed: armed, roots: [root], entry: entry }
     let _ = cx.lowered(root)
     let w? = instance else {
         return AvraPiece {
@@ -616,6 +620,9 @@ export type AvraPieceSeen = {
     plans: fn(SyntaxHead, string) -> AvraTypeMember? = (_h, _f) -> null,
     /// What the fn a symbol names reads at paint time, its callees folded in.
     structural: fn(AvraSymbol) -> AvraFrameReads = no_frame_reads,
+    /// Whether the body a symbol names may leave at a cancel, and whether it reaches a wait of its own.
+    parks: fn(AvraSymbol) -> bool = (_s) -> true,
+    waits: fn(AvraSymbol) -> bool = (_s) -> true,
 }
 
 /// A converter a quote's hole is filled through: the seat it stands in, as the mark spells it; the type of value it
@@ -733,6 +740,8 @@ fn started_typed(
             folds: seen.folds,
             reads_instance: seen.reads_instance,
             structural: seen.structural,
+            parks: seen.parks,
+            waits: seen.waits,
             module_fns: seen.module_fns,
             package_fns: seen.package_fns,
             linked_fns: seen.linked_fns,
@@ -1542,9 +1551,13 @@ impl AvraLowering {
                     unanswered: voiced_at(self.spanned(e), unanswerable(written ?? name)),
                 },
             )
-        let parks = if self.cleaning == null { self.tested.contains(e) } else { (self.waited)(e) }
         self
-            .tested_after(e, parks, "calls `${written ?? name}`", self.minted(l, (r) -> Ins.Call(r, name, xs)))
+            .tested_after(
+                e,
+                self.leaves(symbol),
+                "calls `${written ?? name}`",
+                self.minted(l, (r) -> Ins.Call(r, name, xs)),
+            )
     }
 
     /// Whether a call reaching `c` asks for a fn's code hash: `@std/meta`'s `code_hash`, which the program answers.
@@ -2728,8 +2741,9 @@ export fn pronoun_of(r: SyntaxResolved) -> int? { if r.implicit && r.definition 
 /// A quote: the `@std.meta` kind its body is, over the template of its text as written — homed at the declaration it is
 /// written in (the file, that declaration's name, how far into it the body begins), each hole the node its value makes
 /// where it stands. The text is the source's, never the meant tree's: its holes are cut where the source places them,
-/// and the template is read again as source, its sugars meant then.
+/// and the template is read again as source, its sugars meant then. A hole is made its node by a fill of `@std.meta`, which may turn a loop.
 @lowering
+@rows("avra_tick_cold")
 fn templated(cx: AvraLowering, e: int, _args: List<SyntaxLowered>) -> Reg? {
     let whole = cx.type_of(e)
     let l? = avra_layout(whole, cx.laying) else { return cx.unlaid_at(e, whole) }
@@ -3150,51 +3164,6 @@ fn unit(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
 export fn state_kept(s: AvraSymbol) -> string { "state ${s.spelled()}" }
 
 impl AvraLowering {
-    /// The cell kept for the process under the name `kept`: the one this body's own slot holds — a load — else the one
-    /// the process keeps, held in the slot for every read after.
-    fn kept_cell(e: int, kept: string, built: fn(AvraLowering) -> Reg?) -> Reg? {
-        let cell = Layout.Boxed(BoxKind.List)
-        let held = self.minted(cell, (r) -> Ins.OnceRead(r, kept))
-        self
-            .chosen(
-                cell,
-                self.present(held, true),
-                (_cx) -> held,
-                (inner) -> inner.kept_first(e, kept, built),
-            )
-    }
-
-    /// The cell the process keeps under the name `kept`, else one holding what `built` answers at `e`, kept — and held in
-    /// this body's slot.
-    fn kept_first(e: int, kept: string, built: fn(AvraLowering) -> Reg?) -> Reg? {
-        let name = self.spelled_const(kept)
-        let was? = kept_read(self, name) else { return null }
-        let got = self
-            .chosen(
-                Layout.Boxed(BoxKind.List),
-                self.present(was, true),
-                (_cx) -> was,
-                (inner) -> inner.kept_built(e, name, built),
-            )
-        self.ins.push(Ins.OnceCommit(kept, got))
-        got
-    }
-
-    /// A cell holding what `built` answers at `e`, kept for the process under the name `name` holds.
-    fn kept_built(e: int, name: Reg, built: fn(AvraLowering) -> Reg?) -> Reg? {
-        let v? = built(self) else { return null }
-        let made? = self.answer_cell(e, v) else { return null }
-        let _ = kept_written(self, name, made)
-        made
-    }
-
-    /// The `once fn` filed as `named`, at `e`, answering `answer`: a body of its own that answers what its first run
-    /// answered, kept for the process — that run its body's, filed as `named` marked `ran`.
-    fn once_filed(e: int, named: AvraSymbol, answer: SyntaxType) -> Reg? {
-        let l? = avra_layout(answer, self.laying) else { return self.unlaid_at(e, answer) }
-        self.unit_filed(named, l, (cx) -> (cx with { answer: answer }).kept_answer(e, "once ${named.spelled()}", named with { ran: true }, l))
-    }
-
     /// The box of the module `state` binding node `d` in this body: the kept one already held where it still stands here,
     /// else the one kept for the process, taken up here and held under `d` for every read it stands over.
     fn state_shared(e: int, d: int) -> Reg? {
@@ -3212,13 +3181,6 @@ impl AvraLowering {
         let ins = self.ins.get()
         let at? = (0..ins.length).find((j) -> dst_of(ins[j])?.index == r.index) else { return true }
         stands_through(ins, at + 1)
-    }
-
-    /// What the body `body` answers, in layout `l`, at `e`: the value kept for the process as `kept`, else its first run's
-    /// — tested where it parks, as any call is, so a run a cancel unwound keeps nothing and leaves with the unwind.
-    fn kept_answer(e: int, kept: string, body: AvraSymbol, l: Layout) -> Reg? {
-        let cell? = self.kept_cell(e, kept, (cx) -> cx.called(e, body, [], l)) else { return null }
-        self.read_back(e, cell, l)
     }
 
     /// A body of its own with no seats, filed as `named`, answering in layout `l` what `body` answers — its zero where
@@ -3700,7 +3662,7 @@ impl AvraLowering {
             .void_region(
                 self.flagged(RtFlag.Tick),
                 (cx) -> {
-                    let _ = cx.row_called("avra_tick_cold", [], Layout.Void)
+                    let _ = cx.row_called(TICK, [], Layout.Void)
                     let _ = cx.tested_after(e, true, "calls `avra_tick_cold`", null)
                 },
                 (_cx) -> {},
@@ -3761,7 +3723,11 @@ impl AvraLowering {
     }
 
     /// The unwind test at `e`, a rule of its own, so what it calls is no rule's around it.
-    fn unwind_tested(e: int) { let _ = self.ruled(e, UNWIND_TEST, [], unwind_test) }
+    fn unwind_tested(e: int) {
+        let untold = self.untold_leaving()
+        if untold != null { let _ = self.refuse(e, untold!) }
+        let _ = self.ruled(e, UNWIND_TEST, [], unwind_test)
+    }
 
     /// What `run` answers, the runtime rows it calls itself — none a rule it runs in turn calls — read off the
     /// instructions it emitted: one that waits and `named`, the rule's `@rows`, does not name is the compiler's own
@@ -4058,7 +4024,7 @@ impl AvraLowering {
             let answered? = avra_answer(t) else { return self.unlaid_at(e, t) }
             let answer? = avra_layout(answered, self.laying) else { return self.unlaid_at(e, t) }
             if laid.any(it == null) { return self.unlaid_at(e, t) }
-            let body = self.fresh() with { me: null, answer: answered }
+            let body = self.fresh() with { definer: code, me: null, answer: answered }
             let _ = body.seated(Layout.Boxed(BoxKind.Closure))
             let held = laid.map((l) -> body.seated(l!))
             let places = body.seats_stood(held, t)
@@ -4412,8 +4378,11 @@ impl AvraLowering {
         self.defined_member(t, head, name, given, asked)
     }
 
-    /// The symbol the member `m` of the type `head` is reached by.
-    fn member_reached(head: SyntaxHead, m: AvraTypeMember) -> AvraSymbol { self.member_symbol(head, m.name, m.package) with { on: m.instance(), filled: m.filled } }
+    /// The symbol the member `m` of the type `head` is reached by: its trait's where it is a default the type takes.
+    fn member_reached(head: SyntaxHead, m: AvraTypeMember) -> AvraSymbol {
+        if m.default_of != null { return self.placed(m.default_of!) with { member: m.name } }
+        self.member_symbol(head, m.name, m.package) with { on: m.instance(), filled: m.filled }
+    }
 
     /// The fn the type `t`, headed `head`, declares as its member `name`, for a value of it — or, where a `dyn` argument
     /// chooses it as the program runs, those it chooses among.
@@ -5089,7 +5058,10 @@ type AvraRows = { name: string, mark: Annotation }
 collect row_marks: List<AvraRows> = @rows in closure as AvraRows { name: it.name, mark: it.mark } by it.name
 
 /// The rows the rule `name` waits in, by its `@rows`.
-fn waits_of(name: string) -> List<string> { row_marks.find(it.name == name)?.mark?.args ?? [] }
+export fn waits_of(name: string) -> List<string> { row_marks.find(it.name == name)?.mark?.args ?? [] }
+
+/// Whether a node of each grammar rule, by the rule's number, may lower by a rule that waits.
+export once fn waiting_rules() -> List<bool> { avra_lowering().rules.map(it.any(!waits_of(it.verb).is_empty())) }
 
 /// Every lowering the grammar may name, by its name.
 export fn avra_verbs() -> Map<string, AvraLoweringFn> {

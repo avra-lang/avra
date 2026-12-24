@@ -1,0 +1,70 @@
+//! WHAT THE PROCESS KEEPS: a `once fn`'s answer, a const that does not fold, a module `state`'s box and a context's default
+//! are each worked out by the first body that asks and kept under a name for every ask after.
+//!
+//! COST: one load and one test an ask, once a body holds it; the first ask of each body is one row called.
+use @std.ir.{BoxKind, Ins, Layout, Reg}
+use @std.syntax.{SyntaxType}
+use items.{AvraSymbol}
+use kept.{kept_read, kept_written}
+use layouts.{avra_layout}
+use lowers.{AvraLowering}
+
+export impl AvraLowering {
+    /// The `once fn` filed as `named`, at `e`, answering `answer`: a body of its own that answers what its first run
+    /// answered, kept for the process — that run its body's, filed as `named` marked `ran`.
+    fn once_filed(e: int, named: AvraSymbol, answer: SyntaxType) -> Reg? {
+        let l? = avra_layout(answer, self.laying) else { return self.unlaid_at(e, answer) }
+        self
+            .unit_filed(
+                named,
+                l,
+                (cx) -> (cx with { answer: answer })
+                    .kept_answer(e, "once ${named.spelled()}", named with { ran: true }, l),
+            )
+    }
+
+    /// What the body `body` answers, in layout `l`, at `e`: the value kept for the process as `kept`, else its first run's.
+    fn kept_answer(e: int, kept: string, body: AvraSymbol, l: Layout) -> Reg? {
+        let cell? = self.kept_cell(e, kept, body, l) else { return null }
+        self.read_back(e, cell, l)
+    }
+
+    /// The cell kept for the process under the name `kept`, holding what `body` answers in layout `l`: the one this body's
+    /// own slot holds — a load — else the one the process keeps, held in the slot for every read after. `written` is the
+    /// name a refusal says `body` by.
+    fn kept_cell(e: int, kept: string, body: AvraSymbol, l: Layout, written: string? = null) -> Reg? {
+        let cell = Layout.Boxed(BoxKind.List)
+        let held = self.minted(cell, (r) -> Ins.OnceRead(r, kept))
+        self
+            .chosen(
+                cell,
+                self.present(held, true),
+                (_cx) -> held,
+                (cx) -> cx.kept_first(e, kept, body, l, written),
+            )
+    }
+
+    /// The cell the process keeps under the name `kept`, else one made and kept — and held in this body's slot.
+    fn kept_first(e: int, kept: string, body: AvraSymbol, l: Layout, written: string?) -> Reg? {
+        let name = self.spelled_const(kept)
+        let was? = kept_read(self, name) else { return null }
+        let got = self
+            .chosen(
+                Layout.Boxed(BoxKind.List),
+                self.present(was, true),
+                (_cx) -> was,
+                (cx) -> cx.kept_made(e, name, body, l, written),
+            )
+        self.ins.push(Ins.OnceCommit(kept, got))
+        got
+    }
+
+    /// A cell holding what `body` answers at `e`, kept for the process under the name `name` holds. A run that left at a
+    /// cancel keeps nothing.
+    fn kept_made(e: int, name: Reg, body: AvraSymbol, l: Layout, written: string?) -> Reg? {
+        let v? = self.called(e, body, [], l, written: written) else { return null }
+        let made? = self.answer_cell(e, v) else { return null }
+        let _ = kept_written(self, name, made)
+        made
+    }
+}

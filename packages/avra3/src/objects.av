@@ -1027,14 +1027,18 @@ const UNITS_LOST: string = "the store lost what tells the units of the program"
 /// The units kept as the blob `h`; none where the store lost it.
 fn units_kept_as(h: EngineHash) -> EngineUnits? { EngineUnits.from_saved(in_force().blob(h)?) }
 
-/// The chunks of the program's units, in order.
+/// The chunks of the program's units, in order, each held by the store: where it lost one, the list is asked again.
 fn units_chunked(package: string, entry: string, kind: ObjectKind) -> Result<
     List<EngineUnitChunk>,
     string,
 > {
     let _ = unit_files(package, entry, kind)?
-    let list? = unit_list(package, entry, kind).list else { fail UNITS_LOST }
-    .Ok(list.chunks)
+    let engine = in_force()
+    let listed = unit_list(package, entry, kind).list
+    if listed != null && engine.holds_blobs(listed!.chunks.map(it.units)) { return .Ok(listed!.chunks) }
+    engine.lost_let_go()
+    let again? = unit_list(package, entry, kind).list else { fail UNITS_LOST }
+    .Ok(again.chunks)
 }
 
 /// The list of the program's units; none where the store lost some.
@@ -1048,7 +1052,11 @@ fn list_last() -> EngineUnitList? { in_force().answered_last((v) -> UnitListed.v
 @question
 fn unit_list(package: string, entry: string, kind: ObjectKind) -> UnitListed {
     let engine = in_force()
-    let blobs = EngineUnitBlobs { read: units_kept_as, keep: (u) -> engine.kept(u.saved()) }
+    let blobs = EngineUnitBlobs {
+        read: units_kept_as,
+        keep: (u) -> engine.kept(u.saved()),
+        holds: (h) -> engine.holds_blobs([h]),
+    }
     let made = list_of(package, entry, kind, list_last() ?? NO_UNITS, blobs)
     if made == null { engine.lost_let_go() }
     let list = made ?? list_of(package, entry, kind, NO_UNITS, blobs)
