@@ -1,18 +1,49 @@
 //! THE MARKS A DECLARATION'S MEMBERS CARRY, as written: those of a record's fields, of an enum's variants and their
-//! payloads, and of a component's fields.
+//! payloads, of a component's fields, and of the parameters of a fn and of each method.
 use avra.{AvraAnnotation, AvraCmember, AvraStmt}
 use features.annotations.marks.{AvraMarkArg, marks_among}
 
-/// Each mark the fields of the record, or the variants of the enum and their payloads, the statement `s` declares wear.
-export fn member_marks(s: AvraStmt) -> List<AvraAnnotation> {
-    let variants = s.decl()?.enum_()?.variant() ?? []
-    (s.decl()?.type_()?.record_type()?.field() ?? [])
-        .flat_map(it.annotation())
-        .concat(
-            variants
-                .flat_map((v) -> v.annotation().concat((v.payload() ?? []).flat_map(it.annotation()))),
-        )
+/// What a mark on a member stands on: a record's field or a variant's payload, a variant, or a fn's parameter.
+export enum AvraMarkPlace {
+    Field
+    Variant
+    Param
 }
+
+impl AvraMarkPlace {
+    /// It in words.
+    fn said() -> string {
+        match self {
+            .Field -> "a field",
+            .Variant -> "a variant",
+            .Param -> "a parameter",
+        }
+    }
+}
+
+/// A mark, and what it stands on.
+export type AvraMarkedMember = { mark: AvraAnnotation, on: AvraMarkPlace }
+
+/// Each mark the fields of the record, or the variants of the enum and their payloads, the statement `s` declares wear.
+export fn member_marks(s: AvraStmt) -> List<AvraAnnotation> { [m.mark for m in members_marked(s) if m.on != AvraMarkPlace.Param] }
+
+/// Each mark a member the statement `s` declares wears: a field, a variant, its payload, and a parameter of its fn or of
+/// a method.
+export fn members_marked(s: AvraStmt) -> List<AvraMarkedMember> {
+    let d? = s.decl() else { return [] }
+    let fields = on_member(AvraMarkPlace.Field, (d.type_()?.record_type()?.field() ?? []).flat_map(it.annotation()))
+    let variants = (d.enum_()?.variant() ?? [])
+        .flat_map(
+            (v) -> on_member(AvraMarkPlace.Variant, v.annotation())
+                .concat(on_member(AvraMarkPlace.Field, (v.payload() ?? []).flat_map(it.annotation()))),
+        )
+    let methods = [x.decl()?.fn_() for x in d.impl_()?.block()?.stmt() ?? d.trait_()?.block()?.stmt() ?? []]
+    let seats = [m for f in [d.fn_()].concat(methods) if f != null for p in f!.param() for m in p.annotation()]
+    fields.concat(variants).concat(on_member(AvraMarkPlace.Param, seats))
+}
+
+/// Each of `marks`, standing on `on`.
+fn on_member(on: AvraMarkPlace, marks: List<AvraAnnotation>) -> List<AvraMarkedMember> { marks.map((m) -> AvraMarkedMember { mark: m, on: on }) }
 
 /// Each mark a component's field `m` carries, by its name without its `@`.
 export fn cmember_marks(m: AvraCmember) -> Map<string, List<AvraMarkArg>> { marks_among(m.annotation()) }

@@ -3816,11 +3816,11 @@ void avra_slot_put_flagged(void* arr, int64_t i, int64_t v) {
 // content goes.
 // The box in slot `i`, its reference handed to the caller and the slot left empty, for a write at
 // that slot that follows with nothing between that reads it. A slot holding no reference of its own,
-// or one in a box whose writes are logged or guarded, answers a retained read and stands.
+// or one in a box whose writes are logged, answers a retained read and stands.
 void* avra_slot_taken(void* arr, int64_t i) {
     AvraArray* a = (AvraArray*)arr;
     if (__builtin_expect(i < 0 || i >= a->len, 0)) avra_trap_bounds(i, a->len);
-    if (avra_rc_guard_on || avra_box_flags(arr) != 0 || avra_packed(a) || !(a->marks[i] & MARK_OWNED)) return avra_array_get_owned(arr, i);
+    if (avra_box_flags(arr) != 0 || avra_packed(a) || !(a->marks[i] & MARK_OWNED)) return avra_array_get_owned(arr, i);
     void* v = (void*)(uintptr_t)a->data[i];
     a->data[i] = 0;
     a->marks[i] = 0;

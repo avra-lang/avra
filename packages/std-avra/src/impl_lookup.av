@@ -11,6 +11,7 @@
 use @std.syntax.{SyntaxHead, SyntaxType, head_named, made_type, param_type, param_word}
 use items.{AvraScheme}
 use layouts.{DYN_HEAD}
+use member_reach.{ERROR, SHOW, avra_answers}
 use types.{AvraImplAsked, AvraImplJudged, AvraLayers}
 
 /// A type parameter a call fills, by its name: the type filling it, and the trait it is bound by.
@@ -44,21 +45,30 @@ export impl AvraLayers {
     /// Whether a layer declares an impl of the trait `of` for the type `t` or for some instance of it.
     fn implements_some(t: SyntaxHead, of: SyntaxHead) -> bool { !self.impl_heads(t, of).is_empty() }
 
-    /// The head of each impl of the trait `of` a layer declares for the type `t`.
-    fn impl_heads(t: SyntaxHead, of: SyntaxHead) -> List<SyntaxType> { [p for i in 0..self.count for p in (self.fills)(i, t, of)] }
+    /// Whether a value of the type `t` fills a `dyn` seat of the trait `of`: it implements the trait, and a box already made is
+    /// one of that very trait, since its table holds no other's methods.
+    fn boxes_as(t: SyntaxType, of: SyntaxType) -> bool? {
+        if t.head() == DYN_HEAD && t.args().first()?.head() != of.head() { false } else { self.implemented(t, of) }
+    }
+
+    /// The head of each impl a layer declares for the type `t` that answers the trait `of`: its own, then an error's for `Show`.
+    fn impl_heads(t: SyntaxHead, of: SyntaxHead) -> List<SyntaxType> {
+        let own = [p for i in 0..self.count for p in (self.fills)(i, t, of)]
+        if of == SHOW.head() { own.concat(self.impl_heads(t, ERROR)) } else { own }
+    }
 
     /// What `implemented` answers of `t` and `of`, worked out: a `dyn` box by its own trait over its
     /// arguments, a type parameter by its bounds, any other type by the impls whose heads have it as an instance — `t` alone where `of` is written bare.
     fn judge(t: SyntaxType, of: SyntaxType) -> AvraImplJudged {
         let h? = t.head() else { return .Open }
         let wanted? = of.head() else { return .Open }
-        if !self.any(wanted, it.trait) { return .Open }
+        if !self.any(wanted, it.trait) && !(of == SHOW && self.any(ERROR, it.trait)) { return .Open }
         if h == DYN_HEAD {
-            let own = t.args().filter(it.head() == wanted)
+            let own = t.args().filter(avra_answers(it.head(), wanted))
             return if own.is_empty() { .Lacks } else { self.judged_by(h, own, of) }
         }
         let bounds = self.first(h, it.bounded != null)?.bounded
-        if bounds != null { return self.judged_by(h, bounds!.filter(it.head() == wanted), of) }
+        if bounds != null { return self.judged_by(h, bounds!.filter(avra_answers(it.head(), wanted)), of) }
         if self.any(h, it.hidden) { return .Open }
         let heads = self.impl_heads(h, wanted)
         let bare = of.args().is_empty()

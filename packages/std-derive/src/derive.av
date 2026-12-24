@@ -22,11 +22,13 @@ use @std.meta.{
     Diagnostic,
     Directive,
     Field,
+    HIDDEN_SHOWN,
     Kind,
     Stmts,
     Type,
     Variant,
     beside,
+    hides,
     literal,
     name,
     nothing_made,
@@ -36,7 +38,8 @@ use @std.meta.{
 
 /// `@derive(Show)` gives a type `fn show() -> string`: a record its name and each field, an enum its variant's name and
 /// payload — a variant of one field as its name and that field. A field shows by its type: a scalar as written, text
-/// quoted, a list, an option, a map and a result by their parts, a declared type by its own `show`.
+/// quoted, a list, an option, a map and a result by their parts, a declared type by its own `show`. One marked `@secret`, or
+/// that holds a `Hidden` type however deep, shows as `<hidden>`.
 export trait Show {
     fn show() -> string
 
@@ -60,7 +63,7 @@ export trait Show {
 fn variant_shown(t: Type, v: Variant) -> Arms {
     let named = "${t.name}.${v.name}"
     if v.fields.is_empty() { return quote { .${v} -> ${literal(named)} } }
-    if v.fields.length == 1 { return quote { .${v}(${v.fields.map(bound_name)}) -> ${literal("${v.name}(")} + ${shown_of(v.fields[0].kind, name(bound_name(v.fields[0])), 0)} + ")" } }
+    if v.fields.length == 1 { return quote { .${v}(${v.fields.map(bound_name)}) -> ${literal("${v.name}(")} + ${field_shown(v.fields[0], name(bound_name(v.fields[0])))} + ")" } }
     quote { .${v}(${v.fields.map(bound_name)}) -> ${fields_shown(named, v.fields, (f) -> name(bound_name(f)))} }
 }
 
@@ -71,9 +74,12 @@ fn bound_name(f: Field) -> string { "${f.name}_own" }
 /// Code answering `named` and each of `fields` as text, a field's value spelled by `value`.
 fn fields_shown(named: string, fields: List<Field>, value: fn(Field) -> Code) -> Code {
     let labels = fields.map((f) -> literal(f.name))
-    let values = fields.map((f) -> shown_of(f.kind, value(f), 0))
+    let values = fields.map((f) -> field_shown(f, value(f)))
     quote { show_record(${literal(named)}, [..${labels}], [..${values}]) }
 }
+
+/// Code answering `value`, what the field `f` holds, as text: never what is hidden.
+export fn field_shown(f: Field, value: Code) -> Code { if hides(f) { literal(HIDDEN_SHOWN) } else { shown_of(f.kind, value, 0) } }
 
 /// Code answering `value`, of the kind `kind`, as text; `depth` names a nested lambda's binder. A kind with no text form
 /// shows its spelling.
@@ -236,3 +242,13 @@ fn unparted(t: Type, f: Field, key: Kind) -> Diagnostic {
         "keep `${f.name}` as a map by `${key.spelled()}`, or outside `${t.name}`",
     )
 }
+
+// A text, a number and a truth alone say themselves as they are; within a value, `shown_of` says a text quoted.
+
+impl Show for string { fn show() -> string { self } }
+
+impl Show for int { fn show() -> string { "${self}" } }
+
+impl Show for float { fn show() -> string { "${self}" } }
+
+impl Show for bool { fn show() -> string { show_bool(self) } }

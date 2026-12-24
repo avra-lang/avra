@@ -21,7 +21,7 @@ AVRA3=${AVRA3:-avra3}
 # the column `$2` of the ruling on the case `$1`, nothing where none stands
 ruled() { awk -F'\t' -v c="$1" -v n="$2" '$1 == c { print $n }' "$root/tools/laws/ruled.tsv"; }
 
-said_laws() { grep -oE '(error|warning)\[[a-z_0-9.]+\]' "$1" | sed 's/.*\[//; s/\]//' | sort -u | paste -sd, - ; }
+said_laws() { grep -oE '(error|warning)\[[a-zA-Z_0-9.@/:-]+\]' "$1" | sed 's/.*\[//; s/\]//' | sort -u | paste -sd, - ; }
 
 # A witness was written on one machine: its standard packages are this tree's, and `@x/c` is the provider the annotation
 # cases share.

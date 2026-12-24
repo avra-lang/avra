@@ -153,6 +153,45 @@ spec "annotations — the declaration a first seat takes" {
     }
 }
 
+spec "annotations — a trait's `derive` that is worn" {
+    then "takes the declaration it is worn on, and answers declarations" {
+        all_of(
+            [
+                same(
+                    refused(
+                        "trait D {\n    static fn derive(n: int) -> int { n }\n}\n\n@derive(D)\ntype A = { x: int }",
+                    ),
+                    "annotations.derive",
+                ),
+                same(
+                    refused(
+                        "trait D {\n    static fn derive(t: Type) -> int { 1 }\n}\n\n@derive(D)\ntype A = { x: int }",
+                    ),
+                    "annotations.derive",
+                ),
+            ],
+        )
+    }
+    then "is held where it does, and where nothing wears it" {
+        all_of(
+            [
+                same(
+                    refused(
+                        "type Directive = { n: int }\ntrait D {\n    static fn derive(t: Type) -> List<Diagnostic> { [] }\n}\ntype A = { x: int }",
+                    ),
+                    "",
+                ),
+                same(
+                    refused(
+                        "trait D {\n    static fn derive(n: int) -> int { n }\n}\ntype A = { x: int }",
+                    ),
+                    "",
+                ),
+            ],
+        )
+    }
+}
+
 spec "annotations — the seats an annotation fills" {
     then "each argument is held to its seat by the call's own typing" {
         same(
@@ -254,4 +293,51 @@ spec "annotations — a member's mark is read" {
             "",
         )
     }
+}
+
+/// What the program `text`, over `@std.meta` itself, is refused for of its annotations: each voice, with its help.
+fn refused_really(text: string) -> string {
+    prelude_built(text, {"@std.meta": package_text("../std-meta/src/meta.av")})
+        .refused
+        .filter((s) -> s.voice.kind?.word?.starts_with("annotations.") ?? false)
+        .map((s) -> "${s.voice.said}: ${s.voice.help ?? ""}")
+        .join(" / ")
+}
+
+/// What `@secret` is told where it stands on `here`.
+fn misplaced_secret(here: string) -> string { "`@secret` marks a field, and this is ${here}: mark the field, or hold it as `Secret<T>`" }
+
+spec "annotations — a mark on a member stands there alone" {
+    then "one of a field stands on a record's field, a payload and a component's field" {
+        same(
+            refused(
+                "fn held(_f: Field) -> Marker { Marker {} }\n\ntype P = { @held x: int }\n\nenum E { A(@held n: int) }\n\ncomponent C { @held y: int = 0 }",
+            ),
+            "",
+        )
+    }
+    then "it is refused on a type, an enum, a fn, a method, a variant and a parameter, each once" {
+        let said = refused(
+                "fn held(_f: Field) -> Marker { Marker {} }\n\n@held\ntype P = { x: int }\n\n@held\nenum E { @held A }\n\n@held\nfn f(@held _n: int) {}\n\nimpl P {\n    @held\n    fn g(@held _n: int) {}\n}",
+            )
+            .split(" / ")
+        same("${said.length} ${said.distinct().join(" ")}", "7 annotations.member")
+    }
+    then "a mark that says nothing of its own is told the member to stand on" {
+        same(
+            refused_really(
+                "use @std.meta.{Field, Marker}\n\nfn held(_f: Field) -> Marker { Marker {} }\n\n@held\ntype P = int\n",
+            ),
+            "`@held` marks a field, and this is a `type`: write it on a field",
+        )
+    }
+    then "`@secret` on a type, or a variant, hides nothing, and is told what does" {
+        same(
+            refused_really(
+                "use @std.meta.{secret}\n\n@secret\ntype Password = string\n\nenum Key {\n    @secret Pin(digits: string)\n}\n",
+            ),
+            [misplaced_secret("a `type`"), misplaced_secret("a variant")].join(" / "),
+        )
+    }
+    then "a named text nothing marks is no mistake" { same(refused_really("type Password = string\n"), "") }
 }

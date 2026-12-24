@@ -1,0 +1,339 @@
+// A record's part that is changed and put back is written in its slot, or taken out of it first; and only where nothing may
+// see the record between, and nothing read of the part before is read after.
+use @std.ir.{BoxKind, Ins, Layout, Reg, dst_of}
+use @std.test.{same}
+use native.{Body, SeatMark}
+use parts_taken.{parts_taken}
+
+fn r(i: int) -> Reg { Reg { index: i } }
+
+const LIST: Layout = Layout.Boxed(BoxKind.List)
+const RECORD: Layout = Layout.Boxed(BoxKind.Record)
+const WORD: Layout = Layout.Word
+const TEXT: Layout = Layout.Boxed(BoxKind.Text)
+
+/// The seats every shape reads: a word, a list and a text to append, and a record the fn may write.
+const X: int = 0
+const MORE: int = 1
+const MORE_TEXT: int = 2
+const SELF: int = 3
+const FIRST: int = 4
+
+const SEATS: List<Layout> = [WORD, LIST, TEXT, RECORD]
+const WRITTEN: SeatMark = SeatMark { mutable: true, settled: false }
+const LENT: SeatMark = SeatMark { mutable: false, settled: false }
+
+/// A fn of `ins`, the registers past its seats laid out as `made`; its record a seat it may write where `writes`.
+fn body(made: List<Layout>, ins: List<Ins>, writes: bool = true) -> Body {
+    Body {
+        name: "f",
+        gives: null,
+        ins: ins.concat([Ins.RetVal(r(X))]),
+        layouts: SEATS.concat(made),
+        seats: SEATS,
+        marks: [LENT, LENT, LENT, if writes { WRITTEN } else { LENT }],
+    }
+}
+
+/// What each instruction of `b` does once its parts are written where they stand, `as written` where none is; `out of order`
+/// where a register is not numbered where it is defined.
+fn told(b: Body) -> string {
+    let out = parts_taken(b)
+    if out.ins == b.ins { return "as written" }
+    let defined = [d!.index for i in out.ins for d in [dst_of(i)] if d != null]
+    if defined != [i for i in b.seats.length..out.layouts.length] { return "out of order" }
+    [row(i) for i in out.ins if row(i) != ""].join(" ")
+}
+
+fn row(i: Ins) -> string {
+    match i {
+        .CallRt(_, callee, _) or .CallRtVoid(callee, _) -> callee.substring(5, callee.length),
+        .Call(_, _, _) -> "call",
+        .Load(_, _) -> "load",
+        .LoopStart -> "loop",
+        rest -> "",
+    }
+}
+
+fn word(d: int, v: int) -> Ins { Ins.ConstInt(r(d), v) }
+fn load(d: int, cell: int) -> Ins { Ins.Load(r(d), r(cell)) }
+fn part(d: int, of: int, at: int) -> Ins { Ins.CallRt(r(d), "avra_slot_get", [r(of), r(at)]) }
+fn roomy(d: int, of: int, room: int) -> Ins { Ins.CallRt(r(d), "avra_array_opened", [r(of), r(room)]) }
+fn push(xs: int, x: int) -> Ins { Ins.CallRtVoid("avra_array_push", [r(xs), r(x)]) }
+fn joined(d: int, xs: int, more: int) -> Ins { Ins.CallRt(r(d), "avra_array_concat", [r(xs), r(more)]) }
+fn text_joined(d: int, a: int) -> Ins { Ins.CallRt(r(d), "avra_str_concat", [r(a), r(MORE_TEXT)]) }
+fn unique(d: int, cell: int) -> Ins { Ins.CallRt(r(d), "avra_cell_unique", [r(cell)]) }
+fn part_opened(d: int, of: int, at: int) -> Ins { Ins.CallRt(r(d), "avra_slot_unique", [r(of), r(at)]) }
+fn put(of: int, at: int, v: int) -> Ins { Ins.CallRtVoid("avra_slot_put", [r(of), r(at), r(v)]) }
+
+/// The record's own name: a cell at `FIRST`, a word 1 past it, the record read, and its part at that word.
+fn named() -> List<Ins> { [Ins.Alloca(r(4)), word(5, 1), load(6, 4), part(7, 6, 5)] }
+
+spec "a part changed and put back" {
+    then "one element is pushed onto it, out of its slot" {
+        let ins = named()
+            .concat([roomy(8, 7, 5), push(8, X), unique(9, 4), word(10, 1), put(9, 10, 8)])
+        same(
+            told(body([RECORD, WORD, RECORD, LIST, LIST, RECORD, WORD], ins)),
+            "load cell_unique slot_taken array_opened array_push slot_put",
+        )
+    }
+    then "a list is joined to it, out of its slot" {
+        let ins = named().concat([joined(8, 7, MORE), unique(9, 4), word(10, 1), put(9, 10, 8)])
+        same(
+            told(body([RECORD, WORD, RECORD, LIST, LIST, RECORD, WORD], ins)),
+            "load cell_unique slot_taken array_concat slot_put",
+        )
+    }
+    then "a text is taken out of its slot first, the record opened before" {
+        let ins = named().concat([text_joined(8, 7), unique(9, 4), word(10, 1), put(9, 10, 8)])
+        same(
+            told(body([RECORD, WORD, RECORD, TEXT, TEXT, RECORD, WORD], ins)),
+            "load cell_unique slot_taken str_concat slot_put",
+        )
+    }
+    then "a seat's own part is written in its slot, and one that would stand empty there is left" {
+        let pushed = [
+            word(4, 1),
+            part(5, SELF, 4),
+            roomy(6, 5, 4),
+            push(6, X),
+            word(7, 1),
+            put(SELF, 7, 6),
+        ]
+        let more = [word(4, 1), part(5, SELF, 4), joined(6, 5, MORE), word(7, 1), put(SELF, 7, 6)]
+        let text = [word(4, 1), part(5, SELF, 4), text_joined(6, 5), word(7, 1), put(SELF, 7, 6)]
+        same(
+            "${told(body([WORD, LIST, LIST, WORD], pushed))} / ${told(body([WORD, LIST, LIST, WORD], more))} / ${told(body([WORD, TEXT, TEXT, WORD], text))}",
+            "slot_unique array_push / slot_unique array_extend / as written",
+        )
+    }
+    then "a part of a part" {
+        let ins = [
+            Ins.Alloca(r(4)),
+            word(5, 1),
+            word(6, 2),
+            load(7, 4),
+            part(8, 7, 6),
+            part(9, 8, 5),
+            roomy(10, 9, 5),
+            push(10, X),
+            unique(11, 4),
+            word(12, 2),
+            part_opened(13, 11, 12),
+            word(14, 1),
+            put(13, 14, 10),
+        ]
+        same(
+            told(
+                body(
+                    [RECORD, WORD, WORD, RECORD, RECORD, LIST, LIST, RECORD, WORD, RECORD, WORD],
+                    ins,
+                ),
+            ),
+            "load slot_get cell_unique slot_unique slot_taken array_opened array_push slot_put",
+        )
+    }
+}
+
+/// `r with { … }` of the record in the cell at 4: its part at word 1 changed by `change` into 9, the record made at 11, and
+/// `after` before the end.
+fn updated(change: List<Ins>, after: List<Ins>) -> List<Ins> {
+    [Ins.Alloca(r(4)), word(5, 1), load(6, 4), load(7, 4), part(8, 7, 5)]
+        .concat(change)
+        .concat([word(10, 0), roomy(11, 6, 10), word(12, 1), put(11, 12, 9)])
+        .concat(after)
+        .concat([Ins.Store(r(4), r(11))])
+}
+
+const UPDATED: List<Layout> = [RECORD, WORD, RECORD, RECORD, LIST, LIST, WORD, RECORD, WORD]
+
+spec "a record made of another" {
+    then "is opened before its part is taken out and changed" {
+        same(
+            told(body(UPDATED, updated([roomy(9, 8, 5), push(9, X)], []))),
+            "load load array_opened slot_taken array_opened array_push slot_put",
+        )
+    }
+    then "with two parts changed, and a word beside them read between" {
+        let ins = [
+            Ins.Alloca(r(4)),
+            word(5, 1),
+            word(6, 2),
+            load(7, 4),
+            load(8, 4),
+            part(9, 8, 5),
+            roomy(10, 9, 5),
+            push(10, X),
+        ]
+            .concat(
+                [
+                    load(11, 4),
+                    part(12, 11, 6),
+                    word(13, 0),
+                    part(14, 11, 13),
+                    text_joined(15, 12),
+                    roomy(16, 7, 13),
+                ],
+            )
+            .concat(
+                [
+                    put(16, 5, 10),
+                    put(16, 6, 15),
+                    word(17, 3),
+                    put(16, 17, 14),
+                    Ins.Store(r(4), r(16)),
+                ],
+            )
+        same(
+            told(
+                body(
+                    [
+                        RECORD,
+                        WORD,
+                        WORD,
+                        RECORD,
+                        RECORD,
+                        LIST,
+                        LIST,
+                        RECORD,
+                        TEXT,
+                        WORD,
+                        TEXT,
+                        TEXT,
+                        RECORD,
+                        WORD,
+                    ],
+                    ins,
+                ),
+            ),
+            "load load array_opened slot_taken array_opened array_push slot_get slot_taken str_concat slot_put slot_put slot_put",
+        )
+    }
+    then "a seat's, that this body does not write" {
+        let ins = [
+            word(4, 1),
+            part(5, SELF, 4),
+            roomy(6, 5, 4),
+            push(6, X),
+            word(7, 0),
+            roomy(8, SELF, 7),
+            word(9, 1),
+            put(8, 9, 6),
+        ]
+        same(
+            told(body([WORD, LIST, LIST, WORD, RECORD, WORD], ins, false)),
+            "array_opened slot_taken array_opened array_push slot_put",
+        )
+    }
+    then "keeps the part where another word is put what was read of it" {
+        let read = [
+            Ins.Alloca(r(4)),
+            word(5, 1),
+            load(6, 4),
+            load(7, 4),
+            part(8, 7, 5),
+            part(9, 7, 5),
+        ]
+            .concat(
+                [
+                    roomy(10, 8, 5),
+                    push(10, X),
+                    word(11, 0),
+                    roomy(12, 6, 11),
+                    word(13, 2),
+                    put(12, 13, 9),
+                ],
+            )
+            .concat([word(14, 1), put(12, 14, 10)])
+        same(
+            told(
+                body(
+                    [RECORD, WORD, RECORD, RECORD, LIST, LIST, LIST, WORD, RECORD, WORD, WORD],
+                    read,
+                ),
+            ),
+            "as written",
+        )
+    }
+}
+
+spec "a part left as it is written" {
+    then "where the record's name is given another between" {
+        let ins = named()
+            .concat(
+                [
+                    Ins.Store(r(4), r(SELF)),
+                    roomy(8, 7, 5),
+                    push(8, X),
+                    unique(9, 4),
+                    word(10, 1),
+                    put(9, 10, 8),
+                ],
+            )
+        same(told(body([RECORD, WORD, RECORD, LIST, LIST, RECORD, WORD], ins)), "as written")
+    }
+    then "where a body is called that may write the record" {
+        let ins = [
+            word(4, 1),
+            part(5, SELF, 4),
+            Ins.Call(r(6), "g", []),
+            roomy(7, 5, 4),
+            push(7, 6),
+            word(8, 1),
+            put(SELF, 8, 7),
+        ]
+        same(told(body([WORD, LIST, WORD, LIST, WORD], ins)), "as written")
+    }
+    then "but not where the record is this body's alone" {
+        let ins = named()
+            .concat(
+                [
+                    Ins.Call(r(8), "g", []),
+                    roomy(9, 7, 5),
+                    push(9, 8),
+                    unique(10, 4),
+                    word(11, 1),
+                    put(10, 11, 9),
+                ],
+            )
+        same(
+            told(body([RECORD, WORD, RECORD, LIST, WORD, LIST, RECORD, WORD], ins)),
+            "load call cell_unique slot_taken array_opened array_push slot_put",
+        )
+    }
+    then "where it is put back once a turn and was read once" {
+        let ins = named()
+            .concat(
+                [
+                    Ins.LoopStart,
+                    Ins.LoopCond(r(X)),
+                    roomy(8, 7, 5),
+                    push(8, X),
+                    unique(9, 4),
+                    word(10, 1),
+                    put(9, 10, 8),
+                    Ins.LoopEnd,
+                ],
+            )
+        same(told(body([RECORD, WORD, RECORD, LIST, LIST, RECORD, WORD], ins)), "as written")
+    }
+    then "where it is put back in another word" {
+        let ins = named()
+            .concat([roomy(8, 7, 5), push(8, X), unique(9, 4), word(10, 2), put(9, 10, 8)])
+        same(told(body([RECORD, WORD, RECORD, LIST, LIST, RECORD, WORD], ins)), "as written")
+    }
+    then "where a text would leave the slot empty over a call" {
+        let ins = named()
+            .concat(
+                [
+                    text_joined(8, 7),
+                    Ins.Call(r(9), "g", []),
+                    unique(10, 4),
+                    word(11, 1),
+                    put(10, 11, 8),
+                ],
+            )
+        same(told(body([RECORD, WORD, RECORD, TEXT, TEXT, WORD, RECORD, WORD], ins)), "as written")
+    }
+}

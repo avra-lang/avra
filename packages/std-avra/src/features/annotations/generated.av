@@ -12,7 +12,7 @@ use @std.engine.marks.{by_key, input, question, together, whole}
 use @std.engine.union_marks.{union_by_key}
 use @std.engine.unions.{EngineKeyedLists}
 use @std.io.{env, exists, read_text, remove, this_process, write_text}
-use @std.meta.{TemplateHome, TemplateRun, Woven, quoted, runs_read, source, told, woven_joined}
+use @std.meta.{TemplateHome, TemplateRun, Woven, quoted, refusals_read, runs_read, source, told, woven_joined}
 use @std.syntax.{SyntaxHead, SyntaxType}
 use @std.text.{text_before}
 use avra.{parsed, parsed_with}
@@ -27,6 +27,15 @@ use features.annotations.marks.{
     generators_named,
     marked_methods,
 }
+use features.annotations.recipes.{
+    AvraAnswerRecipe,
+    answer_recipe,
+    made_text,
+    recipe_key,
+    recipe_missing,
+    refusal_lines,
+}
+use features.annotations.refused.{AvraProblem, AvraVoicedAt, problem_of}
 use features.annotations.type_reach.{AvraTypePlace, AvraTypeReach}
 use features.annotations.tool_reach.{AvraToolReached, module_named, reached_astray, tool_reads}
 use features.annotations.voices.{ANNOTATIONS_OVERRAN, companion_unreached, generator_worldly}
@@ -34,7 +43,6 @@ use homes.{AvraPackage as HomedPackage, PRELUDE}
 use features.annotations.composed.{AvraPackage as ComposedPackage}
 use items.{
     AvraHome,
-    AvraCause,
     AvraGeneratorCall,
     AvraSymbol,
     AvraFace,
@@ -62,16 +70,15 @@ use features.annotations.meta_literal.{
     annotation_word,
     annotations_written,
     site_literal,
+    site_named,
     site_seat,
     site_value,
 }
 use package.{
-    AvraAnswerRecipe,
     AvraItemName,
     AvraPackage,
     AvraPart,
     AvraPlacedSaid,
-    answer_recipe,
     generators_of,
     part_of,
     tool_site_name,
@@ -99,6 +106,8 @@ export type AvraGeneratorAsk = {
     /// How the const it reads is written, where it works one out and calls no generator.
     lift: AvraLift? = null,
     many: bool = false,
+    /// Whether its fn takes what the site declares by its name alone, whatever that is.
+    by_name: bool = false,
     /// Which types its generator may ask for by name: where each is looked for, never what stands there.
     reach: AvraTypeReach = AvraTypeReach.Nothing,
     /// The declarations a `collect enum` site gathers, each as its declaration stands.
@@ -199,6 +208,8 @@ fn made_of(w: Woven) -> AvraMade {
 export enum AvraGenerated {
     Made(texts: List<AvraMade>)
     Unrun
+    /// What its generator refuses of the item.
+    Refused(problems: List<AvraProblem>)
     Failed(said: string)
     Stopped(said: string)
     /// The generator named ran past its budget.
@@ -224,13 +235,14 @@ impl AvraGenerated {
     fn woven() -> List<Woven> {
         match self {
             .Made(texts) -> texts.map(it.woven()),
-            .Unrun or .Failed(_) or .Worldly(_, _) or .Stopped(_) or .Overran(_) -> [],
+            .Unrun or .Refused(_) or .Failed(_) or .Worldly(_, _) or .Stopped(_) or .Overran(_) -> [],
         }
     }
 
-    /// Why it could not run; none where it ran or no runner stands.
+    /// Why nothing was made, in words alone; none where it was, or no runner stands.
     fn failure() -> string? {
         match self {
+            .Refused(problems) -> problems.map(it.said).join("\n"),
             .Failed(said) or .Stopped(said) -> said,
             .Worldly(_, _) or .Overran(_) -> self.voiced()?.said,
             .Made(_) or .Unrun -> null,
@@ -250,21 +262,25 @@ impl AvraGenerated {
         match self {
             .Worldly(name, way) -> generator_worldly(name, way),
             .Overran(_) -> self.overrun(),
-            .Made(_) or .Unrun or .Failed(_) or .Stopped(_) -> null,
+            .Made(_) or .Unrun or .Refused(_) or .Failed(_) or .Stopped(_) -> null,
         }
     }
 
-    /// The refusal of a generator that could not run, in its own words, which name the annotation and why; none where it ran.
-    fn refusal() -> AvraVoice? {
-        let said? = self.failure() else { return null }
-        self.voiced() ?? AvraVoice { said: said, cause: AvraCause.Law }
+    /// Each refusal the ask `of` hears by it: what its generator refuses, or why it could not run. A place told where its
+    /// site gathers is none, since a gathered declaration counts from its own start.
+    fn refusals(of: AvraGeneratorAsk) -> List<AvraVoicedAt> {
+        match self {
+            .Refused(problems) -> problems.map(it.voiced(of.package, of.name, if of.variants.is_empty() { of.file } else { null })),
+            .Failed(said) or .Stopped(said) -> [AvraVoicedAt { voice: AvraVoice { said: said } }],
+            .Made(_) or .Unrun or .Worldly(_, _) or .Overran(_) -> [AvraVoicedAt { voice: v! } for v in [self.voiced()] if v != null],
+        }
     }
 
     /// Whether its tool never ran to an answer, so nothing that read it may be kept.
     fn stopped() -> bool {
         match self {
             .Stopped(_) or .Overran(_) -> true,
-            .Made(_) or .Unrun or .Failed(_) or .Worldly(_, _) -> false,
+            .Made(_) or .Unrun or .Refused(_) or .Failed(_) or .Worldly(_, _) -> false,
         }
     }
 
@@ -272,7 +288,7 @@ impl AvraGenerated {
     fn ran() -> bool {
         match self {
             .Made(_) -> true,
-            .Unrun or .Failed(_) or .Worldly(_, _) or .Stopped(_) or .Overran(_) -> false,
+            .Unrun or .Refused(_) or .Failed(_) or .Worldly(_, _) or .Stopped(_) or .Overran(_) -> false,
         }
     }
 }
@@ -497,7 +513,7 @@ impl AvraGeneratorAsk {
         let answer = if astray.is_empty() { said } else { unasking(AvraGenerated.Stopped(reached_unknown(astray))) }
         if self.passing(answer.made) { not_kept() }
         match answer.made {
-            .Made(_) or .Unrun -> {}
+            .Made(_) or .Unrun or .Refused(_) -> {}
             .Failed(_) or .Worldly(_, _) -> {
                 let call = call_of(self)
                 if call != null { let _ = call!.generator.module.tool_source() }
@@ -1130,7 +1146,14 @@ impl AvraPackage {
         let made = self.made(file)
         if made.all(it.failure() == null) { return [] }
         let uncalled = self.annotations_refused(file).map((s) -> self.item_at(file, s.span))
-        [refusal_at(ITSELF, a.at, v!) for i, a in self.asks(file) for v in [made[i].refusal()] if v != null && !uncalled.contains(a.at)]
+        [r for i, a in self.asks(file) if !uncalled.contains(a.at) for r in self.unmade_by(file, a, made[i])]
+    }
+
+    /// Each refusal `made` says of the ask `a` of the file `file`: at the place it names, a method's at the item asking.
+    fn unmade_by(file: AvraSourceFile, a: AvraItemAsk, made: AvraGenerated) -> List<AvraRefusal> {
+        if made.failure() == null { return [] }
+        let from = self.read(file).items[a.at].from()
+        [if at == null { refusal_at(ITSELF, a.at, r.voice) } else { self.refused_within(ITSELF, file, at!) } for r in made.refusals(self.whole_ask(file, a.by)) for at in [if a.by.way == AvraAskWay.Method { null } else { r.placed(from) }]]
     }
 
     /// What the annotations of the file `file` make, as one text: each declaration made, in the order its item
@@ -1462,7 +1485,7 @@ impl AvraToolAnswer {
         }
         if exists(self.refused) {
             let said = read_text(self.refused) catch { return AvraGenerated.Stopped(answer_unread(self.refused)) }
-            return AvraGenerated.Failed(said)
+            return AvraGenerated.Refused(refusals_read(said).map(problem_of))
         }
         null
     }
@@ -1482,26 +1505,6 @@ fn answer_unread(path: string) -> string { "the tool's answer at `${path}` canno
 /// What is said of an answer a tool wrote without the runs its templates spell beside it.
 fn runs_unwritten(path: string) -> string { "the tool wrote its answer without its runs at `${path}`, so it is asked again" }
 
-/// The variable naming the file a tool's build tells its refusal of the tool's source to.
-export const REFUSAL_FILE: string = "AVRA_TOOL_REFUSAL"
-
-/// The file the build of the tool at `dir` tells its refusal of the tool's source to, cleared, so a refusal an earlier
-/// build told is never read as this one's.
-export fn refusal_cleared(dir: string) -> string {
-    let at = "${dir}/refusal"
-    let _ = remove(at) catch ""
-    at
-}
-
-/// `said`, a build's refusal of its own source and of nothing it stands on, told to the file the tool's maker named for
-/// it: nothing where none is named or nothing was refused. Whether the file stands is the cause, so no text is read to
-/// tell.
-export fn refusal_told(said: string?) {
-    let to? = env(REFUSAL_FILE) else { return }
-    let s? = said else { return }
-    let _ = write_text(to, s) catch ""
-}
-
 /// What a tool whose build ended short of running answers, its build having said `said`, worded by `worded` as its
 /// runner says a generator did not run: `Failed` in the build's own words where it refused the tool's source, told to
 /// `refusal` — deterministic in what was read, so kept, and placed at the ask at fault — else `Stopped`: what stood in
@@ -1511,10 +1514,13 @@ export fn unbuilt(refusal: string, said: string, worded: fn(string) -> string) -
     AvraGenerated.Failed(worded(read_text(refusal) catch said))
 }
 
+/// What a tool's fns answer: what a generator made, or each refusal it spoke.
+const ANSWERED: string = "Result<Woven, List<Diagnostic>>"
+
 /// The fn a tool writes each answer by, to the file its kind names: what was made written after its runs, so a made
 /// file stands only beside its runs.
 @source
-const TOOL_ANSWERED: string = "fn answered(made: string, refused: string, runs: string, answer: Result<Woven, string>) {\n    match answer {\n        .Ok(w) -> {\n            let _ = write_text(runs, w.runs_written()) catch \"\"\n            let _ = write_text(made, w.text) catch \"\"\n        }\n        .Err(said) -> { let _ = write_text(refused, said) catch \"\" }\n    }\n}"
+const TOOL_ANSWERED: string = "fn answered(made: string, refused: string, runs: string, answer: ${ANSWERED}) {\n    match answer {\n        .Ok(w) -> {\n            let _ = write_text(runs, w.runs_written()) catch \"\"\n            let _ = write_text(made, w.text) catch \"\"\n        }\n        .Err(said) -> { let _ = write_text(refused, refusals_written(said)) catch \"\" }\n    }\n}"
 
 /// The program that runs each generator `asks` names over its site, in order: each site written as a `@std.meta`
 /// literal, its generator called on it, and what it made as source — or what it refused — written to its
@@ -1528,7 +1534,7 @@ export fn batch_entry(asks: List<AvraGeneratorAsk>, answers: string) -> string? 
     if made.any(it == null) { return null }
     [
         "use @std.io.{write_text}",
-        "use @std.meta.{Annotation, Code, Field, Fn, Kind, Mark, MarkArg, Named, Node, Param, Seat, Stmts, Type, Variant, Woven, woven_joined}",
+        "use @std.meta.{Annotation, Code, Diagnostic, Field, Fn, Kind, Mark, MarkArg, Named, Node, Param, Seat, Stmts, Type, Variant, Woven, refusals_written, refuse, woven_joined}",
         "use @std.errors.{Loc}",
         [import_of(a, local(a)) for a in asks].distinct().join("\n"),
         "",
@@ -1560,7 +1566,7 @@ fn lift_read(l: AvraLift, named: string, local: string) -> string {
     } else {
         "    let settled = ${local}\n    .Ok(Woven { text: ${l.root}, runs: [] })\n"
     }
-    "fn ${named}(ask: Asked) -> Result<Woven, string> {\n    let _ = given(ask, [${l.apart.map(quoted).join(", ")}])\n${read}}"
+    "fn ${named}(ask: Asked) -> ${ANSWERED} {\n    let _ = given(ask, [${l.apart.map(quoted).join(", ")}])\n${read}}"
 }
 
 /// The program of a tool holding every call the asks `known` make, whatever it is then asked: one of them asked again is
@@ -1655,7 +1661,7 @@ fn call_read(ask: AvraGeneratorAsk) -> AvraToolCall? {
             arguments: [],
         }
     }
-    let takes? = site_seat(ask.site) else { return null }
+    let takes? = if ask.by_name { AvraSiteSeat.Named } else { site_seat(ask.site) } else { return null }
     let answer? = ask.answer else { return null }
     if answer != avra_head(answer.name(), META, "") { return null }
     AvraToolCall {
@@ -1689,7 +1695,7 @@ impl AvraToolCall {
         let l = self.lift
         if l != null { return lift_read(l!, named, local) }
         let recipe? = self.recipe else {
-            return "fn ${named}(_ask: Asked) -> Result<Woven, string> {\n    .Err(${quoted(recipe_missing(self.answer))})\n}"
+            return "fn ${named}(_ask: Asked) -> ${ANSWERED} {\n    .Err([refuse(${quoted(recipe_missing(self.answer))})])\n}"
         }
         let call = [
             "    let site = given(ask)",
@@ -1698,7 +1704,7 @@ impl AvraToolCall {
         let body = call
             .concat(refusal_lines(self.many, recipe))
             .concat(["    .Ok(${made_text(self.many, recipe)})"])
-        "fn ${named}(ask: Asked) -> Result<Woven, string> {\n${body.join("\n")}\n}"
+        "fn ${named}(ask: Asked) -> ${ANSWERED} {\n${body.join("\n")}\n}"
     }
 
     /// The calls `calls` in a tool's one order: each once, by the text `shown` spells, whatever order the asks came in.
@@ -1713,13 +1719,6 @@ impl AvraToolCall {
             )
             .map(it.call)
     }
-}
-
-/// A recipe as its identity in a call's text: absent, or what it weaves and refuses.
-fn recipe_key(recipe: AvraAnswerRecipe?) -> string {
-    let r? = recipe else { return "-" }
-    let refusal = r.refusal ?? ""
-    "${quoted(r.woven)}|${quoted(refusal)}|${r.refusal != null}"
 }
 
 /// The call the ask `ask` makes, as text: asks of one call are answered by one fn of a tool, so a refusal of it is
@@ -1747,7 +1746,7 @@ export fn calls_program(calls: List<AvraToolCall>) -> string {
     let named = calls.map(it.local())
     [
         "use @std.io.{env, processor_bounded, read_text, write_text}",
-        "use @std.meta.{Annotation, Asked, AskedSite, Code, Declarations, Directive, Field, Fn, Kind, Mark, MarkArg, Named, Node, Param, Seat, Stmts, Type, Variant, Woven, asks_in, code_hash, declarations_given, names_asked, woven_joined}",
+        "use @std.meta.{Annotation, Asked, AskedSite, Code, Declarations, Diagnostic, Directive, Field, Fn, Kind, Mark, MarkArg, Named, Node, Param, Seat, Stmts, Type, Variant, Woven, asks_in, code_hash, declarations_given, names_asked, refusals_written, refuse, woven_joined}",
         if lifts.any(it.asks) { "use @std.meta.{contained}" } else { "" },
         "use @std.errors.{Loc}",
         generators
@@ -1776,14 +1775,17 @@ export fn calls_program(calls: List<AvraToolCall>) -> string {
         "",
         calls.map(it.as_fn()).join("\n\n"),
         "",
-        "fn made(ask: Asked, calls: List<fn(Asked) -> Result<Woven, string>>) -> Result<Woven, string> {",
-        "    let call? = calls.get(ask.call) else { return .Err(\"this tool holds no call \${ask.call}\") }",
+        "fn made(ask: Asked, calls: List<fn(Asked) -> ${ANSWERED}>) -> ${ANSWERED} {",
+        "    let call? = calls.get(ask.call) else {",
+        "        avra_trap(\"this tool holds no call \${ask.call}\")",
+        "        return .Err([])",
+        "    }",
         "    call(ask)",
         "}",
         "",
         TOOL_ANSWERED,
         "",
-        "fn asked(at: string, calls: List<fn(Asked) -> Result<Woven, string>>) {",
+        "fn asked(at: string, calls: List<fn(Asked) -> ${ANSWERED}>) {",
         "    let written = read_text(at) catch e -> {",
         "        avra_trap(e.describe().message)",
         "        \"\"",
@@ -1818,11 +1820,15 @@ export type AvraHanded = { site: string, types: List<string>, keys: List<string>
 /// its site is no declaration a generator reads. A const is handed its name alone.
 fn handed_read(ask: AvraGeneratorAsk) -> AvraHanded? {
     let reading = ask.reading()
-    let site? = const_site(ask) ?? site_literal(
-        ask.site,
-        ask.owner,
-        reading with { home: ask.home, file: ask.file, offset: ask.from, keys: ask.keys, impls: ask.reach.impls(), variants: ask.variants, rules: ask.rules },
-    ) else { return null }
+    let site? = const_site(ask) ?? if ask.by_name {
+        site_named(ask.site, reading with { file: ask.file, offset: ask.from })
+    } else {
+        site_literal(
+            ask.site,
+            ask.owner,
+            reading with { home: ask.home, file: ask.file, offset: ask.from, keys: ask.keys, impls: ask.reach.impls(), variants: ask.variants, rules: ask.rules },
+        )
+    } else { return null }
     AvraHanded {
         site: site,
         types: [],
@@ -1833,16 +1839,6 @@ fn handed_read(ask: AvraGeneratorAsk) -> AvraHanded? {
 
 /// The site of an ask that reads a const: its name, which its tool reads nothing of; none for a generator's.
 fn const_site(ask: AvraGeneratorAsk) -> string? { if ask.lift == null { null } else { "Named { name: ${quoted(ask.name)}, at: null }" } }
-
-/// Why an answer type has no recipe, as the refusal a tool speaks.
-fn recipe_missing(name: string) -> string {
-    "the answer type `${name}` has no recipe: give it a `woven()` method or a `made` field (a `refusal()` method or `problems` field is optional)"
-}
-
-/// What a generator answered, `made`, as source: the answer type's recipe, each of a list where `many`.
-fn made_text(many: bool, recipe: AvraAnswerRecipe) -> string {
-    if many { "woven_joined(made.map((made) -> ${recipe.woven}), \"\\n\\n\")" } else { recipe.woven }
-}
 
 /// The line of a tool that writes what the ask at `at` answers to its files `f`.
 fn answered_line(f: AvraToolAnswer, at: int) -> string { "answered(${quoted(f.made)}, ${quoted(f.refused)}, ${quoted(f.runs)}, made_${at}())" }
@@ -1862,7 +1858,7 @@ fn made_fn(i: int, ask: AvraGeneratorAsk, local: string) -> string? {
     let hands? = ask.handed_whole() else { return null }
     let c? = call_of(ask) else { return null }
     let recipe? = c.recipe else {
-        return "fn made_${i}() -> Result<Woven, string> {\n    .Err(${quoted(recipe_missing(c.answer))})\n}"
+        return "fn made_${i}() -> ${ANSWERED} {\n    .Err([refuse(${quoted(recipe_missing(c.answer))})])\n}"
     }
     let given = [
         "    avra_types_given([${hands.types.join(", ")}])",
@@ -1873,20 +1869,7 @@ fn made_fn(i: int, ask: AvraGeneratorAsk, local: string) -> string? {
         .concat([call])
         .concat(refusal_lines(c.many, recipe))
         .concat(["    .Ok(${made_text(c.many, recipe)})"])
-    "fn made_${i}() -> Result<Woven, string> {\n${body.join("\n")}\n}"
-}
-
-/// The lines of a tool's `made_<i>` that answer what its generator refused, its answer's recipe, each of a list
-/// where `many`.
-fn refusal_lines(many: bool, recipe: AvraAnswerRecipe) -> List<string> {
-    let r? = recipe.refusal else { return [] }
-    if many {
-        return [
-            "    let refused = made.map((made) -> ${r}).filter(it != null).map(it!)",
-            "    if !refused.is_empty() { return .Err(refused.join(\"\\n\")) }",
-        ]
-    }
-    ["    let refused = ${r}", "    if refused != null { return .Err(refused!) }"]
+    "fn made_${i}() -> ${ANSWERED} {\n${body.join("\n")}\n}"
 }
 
 /// The `use` that brings the generator `ask` names into a tool as `local`: two generators of one name stand apart.

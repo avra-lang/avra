@@ -1,0 +1,371 @@
+//! A PART PUT BACK WHERE IT WAS IS WRITTEN WHERE IT STANDS. `h.tags = h.tags.concat([x])` and
+//! `h with { tags: h.tags.concat([x]) }` read a list out of a record, change it, and put it back. The change copies the
+//! list where another holds it, and the record does until the last step: so each append would copy the whole list, and n
+//! of them n squared. Here the record is let go of the part first, and the change is the part's own.
+//!
+//! It is a law of the instructions, before the memory pass, and names no verb. One element pushed, or one list joined, is
+//! written into the part in its slot, opened there as a write along a path is: the write lands whole or not at all, so
+//! whoever holds the record sees no more than it would. Any other change takes the part out, and the slot stands empty
+//! until the put: only where the record is this body's alone, one just opened for the update or one in a cell no other
+//! reads, and nothing between may see it.
+//!
+//! Either way the record is opened first, so one that another holds is copied, and a part that another holds is copied by
+//! the row that writes it: a value held twice is never written through.
+use @std.ir.{Ins, Reg, dst_of, reads_of, rt_owns, rt_reusing_twin, rt_sig_of}
+use brackets.{closes, level_span, opens, turns}
+use let_go.{kept_alone, stays_within}
+use native.{Body}
+use numbered.{numbered}
+use opened_from.{times_read}
+use rides.{loaded_slot}
+use viewed.{made_places}
+
+/// A record's part changed and put back: where it is `read`, where it is `first` changed, and where it is `put`.
+type PartChange = { read: int, first: int, put: int, held: HeldRecord }
+
+/// The record a part is put in, `box`, as it stands for the one it was read from: the places that open it, the register or
+/// the cell it is reached from, the words it is reached by, and whether it is one just made for this update.
+type HeldRecord = { box: Reg, opening: List<int>, root: Reg, cell: Reg?, path: List<int>, fresh: bool }
+
+/// `b`, each part it changes and puts back changed in its record's place.
+export fn parts_taken(b: Body) -> Body {
+    mut next = next_change(b)
+    if next == null { return b }
+    mut out = b
+    while next != null {
+        out = next!
+        next = next_change(out)
+    }
+    numbered(out)
+}
+
+/// `b` with the first part that may be changed where it stands changed there; none where no part may.
+fn next_change(b: Body) -> Body? {
+    if !b.ins.any(put_of(it) != null) { return null }
+    let parts = PartReader { b: b, made: made_places(b), read: times_read(b) }
+    for at, i in b.ins {
+        let args? = put_of(i) else { continue }
+        let c? = parts.change_put(at, args) else { continue }
+        let done = parts.taken_out(c) ?? parts.in_place(c)
+        if done != null { return b with { ins: done! } }
+    }
+    null
+}
+
+/// The record, the word and the value a write of a record's part names.
+fn put_of(i: Ins) -> List<Reg>? {
+    match i {
+        .CallRtVoid(callee, args) -> if callee == "avra_slot_put" { args } else { null },
+        rest -> null,
+    }
+}
+
+/// A body read for its parts: where each register is made, and how often each is read.
+type PartReader = { b: Body, made: List<int>, read: List<int> }
+
+impl PartReader {
+    /// The row `r` is made by, where the row called `name` makes it, by what it is handed.
+    fn made_by(r: Reg, name: string) -> List<Reg>? {
+        let at = self.made[r.index]
+        if at < 0 { return null }
+        match self.b.ins[at] {
+            .CallRt(_, callee, args) -> if callee == name { args } else { null },
+            rest -> null,
+        }
+    }
+
+    /// The word `r` is made as; none where it is no constant.
+    fn word(r: Reg) -> int? {
+        let at = self.made[r.index]
+        if at < 0 { return null }
+        match self.b.ins[at] { .ConstInt(_, v) -> v, rest -> null }
+    }
+
+    fn cell_loaded(r: Reg) -> Reg? {
+        let at = self.made[r.index]
+        if at < 0 { null } else { loaded_slot(self.b.ins[at]) }
+    }
+
+    /// The part changed and put back by the write at `at`; none where what it writes is no change of what stood there, or
+    /// where the record may be another by then.
+    fn change_put(at: int, args: List<Reg>) -> PartChange? {
+        let first? = self.first_change(args[2]) else { return null }
+        let part = reads_of(self.b.ins[first])[0]
+        let got? = self.made_by(part, "avra_slot_get") else { return null }
+        let word? = self.word(args[1]) else { return null }
+        if self.word(got[1]) != word ||
+            self.read[part.index] != 1 ||
+            !self.b.layouts[part.index].counted() { return null }
+        let held? = self.held_as(args[0], got[0]) else { return null }
+        let c = PartChange {
+            read: self.made[part.index],
+            first: first,
+            put: at,
+            held: held with { path: held.path.concat([word]) },
+        }
+        if level_span(self.b.ins, c.read, at) && self.stands(c) { c } else { null }
+    }
+
+    /// The first of the rows `r` comes through that may write its first seat in place: the change nearest what was read.
+    fn first_change(r: Reg) -> int? {
+        let at = self.made[r.index]
+        if at < 0 { return null }
+        match self.b.ins[at] {
+            .CallRt(_, callee, args) -> if args.length < 2 || rt_reusing_twin(callee) == null {
+                null
+            } else {
+                self.first_change(args[0]) ?? at
+            },
+            rest -> null,
+        }
+    }
+
+    /// `box`, a record written, as it stands for `from`, the record a part was read from; none where they are not one.
+    fn held_as(box: Reg, from: Reg) -> HeldRecord? {
+        if box == from {
+            let made = self.made_by(box, "avra_array_opened")
+            let source = if made == null { from } else { made![0] }
+            return HeldRecord {
+                box: box,
+                opening: [],
+                root: source,
+                cell: self.cell_loaded(source),
+                path: [],
+                fresh: made != null,
+            }
+        }
+        let cell = self.cell_loaded(from)
+        let opened = self.made[box.index]
+        let unique = self.made_by(box, "avra_cell_unique")
+        if unique != null {
+            if cell != unique![0] { return null }
+            return HeldRecord {
+                box: box,
+                opening: [opened],
+                root: from,
+                cell: cell,
+                path: [],
+                fresh: false,
+            }
+        }
+        let copied = self.made_by(box, "avra_array_opened") ?? []
+        if !copied.is_empty() {
+            let whole = copied[0]
+            if self.word(copied[1]) != 0 ||
+                whole != from && (cell == null || self.cell_loaded(whole) != cell) {
+                return null
+            }
+            let before = [self.made[r.index] for r in copied if self.made[r.index] >= 0]
+            return HeldRecord {
+                box: box,
+                opening: before.concat([opened]),
+                root: from,
+                cell: cell,
+                path: [],
+                fresh: true,
+            }
+        }
+        let child? = self.made_by(box, "avra_slot_unique") else { return null }
+        let got? = self.made_by(from, "avra_slot_get") else { return null }
+        let word? = self.word(child[1]) else { return null }
+        let outer? = self.held_as(child[0], got[0]) else { return null }
+        if word != self.word(got[1]) { return null }
+        outer with { box: box, opening: outer.opening.concat([self.made[child[1].index], opened]), path: outer.path.concat([word]) }
+    }
+
+    /// Whether the record of `c` is the same from where its part is read to where it is put: nothing between writes it,
+    /// or its cell, and where another may reach it no body is called.
+    fn stands(c: PartChange) -> bool {
+        let riding = self.riding(c)
+        let reached = self.reached(c.held)
+        for at in c.read + 1..c.put {
+            if c.held.opening.contains(at) { continue }
+            let i = self.b.ins[at]
+            if loaded_slot(i) == null && reads_of(i).any(it == c.held.cell) { return false }
+            if reached && (i is .Call || i is .CallPtr) ||
+                self.writes_riding(i, riding, c.held.path) { return false }
+        }
+        true
+    }
+
+    /// Whether another may write the record while this body runs: a seat it may write, or a cell others have.
+    fn reached(held: HeldRecord) -> bool {
+        if held.cell != null { return !kept_alone(self.b.ins, self.made, held.cell!) }
+        let root = self.root_of(held.root)
+        root.index < self.b.seats.length && (self.b.marks.get(root.index)?.mutable ?? true)
+    }
+
+    /// The register the record `r` is a part of, in turn.
+    fn root_of(r: Reg) -> Reg {
+        let got? = self.made_by(r, "avra_slot_get") else { return r }
+        self.root_of(got[0])
+    }
+
+    /// Whether `i` writes a value `riding` holds, but another word of the record itself.
+    fn writes_riding(i: Ins, riding: Map<int, bool>, path: List<int>) -> bool {
+        match i {
+            .CallRt(_, callee, args) or .CallRtVoid(callee, args) -> {
+                let writes = rt_sig_of(callee)?.writes ?? []
+                if ![r for j, r in args if riding.has(r.index) && (writes.get(j) ?? false)].is_empty() {
+                    path.length > 1 ||
+                        !callee.starts_with("avra_slot_") ||
+                        self.word(args[1]) == null ||
+                        self.word(args[1]) == path[0]
+                } else {
+                    false
+                }
+            },
+            rest -> false,
+        }
+    }
+
+    /// The registers that hold the record of `c`, or what was read of it and is good only while it stands: none that holds
+    /// another word of it, which the part has nothing to do with.
+    fn riding(c: PartChange) -> Map<int, bool> {
+        let held = c.held
+        let root = self.root_of(held.root)
+        mut out: Map<int, bool> = {}
+        out.set(root.index, true)
+        out.set(held.box.index, true)
+        for at in 0..c.put {
+            let i = self.b.ins[at]
+            let made? = dst_of(i) else { continue }
+            if held.opening.contains(at) || held.cell != null && loaded_slot(i) == held.cell {
+                if self.b.layouts[made.index].pointer() { out.set(made.index, true) }
+                continue
+            }
+            match i {
+                .CallRt(_, callee, args) -> if !rt_owns(callee) &&
+                    args.any((r) -> out.has(r.index)) &&
+                    !self.apart(callee, args, root, held) {
+                    out.set(made.index, true)
+                },
+                .Extract(_, src, _) -> if out.has(src.index) { out.set(made.index, true) },
+                rest -> {},
+            }
+        }
+        out
+    }
+
+    /// Whether the row reads a word of the record itself, whichever register holds it, another than its part is reached by.
+    fn apart(callee: string, args: List<Reg>, root: Reg, held: HeldRecord) -> bool {
+        if callee != "avra_slot_get" ||
+            args[0] != root &&
+                args[0] != held.box &&
+                (held.cell == null || self.cell_loaded(args[0]) != held.cell) {
+            return false
+        }
+        let word? = self.word(args[1]) else { return false }
+        word != held.path[0]
+    }
+
+    /// The body with `c` written into the part in its slot, where its put stood: one element pushed onto it, or one list
+    /// joined to it. None where the change is more than one write, or the record one just made, whose parts another holds.
+    fn in_place(c: PartChange) -> List<Ins>? {
+        if c.held.fresh { return null }
+        let to = put_of(self.b.ins[c.put])!
+        let part = reads_of(self.b.ins[c.first])[0]
+        let write? = self.one_write(c, part, to[2]) else { return null }
+        let gone = [c.read, c.first, write.at]
+        let opened = Ins.CallRt(part, "avra_slot_unique", [to[0], to[1]])
+        [n for at, i in self.b.ins if !gone.contains(at) for n in if at == c.put { [opened, write.said] } else { [i] }]
+    }
+
+    /// The one write that makes `value` of the list `part`, said of the list itself, and where it stood.
+    fn one_write(c: PartChange, part: Reg, value: Reg) -> PartWrite? {
+        if self.made[value.index] != c.first { return null }
+        match self.b.ins[c.first] {
+            .CallRt(_, callee, args) -> {
+                if callee == "avra_array_concat" &&
+                    self.read[value.index] == 1 &&
+                    !self.riding(c).has(args[1].index) {
+                    return PartWrite {
+                        at: c.first,
+                        said: Ins.CallRtVoid("avra_array_extend", [part, args[1]]),
+                    }
+                }
+                if callee != "avra_array_opened" ||
+                    self.word(args[1]) != 1 ||
+                    self.read[value.index] != 2 { return null }
+                for at in c.first + 1..c.put {
+                    match self.b.ins[at] {
+                        .CallRtVoid(row, given) -> if row == "avra_array_push" && given[0] == value && given[1] != value {
+                            return PartWrite { at: at, said: Ins.CallRtVoid(row, [part, given[1]]) }
+                        },
+                        rest -> {},
+                    }
+                }
+                null
+            },
+            rest -> null,
+        }
+    }
+
+    /// The body with the part of `c` taken out of its record before its first change, the record opened there, and each other
+    /// word of it read from there on read of the opened one; none where the slot may be seen empty, or what was read of the
+    /// part is read after it is changed.
+    fn taken_out(c: PartChange) -> List<Ins>? {
+        if c.held.cell != null && !kept_alone(self.b.ins, self.made, c.held.cell!) { return null }
+        if c.held.cell == null && !c.held.fresh { return null }
+        let to = put_of(self.b.ins[c.put])!
+        let part = reads_of(self.b.ins[c.first])[0]
+        let riding = self.riding(c)
+        if reads_of(self.b.ins[c.first]).drop(1).any((r) -> riding.has(r.index)) { return null }
+        mut anew: Map<int, bool> = {}
+        for at in c.first + 1..c.put {
+            let i = self.b.ins[at]
+            if c.held.opening.contains(at) || c.held.cell != null && loaded_slot(i) == c.held.cell { continue }
+            if self.reads_beside(c, at) {
+                anew.set(at, true)
+                continue
+            }
+            if opens(i) || closes(i) || turns(i) || !stays_within(i) { return null }
+            if (put_of(i)?.drop(1) ?? reads_of(i)).any((r) -> riding.has(r.index)) { return null }
+        }
+        let moved = [at for at in c.held.opening if at > c.first]
+        let before = [self.b.ins[at] for at in c.first..c.put if moved.contains(at)]
+        let taken = Ins.CallRt(part, "avra_slot_taken", [to[0], reads_of(self.b.ins[c.read])[1]])
+        let unread = self.loads_unread(c, anew)
+        [n for at, i in self.b.ins if at != c.read && !moved.contains(at) && !unread.contains(at) for n in if at == c.first {
+            before.concat([taken, i])
+        } else if anew.has(at) {
+            [Ins.CallRt(dst_of(i)!, "avra_slot_get", [to[0], reads_of(i)[1]])]
+        } else {
+            [i]
+        }]
+    }
+
+    /// The loads of the record's cell, past its part's change, that nothing reads once the reads `anew` are of the opened
+    /// record: one left standing would keep the cell from being emptied for the update.
+    fn loads_unread(c: PartChange, anew: Map<int, bool>) -> List<int> {
+        if c.held.cell == null { return [] }
+        [at for at in c.first + 1..c.put if loaded_slot(self.b.ins[at]) == c.held.cell &&
+            !c.held.opening.contains(at) &&
+            self.only_anew(dst_of(self.b.ins[at])!, c.put, anew)]
+    }
+
+    /// Whether each read of `r` is one of the rows `anew`, before `to`.
+    fn only_anew(r: Reg, to: int, anew: Map<int, bool>) -> bool {
+        self.read[r.index] == [at for at in self.made[r.index]..to if anew.has(at) && reads_of(self.b.ins[at])[0] == r]
+            .length
+    }
+
+    /// Whether the row at `at` reads another word of the record of `c`, which no put before it has written over.
+    fn reads_beside(c: PartChange, at: int) -> bool {
+        match self.b.ins[at] {
+            .CallRt(_, callee, args) -> c.held.path.length == 1 &&
+                self.apart(callee, args, self.root_of(c.held.root), c.held) &&
+                (c.first..at).all((k) -> self.word_put(k) != self.word(args[1])),
+            rest -> false,
+        }
+    }
+
+    /// The word of a record the instruction at `at` writes, where it writes one.
+    fn word_put(at: int) -> int? {
+        let args? = put_of(self.b.ins[at]) else { return null }
+        self.word(args[1])
+    }
+}
+
+/// One write of a list, as it is said of the list in its slot, and where it stood.
+type PartWrite = { at: int, said: Ins }

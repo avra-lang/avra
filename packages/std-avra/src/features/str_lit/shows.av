@@ -1,0 +1,124 @@
+//! WHAT A HOLE SHOWS: text, a number or a truth as it is, and a value whose type has `@std/derive`'s `Show` by its `show()` —
+//! the one way a type of a program's own says itself as text. No value is shown by its shape: a record of a secret would
+//! say it. An error is shown by its message. The trait is named by where it is declared, so a hole reads it in a file that
+//! brings no name of it.
+//!
+//! COST: a hole the language shows asks nothing more. One of another type is one impl looked up, and one call.
+use @std.ir.{BoxKind, Ins, Layout, Reg}
+use @std.syntax.{SyntaxType, SyntaxUnfit, head_named, made_type}
+use calls.{AvraCallSite}
+use features.str_lit.voices.{HOLE_UNSHOWN, HOLE_UNSHOWN_PARAM, HOLE_UNSHOWN_SHAPE}
+use impl_lookup.{AvraLayers as ImplLayers}
+use items.{AvraVoice}
+use layouts.{SHOWN, appended_by}
+use lowers.{AvraLowering, AvraReceived, AvraSiting}
+use member_reach.{SHOW, avra_answers}
+use spelling.{avra_shown}
+use types.{AvraLayers, AvraTypedFile}
+
+/// The type function naming what a hole shows.
+export const SHOWN_AS: string = "shown"
+
+/// The method `Show` says a value by.
+const SAYS: string = "show"
+
+export impl AvraLayers {
+    /// Whether the type `t` has `Show`: none that may be absent does.
+    fn shows(t: SyntaxType) -> bool { !t.nullable() && (self.implemented(t, SHOW) ?? false) }
+
+    /// Whether a hole of the type `t` shows nothing: the language shows it by no row, and `t` is known to have no `Show`. A
+    /// type parameter is known by its bounds, though the file reaches no declaration of the trait.
+    fn lacks_show(t: SyntaxType) -> bool {
+        let h? = t.head() else { return false }
+        if t.nullable() || SHOWN.contains(self.laying().seen(t).head()?.plain() ?? "") { return false }
+        match h {
+            .Bound(_name, _binder) -> !(self.first(h, it.bounded != null)?.bounded ?? [])
+                .any(avra_answers(it.head(), SHOW.head())),
+            rest -> self.implemented(t, SHOW) == false,
+        }
+    }
+}
+
+export impl AvraTypedFile {
+    /// Each type of this file its type function takes none of: none for a hole's that has `Show`, nor for one known to have
+    /// none, which the hole's law says.
+    fn unfitted() -> List<SyntaxUnfit> {
+        self
+            .typed
+            .unfit
+            .filter((u) -> {
+                let given = self.typed.type_at(u.at)
+                u.function != SHOWN_AS || !self.seen.shows(given) && !self.seen.lacks_show(given)
+            })
+    }
+
+    /// Why the hole at `at`, of a type said as `shown`, shows nothing: the remedy its type takes.
+    fn unshown(at: int, shown: string) -> AvraVoice {
+        let head = self.typed.type_at(at).head()
+        let row = when {
+            head == null -> HOLE_UNSHOWN_SHAPE
+            self.seen.any(head!, it.bounded != null || it.parameter) -> HOLE_UNSHOWN_PARAM
+            head!.home().is_empty() -> HOLE_UNSHOWN_SHAPE
+            _ -> HOLE_UNSHOWN
+        }
+        row.said({"type": shown})
+    }
+}
+
+export impl AvraLowering {
+    /// Whether the type of the hole `n` shows its value by its `show`: a text, a number and a truth are appended as they are.
+    fn shown_by_type(n: int) -> bool {
+        let t = self.type_of(n)
+        !SHOWN.contains(t.head()?.plain() ?? "") && self.declared.shows(t)
+    }
+
+    /// The value of the hole `n` as a text takes it: itself, or what its type's `show` answers — a call that stands at
+    /// `closer`, the piece of the text closing the hole, since the hole's own node may be a call.
+    fn hole_shown(n: int, closer: int) -> Reg? {
+        let v? = self.lowered(n) else { return null }
+        if !self.shown_by_type(n) { return v }
+        let callee? = self.reached(closer) else { return null }
+        let r = AvraReceived {
+            me: v,
+            type: self.type_of(n),
+            seats: [self.written_type(n), made_type(head_named("string"), [])],
+            given: null,
+            asked: SHOW,
+        }
+        self.method_on(closer, r, callee, SAYS, [], Layout.Boxed(BoxKind.Text))
+    }
+
+    /// The call sites of the text at `e`, its holes `holes` each closed by one of `closers`: the `show` of each hole its
+    /// type shows, then those under it.
+    fn shown_sites(e: int, holes: List<int>, closers: List<int>, at: AvraSiting) -> List<
+        AvraCallSite,
+    > {
+        [s for i, n in holes if self.shown_by_type(n) for s in self.site(closers[i], self.called_member(self.type_of(n), SAYS, [], SHOW), at)]
+            .concat(self.sites_within(e, at))
+    }
+
+    /// One text of `pieces` and, between each two, the value of the hole at that place, each appended as its text. Every
+    /// hole is shown before the text is begun, so nothing but rows runs between its begin and its end.
+    fn spliced(pieces: List<string>, holes: List<int>, closers: List<int>) -> Reg? {
+        let values = [self.hole_shown(n, closers[i]) for i, n in holes]
+        if values.any(it == null) { return null }
+        let rows = [appended_by(self.held_layout(v!)) for v in values]
+        let unshown_at = rows.index_of(null)
+        if unshown_at >= 0 {
+            return self
+                .refuse(
+                    holes[unshown_at],
+                    HOLE_UNSHOWN.said({"type": avra_shown(self.type_of(holes[unshown_at]))}),
+                )
+        }
+        if values.length == 1 &&
+            pieces.all(it.is_empty()) &&
+            self.held_layout(values[0]!) == Layout.Boxed(BoxKind.Text) { return values[0] }
+        self.ins.push(Ins.CallRtVoid("avra_text_begin", []))
+        for i, piece in pieces {
+            if !piece.is_empty() { self.ins.push(Ins.CallRtVoid("avra_text_add", [self.spelled_const(piece)])) }
+            if i < values.length { self.ins.push(Ins.CallRtVoid(rows[i]!, [values[i]!])) }
+        }
+        self.minted(Layout.Boxed(BoxKind.Text), (r) -> Ins.CallRt(r, "avra_text_end", []))
+    }
+}

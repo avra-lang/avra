@@ -23,6 +23,15 @@ fn said(text: string) -> string {
 /// The refusal of a jump by `word` to `name`, no loop around it.
 fn astray(word: string, name: string) -> string { "`${word}` names a loop by its `for`'s binder, and `${name}` is no enclosing `for`'s here" }
 
+/// The refusal of a jump by `word` out of a comprehension.
+fn gathering(word: string) -> string { "`${word}` ends a loop's turn, and a comprehension's walk builds its whole list" }
+
+/// The refusal of a map keyed by `key`.
+fn unkeyed(key: string) -> string { "a map's keys are a type of key — text, a word, or a record, an enum or a list made of them — not `${key}`" }
+
+/// Two types of a trait, each with a member of `Page` that takes it, and what a call hands that member.
+const DRAWN: string = "trait Named { fn name() -> string }\ntype A = { n: int }\ntype B = { n: int }\ntype C = { n: int }\nimpl Named for A { fn name() -> string { \"a\" } }\nimpl Named for B { fn name() -> string { \"b\" } }\ntype Page = { n: int }\ntrait Draws<T> { fn draw(t: T) -> int }\nimpl Draws<A> for Page { fn draw(t: A) -> int { t.n } }\nimpl Draws<B> for Page { fn draw(t: B) -> int { t.n } }\n"
+
 const OPEN_WHEN: string = "a `when` that answers a value ends in a `_` arm, and this one may answer nothing"
 
 const UNVALUED: string = "this `return` answers no value, and its fn answers one"
@@ -73,6 +82,113 @@ spec "a jump that names a loop" {
             ],
         )
     }
+}
+
+spec "a jump out of a comprehension" {
+    then "is refused where the loop it ends stands around the comprehension" {
+        all_of(
+            [
+                same(
+                    said(
+                        "for y in [1] {\n    let _ = [{\n        if x > 1 { break }\n        x\n    } for x in [1, 2]]\n}",
+                    ),
+                    gathering("break"),
+                ),
+                same(
+                    said(
+                        "for y in [1] {\n    let _ = [{\n        if x > 1 { break y }\n        x\n    } for x in [1, 2]]\n}",
+                    ),
+                    gathering("break"),
+                ),
+                same(
+                    said("let _ = [{\n    if x > 1 { continue }\n    x\n} for x in [1, 2]]"),
+                    "a `break` or a `continue` stands in a loop",
+                ),
+            ],
+        )
+    }
+    then "is held where a loop inside the comprehension is the one it ends" {
+        all_of(
+            [
+                same(
+                    said(
+                        "let _ = [{\n    for y in [1, 2] { if y > x { break } }\n    x\n} for x in [1, 2]]",
+                    ),
+                    "",
+                ),
+                same(
+                    said(
+                        "let _ = [{\n    mut n = 0\n    while true { if n > x { break }\n        n = n + 1 }\n    n\n} for x in [1, 2]]",
+                    ),
+                    "",
+                ),
+                same(
+                    said(
+                        "let _ = [{\n    for y in [1, 2] { while true { break y } }\n    x\n} for x in [1, 2]]",
+                    ),
+                    "",
+                ),
+            ],
+        )
+    }
+}
+
+spec "a type whose keys are no type of key" {
+    then "is refused where it is written, once, whatever reads it" {
+        all_of(
+            [
+                same(said("fn f(m: Map<float, int>) -> int { 1 }"), unkeyed("float")),
+                same(said("type P = { m: Map<float, int>? }"), unkeyed("float")),
+                same(said("alias M = Map<float, int>\nfn f(m: M) -> int { 1 }"), unkeyed("float")),
+                same(
+                    said("fn f(m: Map<fn() -> int, int>) -> int? { m.get(() -> 1) }"),
+                    "`==` compares by value — a value whose every part does: a fn does not",
+                ),
+                same(said("let m: Map<float, int> = {1.5: 2}"), unkeyed("float")),
+            ],
+        )
+    }
+    then "is refused at the literal that teaches it, where none is written" {
+        all_of([same(said("let m = {1.5: 2}"), unkeyed("float"))])
+    }
+    then "is held where its keys are a parameter, a record, an enum or a list of what is a key" {
+        all_of(
+            [
+                same(
+                    said(
+                        "type K = { a: int, b: string }\nenum E { A, B(n: int) }\nfn f<T>(m: Map<T, int>) -> int { m.length }\nfn g(m: Map<K, int>, n: Map<E, int>, o: Map<List<string>, int>) -> int { m.length }",
+                    ),
+                    "",
+                ),
+            ],
+        )
+    }
+}
+
+spec "an argument that names its seat, of an `extern fn`" {
+    then "is refused, whether or not the call is reached; one passed bare is held" {
+        all_of(
+            [
+                same(
+                    said("extern fn labs(n: int) -> int\nfn f() -> int { labs(n: 4) }"),
+                    "`n:` names a seat of `labs`, and C takes its arguments by place",
+                ),
+                same(said("extern fn labs(n: int) -> int\nfn f() -> int { labs(4) }"), ""),
+            ],
+        )
+    }
+}
+
+spec "a member chosen by what a `dyn` argument holds" {
+    then "takes each type with an impl of the box's trait" {
+        same(
+            said(
+                "${DRAWN}impl Named for C { fn name() -> string { \"c\" } }\nfn drawn(p: Page, x: dyn Named) -> int { p.draw(x) }",
+            ),
+            "`Page.draw` is chosen by the type a `dyn Named` holds, and none takes `C`",
+        )
+    }
+    then "is held where each does" { same(said("${DRAWN}fn drawn(p: Page, x: dyn Named) -> int { p.draw(x) }"), "") }
 }
 
 spec "a `when`" {
@@ -262,9 +378,15 @@ spec "a type's name" {
                 same(said("${SHAPE}let s = S.c"), "`S` has no member `c`"),
                 same(said("${SHAPE}let s = S.c(1)"), "`S` has no member `c`"),
                 same(said("enum T { A, B }\nlet t = T.B\nt == .C"), no_variant("T", "C")),
-                same(said("enum T { A, B }\nfn f(t: T?) -> bool { t == .C }\nf(T.B)"), no_variant("T", "C")),
+                same(
+                    said("enum T { A, B }\nfn f(t: T?) -> bool { t == .C }\nf(T.B)"),
+                    no_variant("T", "C"),
+                ),
                 same(said("${POINT}P.x"), "`P` is a type, and `x` is read from a value of it"),
-                same(said("${POINT}alias K = P\nK.x"), "`K` is a type, and `x` is read from a value of it"),
+                same(
+                    said("${POINT}alias K = P\nK.x"),
+                    "`K` is a type, and `x` is read from a value of it",
+                ),
                 same(said("${SHAPE}alias V = S\nlet s = V.a"), bare("V", "a")),
             ],
         )

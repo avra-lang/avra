@@ -11,7 +11,8 @@
 //! reaches the world, no other use of a map, no way out. Running out of memory is a trap, a guard catches it, and every
 //! row that grows a list may meet it: so only a map in a cell of this body's own lets go, one no other body, closure or
 //! deferred entry reads, which ends with the body.
-use @std.ir.{Ins, Layout, Operation, Reg, closes_region, dst_of, opens_region, reads_of, rt_sig_of}
+use @std.ir.{Ins, Layout, Operation, Reg, dst_of, reads_of, rt_sig_of}
+use brackets.{closes, opens}
 use native.{Body}
 use numbered.{numbered}
 use viewed.{made_places}
@@ -136,23 +137,20 @@ fn place_before(ins: List<Ins>, first: int, to: int) -> int? {
     at
 }
 
-fn opens(i: Ins) -> bool { opens_region(i) || i is .LoopStart || i is .ScopeEnter || i is .Cleanup }
-
-fn closes(i: Ins) -> bool { closes_region(i) || i is .LoopEnd || i is .ScopeExit }
-
 /// The cell of the body's own that `i` opens: one only read, stored, opened and let go, so no other body has it, and by
 /// no deferred entry, which a trap would run.
 fn own_cell(ins: List<Ins>, made: List<int>, i: Ins) -> Reg? {
     let cell? = opened_cell(i) else { return null }
+    if kept_alone(ins, made, cell) { cell } else { null }
+}
+
+/// Whether no other body, closure or deferred entry has the cell `cell`.
+export fn kept_alone(ins: List<Ins>, made: List<int>, cell: Reg) -> bool {
     let at = made[cell.index]
-    if at < 0 ||
-        !(ins[at] is .Alloca) ||
-        ins.any(hands_on(it, cell)) ||
-        deferred(ins).any(reads_of(it).contains(cell)) {
-        null
-    } else {
-        cell
-    }
+    at >= 0 &&
+        ins[at] is .Alloca &&
+        !ins.any(hands_on(it, cell)) &&
+        !deferred(ins).any(reads_of(it).contains(cell))
 }
 
 /// The instructions of the deferred entries of `ins`.
@@ -193,6 +191,11 @@ fn unseen_by(i: Ins, layouts: List<Layout>, cell: Reg) -> bool {
     if i is .Owed { return true }
     let read = reads_of(i)
     if read.any((r) -> is_map(layouts[r.index])) || read.contains(cell) { return false }
+    stays_within(i)
+}
+
+/// Whether `i` runs no body and leaves none, waits for nothing and reaches nothing past the program's memory.
+export fn stays_within(i: Ins) -> bool {
     match i {
         .Call(_, _, _) or .CallPtr(_, _, _) or .FnExit(_) or .RetVal(_) or .Ret(_) or .LoopJump(_, _) or .Cleanup(_) or .OnceCommit(_, _) -> false,
         .CallRt(_, callee, _) or .CallRtVoid(callee, _) -> {

@@ -1,13 +1,20 @@
-//! LOOPS' TYPING CHECKS: a type no `for` walks, told the members of it that answer one a `for` does, and a jump that names
-//! a loop it does not stand in.
+//! LOOPS' TYPING CHECKS: a type no `for` walks, told the members of it that answer one a `for` does, a jump that names a
+//! loop it does not stand in, and one out of a comprehension.
 //!
-//! COST: one climb from a jump that names a loop to the `for` it names; a jump that names none asks nothing.
+//! COST: one climb from a jump to the loop it ends.
 use @std.syntax.{SyntaxUnfit}
-use avra.{AvraFor_, AvraJump, parse_avra_rule_id_for_, parse_avra_rule_id_jump}
+use avra.{
+    AvraFor_,
+    AvraJump,
+    parse_avra_rule_id_for_,
+    parse_avra_rule_id_jump,
+    parse_avra_rule_id_while_,
+}
 use bodies.{AvraTypedFile as BodiesTyped}
-use features.loops.voices.{LOOP_LABEL, LOOP_UNWALKED, unwalked, unwalked_but}
+use features.loops.voices.{LOOP_GATHERS, LOOP_LABEL, LOOP_UNWALKED, unwalked, unwalked_but}
 use items.{AvraVoice}
 use laws.{AvraFault, law}
+use looped.{heads_in}
 use types.{AvraTypedFile, avra_functions}
 
 /// What is said of `u`, a type of the file `t` its type function takes none of: the function's own words, and where they
@@ -25,21 +32,49 @@ fn jumps_astray(t: AvraTypedFile, e: int) -> List<AvraFault> {
     let tree = t.meant.tree
     let j = AvraJump { tree: tree, at: e }
     let label? = j.name() else { return [] }
-    let read? = t.resolved.find((r) -> e - tree.size(e) < r.reference.at && r.reference.at <= e) else { return [] }
-    if t.names_loop(e, read.definition) { return [] }
-    let word = if j.again() == null { "break" } else { "continue" }
-    [AvraFault { at: e, voice: LOOP_LABEL.said({"word": word, "name": label}) }]
+    let named? = t.loop_named(e) else { return [] }
+    if t.names_loop(e, named) { return [] }
+    [AvraFault { at: e, voice: LOOP_LABEL.said({"word": word_of(j), "name": label}) }]
 }
 
+/// The `break` or `continue` at `e` of `t`, inside a comprehension that stands inside the loop it ends. One no loop is
+/// around is said where the grammar places a jump.
+@law(parse_avra_rule_id_jump)
+fn jumps_from_gathered(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let tree = t.meant.tree
+    let j = AvraJump { tree: tree, at: e }
+    let named = t.loop_named(e)
+    let ends = (n: int) -> if j.name() == null { LOOPS.any(it == tree.rule_of(n)) } else { named != null && t.binds_turn(n, named!) }
+    let gathers = (n: int) -> !heads_in(tree, n).is_empty()
+    let near? = t.holder(e, (n) -> t.makes_lambda(n) || ends(n) || gathers(n)) else { return [] }
+    let ended? = t.holder(e, (n) -> t.makes_lambda(n) || ends(n)) else { return [] }
+    if !gathers(near) || !ends(ended) { return [] }
+    [AvraFault { at: e, voice: LOOP_GATHERS.said({"word": word_of(j)}) }]
+}
+
+/// The loops a jump that names none ends the turn of.
+const LOOPS: List<int> = [parse_avra_rule_id_for_, parse_avra_rule_id_while_]
+
+/// The word the jump `j` is written by.
+fn word_of(j: AvraJump) -> string { if j.again() == null { "break" } else { "continue" } }
+
 impl AvraTypedFile {
+    /// The definition the jump at `e` names; none where it names none, or a name nothing declares.
+    fn loop_named(e: int) -> int? {
+        let tree = self.meant.tree
+        self.resolved.find((r) -> e - tree.size(e) < r.reference.at && r.reference.at <= e)?.definition
+    }
+
+    /// Whether the node `n` is a `for` that binds the definition `d`.
+    fn binds_turn(n: int, d: int) -> bool {
+        let tree = self.meant.tree
+        let f = AvraFor_ { tree: tree, at: n }
+        tree.rule_of(n) == parse_avra_rule_id_for_ && (f.bound()?.at == d || f.also()?.at == d)
+    }
+
     /// Whether a `for` around the node `e`, no body between them, binds the definition `d`.
     fn names_loop(e: int, d: int) -> bool {
-        let tree = self.meant.tree
-        let binds = (n: int) -> {
-            let f = AvraFor_ { tree: tree, at: n }
-            tree.rule_of(n) == parse_avra_rule_id_for_ && (f.bound()?.at == d || f.also()?.at == d)
-        }
-        let near? = self.holder(e, (n) -> self.makes_lambda(n) || binds(n)) else { return false }
-        binds(near)
+        let near? = self.holder(e, (n) -> self.makes_lambda(n) || self.binds_turn(n, d)) else { return false }
+        self.binds_turn(near, d)
     }
 }

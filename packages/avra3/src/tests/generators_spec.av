@@ -23,15 +23,18 @@ use @std.avra.features.annotations.generated.{
     AvraGeneratorAsk,
     AvraGenerated,
     AvraToolAnswer,
-    refusal_cleared,
     tool_answer,
     unbuilt,
 }
+use @std.avra.features.annotations.meta_literal.{AvraSiteVariant}
+use @std.avra.features.annotations.refused.{refusal_cleared}
 use @std.avra.features.annotations.type_reach.{AvraTypeReach}
 use @std.avra.items.{AvraGeneratorCall, AvraPackageFile, AvraSourceFile, AvraSymbol, avra_head}
 use @std.avra.lifts.{AvraLift}
 use @std.engine.engine.{TRACE_OFF, TRACE_SWITCH}
+use @std.errors.{Loc}
 use @std.io.{make_dirs, opened_for_append, read_text}
+use @std.meta.{Diagnostic, refusals_written, refuse, refuse_as_at}
 use @std.process.{Exit, Output, ProcessError}
 use @std.test.{case_dir, same, write_file, must}
 
@@ -50,6 +53,25 @@ fn answered(at: int, made: string?, refused: bool, runs: bool = true) -> AvraToo
 fn read_back(text: string, refused: bool, runs: bool = true) -> AvraGenerated {
     let got = answered(0, text, refused, runs).read()
     got ?? AvraGenerated.Unrun
+}
+
+/// The refusals `spoken` a tool wrote, as an ask of the generator `tag` of `@q.gen` over an item of `a.av`, which gathers
+/// `gathered`, hears them.
+fn refusals_heard(spoken: List<Diagnostic>, gathered: List<AvraSiteVariant> = []) -> string {
+    let of = AvraGeneratorAsk {
+        package: "@q.gen",
+        name: "tag",
+        site: "",
+        file: "a.av",
+        variants: gathered,
+        call: AvraGeneratorCall.Named,
+    }
+    read_back(refusals_written(spoken), true)
+        .refusals(of)
+        .map(
+            (r) -> "${r.voice.kind?.word ?? "-"} ${if r.at == null { "-" } else { "${r.at!.from}..${r.at!.to}" }} ${r.voice.said} (${r.voice.help ?? "-"})",
+        )
+        .join(" | ")
 }
 
 spec "generators — a tool's environment" {
@@ -114,7 +136,29 @@ spec "generators — what a tool answers" {
             "--avra-refused--\nexport type X = { k: int }",
         )
     }
-    then "what a generator refused is its failure" { same(read_back("no module", true).failure() ?? "made", "no module") }
+    then "what a generator refused is its failure" {
+        same(read_back(refusals_written([refuse("no module"), refuse("no name")]), true).failure() ?? "made", "no module\nno name")
+    }
+    then "each refusal a generator wrote is read back whole: its words, its remedy, its kind as its package's, and its place" {
+        let spoken = [
+            refuse_as_at("keyless", Loc { file: "a.av", lo: 4, hi: 9 }, "`a` is no \"map\"\nof \${b}", "answer a `Map`"),
+            refuse_as_at("keyless", Loc { file: "b.av", lo: 4, hi: 9 }, "elsewhere", null),
+            refuse("no module"),
+        ]
+        same(
+            refusals_heard(spoken),
+            "@q/gen:keyless 4..9 `a` is no \"map\"\nof \${b} (answer a `Map`) | @q/gen:keyless - elsewhere (change what `@tag` marks as it says, or take `@tag` off) | annotations.refused - no module (change what `@tag` marks as it says, or take `@tag` off)",
+        )
+    }
+    then "a place told of a declaration the site gathers is none in the site" {
+        same(
+            refusals_heard(
+                [refuse_as_at("member", Loc { file: "a.av", lo: 4, hi: 9 }, "no impl", "write one")],
+                [AvraSiteVariant { text: "type A = {}" }],
+            ),
+            "@q/gen:member - no impl (write one)",
+        )
+    }
     then "what a generator made without its runs is stopped, never read from its text, so it is asked again" {
         same(
             if read_back("export type X = { k: int }", false, false).stopped() { "stopped" } else { "kept" },
@@ -256,7 +300,7 @@ spec "generators — a tool's run" {
                 waited: (_run) -> {
                     let asked = read_text("${dir}/asks") catch "none"
                     started.push(asked)
-                    write_file(tool_answer(dir, 0).refused, "no ${asked.split(" ")[0]}")
+                    write_file(tool_answer(dir, 0).refused, refusals_written([refuse("no ${asked.split(" ")[0]}")]))
                     .Err(
                         ProcessError
                             .TimedOut(600000, Output { stdout: "", stderr: "", truncated: false }),

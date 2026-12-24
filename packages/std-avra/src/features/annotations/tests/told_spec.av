@@ -1,0 +1,123 @@
+// What an annotation warns of the declaration it marks is said at each use of it, and nowhere else.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.test.{all_of, same}
+use features.annotations.generated.{AvraGenerated, AvraMade, AvraRunner, generating, per_ask}
+use items.{AvraSourceFile}
+use package.{AvraPackage, AvraSources}
+
+/// `@std.meta` as an annotation that warns reads it.
+const META: string = "export type Fn = { name: string }\n\nexport type Named = { name: string }\n\nexport type Diagnostic = { message: string, warning: bool = false }\n"
+
+/// A package whose two annotations warn, one of a fn and one of whatever it marks, and which uses what it marks itself.
+const MARKS: string = "use @std.meta.{Diagnostic, Fn, Named}\n\nexport fn old(_f: Fn) -> List<Diagnostic> { [] }\n\nexport fn fades(_n: Named) -> List<Diagnostic> { [] }\n\n@old\nexport fn sum(a: int, b: int) -> int { a + b }\n\nexport fn three() -> int { sum(1, 2) }\n"
+
+/// A runner whose every answer is the warning that names what it was asked of, counted in `asked`.
+fn warning(asked: Cell<int>) -> AvraRunner {
+    per_ask(
+        (a) -> {
+            asked.set(asked.get() + 1)
+            let site = (a.handed()?.site ?? "").split("name: \"")
+            AvraGenerated
+                .Made(
+                    [
+                        AvraMade {
+                            text: "Warning { said: \"${a.name} ${(site.get(1) ?? "?").split("\"").first()!}\", help: \"\" }",
+                        },
+                    ],
+                )
+        },
+    )
+}
+
+/// What `text`, a file of a package that depends on the one that marks, is warned of: each use, and what is said there.
+fn uses(text: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    ctx generating = warning(Cell.new(0))
+    standing(text)
+        .warned(MAIN)
+        .map((s) -> "${text.substring(s.span.from, s.span.to)}: ${s.voice.said}")
+        .join(", ")
+}
+
+const MAIN: AvraSourceFile = AvraSourceFile.Written("src/main.av")
+
+const TAKES: string = "use @x.c.{fades, old, sum}\n\n"
+
+/// The package `t`, its one file `text`, beside the packages it reads.
+fn standing(text: string) -> AvraPackage {
+    for name, lib in {"@std.meta": META, "@x.c": MARKS} {
+        ctx.engine.buffered(EnginePlace.Package(name).at("src/lib.av"), lib)
+        AvraPackage { name: name }.list(AvraSources { root: "src", paths: ["src/lib.av"] })
+    }
+    ctx.engine.buffered(EnginePlace.Package("t").at("src/main.av"), text)
+    let t = AvraPackage { name: "t" }
+    t.list(AvraSources { root: "src", paths: ["src/main.av"] })
+    t
+}
+
+spec "annotations — what one warns of" {
+    then "is said at a call, and at a fn held as a value" {
+        same(
+            uses("${TAKES}@old\nfn a() -> int { 1 }\n\nfn b() -> int { a() }\n\nlet f = a\n"),
+            "a: old a, a: old a",
+        )
+    }
+    then "is said of a const and of a type built" {
+        all_of(
+            [
+                same(
+                    uses("${TAKES}@fades\nconst n: int = 3\n\nfn b() -> int { n }\n"),
+                    "n: fades n",
+                ),
+                same(
+                    uses("${TAKES}@fades\ntype D = { v: int = 0 }\n\nfn b() -> D { D { v: 1 } }\n"),
+                    "D: fades D",
+                ),
+            ],
+        )
+    }
+    then "is said of no type written, in a seat, an answer, a field or an impl's head" {
+        same(
+            uses(
+                "${TAKES}@fades\ntype D = { v: int = 0 }\n\ntype E = { d: D }\n\nimpl D {\n    fn m(o: D) -> List<D> { [o] }\n    fn n() -> int { self.v }\n}\n",
+            ),
+            "",
+        )
+    }
+    then "is said of what another package marks, and never of that package's own use" {
+        same(
+            uses("${TAKES}use @x.c.{three}\n\nfn b() -> int { sum(1, three()) }\n"),
+            "sum: old sum",
+        )
+    }
+    then "is said of a name taken by another" {
+        same(uses("use @x.c.{sum as add}\n\nfn b() -> int { add(1, 2) }\n"), "add: old sum")
+    }
+    then "is said in a method once, and not of a seat of that name" {
+        same(
+            uses(
+                "${TAKES}@old\nfn a() -> int { 1 }\n\ntype T = { v: int }\n\nimpl T {\n    fn m() -> int { a() }\n    fn n(a: int) -> int { a }\n}\n",
+            ),
+            "a: old a",
+        )
+    }
+    then "is said nowhere where nothing uses it" { same(uses("${TAKES}@old\nfn a() -> int { 1 }\n"), "") }
+    then "is asked once, whatever body is edited after" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let asked = Cell.new(0)
+        ctx generating = warning(asked)
+        let text = "${TAKES}@old\nfn a() -> int { 1 }\n\nfn b() -> int { a() }\n"
+        let t = standing(text)
+        let before = t.warned(MAIN).length
+        let once = asked.get()
+        ctx.engine
+            .buffered(
+                EnginePlace.Package("t").at("src/main.av"),
+                text.replace("{ 1 }", "{ 2 }").replace("{ a() }", "{ a() + a() }"),
+            )
+        same("${before} ${t.warned(MAIN).length} ${asked.get() - once}", "1 2 0")
+    }
+}

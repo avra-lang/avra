@@ -1,0 +1,77 @@
+//! A MEMBER CHOSEN BY A BOX: a call that hands a `dyn` box to members each taking a type of its own is chosen, as the program
+//! runs, by what the box holds, so every type with an impl of the box's trait has a member that takes it. The types are those
+//! of every package a program here reads; one a generator writes the impl of is left to the program, which stops there.
+//!
+//! COST: one probe of the arguments' types a call; for one so chosen, the impls each package read writes of the trait, one
+//! answer a trait and a package.
+use @std.engine.marks.{question}
+use @std.syntax.{SyntaxHead}
+use avra.{AvraStep, parse_avra_rule_id_step}
+use called.{AvraTypedFile as CalledFile}
+use features.dyn.voices.{DYN_UNTAKEN}
+use items.{AvraFace, AvraItemKind, AvraTypeMember, read_tree}
+use laws.{AvraFault, law}
+use layouts.{DYN_HEAD, avra_seats}
+use package.{AvraPackage, AvraPart}
+use packages_read.{AvraPackage as ReadPackage}
+use standing.{AvraTypedFile as StandingFile}
+use types.{AvraTypedFile}
+
+/// The call at `e` of `t` chosen by a `dyn` argument's own type, where some type the box may hold is taken by no member.
+@law(parse_avra_rule_id_step)
+fn choice_untaken(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let given = AvraStep { tree: t.meant.tree, at: e }.argument()
+    let boxes = [i for i, a in given if a.expr() != null && t.typed.type_at(a.expr()!.at).head() == DYN_HEAD]
+    if boxes.length != 1 { return [] }
+    let box = given[boxes[0]]
+    let trait_head? = t.typed.type_at(box.expr()!.at).args().first()?.head() else { return [] }
+    let callee? = t.callee_of(e) else { return [] }
+    let on? = t.beside(callee) else { return [] }
+    let owner? = t.seen.laying().seen(t.typed.type_at(on)).head() else { return [] }
+    let name = t.callee_word(callee)
+    let seat = (m: AvraTypeMember) -> if box.label() == null { boxes[0] + 1 } else { m.scheme.seats.index_of(box.label()!.written()) }
+    let takes = [avra_seats(m.scheme.ty).get(seat(m))?.head() for m in t.seen.members_of(owner, name)]
+    if takes.length < 2 ||
+        takes.any((h) -> h == null || h == DYN_HEAD || t.seen.any(h!, it.parameter)) { return [] }
+    let missed = t.boxed_as(trait_head).filter((h) -> !takes.contains(h))
+    if missed.is_empty() { return [] }
+    [
+        AvraFault {
+            at: e,
+            voice: DYN_UNTAKEN
+                .said(
+                    {
+                        "member": "${owner.name()}.${name}",
+                        "trait": trait_head.name(),
+                        "types": missed.map("`${it.name()}`").join(", "),
+                    },
+                ),
+        },
+    ]
+}
+
+impl AvraTypedFile {
+    /// Each type a program of the file may box as a `dyn` of the trait `of`; of a file no package holds, each it writes.
+    fn boxed_as(of: SyntaxHead) -> List<SyntaxHead> {
+        let own? = self.home else { return filled_for(of, read_tree(self.source).surface().faces, self.head) }
+        AvraPackage { name: own.package }.holding(of)
+    }
+}
+
+/// Each type an impl among `faces` fills the trait `of` for, each name they write read as `head` places it.
+fn filled_for(of: SyntaxHead, faces: List<AvraFace>, head: fn(string) -> SyntaxHead) -> List<SyntaxHead> {
+    [head(x.declared.name!) for x in faces if x.declared.kind == AvraItemKind.Impl && x.declared.name != null && x.fills != null && head(x.fills!.trait_name) == of]
+}
+
+impl AvraPackage {
+    /// Each type a program of this package may box as a `dyn` of the trait `of`: one an impl of it is written for.
+    fn holding(of: SyntaxHead) -> List<SyntaxHead> { self.program_packages().flat_map(it.filling(of)).distinct() }
+
+    /// Each type this package's library writes an impl of the trait `of` for.
+    @question
+    fn filling(of: SyntaxHead) -> List<SyntaxHead> {
+        self
+            .written_in(AvraPart.Package)
+            .flat_map((f) -> filled_for(of, self.faces(f), (n) -> self.head_in(f, n)))
+    }
+}

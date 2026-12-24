@@ -1,0 +1,105 @@
+// What a derived `show` never says: a field marked `@secret`, and one that holds a `Hidden` type however deep.
+use @std.derive.{Show}
+use @std.errors.{Error, ErrorInfo, info}
+use @std.meta.{Hidden, derive, secret}
+use @std.test.{same}
+
+type Handle = { text: string }
+
+impl Hidden for Handle {}
+
+type Token = Handle
+
+@derive(Show)
+type Login = { name: string, @secret password: string }
+
+@derive(Show)
+type Session = { id: int, login: Login }
+
+@derive(Show)
+type Held = {
+    alone: Handle,
+    all: List<Handle>,
+    maybe: Handle?,
+    shared: Cell<Handle>,
+    by_name: Map<string, List<Handle>>,
+    tried: Result<int, Handle>,
+    named: Token,
+    count: int,
+}
+
+@derive(Show)
+enum Proof {
+    Pin(@secret digits: string)
+    Card(@secret number: string, month: int)
+    Key(held: Handle)
+    Free
+}
+
+type Told = { @secret pin: string }
+
+impl Show for Told {
+    fn show() -> string { "pin ${self.pin}" }
+}
+
+@derive(Show)
+type Teller = { told: Told, @secret kept: Told }
+
+type Refused = { @secret password: string }
+
+impl Error for Refused {
+    fn describe() -> ErrorInfo { info("login.refused", "no login by ${self.password}") }
+}
+
+const TEXT: string = "hunter2"
+
+fn login() -> Login { Login { name: "ann", password: TEXT } }
+
+fn held() -> Held {
+    let h = Handle { text: TEXT }
+    Held {
+        alone: h,
+        all: [h, h],
+        maybe: h,
+        shared: Cell.new(h),
+        by_name: {"a": [h]},
+        tried: .Err(h),
+        named: Token(h),
+        count: 2,
+    }
+}
+
+spec "a derived show" {
+    then "says a field marked `@secret` as hidden, in the type itself and in one that holds it" {
+        same(
+            "${login().show()} ${Session { id: 1, login: login() }.show()}",
+            "Login { name: \"ann\", password: <hidden> } Session { id: 1, login: Login { name: \"ann\", password: <hidden> } }",
+        )
+    }
+    then "says a field that holds a hidden type as hidden: alone, in a list, an option, a cell, a map, a result, by a name" {
+        same(
+            held().show(),
+            "Held { alone: <hidden>, all: <hidden>, maybe: <hidden>, shared: <hidden>, by_name: <hidden>, tried: <hidden>, named: <hidden>, count: 2 }",
+        )
+    }
+    then "says a variant's payload as hidden, one part or several" {
+        same(
+            [Proof.Pin(TEXT), Proof.Card(TEXT, 4), Proof.Key(Handle { text: TEXT }), Proof.Free]
+                .map(it.show())
+                .join(" "),
+            "Pin(<hidden>) Proof.Card { number: <hidden>, month: 4 } Key(<hidden>) Proof.Free",
+        )
+    }
+}
+
+spec "a show written by hand" {
+    then "says what its writer wrote, a marked field among it, but where the field that holds it is marked" {
+        same(
+            Teller { told: Told { pin: TEXT }, kept: Told { pin: TEXT } }.show(),
+            "Teller { told: pin hunter2, kept: <hidden> }",
+        )
+    }
+    then "and an error the message its writer chose, a marked field's text in it" {
+        same("${Refused { password: TEXT }}", "no login by hunter2")
+    }
+}

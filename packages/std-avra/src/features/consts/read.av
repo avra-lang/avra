@@ -11,16 +11,19 @@ use avra.{
     AvraInit,
     AvraList,
     AvraMap,
+    AvraParam,
     AvraPostfix,
     AvraPrimary,
     AvraRecord,
     AvraStep,
     AvraUnary,
+    parse_avra_rule_id_param,
     parse_avra_rule_id_step,
     parsed,
 }
 use feature.{CLOSES_ROLE}
 use items.{avra_lowering, lone_primary, statements, unquote_text}
+use layouts.{SHOWN}
 use meta_value.{AvraMetaEntry, AvraMetaField, AvraMetaValue}
 use literals.{whole_of}
 use lowers.{played, resolvers}
@@ -44,9 +47,10 @@ fn const_value(tree: SyntaxTree) -> int? { statements(tree).first()?.decl()?.con
 
 /// What the words of a definition say its code comes to: each fn it calls, and whether it reads another name. They are
 /// `told` where each call in it is of a fn by its bare name and none stands in a closure; a method, a name read as one, a
-/// task or a closure may call more than they say, so of such a definition nothing is told but that it may read.
+/// task or a closure may call more than they say, so of such a definition nothing is told but that it may read. Told where
+/// the language shows each name of `shown`, too: a hole shows it, or what its call answers.
 @Encoded
-export type AvraValueWords = { calls: List<string>, reads: bool, told: bool = true }
+export type AvraValueWords = { calls: List<string>, reads: bool, told: bool = true, shown: List<string> = [] }
 
 /// The words of a definition that do not say what it does.
 export const WORDS_UNTOLD: AvraValueWords = AvraValueWords { calls: [], reads: true, told: false }
@@ -54,6 +58,10 @@ export const WORDS_UNTOLD: AvraValueWords = AvraValueWords { calls: [], reads: t
 /// The lowerings whose calls the words tell: a body, a name called, and what it is handed.
 @source
 const CALLS_TOLD: List<string> = ["unit", "constant", "apply", "arguments", "pronounced"]
+
+/// The lowerings of a text with holes.
+@source
+const HOLED: List<string> = ["splice", "long_splice"]
 
 export impl AvraValueWords {
     /// Whether it is written out: literals, and operators over them.
@@ -69,14 +77,36 @@ export fn words_of(tree: SyntaxTree) -> AvraValueWords {
     if value >= 0 && read.is_empty() && !takes_step(tree, value) { return written }
     let heads? = called_heads(tree) else { return WORDS_UNTOLD }
     mut called: Map<int, string> = {}
+    mut shown: List<string> = []
     mut reads = false
     for r in read {
-        if !r.signed() && tree.holds(value, r.definition) { continue }
         let from = starts_at(tree, r.reference.at)
-        if heads.contains(from) { called.set(from, r.reference.name) } else { reads = true }
+        if heads.shown.contains(from) && !seat_shown(tree, r.definition) {
+            if !r.signed() { return WORDS_UNTOLD }
+            shown.push(r.reference.name)
+        }
+        if !r.signed() && tree.holds(value, r.definition) { continue }
+        if heads.called.contains(from) { called.set(from, r.reference.name) } else { reads = true }
     }
-    if !heads.all(called.has) { return WORDS_UNTOLD }
-    AvraValueWords { calls: called.values().distinct(), reads: reads }
+    if !heads.called.all(called.has) { return WORDS_UNTOLD }
+    AvraValueWords { calls: called.values().distinct(), reads: reads, shown: shown.distinct() }
+}
+
+/// Whether `at` of `tree` names a seat written of a type the language shows.
+fn seat_shown(tree: SyntaxTree, at: int) -> bool {
+    if at < 0 { return false }
+    let seat? = tree.around(at) else { return false }
+    if tree.rule_of(seat) != parse_avra_rule_id_param { return false }
+    let ty? = AvraParam { tree: tree, at: seat }.ty() else { return false }
+    SHOWN.contains(tree.text_of(ty.at))
+}
+
+/// The name the hole `n` of `tree` shows, itself or by its call; none for any other, whose type the words do not say.
+fn shown_head(tree: SyntaxTree, n: int) -> int? {
+    let p? = postfix_at(tree, n) else { return null }
+    let steps = p.step()
+    let head? = p.primary() else { return null }
+    if head.name() == null || steps.length > 1 || steps.any(it.called() == null) { null } else { head.at }
 }
 
 /// Whether a value in the node `at` of `tree` is called, or a member of one is read.
@@ -84,15 +114,28 @@ fn takes_step(tree: SyntaxTree, at: int) -> bool {
     (at - tree.size(at) + 1..at + 1).any((n) -> tree.rule_of(n) == parse_avra_rule_id_step)
 }
 
-/// Where the name of each call in `tree` starts: none where one is of more than a bare name, or may stand in a closure.
-fn called_heads(tree: SyntaxTree) -> List<int>? {
+/// Where the names of a definition's calls start, and those a hole of it shows.
+type AvraHeadsTold = { called: List<int>, shown: List<int> }
+
+/// Where the name of each call in `tree` starts, and of each hole but a literal's: none where one is of more than a bare
+/// name, or may stand in a closure.
+fn called_heads(tree: SyntaxTree) -> AvraHeadsTold? {
     let l = avra_lowering()
     let calling = resolvers.flat_map(it.mark.args)
     mut out: List<int> = []
+    mut shown: List<int> = []
     for n in 0..tree.count() {
         if played(tree, l, n, CLOSES_ROLE) { return null }
         let verb? = tree.lowering_at(n, l)?.verb else { continue }
         if !calling.contains(verb) { continue }
+        if HOLED.contains(verb) {
+            for h in tree.nodes_in(n) {
+                if read_value(tree, h)?.plain() ?? false { continue }
+                let head? = shown_head(tree, h) else { return null }
+                shown.push(starts_at(tree, head))
+            }
+            continue
+        }
         if !CALLS_TOLD.contains(verb) { return null }
         if verb != "apply" { continue }
         let p = AvraPostfix { tree: tree, at: n }
@@ -103,7 +146,7 @@ fn called_heads(tree: SyntaxTree) -> List<int>? {
         if head.name() == null { return null }
         out.push(starts_at(tree, head.at))
     }
-    out
+    AvraHeadsTold { called: out, shown: shown }
 }
 
 /// Where the entry `at` of `tree` starts.
