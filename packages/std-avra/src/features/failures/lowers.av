@@ -4,7 +4,10 @@ use @std.syntax.{SyntaxLowered, SyntaxType}
 use exits.{AvraFailure, AvraLowering as ExitsLowering}
 use items.{AvraVoice}
 use layouts.{RESULT_HEAD, avra_layout}
+use fitted.mod.{AvraLowering as FittedLowering, AvraValue}
 use lowers.{AvraCatching, AvraLowering, AvraScrutinee, lowering, not_one, unstepped}
+use nullables.{AvraLowering as NullablesLowering}
+use type_reads.{AvraLowering as TypeReadsLowering, held_type}
 
 /// What a `catch` answers where its value failed: its fallback, else what its arms or its pattern answer of the failure.
 @lowering
@@ -14,9 +17,8 @@ fn caught_by(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
     let patterns = cx.nodes(args[1])
     let l = c.answer
     if arms.is_empty() && patterns.is_empty() {
-        let fallback? = cx.operand(e, args[3]) else { return null }
-        let held? = cx.filled_unseated(cx.nodes(args[3]).first() ?? e, fallback, c.type) else { return null }
-        return cx.laid_as(e, held, l)
+        let fallback? = cx.valued_operand(e, args[3]) else { return null }
+        return cx.laid_fit(fallback, c.type, l)
     }
     let fl? = cx.held_at(e, c.of, 1) else { return null }
     let err? = cx.result_value(e, c.value, fl) else { return null }
@@ -49,7 +51,7 @@ fn recovered(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
             ok,
             (x) -> {
                 let kept? = x.result_value(e, v, ol) else { return null }
-                x.filled(e, kept, x.type_of(e), x.read_type(at).args()[0])
+                x.fit(AvraValue { at: e, reg: kept, own: x.read_type(at).args()[0] }, x.type_of(e))?.reg
             },
             (x) -> (x with { catching: AvraCatching { value: v, of: at, answer: l, type: x.type_of(e) } })
                 .lowered(handler),
@@ -76,7 +78,7 @@ fn tried(cx: AvraLowering, e: int, _args: List<SyntaxLowered>) -> Reg? {
         .chosen(
             l,
             carries,
-            (x) -> if failing { x.result_value(e, v, l) } else { x.read_for(at.node, x.type_of(e), e, v, l) },
+            (x) -> x.carried_past(e, at.node, v, failing, l),
             (x) -> {
                 let gone = if failing { x.failure_as(e, v, of, answering, answer) } else { x.absent(answer) }
                 x
@@ -97,6 +99,22 @@ fn untried() -> AvraVoice {
 }
 
 export impl AvraLowering {
+    /// What the `?` step `e` hands on, in layout `l`, of `v`, the value of the node `at`, which carries on: what the `Result` it is
+    /// (`failing`), or the nullable, holds — else `v` itself: a value never absent, and one the step's type holds whole, as
+    /// the `T?` of a type parameter does whatever its `T` is.
+    fn carried_past(e: int, at: int, v: Reg, failing: bool, l: Layout) -> Reg? {
+        let into = self.type_of(e)
+        let own = self.lowered_type(at)
+        if held_type(into) == own || !(failing || self.asks_for(at, into)) {
+            return self.laid_fit(AvraValue { at: e, reg: v, own: own }, into, l)
+        }
+        let of = self.read_type(at)
+        let held = if failing { of.args()[0] } else { held_type(of) }
+        let inner? = avra_layout(held, self.laying) else { return self.unlaid_at(e, held) }
+        let one? = (if failing { self.result_value(e, v, inner) } else { self.present_as(e, v, inner) }) else { return null }
+        self.laid_fit(AvraValue { at: e, reg: one, own: held }, into, l)
+    }
+
     /// The layout of the `i`th type the `Result` node `at` holds: its ok value's, then its failure's.
     fn held_at(e: int, at: int, i: int) -> Layout? {
         let t? = self.read_type(at).args().get(i) else {
@@ -109,8 +127,13 @@ export impl AvraLowering {
     }
 
     /// The failure the `Result` `v` of the type `t` carries, as the fn's answer of the type `answering`, laid out
-    /// `answer`: `v` itself where the two lay out alike, else its error made again as the answer's own `Err`.
+    /// `answer`: `v` itself where the two lay out alike, else its error made again as the answer's own `Err` — there, in an
+    /// answer that is a nullable of one.
     fn failure_as(e: int, v: Reg, t: SyntaxType, answering: SyntaxType, answer: Layout) -> Reg? {
-        self.union_failure_as(e, v, t, answering, answer)
+        let held = held_type(answering)
+        if held == answering { return self.union_failure_as(e, v, t, answering, answer) }
+        let laid? = avra_layout(held, self.laying) else { return self.unlaid_at(e, held) }
+        let failed? = self.union_failure_as(e, v, t, self.shape_seen(held), laid) else { return null }
+        self.laid_fit(AvraValue { at: e, reg: failed, own: held }, answering, answer)
     }
 }

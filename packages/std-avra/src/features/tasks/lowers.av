@@ -1,5 +1,5 @@
 //! TASKS' LOWERING: `spawn`, `.await`, `channel`, `produce` and `yield`, over `@std/task`'s `open_channel`, and an await whose cancel is caught.
-use fitted.mod.{made_args}
+use fitted.mod.{AvraLowering as FittedLowering, AvraValue, made_args}
 use @std.ir.{BoxKind, Ins, Layout, Level, Reg}
 use @std.syntax.{SyntaxHead, SyntaxLowered, SyntaxType, made_type, void_type}
 use avra.{AvraAwait_catch, AvraStmt}
@@ -90,7 +90,7 @@ fn produced(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
             values.push(kept)
         }
     }
-    cx.made_record(e, source_layout, values, source_type)
+    cx.own_record(e, source_layout, values, source_type)
 }
 
 /// `yield value`: `send` into the producer's sink; a send that parks tests whether the producer was cancelled.
@@ -165,7 +165,7 @@ export impl AvraLowering {
                     let task? = body.slot(e, closure, 1, l) else { return null }
                     body.joining(task, made)
                     let v? = body.awaited(e, task, gives) else { return null }
-                    body.fill(e, v, into, own)
+                    body.fit(AvraValue { at: e, reg: v, own: own }, into)?.reg
                 },
             )
         let cell = body.handed_out(answered ?? body.nothing())
@@ -315,7 +315,7 @@ fn cancel_caught(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
     let handled? = view.handled()?.at else { return cx.refuse(caught, not_one(1)) }
     let cancel? = cx.layout_of(pattern) else { return cx.unlaid_at(pattern, cx.type_of(pattern)) }
     let cells? = cx
-        .row_verb(e, "avra_task_join_caught", [task], Layout.Boxed(BoxKind.List), AWAITED) else { return null }
+        .row_verb(e, "avra_task_join_caught", made_args([task]), Layout.Boxed(BoxKind.List), AWAITED) else { return null }
     cx
         .chosen(
             l,
@@ -323,8 +323,7 @@ fn cancel_caught(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
             (inner) -> inner.cancel_handled(e, cells, cancel, pattern, SyntaxLowered.Nodes([handled]), l),
             (inner) -> {
                 let kept? = inner.awaited(e, task, given) else { return inner.zero(l) }
-                let held? = inner.filled(e, kept, inner.type_of(e), inner.read_type(at.node).args()[0]) else { return inner.zero(l) }
-                inner.laid_as(e, held, l) ?? inner.zero(l)
+                inner.laid_fit(AvraValue { at: e, reg: kept, own: inner.read_type(at.node).args()[0] }, inner.type_of(e), l) ?? inner.zero(l)
             },
         )
 }
@@ -342,12 +341,11 @@ impl AvraLowering {
     ) -> Reg {
         let parts = [self.slot(e, cells, i, Layout.Word) for i in 0..2]
         if parts.any(it == null) { return self.zero(l) }
-        let c? = self.made_record(e, cancel, parts.map(it!), self.type_of(pattern)) else { return self.zero(l) }
+        let c? = self.own_record(e, cancel, parts.map(it!), self.type_of(pattern)) else { return self.zero(l) }
         (self with { scrutinee: AvraScrutinee { value: c, binds: false } })
             .bind_taken([pattern])
-        let h? = self.nodes(handled).first() else { return self.zero(l) }
-        let v? = self.operand(e, handled) else { return self.zero(l) }
-        self.filled_unseated(h, v, self.type_of(e)) ?? self.zero(l)
+        let v? = self.valued_operand(e, handled) else { return self.zero(l) }
+        self.fit(v, self.type_of(e))?.reg ?? self.zero(l)
     }
 }
 
@@ -373,7 +371,7 @@ fn spawned_sites(cx: AvraLowering, e: int, _args: List<SyntaxLowered>, at: AvraS
 /// `t.await`: what the task answered, once it ends.
 @verb("Task", "await")
 @rows("avra_task_join")
-fn task_await(cx: AvraLowering, c: AvraMemberCall) -> Reg? { cx.awaited(c.e, c.xs[0], c.l) }
+fn task_await(cx: AvraLowering, c: AvraMemberCall) -> Reg? { cx.awaited(c.e, c.args.at(0), c.l) }
 
 /// `Tasks.new()`: an owner holding no task yet, room for a few.
 @verb("Tasks", "new")

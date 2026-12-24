@@ -1,0 +1,92 @@
+// The consts of a program worked out as it is built: one that stops is refused where it is declared and never met by a run.
+use tested.{standing}
+use tests.support.packaged.{package_refusals, package_run}
+use @std.link.{LinkKind}
+use @std.test.{same}
+
+let _ = standing()
+
+/// The package of the program `text`, a fn that reads a list by place before it.
+fn program(text: string) -> Map<string, string> {
+    {
+        "avra.toml": "[package]\nname = \"p\"\nversion = \"0.0.1\"\n",
+        "src/main.av": "fn at(xs: List<int>, i: int) -> int { xs[i] }\n${text}",
+    }
+}
+
+/// Which consts building that program refuses, and why each stopped.
+fn stopped(text: string, kind: LinkKind = LinkKind.Development) -> string {
+    package_refusals(program(text), kind)
+        .map((l) -> "${l.split("`")[1]}: ${l.split("that stopped: ").last() ?? l}")
+        .join("\n")
+}
+
+const PAST: string = "p/src/main.av:1:39: `xs[i]`: index 5 is out of bounds (length 2)"
+
+spec "a const worked out as its program is built" {
+    then "is refused where it is declared, by the words it stopped with" {
+        same(
+            package_run(program("const A: int = at([1, 2], 5)\nprintln(\"\${A}\")\n")),
+            "p/src/main.av:2:1: error[consts.stopped]: `A` holds one value for the whole program, so it is worked out while the program is built, and that stopped: ${PAST}",
+        )
+    }
+    then "is refused so in a file that stands alone" {
+        same(
+            stopped("const A: int = at([1, 2], 5)\nprintln(\"\${A}\")\n", LinkKind.Release),
+            "A: ${PAST}",
+        )
+    }
+    then "is refused beside every other that stops, and those that read one of them are not" {
+        same(
+            stopped(
+                "const B: int = A + 1\nconst A: int = at([1, 2], 5)\nconst C: int = at([1, 2], 1)\nconst D: int = at([3, 4], 5) + C\nprintln(\"\${B} \${C} \${D}\")\n",
+            ),
+            "A: ${PAST}\nD: ${PAST}",
+        )
+    }
+    then "leaves a program whose every const has a value as it was" {
+        same(
+            package_run(
+                program(
+                    "const A: int = at([1, 2], 1)\nconst B: List<int> = [A, at([1, 2], 0)]\nprintln(\"\${A} \${B.length}\")\n",
+                ),
+            ),
+            "2 2",
+        )
+    }
+    then "is no const the program never reads" {
+        same(package_run(program("const A: int = at([1, 2], 5)\nprintln(\"none\")\n")), "none")
+    }
+    then "is no const that comes to the world, which the program works out" {
+        same(
+            package_run(
+                program(
+                    "extern fn avra_now_ns() -> int\nconst A: int = at([1, 2], if avra_now_ns() > 0 { 1 } else { 5 })\nprintln(\"\${A}\")\n",
+                ),
+            ),
+            "2",
+        )
+    }
+}
+
+spec "a const that gathers from its program" {
+    let gathered = (words: string) -> stopped(
+        [
+            "use @std.meta.{Marker, Named}",
+            "fn row(_d: Named) -> Marker { Marker {} }",
+            "type Row = { name: string }",
+            "collect rows: List<Row> = @row in closure as Row { name: it.name } by it.name",
+            "const LENGTHS: List<int> = [at([1, 2], r.name.length) for r in rows]",
+            ..words.split(" ").map("@row\nfn ${it}() {}"),
+            "println(\"\${LENGTHS.length}\")",
+            "",
+        ]
+            .join("\n"),
+    )
+    then "is worked out over what it gathers there" {
+        same(
+            "${gathered("a")}|${gathered("a longer")}",
+            "|LENGTHS: p/src/main.av:1:39: `xs[i]`: index 6 is out of bounds (length 2)",
+        )
+    }
+}

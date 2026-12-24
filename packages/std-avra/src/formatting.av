@@ -1,0 +1,74 @@
+//! A FILE AS CANONICAL TEXT: each of its items printed from the tree the compiler reads it as, and kept by its text, so an
+//! edit inside one prints that one again and no other.
+use @std.engine.encoding.{Encoded}
+use @std.engine.engine.{in_force}
+use @std.engine.marks.{question, whole}
+use avra.{avra_printer, parsed_with}
+use items.{AvraPackageFile, AvraSourceFile}
+use package.{AvraPackage}
+
+export impl AvraPackage {
+    /// The file `file` as canonical text: its items', each on a line of its own, one blank line between two where its source
+    /// has any.
+    @question
+    fn formatted(file: AvraSourceFile) -> AvraPrinted {
+        let words = self.words(file)
+        let text = self.text(file)
+        let cuts = self.item_cuts(file, words).items
+        let items = if cuts.is_empty() { [text] } else { cuts.map((c) -> text.substring(c.from, c.to)) }
+        let printed = items.map((t) -> self.item_formatted(t, words))
+        if printed.any(it is .Unread) { return AvraPrinted.Unread }
+        if printed.any(it is .Unkept) { return AvraPrinted.Unkept }
+        mut out: List<string> = []
+        for i, p in printed {
+            let said = match p { .Text(t) -> t, .Canonical or .Unread or .Unkept -> items[i] }
+            if i > 0 {
+                let between = text.substring(cuts[i - 1].to, cuts[i].from)
+                out.push(
+                    if between.contains("\n\n") && !said.starts_with("\n") { "\n\n" } else { "\n" },
+                )
+            }
+            out.push(said)
+        }
+        let whole = ended_as(text, out.join(""))
+        if whole == text { AvraPrinted.Canonical } else { AvraPrinted.Text(whole) }
+    }
+
+    /// The item text `text` as canonical text, `words` the block words its file reads: held to its tree by reading the
+    /// printing again, so nothing it says is lost.
+    @question
+    @whole("the block words a file reads say how all of its text reads, and few files read any")
+    fn item_formatted(text: string, words: List<string>) -> AvraPrinted {
+        let tree = self.item_tree(text, words)
+        if tree.broken() { return AvraPrinted.Unread }
+        let printed = avra_printer().printed(tree)
+        if printed == text { return AvraPrinted.Canonical }
+        let again = parsed_with(printed, words)
+        if again.broken() || !avra_printer().gives_back(tree, again) { AvraPrinted.Unkept } else { AvraPrinted.Text(printed) }
+    }
+}
+
+/// A source, or an item of one, printed: it is its canonical text, or what that is, or why it has none — it does not
+/// parse, or its printing read again is not what it was printed from, which is the printer's own fault.
+@Encoded
+export enum AvraPrinted {
+    Canonical
+    Text(text: string)
+    Unread
+    Unkept
+}
+
+/// The printing `printed` of the source `text`, its last line ended, a blank one after it where `text` has one there.
+fn ended_as(text: string, printed: string) -> string {
+    let said = printed.trim()
+    if said.is_empty() { "" } else if text.ends_with("\n\n") { "${said}\n\n" } else { "${said}\n" }
+}
+
+/// The canonical text of each of `files` worked out ahead across up to `cores` processes, for who asks each after.
+export fn formatted_ahead(files: List<AvraPackageFile>, cores: int) {
+    in_force().worked_ahead(
+        AvraPackage_formatted_definition(),
+        files.map((f) -> AvraPackage_formatted_question(AvraPackage { name: f.package }, f.file)),
+        cores,
+    )
+}

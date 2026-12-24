@@ -1,0 +1,56 @@
+// A slice handed to a call is the sliced list's own cells where its seat keeps nothing of it, and a list of its own
+// everywhere else.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.ir.{Ins}
+use @std.test.{all_of, same}
+use package.{AvraPackage, AvraSources}
+use tests.prelude_support.{real_prelude_listed}
+
+/// Fns over a list, each keeping the seat as it says, and the list sliced.
+const FNS: List<string> = [
+    "fn reads(xs: List<int>) -> int { xs[0] + xs.length }",
+    "fn answers(xs: List<int>) -> List<int> { xs }",
+    "fn stores(xs: List<int>) -> int { [xs].length }",
+    "fn catches(xs: List<int>) -> fn() -> int { () -> xs.length }",
+    "fn spawns(xs: List<int>) -> int { (spawn { xs.length }).await }",
+    "fn hands(xs: List<int>) -> int { reads(xs) }",
+    "fn writes(xs: List<int>, mut ys: List<int>) -> int {\n    ys.push(1)\n    xs.length\n}",
+    "mut all = [1, 2, 3]",
+]
+
+/// How each slice the entry `line` makes after `FNS` is laid, its own instructions alone.
+fn laid(line: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    real_prelude_listed()
+    ctx.engine.buffered(EnginePlace.Package("t").at("src/main.av"), FNS.concat([line]).join("\n"))
+    let t = AvraPackage { name: "t" }
+    t.list(AvraSources { root: "src", paths: ["src/main.av"] })
+    [slice_laid(i) for i in t.program("src/main.av").entry.ins].filter(!it.is_empty()).join(" ")
+}
+
+fn slice_laid(i: Ins) -> string {
+    match i {
+        .FrameView(_, _, _, _, _) -> "seen",
+        .CallRt(_, row, _) -> if row.starts_with("avra_array_slice") { "copied" } else { "" },
+        rest -> "",
+    }
+}
+
+spec "framed args — a slice handed to a call" {
+    then "is the list's own cells where its seat only reads it, or hands it to one that does" { same(laid("reads(all.slice(0, 2)) + hands(all.slice(1, 3))"), "seen seen") }
+    then "is a list of its own where its seat is answered, stored, caught or spawned over" {
+        all_of(
+            [
+                same(laid("answers(all.slice(0, 2)).length"), "copied"),
+                same(laid("stores(all.slice(0, 2))"), "copied"),
+                same(laid("catches(all.slice(0, 2))()"), "copied"),
+                same(laid("spawns(all.slice(0, 2))"), "copied"),
+            ],
+        )
+    }
+    then "is a list of its own beside a list the call writes" { same(laid("writes(all.slice(0, 2), all)"), "copied") }
+    then "is a list of its own where a name holds it first" { same(laid("let few = all.slice(0, 2)\nreads(few)"), "copied") }
+}

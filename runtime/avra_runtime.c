@@ -5817,9 +5817,8 @@ void* avra_array_slice_reusing(void* arr, int64_t lo, int64_t hi) {
 // A list whose element is several words laid in place, `k` a cell: the rows that answer in
 // ELEMENTS take `k` from the site, which knows its element type; every other row moves words.
 
-// THE GUARD'S STRIDE CHECK: a box read at two strides is a defect — the site and the box disagree
-// on what an element is. The guard keeps every freed box, so no address is reused while it runs and
-// the first stride a box is read at is its own for the whole run.
+// THE GUARD'S STRIDE CHECK: a box read at two strides is a defect: the site and the box disagree on what an element is.
+// The guard keeps every freed box, so an address is one box's for the whole run — but a frame's, which another box is laid at.
 #define STRIDE_SEEN (1 << 16)
 static struct { const void* box; int64_t k; } g_stride_seen[STRIDE_SEEN];
 
@@ -5827,6 +5826,7 @@ __attribute__((noinline, cold))
 void avra_stride_checked(void* arr, int64_t k) {
     AvraArray* a = (AvraArray*)arr;
     if (k < 1 || a->len % k != 0) avra_trap(WORDS("defect: a strided list holds a part of an element")); // LICENSED traps.defect: every write of a strided list writes whole elements
+    if (a->site == FRAMED_SITE) return;
     uint64_t h = ((uint64_t)(uintptr_t)arr >> 4) * 0x9E3779B97F4A7C15ull;
     for (int64_t n = 0; n < STRIDE_SEEN; n++) {
         int64_t at = (int64_t)((h + (uint64_t)n) & (STRIDE_SEEN - 1));

@@ -3,6 +3,8 @@
 //! annotation. And a wrapper a generator makes has a written body to move, the fn it takes the name of, and is called as
 //! that one is.
 use @std.engine.marks.{question}
+use @std.syntax.{SyntaxPiece}
+use cuts.{AvraPackage as CutsPackage}
 use features.annotations.generated.{AvraAskWay, AvraGeneratorAsk, answered_together, generators_run}
 use features.annotations.laws.{AvraTaken, AvraWearing, AvraWornFn, said_on}
 use features.annotations.marks.{WRAPS, mark_arg}
@@ -14,7 +16,16 @@ use features.annotations.voices.{
 }
 use declarations.{AvraRefusal}
 use imports.{ITSELF, refusal_at}
-use items.{AvraFace, AvraItemKind, AvraSaid, AvraSourceFile, AvraTypeMember, META, statements}
+use items.{
+    AvraFace,
+    AvraItemKind,
+    AvraSaid,
+    AvraSourceFile,
+    AvraSurface,
+    AvraTypeMember,
+    META,
+    statements,
+}
 use package.{AvraPackage}
 use package_laws.{file_law, package_law}
 
@@ -26,6 +37,9 @@ type AvraRecalled = { owner: string, name: string, was: string, made: string }
 
 /// How the method `m` is written to be called: by its type, by a value it writes, or by one it reads.
 fn called(m: AvraTypeMember) -> string { if m.on_type { "static fn" } else if m.writes { "mut fn" } else { "fn" } }
+
+/// The word of each annotation the item `f` wears, on itself and on each method it declares.
+fn words_worn(f: AvraFace) -> List<string> { f.marks.keys().concat(f.methods().flat_map(it.marks.keys())) }
 
 /// Each refusal an annotation of a package's written files answers of what it marks, said at the annotation: every one
 /// asked at once, before any is read.
@@ -71,10 +85,30 @@ export impl AvraPackage {
         if !self.wears_annotation(file) { return [] }
         let s = self.surface(file)
         if s.torn { return [] }
-        [AvraJudging { worn: w, name: word!, ask: self.judgement_asked(file, f!, w, word!) } for p in self.pieces(file) for w in self.worn_in(file, p) for word in [annotation_word(w.mark)] if word != null for f in [self.worn_fn(file, s, word!)] if f != null &&
+        [AvraJudging { worn: w, name: word!, ask: self.judgement_asked(file, f!, w, word!) } for p in self.pieces_judged(file, s) for w in self.worn_in(file, p) for word in [annotation_word(w.mark)] if word != null for f in [self.worn_fn(file, s, word!)] if f != null &&
             f!.judges() &&
             self.judgeable(file, f!, w) &&
             self.annotation_said(file, s, w).is_empty()]
+    }
+
+    /// Each piece of the file `file`, its surface `s`, that wears an annotation whose fn judges what it marks: found by the
+    /// words its items' faces say, so no other item of the file is read.
+    fn pieces_judged(file: AvraSourceFile, s: AvraSurface) -> List<SyntaxPiece> {
+        let worn = [i for i in self.read(file).items if i.face.annotates()]
+        let judging = worn
+            .flat_map(words_worn(it.face))
+            .distinct()
+            .filter((w) -> self.worn_fn(file, s, w)?.judges() ?? false)
+        if judging.is_empty() { return [] }
+        let begun = [i.span.from for i in worn if words_worn(i.face).any((w) -> judging.contains(w))]
+        let words = self.words(file)
+        let cuts = self.item_cuts(file, words).items
+        self
+            .cut_pieces(
+                self.text(file),
+                cuts.filter((c) -> begun.any((at) -> c.from <= at && at < c.to)),
+                words,
+            )
     }
 
     /// Whether the annotation `w`, whose fn is `f`, can be asked: it takes what a tool can be handed, and each

@@ -39,8 +39,10 @@ use features.components.children.{AvraLowering as ChildrenLowering}
 use instance_owed.{AvraLowering as OwedLowering}
 use kept.{kept_read}
 use lent.{AvraLowering as LentLowering}
-use layouts.{AvraLaidField, SHARED, avra_element, avra_element_type, avra_layout}
+use layouts.{AvraLaidField, SHARED, avra_element_type, avra_layout}
 use paths.{AvraLowering as PathsLowering}
+use filling.{AvraListing, AvraLowering as FillingLowering}
+use fitted.mod.{AvraLowering as FittedLowering, AvraValue}
 use lowers.{
     AvraChild,
     AvraFields,
@@ -53,8 +55,6 @@ use lowers.{
     apply_sites,
     frame_scan,
     lowering,
-    placed_listed,
-    placed_seat,
     played,
     resolving,
     unread_member,
@@ -101,15 +101,24 @@ export impl AvraLowering {
     /// The record `e` of the type `t`, laid out `l`, made in TWO PHASES, as Swift's initializers are: `values` first, each
     /// field of `reading` laid zero, then each of those in order given its default over the instance the fields before it
     /// make — a default reads no field after its own, so no zero is read. With none reading the instance, one phase.
-    fn made_in_phases(e: int, l: Layout, t: SyntaxType, fields: AvraFields, values: List<Reg>, reading: List<int>) -> Reg? {
+    fn made_in_phases(e: int, l: Layout, t: SyntaxType, fields: AvraFields, values: List<AvraValue>, reading: List<int>) -> Reg? {
         mut now = values
         for i in reading {
-            let made? = (if l is .Boxed { self.boxed_record(e, l, now) } else { self.made_record(e, l, now, t) }) else { return null }
+            let made? = self.made_so_far(e, l, now, t) else { return null }
             let unit? = self.default_unit(e, t, fields.homes[i]) else { return null }
-            let v? = self.field_stood(e, fields, i, self.default_held(e, t, fields.homes[i], unit, [made])) else { return null }
+            let v? = self.field_stood(e, fields, i, self.written_value(e, fields, i, self.default_held(e, t, fields.homes[i], unit, [made]))) else { return null }
             now = [if k == i { v } else { r } for k, r in now]
         }
         self.made_record(e, l, now, t)
+    }
+
+    /// The record of the type `t`, laid out `l`, as the fields given so far make it for a default to read: where it is a box, one
+    /// whose last release runs no `defer` of `t`, since the record it is part of making is what ends.
+    fn made_so_far(e: int, l: Layout, given: List<AvraValue>, t: SyntaxType) -> Reg? {
+        if !(l is .Boxed) { return self.made_record(e, l, given, t) }
+        let seats? = self.field_seats(e, t) else { return null }
+        let held? = self.fitted(e, seats, given) else { return null }
+        self.boxed_record(e, l, held.xs)
     }
 
     /// The key a keyed list's row wears, taken by the first instance of it whose component has a `key` field; none for
@@ -126,7 +135,7 @@ export impl AvraLowering {
     fn row_given(e: int, t: SyntaxType, fields: AvraFields, given: AvraGiven, key: Reg?) -> AvraGiven? {
         let keyed = if key != null && !given.values.has(KEY_FIELD) {
             mut values = given.values
-            values.set(KEY_FIELD, AvraGivenField { at: e, value: key!, held: true })
+            values.set(KEY_FIELD, AvraGivenField { value: AvraValue { at: e, reg: key!, own: fields.type_at(fields.names.index_of(KEY_FIELD)) ?? self.type_of(e) } })
             given with { values: values }
         } else {
             given
@@ -137,12 +146,12 @@ export impl AvraLowering {
     }
 
     /// The record of the type `e` has, its field `field` answered by `value` and the rest as they default.
-    fn record_with_field(e: int, field: string, value: Reg) -> Reg? {
+    fn record_with_field(e: int, field: string, value: AvraValue) -> Reg? {
         let t = self.type_of(e)
         let fields? = self.fields(t) else { return self.unlaid_at(e, t) }
         let l? = avra_layout(t, self.laying) else { return self.unlaid_at(e, t) }
         mut values: Map<string, AvraGivenField> = {}
-        values.set(field, AvraGivenField { at: e, value: value })
+        values.set(field, AvraGivenField { value: value })
         let count = fields.names.length
         self.made_of(e, t, l, fields, AvraGiven { values: values, children: [] }, [[] for _i in 0..count], [false for _i in 0..count], null)
     }
@@ -159,8 +168,8 @@ export impl AvraLowering {
     }
 
     /// One row of the keyed instance `e`: the body `body` lowered for the element `bound` holds, wearing the key its field
-    /// `field` reads, filled into `made` as the element `held` its list holds, laid out `elem`.
-    fn keyed_row(bound: int, field_node: int, field: string, body: List<int>, made: Reg, elem: Layout, held: SyntaxType) {
+    /// `field` reads, put in `into`.
+    fn keyed_row(bound: int, field_node: int, field: string, body: List<int>, into: AvraListing) {
         let binder? = self.bound.get().get(bound) else { return }
         let owner = self.type_of(bound)
         let f? = self.field_at(owner, field)?.field else {
@@ -170,19 +179,12 @@ export impl AvraLowering {
         let kt? = f.type_in(owner) else { return }
         let kl? = avra_layout(kt, self.laying) else { return }
         let read? = self.field_read(field_node, binder, owner, field, kl) else { return }
-        let key? = self
-            .key_worn(
-                field_node,
-                read,
-                kt,
-                self.field_type(self.type_of(body.last() ?? field_node), KEY_FIELD),
-            ) else { return }
-        let step = self with { row_key: key, row_key_taken: Cell.new(false) }
+        let worn = AvraValue { at: field_node, reg: read, own: kt }
+        let key? = self.fit(worn, self.field_type(self.type_of(body.last() ?? field_node), KEY_FIELD) ?? kt) else { return }
+        let step = self with { row_key: key.reg, row_key_taken: Cell.new(false) }
         let child? = body.fold(null, (_last: Reg?, n) -> step.lowered(n)) else { return }
         let last = body.last() ?? field_node
-        let filled? = step.filled_unseated(last, child, held) else { return }
-        let laid? = step.laid_as(last, filled, elem) else { return }
-        step.laid_in(last, made, laid)
+        let _ = step.item_put(into, AvraValue { at: last, reg: child, own: step.lowered_type(last) })
     }
 
     /// Where the children `given` writes land: each in the list its type names, after what a setting writes.
@@ -190,12 +192,12 @@ export impl AvraLowering {
         let landed = self
             .placing(fields)
             .landings(
-                given.children.map((c) -> AvraChildAt { at: c.at, slot: c.slot }),
+                given.children.map((c) -> AvraChildAt { at: c.value.at, slot: c.slot }),
                 (n) -> given.values.has(n),
             )
         let stray = landed.stray
         if stray != null {
-            let at = given.children[stray!].at
+            let at = given.children[stray!].value.at
             let _ = self
                 .refuse_typed(at, unplaced_child(avra_shown(self.type_of(at)), avra_shown(t)))
             return null
@@ -213,7 +215,7 @@ export impl AvraLowering {
         let lent = self.lent_box(fields, i, at)
         if lent != null { return lent }
         let v? = self.lowered(at) else { return null }
-        AvraGivenField { at: at, value: v }
+        AvraGivenField { value: AvraValue { at: at, reg: v, own: self.lowered_type(at) } }
     }
 
     /// `given` with `head`, what `t`'s first head seat is given; refused where `t` has none, or its block writes that seat too.
@@ -236,36 +238,12 @@ export impl AvraLowering {
     /// The list of type `t` holding what `written` holds, then each of `kids`, in order — a list its block gathered
     /// for this field, each of its elements.
     fn children_listed(e: int, t: SyntaxType, written: Reg?, kids: List<AvraChild>) -> Reg? {
-        let l? = avra_layout(t, self.laying) else { return self.unlaid_at(e, t) }
-        let element? = avra_element_type(t, self.laying) else { return self.unlaid_at(e, t) }
-        let elem? = avra_layout(element, self.laying) else { return self.unlaid_at(e, element) }
-        let made = self.list_made(l, elem, self.word(kids.length))
-        let placed = placed_seat(self, element)
-        if written != null {
-            if placed {
-                let _ = placed_listed(self, e, written!, elem, made)
-            } else {
-                self.ins.push(Ins.CallRtVoid("avra_array_extend", [made, written!]))
-            }
-        }
+        let into? = self.listing_begun(e, t, self.word(kids.length)) else { return null }
+        if written != null && !self.items_placed(into, AvraValue { at: e, reg: written!, own: t }) { return null }
         for k in kids {
-            if k.slot != null {
-                if placed {
-                    let _ = placed_listed(self, k.at, k.value, elem, made)
-                } else {
-                    self.ins.push(Ins.CallRtVoid("avra_array_extend", [made, k.value]))
-                }
-                continue
-            }
-            if k.prepared != null {
-                self.laid_in(k.at, made, k.prepared!)
-                continue
-            }
-            let held? = self.filled_unseated(k.at, k.value, element) else { return null }
-            let v? = self.laid_as(k.at, held, elem) else { return null }
-            self.laid_in(k.at, made, v)
+            if !(if k.slot == null { self.item_put(into, k.value) } else { self.items_placed(into, k.value) }) { return null }
         }
-        made
+        into.list
     }
 }
 
@@ -343,9 +321,9 @@ export impl AvraLowering {
 
     /// The field of type `t` of the instance `e`, a `Cells` role: the state cells its holey head text reads.
     fn cells_made(e: int, t: SyntaxType) -> Reg? {
-        let at? = self.head_node_of(e) else { return self.empty_cells(e, t) }
-        if !self.holey_head(at) { return self.empty_cells(e, t) }
-        self.cells_listed(e, t, self.placed_cells(e, at))
+        let at? = self.head_node_of(e) else { return self.own_listed(e, t, []) }
+        if !self.holey_head(at) { return self.own_listed(e, t, []) }
+        self.own_listed(e, t, self.placed_cells(e, at))
     }
 
     /// The state cells the head `at` reads: the direct state bindings and the module states its called fns reach. Empty
@@ -404,19 +382,6 @@ export impl AvraLowering {
         }
         box
     }
-
-    /// The list of `boxes` as a field of type `t`.
-    fn cells_listed(e: int, t: SyntaxType, boxes: List<Reg>) -> Reg? {
-        if boxes.is_empty() { return self.empty_cells(e, t) }
-        let l? = avra_layout(t, self.laying) else { return self.unlaid_at(e, t) }
-        let elem? = avra_element(t, self.laying) else { return self.unlaid_at(e, t) }
-        let made = self.list_made(l, elem, self.word(boxes.length))
-        for b in boxes {
-            let v? = self.laid_as(e, b, elem) else { return null }
-            self.laid_in(e, made, v)
-        }
-        made
-    }
 }
 
 /// Whether the callee `callee` is a free fn the read set can follow into another body.
@@ -457,16 +422,13 @@ fn keyed(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
         return cx.refuse(last, unplaced_child(avra_shown(cx.type_of(last)), avra_shown(t)))
     }
     let ft? = fields.type_at(fi) else { return cx.unlaid_at(e, t) }
-    let l? = avra_layout(ft, cx.laying) else { return cx.unlaid_at(e, ft) }
-    let elem? = avra_element(ft, cx.laying) else { return cx.unlaid_at(e, ft) }
-    let held? = avra_element_type(ft, cx.laying) else { return cx.unlaid_at(e, ft) }
-    let made = cx.list_made(l, elem, cx.word(0))
+    let into? = cx.listing_begun(e, ft, cx.word(0)) else { return null }
     let field_node = cx.nodes(args[2]).first() ?? e
     let field = cx.text(args[2])
     let unfit = cx.key_unfit(cx.type_of(bound), field, cx.type_of(last))
     if unfit != null { return cx.refuse(field_node, unfit!) }
-    let _ = cx.walked([bound], source, (inner) -> inner.keyed_row(bound, field_node, field, body, made, elem, held))
-    cx.record_with_field(e, fields.names[fi], made)
+    let _ = cx.walked([bound], source, (inner) -> inner.keyed_row(bound, field_node, field, body, into))
+    cx.record_with_field(e, fields.names[fi], AvraValue { at: e, reg: into.list, own: ft })
 }
 
 /// A named instance: one a file declares at its top (exported or its own) with no seats, answering the record its
@@ -507,7 +469,7 @@ fn instanced(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
     }
     cx.attempting(args[0])
     let v? = cx.record_given(e, cx.type_of(e), cx.settings_of(e, args[1]), name) else { return null }
-    cx.bound_as(args[0], v)
+    cx.bound_as(args[0], AvraValue { at: e, reg: v, own: cx.type_of(e) })
 }
 
 /// A component: each field written with a default filed as a record type's is, numbered as its type lays them — head
@@ -575,7 +537,7 @@ fn given(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
         giving.refused.set(true)
         return null
     }
-    giving.values.put(name, AvraGivenField { at: at, value: v.reg })
+    giving.values.put(name, AvraGivenField { value: v })
     null
 }
 

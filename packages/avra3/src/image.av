@@ -7,7 +7,7 @@ use @std.avra.features.manifest.holes.{HOT_LEAVES, environment, hole_empty, hole
 use @std.avra.features.manifest.kinds.{whole_hole}
 use @std.avra.features.manifest.package.{AvraPackage as ManifestPackage}
 use @std.avra.features.manifest.shape.{AvraManifestRead, PROGRAM_ENTRY}
-use @std.avra.package.{AvraPackage, parts_at}
+use @std.avra.package.{AvraPackage, AvraPart, parts_at}
 use @std.avra.code_hash.{RUNTIME, runtime_c}
 use @std.c.{CLibrary, CLinkage, CPackage, CRefusal, CUnit, CWay, defined_twice}
 use @std.c.clang.{Clang}
@@ -26,6 +26,7 @@ use @std.native.{host_kept_words, units_kept, unreached_dropped}
 use @std.path.{file_name, joined_path}
 use @std.test.{HostKind}
 use asked.{LONE, LONE_MADE}
+use consts.{consts_stopped}
 use objects.{
     ObjectKind,
     PLACE_TABLE,
@@ -203,18 +204,54 @@ fn written<T>(r: Result<T, IoError>) -> Result<T, ImageRefusal> {
     match r { .Ok(t) -> .Ok(t), .Err(e) -> .Err(ImageRefusal.Stopped(e.describe().message)) }
 }
 
-/// `package`'s program linked from its parts, each package's C and words, and the runtime.
+/// `package`'s program linked from its parts, each package's C and words, and the runtime, once every const of it has a
+/// value.
 fn linked(package: string, entry: string, kind: LinkKind) -> Result<EngineLocation, ImageRefusal> {
-    let ask = image_ask(package, entry, kind)?
+    let _ = image_parts(package, entry)?
+    if parts_at(entry) == [AvraPart.Package] {
+        let said = consts_stopped(package, entry, kind)?
+        if !said.is_empty() { fail ImageRefusal.Refused(said.join("\n")) }
+    }
+    let at = linked_by(package, entry, () -> image_ask(package, entry, kind))?
+    in_force().left(at)
+    .Ok(at)
+}
+
+/// Where the image `asked` says of `package`'s program stands, linked.
+fn linked_by(package: string, entry: string, asked: fn() -> Result<LinkAsk, ImageRefusal>) -> Result<
+    EngineLocation,
+    ImageRefusal,
+> {
+    let ask = asked()?
     // an object the store lost is let go with the answers that named it, so asked again the units are made again
     let _ = linked_image(ask) catch {
-        linked_image(image_ask(package, entry, kind)?) catch said -> {
+        linked_image(asked()?) catch said -> {
             fail ImageRefusal
                 .Stopped(unlinkable(entry, (image_parts(package, entry)?).packages, said))
         }
     }
-    in_force().left(ask.at)
     .Ok(ask.at)
+}
+
+/// The path of the image of `kind` of `package`'s program that begins at `first` in place of its entry: linked beside its
+/// own, named `past` it.
+export fn image_beside(
+    package: string,
+    entry: string,
+    kind: LinkKind,
+    past: string,
+    first: LinkUnit,
+) -> Result<string, ImageRefusal> {
+    let at = made_in(package).at("${joined_path(BUILD, image_name(package, entry))}${past}")
+    let _ = linked_by(
+        package,
+        entry,
+        () -> {
+            let ask = image_ask(package, entry, kind)?
+            .Ok(ask with { at: at, units: ask.units.take(ask.units.length - 1).concat([first]) })
+        },
+    )?
+    .Ok(in_force().on_disk(at)!)
 }
 
 /// Whether so much moved since the image of `package`'s program was laid that it is to be laid again.

@@ -1,7 +1,8 @@
 //! A HANDLER HEARS ALL ITS EVENT SAYS, OR NONE OF IT: one written with no seat — `on change { done = !done }` — takes
 //! the event's seats and reads none, so it is meant as the handler that names each, unread (`{ _heard0 -> … }`). Typing
-//! and lowering then see a handler of every seat its event says; nothing else is made for it.
-use @std.engine.marks.{question}
+//! and lowering then see a handler of every seat its event says; nothing else is made for it. A handler of a word its
+//! component says no event by is refused.
+use @std.engine.marks.{question, whole}
 use @std.syntax.{FN, NULLABLE, SyntaxFill, SyntaxHead, SyntaxMeant, SyntaxTree}
 use avra.{
     AVRA,
@@ -17,12 +18,14 @@ use avra.{
 use declarations.{AvraRefusal}
 use features.components.children.{instance_word, owner_of}
 use holes.{AvraHoleWanted, holes_parsed, placeholder}
-use features.components.voices.{event_misheard}
+use features.components.voices.{event_misheard, event_undeclared}
 use imports.{ITSELF, refusal_at}
-use items.{AvraSourceFile, AvraSpan, avra_span}
+use items.{AvraSourceFile, AvraSpan, AvraTypeMember, avra_span}
+use laws.{AvraFault, AvraTelling, law}
+use layouts.{avra_answer}
 use package.{AvraPackage}
 use package_laws.{file_law}
-use types.{AvraDeclaredTypes}
+use types.{AvraDeclaredTypes, AvraLayers, AvraTypedFile}
 
 /// The hole the written handler's statements fill.
 const HEARD: string = "heard"
@@ -30,6 +33,7 @@ const HEARD: string = "heard"
 impl AvraDeclaredTypes {
     /// How many seats each handler field of the record `h` hears, by its name: a field holding a fn that may be absent
     /// and answers nothing — an event.
+    @whole("an instance is held to every event its component says, and each is a field of its layout")
     fn heard_seats(h: SyntaxHead) -> Map<string, int> {
         let laid? = self.laid.get(h) else { return {} }
         match laid {
@@ -142,6 +146,30 @@ fn instance_around(t: SyntaxTree, at: int) -> int? {
         let owner = owner_of(t, up)
         if owner != null { return owner }
         here = up
+    }
+}
+
+/// The handler at `e` of `t` where the component of its instance is known whole and says no event of its word.
+@law(parse_avra_rule_id_handler)
+fn event_unsaid(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let tree = t.meant.tree
+    let word? = AvraHandler { tree: tree, at: e }.event()?.name()?.first() else { return [] }
+    let owner? = instance_around(tree, e) else { return [] }
+    let head? = t.typed.type_at(owner).head() else { return [] }
+    if !t.seen.known_whole(head, []) || t.seen.members_of(head, word).any((m) -> t.seen.heard_by(m)) { return [] }
+    let events = t.seen.every_member(head).filter((m) -> t.seen.heard_by(m)).map(it.name).distinct()
+    [AvraFault { at: e, voice: event_undeclared(head.name(), word, events), told: AvraTelling.Instead }]
+}
+
+impl AvraLayers {
+    /// Whether a handler may fill the member `m`: its field holds a fn, there always or perhaps absent, or a type of the
+    /// program's own that may stand for one.
+    fn heard_by(m: AvraTypeMember) -> bool {
+        if m.method() { return false }
+        let held? = avra_answer(m.held_type()) else { return false }
+        let heard = if held.head() == NULLABLE { held.args().first() ?? held } else { held }
+        let head? = heard.head() else { return true }
+        head == FN || self.answered(head, (s) -> s.shape) != null
     }
 }
 

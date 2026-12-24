@@ -1,16 +1,24 @@
-//! A CALL'S VALUES, EACH AS THE SEAT IT FILLS HOLDS IT: `fitted` is the one way a value reaches a call. It takes every value
-//! with its own type and every seat with its own, both whole, and makes of the one the other; what it answers no other
-//! module can write, and a call takes nothing else. So a call that forgets a seat does not build, and a seat still open, or a
-//! value with no seat, is refused aloud and never handed on as it stands.
+//! A VALUE AS THE SEAT IT FILLS HOLDS IT: `fit` is the one way a value of one type becomes a value of another, whatever the seat
+//! is — an argument, a field, a payload, an element, an answer, an arm's end, a write. It takes the value with its own type and
+//! the seat's, both whole, so a value is never handed on as another type's unsaid; a seat still open is refused aloud.
+//!
+//! A CALL TAKES NOTHING ELSE: `fitted` fits every value of one, and what it answers no other module can write. So a call that
+//! forgets a seat does not build, and a value with no seat is refused. A record and a variant are handed values with their
+//! types and fit each to its field or payload themselves (`made_record`, `variant_of`); `own_record` and `own_variant` make
+//! one of registers a lowering made itself, each of its field's or payload's own type.
 //!
 //! COST: a few comparisons of two types a value; a conversion's instructions where they differ.
-use @std.ir.{Reg}
+use @std.ir.{Layout, Reg}
 use @std.meta.{sealed}
-use @std.syntax.{SyntaxType}
+use @std.syntax.{SyntaxLowered, SyntaxType, void_type}
 use items.{AvraVoice, avra_shown}
-use layouts.{avra_defaulted, avra_seat_stated, avra_unmarked, rest_listed}
+use features.dyn.lowers.{AvraLowering as DynLowering, dyn_box, untabled}
+use features.keys.lowers.{AvraLowering as KeysLowering, keys_made}
+use features.unions.lowers.{AvraLowering as UnionLowering, union_box}
+use layouts.{avra_defaulted, avra_layout, avra_seat_stated, avra_unmarked, rest_listed}
 use converted.{AvraLowering as ConvertedLowering}
-use lowers.{AvraLowering}
+use nullables.{AvraLowering as NullablesLowering}
+use lowers.{AvraLowering, slot_box}
 
 /// A value a call is given: the node it stands at, and its own type.
 export type AvraValue = { at: int, reg: Reg, own: SyntaxType }
@@ -20,12 +28,21 @@ export type AvraValue = { at: int, reg: Reg, own: SyntaxType }
 export type AvraArgs = { xs: List<Reg> }
 
 export impl AvraArgs {
+    /// The one the seat `i` holds.
+    fn at(i: int) -> Reg { self.xs[i] }
     /// These after `me`, the receiver of the call.
     fn behind(me: Reg) -> AvraArgs { AvraArgs { xs: [me].concat(self.xs) } }
+    /// These with `me` the receiver in place of theirs.
+    fn on(me: Reg) -> AvraArgs { AvraArgs { xs: [me].concat(self.xs.drop(1)) } }
 }
 
 /// The values `xs` a lowering made for the seats of a unit it filed itself, each laid out as its seat.
 export fn made_args(xs: List<Reg>) -> AvraArgs { AvraArgs { xs: xs } }
+
+/// The registers `xs` a lowering made itself at `e`, each of the type of the one of `seats` at its place.
+export fn own_values(e: int, seats: List<SyntaxType>, xs: List<Reg>) -> List<AvraValue> {
+    [AvraValue { at: e, reg: x, own: seats.get(i) ?? void_type() } for i, x in xs]
+}
 
 export impl AvraLowering {
     /// Each of `values` as the one of `seats` at its place holds it; refused at the call `e` where one has no seat.
@@ -44,13 +61,64 @@ export impl AvraLowering {
         if avra_seat_stated(seat) { return v with { own: seat } }
         let into = filled_as(seat)
         let own = filled_as(v.own)
-        if into.open() && own != into {
+        if own != into && into.open() {
             let _ = self.refuse(v.at, open_seat(avra_shown(into)))
             return null
         }
-        let held? = self.fill(v.at, v.reg, into, own) else { return null }
+        let held? = fill(self, v.at, v.reg, into, own) else { return null }
         AvraValue { at: v.at, reg: held, own: seat }
     }
+
+    /// `v` as a seat of `t` laid out `l` keeps it.
+    fn laid_fit(v: AvraValue, t: SyntaxType, l: Layout) -> Reg? {
+        let held? = self.fit(v, t) else { return null }
+        self.lying(v.at, held.reg, l)
+    }
+
+    /// What the node `n` answers, with the type it answers in; none where it answers nothing.
+    fn valued_node(n: int) -> AvraValue? { AvraValue { at: n, reg: self.lowered(n)?, own: self.lowered_type(n) } }
+
+    /// `valued_node` of the one node an argument holds; refused at `e` where it holds none, or more.
+    fn valued_operand(e: int, a: SyntaxLowered) -> AvraValue? {
+        let v? = self.operand(e, a) else { return null }
+        let n = self.nodes(a).first() ?? e
+        AvraValue { at: n, reg: v, own: self.lowered_type(n) }
+    }
+
+    /// `v` as the name `d` holds it, laid out as its binding is; refused where a name of its type has no layout.
+    fn named_held(d: int, v: AvraValue) -> Reg? {
+        let l? = self.layout_of(d) else { return self.unlaid_at(d, self.type_of(d)) }
+        self.laid_fit(v, self.type_of(d), l)
+    }
+}
+
+/// `v`, a value of `own` at `e`, as `t` holds it: a `Result`'s ok variant, a key, one made anew where what it holds lies
+/// otherwise, a `dyn` box, else a layout's widening.
+fn fill(cx: AvraLowering, e: int, v: Reg, t: SyntaxType, own: SyntaxType) -> Reg? {
+    if cx.lifts(own, t) {
+        return cx.variant_of(e, t, "Ok", [AvraValue { at: e, reg: v, own: own }])
+    }
+    if keys_made(own, t) { return cx.key_seated(e, v, own, t) }
+    if !(cx.held_layout(v) is .Bare) && cx.converts(own, t) { return cx.converted(e, v, own, t) }
+    if cx.boxes_dyn(own, t) && !dyn_box(cx.held_layout(v)) { return cx.dyn_boxed(e, v, own, cx.dyn_seat(t)!) }
+    let l? = avra_layout(t, cx.laying) else { return v }
+    let held = cx.held_layout(v)
+    if union_box(l) && !(held is .Bare) && (!union_box(held) || cx.behind(t, if own.nullable() { own.args()[0] } else { own }) != null) {
+        return cx.union_boxed(e, v, own, t, l)
+    }
+    laid_into(cx, e, v, l)
+}
+
+/// `v` in the layout `l` of the seat it fills: itself, the nullable that holds it, what it holds where a test found it
+/// present, or the seat's own absence; refused at `at` where nothing widens it. It compares layouts and knows no type, so it
+/// stands behind `fill` alone.
+fn laid_into(cx: AvraLowering, at: int, v: Reg, l: Layout) -> Reg? {
+    let held = cx.held_layout(v)
+    let held_whole = match l { .Maybe(inner) -> held.same(inner), rest -> false }
+    // an address lies bare as `null` does, so a nullable that holds addresses holds this one
+    if held is .Bare && !(held_whole && !cx.minted_absence(v)) { return if l is .Bare || l is .Void { v } else { cx.absent(l) } }
+    if dyn_box(l) && !dyn_box(held) { return cx.refuse(at, untabled(held.spelled())) }
+    if slot_box(held) && !l.pointer() && !held_whole { cx.present_as(at, v, l) } else { cx.holding(at, v, l) }
 }
 
 /// The type a value filling the seat `s` has: a marked or defaulted seat's own, a rest seat's list whole.
@@ -58,7 +126,7 @@ fn filled_as(s: SyntaxType) -> SyntaxType { rest_listed(avra_unmarked(avra_defau
 
 /// A call hands each value to a seat of its callee's.
 fn unseated_values(given: int, seats: int) -> AvraVoice {
-    AvraVoice { said: "this call hands ${given} values to ${seats} seats, and each value fills one", help: "report it: typing let the call through" }
+    AvraVoice { said: "${given} values are handed to ${seats} seats, and each value fills one", help: "report it: typing let the call through" }
 }
 
 /// A value fills a seat whose type is known whole.

@@ -4,10 +4,11 @@ use @std.meta.{source}
 use @std.relation.engine.{list_cell}
 use @std.syntax.{SyntaxLowered, SyntaxType}
 use items.{AvraVoice}
-use layouts.{avra_element, avra_element_type}
+use layouts.{avra_element_type}
+use filling.{AvraLowering as FillingLowering}
+use fitted.mod.{AvraLowering as FittedLowering}
 use lowers.{
     AvraComprehending,
-    AvraListing,
     AvraLowering,
     AvraMemberCall,
     AvraRoom,
@@ -30,19 +31,18 @@ fn listed(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
     let l? = cx.laid(e) else { return null }
     let data = cx.laid_down(e, l)
     if data != null { return data }
-    let elem? = avra_element(cx.type_of(e), cx.laying) else { return cx.unlaid_at(e, cx.type_of(e)) }
+    let t = cx.type_of(e)
     let parts = cx.nodes(args[1])
-    let wanted = avra_element_type(cx.type_of(e), cx.laying)
     if !parts.is_empty() {
-        let room = AvraRoom { layout: l, element: elem, made: list_cell() }
-        (cx with { wanted: wanted, comprehending: AvraComprehending { parts: parts, element: cx.nodes(args[0])[0], room: room } })
+        let room = AvraRoom { at: e, list: t, made: list_cell() }
+        (cx with { wanted: avra_element_type(t, cx.laying), comprehending: AvraComprehending { parts: parts, element: cx.nodes(args[0])[0], room: room } })
             .comprehended()
-        return room.made.get().first()
+        return room.made.get().first()?.list
     }
-    let made = cx.list_made(l, elem, cx.word(cx.nodes(args[0]).length))
-    let into = cx with { listing: AvraListing { list: made, element: elem }, wanted: wanted }
+    let filling? = cx.listing_begun(e, t, cx.word(cx.nodes(args[0]).length)) else { return null }
+    let into = cx with { listing: filling, wanted: filling.of }
     for n in cx.nodes(args[0]) { let _ = into.lowered(n) }
-    made
+    filling.list
 }
 
 /// An element: its value, under the list's element type.
@@ -81,8 +81,8 @@ fn list_settled(
 fn pushed(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
     let into? = cx.listing else { return cx.refuse(e, unlisted()) }
     let n? = cx.nodes(args[0]).first() else { return cx.refuse(e, not_one(0)) }
-    let v? = cx.element_held(n, into.element) else { return null }
-    cx.laid_in(e, into.list, v)
+    let v? = cx.valued_node(n) else { return null }
+    let _ = cx.item_put(into, v)
     null
 }
 
@@ -114,12 +114,22 @@ fn comp_if(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
     null
 }
 
+/// The verb that says how many elements a list holds.
+export const LENGTH: string = "length"
+
+/// The verb that answers a run of a list's elements.
+export const SLICE: string = "slice"
+
+/// The verbs of a list that read its cells and keep neither it nor a part of it: what one answers holds its own.
+@source
+export const CELLS_READ: List<string> = [LENGTH, "index_of", "contains", SLICE]
+
 /// `xs.push(x)`: `x` laid in after the list's last element, across its cells.
 @verb("List", "push")
 fn list_push(cx: AvraLowering, c: AvraMemberCall) -> Reg? {
     let elem? = cx.element_of(c) else { return null }
-    let v? = cx.laid_as(c.e, c.xs[1], elem) else { return null }
-    cx.laid_in(c.e, c.xs[0], v)
+    let v? = cx.lying(c.e, c.args.at(1), elem) else { return null }
+    cx.laid_in(c.e, c.args.at(0), v)
     null
 }
 
@@ -127,14 +137,17 @@ fn list_push(cx: AvraLowering, c: AvraMemberCall) -> Reg? {
 @verb("List", "length")
 fn list_length(cx: AvraLowering, c: AvraMemberCall) -> Reg? {
     let elem? = cx.element_of(c) else { return null }
-    cx.elements_in(c.xs[0], elem)
+    cx.elements_in(c.args.at(0), elem)
 }
 
 /// `xs.slice(lo, hi)`: the elements from `lo` up to `hi`, clamped to the list.
 @verb("List", "slice")
 fn list_slice(cx: AvraLowering, c: AvraMemberCall) -> Reg? {
     let elem? = cx.element_of(c) else { return null }
-    cx.sliced(c.xs[0], c.xs[1], c.xs[2], elem, c.l)
+    if cx.in_frame.contains(c.e) {
+        return cx.minted(c.l, (r) -> Ins.FrameView(r, c.args.at(0), c.args.at(1), c.args.at(2), elem.cells()))
+    }
+    cx.sliced(c.args.at(0), c.args.at(1), c.args.at(2), elem, c.l)
 }
 
 /// `xs.set(at, x)`: `x` laid at index `at`, across the element's cells — the runtime refusing an index past the end.
@@ -142,15 +155,15 @@ fn list_slice(cx: AvraLowering, c: AvraMemberCall) -> Reg? {
 fn list_set(cx: AvraLowering, c: AvraMemberCall) -> Reg? {
     if cx.laying.holds_tasks(c.receiver) { return cx.refuse_typed(c.e, task_overwritten()) }
     let elem? = cx.element_of(c) else { return null }
-    let v? = cx.laid_as(c.e, c.xs[2], elem) else { return null }
-    cx.index_bounded(c.e, c.xs[0], c.xs[1], elem)
-    cx.laid_past(c.e, c.xs[0], cx.strided(c.xs[1], elem), 0, v)
+    let v? = cx.lying(c.e, c.args.at(2), elem) else { return null }
+    cx.index_bounded(c.e, c.args.at(0), c.args.at(1), elem)
+    cx.laid_past(c.e, c.args.at(0), cx.strided(c.args.at(1), elem), 0, v)
     null
 }
 
 /// `xs.pop()`: the list's last element, taken off it — the runtime refusing an empty list.
 @verb("List", "pop")
-fn list_pop(cx: AvraLowering, c: AvraMemberCall) -> Reg? { cx.popped(c.e, c.xs[0], c.l) }
+fn list_pop(cx: AvraLowering, c: AvraMemberCall) -> Reg? { cx.popped(c.e, c.args.at(0), c.l) }
 
 /// `xs.index_of(x)`: the index of the first element of `xs` equal to `x`, else -1.
 @verb("List", "index_of")
@@ -208,13 +221,6 @@ export impl AvraLowering {
         self.minted(Layout.Word, (r) -> Ins.Load(r, first))
     }
 
-    /// The value of the element `n`, filling the element seat in force and laid out `l`, as a list holds it.
-    fn element_held(n: int, l: Layout) -> Reg? {
-        let given? = self.lowered(n) else { return null }
-        let held? = (if self.wanted == null { given } else { self.filled(n, given, self.wanted!) }) else { return null }
-        self.laid_as(n, held, l)
-    }
-
     /// The one element of the list literal `source` is; none where it is another value, holds more or fewer, or spreads one.
     fn lone_item(source: int) -> int? {
         let p? = self.postfix_at(source) else { return null }
@@ -229,8 +235,10 @@ export impl AvraLowering {
     /// after it lowered once, in a scope of their own.
     fn item_bound(name: int, source: int, item: int) -> Reg? {
         let l? = self.laid(name) else { return null }
-        let v? = (self with { wanted: avra_element_type(self.type_of(source), self.laying) })
-            .element_held(item, l) else { return null }
+        let own = self.type_of(source)
+        let t? = avra_element_type(own, self.laying) else { return self.unlaid_at(source, own) }
+        let given? = (self with { wanted: t }).valued_node(item) else { return null }
+        let v? = self.laid_fit(given, t, l) else { return null }
         let into = self.roomed((x) -> x.word(1))
         into.ins.push(Ins.ScopeEnter(Level.Application))
         into.bound.put(name, v)
@@ -273,8 +281,8 @@ export impl AvraLowering {
     /// value, as `==` compares them; refused there where `==` compares no element of it.
     fn index_in(c: AvraMemberCall) -> Reg? {
         if !self.alike(c.e, avra_element_type(c.receiver, self.laying) ?? c.receiver) { return null }
-        let xs = c.xs[0]
-        let x = c.xs[1]
+        let xs = c.args.at(0)
+        let x = c.args.at(1)
         let l = self.held_layout(x)
         let from = self.word(0)
         let to = self.elements_in(xs, l)
@@ -289,16 +297,14 @@ export impl AvraLowering {
             )
     }
 
-    /// A new list laid out `l` of elements laid out `elem`, with room for `room`.
     /// The context a comprehension's first part lowers the rest in: where the list waits to be made, the list made — with
     /// room for the `turns` it counts where it is the only part, else with none — and the rest finding it made; else this
     /// one.
     fn roomed(turns: fn(AvraLowering) -> Reg) -> AvraLowering {
         let c? = self.comprehending else { return self }
         let room? = c.room else { return self }
-        let made = self
-            .list_made(room.layout, room.element, if c.parts.is_empty() { turns(self) } else { self.word(0) })
-        room.made.push(made)
-        self with { listing: AvraListing { list: made, element: room.element }, comprehending: c with { room: null } }
+        let into? = self.listing_begun(room.at, room.list, if c.parts.is_empty() { turns(self) } else { self.word(0) }) else { return self }
+        room.made.push(into)
+        self with { listing: into, comprehending: c with { room: null } }
     }
 }

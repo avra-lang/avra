@@ -1,0 +1,128 @@
+//! WHAT A CALL KEEPS OF WHAT IT IS HANDED. A fn that does nothing with a seat but call it, or read the cells of the list
+//! it holds, keeps nothing of it: so a closure handed there is laid in the frame of the call that makes it, and a slice
+//! handed there needs no cells of its own.
+//!
+//! It is read from the body as written, so every instance of a generic fn answers alike, and of no type: a fn value is
+//! never indexed and a list never called. Asked of what may be handed on, a seat handed on is kept where the seat it is
+//! handed to keeps it, so a fn that hands its own seat to itself is answered over the ring of its calls. Any use not named
+//! here keeps the seat.
+use @std.engine.marks.{least}
+use @std.syntax.{SyntaxTree}
+use avra.{
+    AvraComp,
+    AvraFor_,
+    AvraPostfix,
+    AvraStep,
+    parse_avra_rule_id_comp,
+    parse_avra_rule_id_for_,
+    parse_avra_rule_id_postfix,
+    parse_avra_rule_id_step,
+}
+use calls.{AvraCallSite}
+use feature.{CLOSES_ROLE}
+use features.lists.lowers.{CELLS_READ, LENGTH}
+use items.{AvraSymbol, avra_lowering}
+use lowers.{enclosing, played, pronoun_of}
+use names.{avra_resolved}
+use package.{AvraPackage, defining}
+
+/// The place of the receiver of a call that hands it first, counted among its arguments.
+const HANDED_FIRST: int = -1
+
+export impl AvraPackage {
+    /// Whether the fn `symbol` names, as this package reads it, may keep what its argument at place `at` hands past the
+    /// call — `received` where the call hands the receiver first. It keeps nothing where every read of that seat, caught by
+    /// no closure its body makes, calls it, reads its cells or, where it may be handed `on`, hands it to a seat that keeps
+    /// nothing.
+    @least
+    fn seat_escapes(symbol: AvraSymbol, at: int, received: bool, on: bool) -> bool {
+        let d? = defining(symbol, self.name).first() else { return true }
+        let owner = AvraPackage { name: d.package }
+        let texts = owner.definition_texts(d)
+        let t = owner.typed_file(d.file, texts).meant.tree
+        let f? = owner.fn_of(d, symbol, t) else { return true }
+        let place = if f.implied || !received { at } else { at + 1 }
+        if place < 0 || f.f.block() == null { return true }
+        let seat? = f.f.param().get(place) else { return true }
+        if seat.rest() != null || seat.writes() != null || seat.lazily() != null { return true }
+        let bound? = seat.bound() else { return true }
+        let read = avra_resolved(t)
+        let pronouns = [p! for r in read for p in [pronoun_of(r)] if p != null]
+        let uses = SeatUses {
+            t: t,
+            sites: owner.resolution(d.file, texts, null).sites,
+            owner: owner,
+            on: on,
+        }
+        read
+            .any(
+                (r) -> r.definition == bound.at &&
+                    (caught(t, r.reference.at, pronouns) || uses.kept(r.reference.at)),
+            )
+    }
+}
+
+/// Whether the read at node `r` of the tree `t` stands in a node making a closure: one playing `CLOSES_ROLE`, or an
+/// argument among `pronouns` its `it` makes one.
+fn caught(t: SyntaxTree, r: int, pronouns: List<int>) -> bool {
+    enclosing(t, r).any((a) -> pronouns.contains(a) || played(t, avra_lowering(), a, CLOSES_ROLE))
+}
+
+/// A definition's tree and its call sites, as the package `owner` that declares it decides them, and whether a seat of it
+/// may be handed `on`.
+type SeatUses = { t: SyntaxTree, sites: List<AvraCallSite>, owner: AvraPackage, on: bool }
+
+impl SeatUses {
+    /// Whether what the read at node `r` reads may be kept by the use it stands in.
+    fn kept(r: int) -> bool {
+        let span = self.t.span_of(r)
+        let around = enclosing(self.t, r)
+        let i? = around.find_index((a) -> self.t.span_of(a) != span) else { return true }
+        let held_by = around[i]
+        let whole = if i == 0 { r } else { around[i - 1] }
+        let rule = self.t.rule_of(held_by)
+        when {
+            rule == parse_avra_rule_id_postfix -> self
+                .step_keeps(AvraPostfix { tree: self.t, at: held_by }.step())
+            rule == parse_avra_rule_id_step -> self
+                .call_keeps(AvraStep { tree: self.t, at: held_by }, whole)
+            rule == parse_avra_rule_id_for_ -> AvraFor_ { tree: self.t, at: held_by }.expr()?.at != whole
+            rule == parse_avra_rule_id_comp -> AvraComp { tree: self.t, at: held_by }.source()?.at != whole
+            _ -> true
+        }
+    }
+
+    /// Whether the first of `steps`, taken on a seat, may keep it.
+    fn step_keeps(steps: List<AvraStep>) -> bool {
+        let first? = steps.first() else { return true }
+        let called = self.site_at(first.at)
+        if called != null { return !(called!.resolved.reaches()?.held() ?? false) }
+        if first.expr() != null { return false }
+        if first.dot() == null { return true }
+        let site? = self.site_at(steps.get(1)?.at ?? first.at) else { return first.named()?.written() != LENGTH }
+        self.hands_on(site, HANDED_FIRST)
+    }
+
+    /// Whether the call `step` makes may keep what its argument `whole` hands.
+    fn call_keeps(step: AvraStep, whole: int) -> bool {
+        let given = step.argument()
+        let site? = self.site_at(step.at) else { return true }
+        if given.any(it.label() != null || it.spread() != null) { return true }
+        let i? = given.find_index(it.at == whole) else { return true }
+        self.hands_on(site, i)
+    }
+
+    /// Whether what the call at `site` reaches may keep what it is handed at the place `at`.
+    fn hands_on(site: AvraCallSite, at: int) -> bool {
+        if !self.on { return true }
+        match site.resolved.reaches() {
+            null -> true,
+            .Defined(s) -> self.owner.seat_escapes(s, at, site.resolved.on.received(), true),
+            .Verb(_, name) -> at != HANDED_FIRST || !CELLS_READ.contains(name),
+            rest -> true,
+        }
+    }
+
+    /// The call made at node `n`; none where none is.
+    fn site_at(n: int) -> AvraCallSite? { self.sites.find(it.node == n) }
+}

@@ -17,6 +17,8 @@ use features.unions.lowers.{AvraLowering as UnionLowering}
 use held_as.{AvraLaying as HeldLaying}
 use items.{AvraSymbol}
 use layouts.{AvraWalk, LIST, MAP, avra_element, avra_layout}
+use filling.{AvraLowering as FillingLowering}
+use fitted.mod.{AvraLowering as FittedLowering, AvraValue, own_values}
 use lowers.{AvraLowering, slot_after}
 use tasks_held.{AvraLaying as TasksLaying, TASK}
 
@@ -63,7 +65,7 @@ export impl AvraLowering {
         if seat.nullable() { return self.present_converted(e, v, if made.nullable() { made } else { own }, seat.args()[0], l) }
         if seat.head() == UNION {
             let member = self.laying.member_apart(made, seat, []) ?? made
-            let one? = self.fill(e, v, member, made) else { return null }
+            let one? = self.fit(AvraValue { at: e, reg: v, own: made }, member)?.reg else { return null }
             return self.member_boxed(e, one, member, l)
         }
         if made.head() == FN { return self.adapted(e, v, made, seat) }
@@ -77,8 +79,8 @@ export impl AvraLowering {
     /// `v`, a value of `made`, as a nullable of `held` laid out `l`: what it holds filling `held` where it is present.
     fn present_converted(e: int, v: Reg, made: SyntaxType, held: SyntaxType, l: Layout) -> Reg? {
         if !made.nullable() {
-            let one? = self.fill(e, v, held, made) else { return null }
-            return self.laid_as(e, one, l)
+            let one? = self.fit(AvraValue { at: e, reg: v, own: made }, held)?.reg else { return null }
+            return self.holding(e, one, l)
         }
         let own = made.args()[0]
         let laid? = avra_layout(own, self.laying) else { return self.unlaid_at(e, own) }
@@ -88,39 +90,11 @@ export impl AvraLowering {
                 self.present(v, true),
                 (cx) -> {
                     let one? = cx.present_as(e, v, laid) else { return null }
-                    let turned? = if cx.converts(own, held) { cx.turned(e, one, own, held) } else { cx.fill(e, one, held, own) } else { return null }
-                    cx.laid_as(e, turned, l)
+                    let turned? = if cx.converts(own, held) { cx.turned(e, one, own, held) } else { cx.fit(AvraValue { at: e, reg: one, own: own }, held)?.reg } else { return null }
+                    cx.holding(e, turned, l)
                 },
                 (cx) -> cx.absent(l),
             )
-    }
-
-    /// Each item of the list `xs`, of the type `own`, laid at the end of the list `out` of items of `t`, in order: joined whole
-    /// where an item stands as `t` reads it, else each filling a seat of `t` by itself.
-    fn items_joined(e: int, xs: Reg, own: SyntaxType?, t: SyntaxType?, out: Reg) -> bool {
-        if own == null || t == null || self.laying.stands_as(own!, t!, true, []) {
-            self.ins.push(Ins.CallRtVoid("avra_array_extend", [out, xs]))
-            return true
-        }
-        let have? = avra_layout(own!, self.laying) else { return self.unlaid_at(e, own!) != null }
-        let want? = avra_layout(t!, self.laying) else { return self.unlaid_at(e, t!) != null }
-        self
-            .looped(
-                self.word(0),
-                self.elements_in(xs, have),
-                (cx, here) -> {
-                    let item? = cx.element_walked(e, xs, here, have) else { return }
-                    let x? = cx.part_filled(e, item, t!, own!, want) else { return }
-                    cx.laid_in(e, out, x)
-                },
-            )
-        true
-    }
-
-    /// `v`, a part of the type `own`, as a seat of `t` laid out `l` keeps it.
-    fn part_filled(e: int, v: Reg, t: SyntaxType, own: SyntaxType, l: Layout) -> Reg? {
-        let one? = self.fill(e, v, t, own) else { return null }
-        self.laid_as(e, one, l)
     }
 
     /// The unit `code`, which takes a value of `made` and answers it made anew as `seat`, laid out `l`; whether it was filed.
@@ -154,31 +128,26 @@ export impl AvraLowering {
     fn made_anew(e: int, v: Reg, made: SyntaxType, seat: SyntaxType, l: Layout) -> Reg? {
         let head? = made.head() else { return self.unlaid_at(e, made) }
         when {
-            head == LIST -> self.list_anew(e, v, made, seat, l)
-            head == MAP -> self.map_anew(e, v, made, seat, l)
+            head == LIST -> self.list_anew(e, v, made, seat)
+            head == MAP -> self.map_anew(e, v, made, seat)
             self.variant_names(head) != null -> self.variant_anew(e, v, made, seat, l)
             _ -> self.record_anew(e, v, made, seat, l)
         }
     }
 
     /// Each item of the list `v` filling the item of a new list, in order.
-    fn list_anew(e: int, v: Reg, made: SyntaxType, seat: SyntaxType, l: Layout) -> Reg? {
+    fn list_anew(e: int, v: Reg, made: SyntaxType, seat: SyntaxType) -> Reg? {
         let have? = avra_element(made, self.laying) else { return self.unlaid_at(e, made) }
-        let want? = avra_element(seat, self.laying) else { return self.unlaid_at(e, seat) }
-        let out = self.list_made(l, want, self.elements_in(v, have))
-        if self.items_joined(e, v, made.args()[0], seat.args()[0], out) { out } else { null }
+        let into? = self.listing_begun(e, seat, self.elements_in(v, have)) else { return null }
+        if self.items_put(into, AvraValue { at: e, reg: v, own: made }) { into.list } else { null }
     }
 
     /// Each value of the map `v` filling the value of a new map under the same key, in the order they were filed.
-    fn map_anew(e: int, v: Reg, made: SyntaxType, seat: SyntaxType, l: Layout) -> Reg? {
-        let keys? = self.keys_of_type(e, seat) else { return null }
-        let key? = self.key_layout(seat) else { return self.unlaid_at(e, seat) }
+    fn map_anew(e: int, v: Reg, made: SyntaxType, seat: SyntaxType) -> Reg? {
         let filed? = self.key_layout(made) else { return self.unlaid_at(e, made) }
         let have? = self.value_layout(e, made) else { return null }
-        let want? = self.value_layout(e, seat) else { return null }
         let walk = self.walk_source(AvraWalk.Keyed, v, filed, have)
-        let sized = [walk.to].concat(self.shaped(keys, key))
-        let out = self.minted(l, (r) -> Ins.CallRt(r, keys.row("avra_map_sized"), sized))
+        let into? = self.mapping_begun(e, seat, walk.to) else { return null }
         self
             .looped(
                 walk.from,
@@ -186,30 +155,25 @@ export impl AvraLowering {
                 (cx, here) -> {
                     let k? = cx.element_walked(e, walk.keys!, here, filed) else { return }
                     let item? = cx.element_walked(e, walk.items!, here, have) else { return }
-                    let named? = cx.part_filled(e, k, seat.args()[0], made.args()[0], key) else { return }
-                    let x? = cx.part_filled(e, item, seat.args()[1], made.args()[1], want) else { return }
-                    let _ = cx.filed_value(e, keys, out, named, x)
+                    let _ = cx
+                        .pair_put(
+                            e,
+                            into,
+                            AvraValue { at: e, reg: k, own: made.args()[0] },
+                            AvraValue { at: e, reg: item, own: made.args()[1] },
+                        )
                 },
             )
-        out
+        into.map
     }
 
     /// Each field of the record `v` filling the same field of a new one, a `state` field the one box both share.
     fn record_anew(e: int, v: Reg, made: SyntaxType, seat: SyntaxType, l: Layout) -> Reg? {
         if self.made_again(e, seat, made) { return null }
         let have? = self.fields(made) else { return self.unlaid_at(e, made) }
-        let want? = self.fields(seat) else { return self.unlaid_at(e, seat) }
-        let values = [self.field_anew(e, self.field_kept(e, v, have, i), want.type_at(i), have.type_at(i), have.stated_at(i)) for i in 0..want.names.length]
+        let values = [self.field_value(e, have, i, self.field_kept(e, v, have, i)) for i in 0..have.names.length]
         if values.any(it == null) { return null }
         self.made_record(e, l, values.map(it!), seat)
-    }
-
-    /// The field `v`, of the type `own`, as a field of the type `t` holds it: as it is where it is the box of a `state` one.
-    fn field_anew(e: int, v: Reg?, t: SyntaxType?, own: SyntaxType?, stated: bool) -> Reg? {
-        let held? = v else { return null }
-        if stated || t == null || own == null { return held }
-        let l? = avra_layout(t!, self.laying) else { return self.unlaid_at(e, t!) }
-        self.part_filled(e, held, t!, own!, l)
     }
 
     /// The variant the enum value `v` is, made anew of its payloads, each filling the payload in its place.
@@ -226,8 +190,8 @@ export impl AvraLowering {
                     let laid = have.map((t) -> avra_layout(t, cx.laying))
                     let held = [cx.payload_kept(e, v, laid, j) for j in 0..have.length]
                     if held.any(it == null) { return cx.unlaid_at(e, made) }
-                    let turned? = cx.variant_of(e, seat, names[i], held.map(it!), have) else { return null }
-                    cx.laid_as(e, turned, l)
+                    let turned? = cx.variant_of(e, seat, names[i], own_values(e, have, held.map(it!))) else { return null }
+                    cx.lying(e, turned, l)
                 },
             )
     }

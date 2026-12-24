@@ -309,16 +309,12 @@ fn memory_ins(
                 manages(layouts, open_scopes, i)
                 out.push(i)
             },
-            // THE CALLER KEEPS ITS ARGUMENTS STANDING, and most stand already.
-            // A VIEW does not — the callee may empty the box it looks into —
-            // so it is held across the call. The indirect call wears the
-            // same convention.
+            // THE CALLER KEEPS ITS ARGUMENTS STANDING, and most stand already. A VIEW does not — the callee may empty the
+            // box it looks into — so it is held across the call. The indirect call wears the same convention.
             //
-            // A CONSUMING SEAT (R3) IS THE ONE EXCEPTION: that seat's own
-            // callee will scope-own the argument from its own entry (this
-            // same pass, seeded above), so THIS call is the transfer, not a
-            // loan — the SAME `dies_at`/`owned_top` question R1 already asks
-            // of a `CallRt`'s first seat (`Lives.moves`, the `.Store` arm
+            // A CONSUMING SEAT (R3) IS THE ONE EXCEPTION: that seat's own callee will scope-own the argument from its own
+            // entry (this same pass, seeded above), so THIS call is the transfer, not a loan — the SAME
+            // `dies_at`/`owned_top` question R1 already asks of a `CallRt`'s first seat (`Lives.moves`, the `.Store` arm
             // below), generalized to any owned-seat argument here: a dying,
             // scope-owned argument is handed over with no retain at all
             // (`disowns`, so this scope's own exit never releases it a
@@ -327,10 +323,11 @@ fn memory_ins(
             // not move. Independent of `lent` above, which exists for VIEWS
             // a standing/scope-owned argument is excluded from either way.
             .Call(_, _, _) or .CallPtr(_, _, _) -> {
-                let lent = [ar for ar in lent_args(i) if layouts[ar.index].counted() &&
+                let handed = lent_args(i).map(life.lends)
+                let lent = [ar for ar in handed if layouts[ar.index].counted() &&
                     !standing[ar.index] &&
                     !owned_open(open_scopes, ar) &&
-                    root_handed(life, i, ar)]
+                    root_handed(life, handed, ar)]
                 noted("retain+release: a view held across a call", lent.length)
                 // LICENSED loops.push_loop: the pass's OUTPUT accumulates
                 for r in lent { out.push(Ins.Retain(r)) }
@@ -536,7 +533,7 @@ fn memory_ins(
                     out.push(Ins.CallRtVoid(moving!, args))
                 }
             },
-            .ConstInt(_, _) or .ConstFloat(_, _) or .ConstStr(_, _) or .ConstBool(_, _) or .FlagRead(_, _) or .Bin(_, _, _, _) or .Un(_, _, _) or .FnAddr(_, _) or .StaticAddr(_, _) or .FrameBox(_, _) or .Viewed(_, _, _) or .OnceRead(_, _) or .OnceCommit(_, _) or .Release(_) or .Owed(_, _) or .Extract(_, _, _) or .Retain(_) or .RetVal(_) or .Ret(_) -> {
+            .ConstInt(_, _) or .ConstFloat(_, _) or .ConstStr(_, _) or .ConstBool(_, _) or .FlagRead(_, _) or .Bin(_, _, _, _) or .Un(_, _, _) or .FnAddr(_, _) or .StaticAddr(_, _) or .FrameBox(_, _) or .FrameView(_, _, _, _, _) or .Viewed(_, _, _) or .OnceRead(_, _) or .OnceCommit(_, _) or .Release(_) or .Owed(_, _) or .Extract(_, _, _) or .Retain(_) or .RetVal(_) or .Ret(_) -> {
                 if may_unwind(i) { owed_told(out, told, open_scopes, immortal, []) }
                 manages(layouts, open_scopes, i)
                 out.push(i)
@@ -1048,10 +1045,9 @@ fn gives_upward(i: Ins) -> bool {
 /// LOAD too, where `roots_of` answers absent and this call is read as
 /// reaching it whether or not that is literally the register it was
 /// handed.
-fn root_handed(life: Lives, i: Ins, ar: Reg) -> bool {
+fn root_handed(life: Lives, handed: List<Reg>, ar: Reg) -> bool {
     let roots? = life.roots_of(ar) else { return true }
-    let lent = lent_args(i)
-    roots.any((r) -> lent.contains(r))
+    roots.any((r) -> handed.contains(r))
 }
 
 /// What each open scope from `floor` in owes at an early exit: its
@@ -1723,15 +1719,19 @@ impl Lives {
         [v for v in family if !same_reg(v, r)]
     }
 
+    /// What a call handed `r` keeps standing: the list whose cells it sees where the frame lays its box, else `r` itself.
+    fn lends(r: Reg) -> Reg {
+        let d = self.defs[r.index]
+        if d < 0 { return r }
+        match self.ins[d] { .FrameView(_, list, _, _, _) -> self.lends(list), rest -> r }
+    }
+
     /// `views`' inverse: the registers `r`'s view chain may ultimately be
     /// taken from, walked back through Extract and a lending or aliasing
     /// row to whatever defines its reference outright — `r` itself when
-    /// it does. ABSENT AT A LOAD, ON PURPOSE: a `mut` cell may be
-    /// loaded more than once, each load its own register for the SAME
-    /// box, so register identity alone cannot say the call already
-    /// holds it — `emptied`'s own witness (features/fns/tests/
-    /// borrowed_params) is a second load, thawed for the `mut` seat,
-    /// naming the box a first load's view already rides.
+    /// it does. ABSENT AT A LOAD, ON PURPOSE: a `mut` cell may be loaded more than once, each load its own register for the
+    /// SAME box, so register identity alone cannot say the call already holds it: a second load, thawed for a `mut` seat,
+    /// names the box a first load's view already rides.
     fn roots_of(r: Reg) -> List<Reg>? {
         let d = self.defs[r.index]
         if d < 0 { return [r] }

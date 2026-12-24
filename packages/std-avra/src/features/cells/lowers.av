@@ -1,6 +1,7 @@
 //! CELLS' LOWERING: a `mut` cell, the `Cell` members, and the slot a cell holds.
 use @std.ir.{BoxKind, Ins, Layout, Reg}
 use @std.syntax.{SyntaxLowered, SyntaxType}
+use fitted.mod.{AvraLowering as FittedLowering}
 use layouts.{LIST, MAP, avra_layout}
 use lowers.{AvraLowering, AvraMemberCall, lowering, not_one, rows, verb, written_in_place}
 use tasks_held.{task_unheld}
@@ -9,12 +10,11 @@ use tasks_held.{task_unheld}
 @lowering
 fn cell(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
     cx.attempting(args[0])
-    let v? = cx.operand(e, args[1]) else { return null }
+    let v? = cx.valued_operand(e, args[1]) else { return null }
     let d? = cx.nodes(args[0]).first() else { return cx.refuse(e, not_one(0)) }
     if cx.laying.unowned(cx.type_of(d)) { return cx.refuse(d, task_unheld(cx.type_of(d))) }
-    let l? = cx.layout_of(d) else { return cx.unlaid_at(d, cx.type_of(d)) }
-    let held? = cx.laid_as(d, v, l) else { return null }
-    let c = cx.minted(l, (r) -> Ins.Alloca(r))
+    let held? = cx.named_held(d, v) else { return null }
+    let c = cx.minted(cx.layout_of(d)!, (r) -> Ins.Alloca(r))
     cx.ins.push(Ins.Store(c, held))
     cx.cells.put(d, c)
     cx.joining(c, cx.type_of(d), celled: true)
@@ -29,10 +29,10 @@ fn cell(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
 fn cell_taken_at(cx: AvraLowering, c: AvraMemberCall) -> Reg? {
     let held? = cx.cell_opened(c) else { return null }
     let elem? = cx.element_of(held) else { return null }
-    if elem is .Boxed(_) { return cx.row_called("avra_slot_taken", [held.xs[0], held.xs[1]], c.l) }
-    cx.index_bounded(c.e, held.xs[0], held.xs[1], elem)
-    let from = if elem.one_cell() { held.xs[1] } else { cx.strided(held.xs[1], elem) }
-    cx.taken_past(c.e, held.xs[0], from, 0, elem)
+    if elem is .Boxed(_) { return cx.row_called("avra_slot_taken", [held.args.at(0), held.args.at(1)], c.l) }
+    cx.index_bounded(c.e, held.args.at(0), held.args.at(1), elem)
+    let from = if elem.one_cell() { held.args.at(1) } else { cx.strided(held.args.at(1), elem) }
+    cx.taken_past(c.e, held.args.at(0), from, 0, elem)
 }
 
 /// `Cell.new(v)`: a one-slot box holding `v` — a list or map it holds parted from its other holders, so the cell's writes
@@ -40,7 +40,7 @@ fn cell_taken_at(cx: AvraLowering, c: AvraMemberCall) -> Reg? {
 @verb("Cell", "new")
 fn cell_new(cx: AvraLowering, c: AvraMemberCall) -> Reg? {
     let held? = cx.cell_held(c.receiver) else { return cx.unlaid_at(c.e, c.receiver) }
-    let v? = cx.laid_as(c.e, c.xs[0], held) else { return null }
+    let v? = cx.lying(c.e, c.args.at(0), held) else { return null }
     let cell? = cx.boxed_record(c.e, c.l, [v]) else { return null }
     if written_in_place(held) {
         let at = cx.word(0)
@@ -51,14 +51,14 @@ fn cell_new(cx: AvraLowering, c: AvraMemberCall) -> Reg? {
 
 /// `c.get()`: what the cell holds.
 @verb("Cell", "get")
-fn cell_get(cx: AvraLowering, c: AvraMemberCall) -> Reg? { cx.gathered(c.e, c.xs[0], 0, c.l) }
+fn cell_get(cx: AvraLowering, c: AvraMemberCall) -> Reg? { cx.gathered(c.e, c.args.at(0), 0, c.l) }
 
 /// `c.set(v)`: the cell now holds `v`.
 @verb("Cell", "set")
 fn cell_set(cx: AvraLowering, c: AvraMemberCall) -> Reg? {
     let held? = cx.cell_held(c.receiver) else { return cx.unlaid_at(c.e, c.receiver) }
-    let v? = cx.laid_as(c.e, c.xs[1], held) else { return null }
-    cx.laid_at(c.e, c.xs[0], 0, v)
+    let v? = cx.lying(c.e, c.args.at(1), held) else { return null }
+    cx.laid_at(c.e, c.args.at(0), 0, v)
     cx.nothing()
 }
 
@@ -96,8 +96,8 @@ impl AvraLowering {
             return null
         }
         let at = self.word(0)
-        let opened = self.minted(l, (r) -> Ins.CallRt(r, "avra_slot_unique", [c.xs[0], at]))
-        c with { xs: [opened].concat(c.xs.drop(1)), receiver: held }
+        let opened = self.minted(l, (r) -> Ins.CallRt(r, "avra_slot_unique", [c.args.at(0), at]))
+        c with { args: c.args.on(opened), receiver: held }
     }
 }
 

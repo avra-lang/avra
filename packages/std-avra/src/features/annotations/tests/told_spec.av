@@ -2,6 +2,7 @@
 use @std.engine.engine.{Engine, engine}
 use @std.engine.files.{EnginePlace}
 use @std.engine.marks.{definitions}
+use @std.engine.moved.{moved_since}
 use @std.engine.store.{memory_store}
 use @std.test.{all_of, same}
 use features.annotations.generated.{AvraGenerated, AvraMade, AvraRunner, generating, per_ask}
@@ -56,6 +57,25 @@ fn standing(text: string) -> AvraPackage {
     let t = AvraPackage { name: "t" }
     t.list(AvraSources { root: "src", paths: ["src/main.av"] })
     t
+}
+
+/// How many others the question of what a file warns of reads once a fn is added to one of `fns` that warn of nothing.
+fn reads_beside(fns: int) -> int {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    ctx generating = warning(Cell.new(0))
+    let plain = (0..fns).map((i) -> "@listed\nfn p${i}() -> int { ${i} }\n").join("\n")
+    let text = "use @std.meta.{Named}\n${TAKES}fn listed(_n: Named) {}\n\n@old\nfn a() -> int { 1 }\n\nfn b() -> int { a() }\n\n${plain}"
+    ctx.engine.timed_by_cpu()
+    let t = standing(text)
+    let _ = t.warned(MAIN)
+    let before = ctx.engine.work_here(0).moved
+    ctx.engine
+        .buffered(EnginePlace.Package("t").at("src/main.av"), "${text}\nfn last() -> int { 0 }\n")
+    let _ = t.warned(MAIN)
+    moved_since(ctx.engine.work_here(0).moved, before)
+        .filter(it.of.ends_with(".warnings_worn"))
+        .map(it.same_reads)
+        .sum()
 }
 
 spec "annotations — what one warns of" {
@@ -119,5 +139,27 @@ spec "annotations — what one warns of" {
                 text.replace("{ 1 }", "{ 2 }").replace("{ a() }", "{ a() + a() }"),
             )
         same("${before} ${t.warned(MAIN).length} ${asked.get() - once}", "1 2 0")
+    }
+    then "a build says it as a check does" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx generating = warning(Cell.new(0))
+        let t = standing("${TAKES}@old\nfn a() -> int { 1 }\n\nfn b() -> int { a() + sum(1, 2) }\n")
+        let checked = t.warned_placed(t.listed()).map(it.told())
+        same("${checked.length} ${t.program_warned("src/main.av") == checked}", "2 true")
+    }
+    then "no file is asked what it uses where nothing it reads warns" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx generating = warning(Cell.new(0))
+        let t = standing("fn a() -> int { 1 }\n\nfn b() -> int { a() }\n")
+        let said = t.program_warned("src/main.av").length + t.warned_placed(t.listed()).length
+        let asked = ctx.engine
+            .worked()
+            .filter((w) -> w.ends_with("AvraPackage.warned") || w.ends_with("AvraPackage.warnings_met"))
+            .length
+        same("${said} ${asked}", "0 0")
+    }
+    then "is looked for in no item but those that warn" {
+        let few = reads_beside(2)
+        same("${few > 0} ${reads_beside(20) - few}", "true 0")
     }
 }

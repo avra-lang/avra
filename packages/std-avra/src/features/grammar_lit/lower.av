@@ -27,6 +27,7 @@ use @std.ir.{Ins, Layout, Reg}
 use features.grammar_lit.parse.{parse_grammar_dsl}
 use @std.syntax.{NULLABLE, SyntaxLowered, SyntaxType}
 use items.{AvraVoice}
+use filling.{AvraLowering as FillingLowering}
 use layouts.{avra_element_type, avra_layout}
 use lowers.{AvraLowering, lowering}
 
@@ -124,18 +125,7 @@ fn gl_types(cx: AvraLowering, root: SyntaxType) -> GrammarTypes? {
 
 fn gl_record(cx: AvraLowering, e: int, t: SyntaxType, values: List<Reg>) -> Reg? {
     let l? = avra_layout(t, cx.laying) else { return cx.unlaid_at(e, t) }
-    cx.made_record(e, l, values, t)
-}
-
-fn gl_list(cx: AvraLowering, e: int, list_t: SyntaxType, elem_t: SyntaxType, values: List<Reg>) -> Reg? {
-    let l? = avra_layout(list_t, cx.laying) else { return cx.unlaid_at(e, list_t) }
-    let el? = avra_layout(elem_t, cx.laying) else { return cx.unlaid_at(e, elem_t) }
-    let made = cx.list_made(l, el, cx.word(values.length))
-    for v in values {
-        let kept? = cx.laid_as(e, v, el) else { return null }
-        cx.laid_in(e, made, kept)
-    }
-    made
+    cx.own_record(e, l, values, t)
 }
 
 fn gl_absent(cx: AvraLowering, e: int, t: SyntaxType) -> Reg? {
@@ -157,13 +147,11 @@ fn gl_text_nullable(cx: AvraLowering, e: int, t: SyntaxType, s: string?) -> Reg?
 }
 
 fn gl_texts(cx: AvraLowering, e: int, list_t: SyntaxType, ss: List<string>) -> Reg? {
-    let elem? = avra_element_type(list_t, cx.laying) else { return null }
-    gl_list(cx, e, list_t, elem, [cx.spelled_const(s) for s in ss])
+    cx.own_listed(e, list_t, [cx.spelled_const(s) for s in ss])
 }
 
 fn gl_ints(cx: AvraLowering, e: int, list_t: SyntaxType, ns: List<int>) -> Reg? {
-    let elem? = avra_element_type(list_t, cx.laying) else { return null }
-    gl_list(cx, e, list_t, elem, [cx.word(n) for n in ns])
+    cx.own_listed(e, list_t, [cx.word(n) for n in ns])
 }
 
 fn gl_rule(cx: AvraLowering, e: int, ts: GrammarTypes, r: Rule) -> Reg? {
@@ -177,7 +165,7 @@ fn gl_rules(cx: AvraLowering, e: int, ts: GrammarTypes, rs: List<Rule>) -> Reg? 
         let v? = gl_rule(cx, e, ts, r) else { return null }
         vals.push(v)
     }
-    gl_list(cx, e, gl_mem(cx, ts.grammar, 2), ts.rule, vals)
+    cx.own_listed(e, gl_mem(cx, ts.grammar, 2), vals)
 }
 
 fn gl_alt(cx: AvraLowering, e: int, ts: GrammarTypes, a: Alt) -> Reg? {
@@ -186,7 +174,7 @@ fn gl_alt(cx: AvraLowering, e: int, ts: GrammarTypes, a: Alt) -> Reg? {
         let v? = gl_seq(cx, e, ts, b) else { return null }
         vals.push(v)
     }
-    let branches? = gl_list(cx, e, gl_mem(cx, ts.alt, 0), ts.seq, vals) else { return null }
+    let branches? = cx.own_listed(e, gl_mem(cx, ts.alt, 0), vals) else { return null }
     gl_record(cx, e, ts.alt, [branches])
 }
 
@@ -196,7 +184,7 @@ fn gl_seq(cx: AvraLowering, e: int, ts: GrammarTypes, s: Seq) -> Reg? {
         let v? = gl_item(cx, e, ts, m) else { return null }
         items_v.push(v)
     }
-    let items? = gl_list(cx, e, gl_mem(cx, ts.seq, 0), ts.item, items_v) else { return null }
+    let items? = cx.own_listed(e, gl_mem(cx, ts.seq, 0), items_v) else { return null }
 
     let build_t = gl_mem(cx, ts.seq, 1)
     let build_built = if s.build == null { null } else { gl_build(cx, e, ts, s.build!) }
@@ -262,21 +250,21 @@ fn gl_item(cx: AvraLowering, e: int, ts: GrammarTypes, m: Item) -> Reg? {
 
 fn gl_rep(cx: AvraLowering, e: int, ts: GrammarTypes, r: Rep) -> Reg? {
     let name = match r { .One -> "One", .Star -> "Star", .Plus -> "Plus", .Opt -> "Opt" }
-    cx.variant_of(e, ts.rep, name, [])
+    cx.own_variant(e, ts.rep, name, [])
 }
 
 fn gl_prim(cx: AvraLowering, e: int, ts: GrammarTypes, p: Prim) -> Reg? {
     match p {
-        .Ref(s) -> cx.variant_of(e, ts.prim, "Ref", [cx.spelled_const(s)]),
-        .Lit(s) -> cx.variant_of(e, ts.prim, "Lit", [cx.spelled_const(s)]),
-        .Named(s) -> cx.variant_of(e, ts.prim, "Named", [cx.spelled_const(s)]),
+        .Ref(s) -> cx.own_variant(e, ts.prim, "Ref", [cx.spelled_const(s)]),
+        .Lit(s) -> cx.own_variant(e, ts.prim, "Lit", [cx.spelled_const(s)]),
+        .Named(s) -> cx.own_variant(e, ts.prim, "Named", [cx.spelled_const(s)]),
         .Group(inner) -> {
             let a? = gl_alt(cx, e, ts, inner) else { return null }
-            cx.variant_of(e, ts.prim, "Group", [a])
+            cx.own_variant(e, ts.prim, "Group", [a])
         },
         .NotChar(inner) -> {
             let v? = gl_prim(cx, e, ts, inner) else { return null }
-            cx.variant_of(e, ts.prim, "NotChar", [v])
+            cx.own_variant(e, ts.prim, "NotChar", [v])
         },
     }
 }
@@ -315,21 +303,21 @@ fn gl_start_terms(cx: AvraLowering, e: int, ts: GrammarTypes, list_t: SyntaxType
         let v? = gl_record(cx, e, ts.start_term, [p, cx.word(x.slot)]) else { return null }
         vals.push(v)
     }
-    gl_list(cx, e, list_t, ts.start_term, vals)
+    cx.own_listed(e, list_t, vals)
 }
 
 fn gl_assoc(cx: AvraLowering, e: int, ts: GrammarTypes, a: Assoc) -> Reg? {
     let name = match a { .Left -> "Left", .Single -> "Single" }
-    cx.variant_of(e, ts.assoc, name, [])
+    cx.own_variant(e, ts.assoc, name, [])
 }
 
 fn gl_build(cx: AvraLowering, e: int, ts: GrammarTypes, b: Build) -> Reg? {
     match b {
-        .Var(name) -> cx.variant_of(e, ts.build, "Var", [cx.spelled_const(name)]),
+        .Var(name) -> cx.own_variant(e, ts.build, "Var", [cx.spelled_const(name)]),
         .Call(name, args) -> {
             let args_t? = gl_seat(cx, ts.build, 1, 1) else { return null }
             let args_reg? = gl_texts(cx, e, args_t, args) else { return null }
-            cx.variant_of(e, ts.build, "Call", [cx.spelled_const(name), args_reg])
+            cx.own_variant(e, ts.build, "Call", [cx.spelled_const(name), args_reg])
         },
         .Node(owner, variant, fixed, slots) -> {
             let fixed_t? = gl_seat(cx, ts.build, 2, 2) else { return null }
@@ -337,7 +325,7 @@ fn gl_build(cx: AvraLowering, e: int, ts: GrammarTypes, b: Build) -> Reg? {
             let fixed_reg? = gl_fixeds(cx, e, ts, fixed_t, fixed) else { return null }
             let slots_built = if slots == null { null } else { gl_slots(cx, e, ts, gl_inner(slots_t), slots!) }
             let slots_reg? = gl_optional(cx, e, slots_t, slots != null, slots_built) else { return null }
-            cx.variant_of(
+            cx.own_variant(
                 e,
                 ts.build,
                 "Node",
@@ -348,7 +336,7 @@ fn gl_build(cx: AvraLowering, e: int, ts: GrammarTypes, b: Build) -> Reg? {
             let slots_t? = gl_seat(cx, ts.build, 3, 3) else { return null }
             let slots_built = if slots == null { null } else { gl_slots(cx, e, ts, gl_inner(slots_t), slots!) }
             let slots_reg? = gl_optional(cx, e, slots_t, slots != null, slots_built) else { return null }
-            cx.variant_of(
+            cx.own_variant(
                 e,
                 ts.build,
                 "Computed",
@@ -367,15 +355,15 @@ fn gl_fixeds(cx: AvraLowering, e: int, ts: GrammarTypes, list_t: SyntaxType, xs:
         let v? = gl_record(cx, e, ts.fixed, [cx.spelled_const(x.name), cx.spelled_const(x.text), term]) else { return null }
         vals.push(v)
     }
-    gl_list(cx, e, list_t, ts.fixed, vals)
+    cx.own_listed(e, list_t, vals)
 }
 
 fn gl_term(cx: AvraLowering, e: int, ts: GrammarTypes, t: Term) -> Reg? {
     match t {
-        .Text(s) -> cx.variant_of(e, ts.term, "Text", [cx.spelled_const(s)]),
+        .Text(s) -> cx.own_variant(e, ts.term, "Text", [cx.spelled_const(s)]),
         .Node(b) -> {
             let v? = gl_build(cx, e, ts, b) else { return null }
-            cx.variant_of(e, ts.term, "Node", [v])
+            cx.own_variant(e, ts.term, "Node", [v])
         },
         .List(items) -> {
             let list_t? = gl_seat(cx, ts.term, 2, 0) else { return null }
@@ -384,26 +372,26 @@ fn gl_term(cx: AvraLowering, e: int, ts: GrammarTypes, t: Term) -> Reg? {
                 let v? = gl_term(cx, e, ts, x) else { return null }
                 vals.push(v)
             }
-            let reg? = gl_list(cx, e, list_t, ts.term, vals) else { return null }
-            cx.variant_of(e, ts.term, "List", [reg])
+            let reg? = cx.own_listed(e, list_t, vals) else { return null }
+            cx.own_variant(e, ts.term, "List", [reg])
         },
     }
 }
 
 fn gl_slot(cx: AvraLowering, e: int, ts: GrammarTypes, s: Slot) -> Reg? {
     match s {
-        .Label(name) -> cx.variant_of(e, ts.slot, "Label", [cx.spelled_const(name)]),
-        .Fixed(text) -> cx.variant_of(e, ts.slot, "Fixed", [cx.spelled_const(text)]),
+        .Label(name) -> cx.own_variant(e, ts.slot, "Label", [cx.spelled_const(name)]),
+        .Fixed(text) -> cx.own_variant(e, ts.slot, "Fixed", [cx.spelled_const(text)]),
         .Nested(b) -> {
             let v? = gl_build(cx, e, ts, b) else { return null }
-            cx.variant_of(e, ts.slot, "Nested", [v])
+            cx.own_variant(e, ts.slot, "Nested", [v])
         },
         .Items(slots) -> {
             let list_t? = gl_seat(cx, ts.slot, 3, 0) else { return null }
             let reg? = gl_slots(cx, e, ts, list_t, slots) else { return null }
-            cx.variant_of(e, ts.slot, "Items", [reg])
+            cx.own_variant(e, ts.slot, "Items", [reg])
         },
-        .Empty -> cx.variant_of(e, ts.slot, "Empty", []),
+        .Empty -> cx.own_variant(e, ts.slot, "Empty", []),
     }
 }
 
@@ -413,7 +401,7 @@ fn gl_slots(cx: AvraLowering, e: int, ts: GrammarTypes, list_t: SyntaxType, xs: 
         let v? = gl_slot(cx, e, ts, x) else { return null }
         vals.push(v)
     }
-    gl_list(cx, e, list_t, ts.slot, vals)
+    cx.own_listed(e, list_t, vals)
 }
 
 fn gl_suffix(cx: AvraLowering, e: int, ts: GrammarTypes, x: Suffix) -> Reg? {
@@ -432,14 +420,14 @@ fn gl_tier(cx: AvraLowering, e: int, ts: GrammarTypes, t: Tier) -> Reg? {
         let v? = gl_texts(cx, e, inner_t, ws) else { return null }
         words_v.push(v)
     }
-    let words? = gl_list(cx, e, words_t, inner_t, words_v) else { return null }
+    let words? = cx.own_listed(e, words_t, words_v) else { return null }
     let suffixes_t = gl_mem(cx, ts.tier, 2)
     mut suffixes_v: List<Reg> = []
     for x in t.suffixes {
         let v? = gl_suffix(cx, e, ts, x) else { return null }
         suffixes_v.push(v)
     }
-    let suffixes? = gl_list(cx, e, suffixes_t, ts.suffix, suffixes_v) else { return null }
+    let suffixes? = cx.own_listed(e, suffixes_t, suffixes_v) else { return null }
     let build_t = gl_mem(cx, ts.tier, 3)
     let build_built = if t.build == null { null } else { gl_build(cx, e, ts, t.build!) }
     let build? = gl_optional(cx, e, build_t, t.build != null, build_built) else { return null }
@@ -458,7 +446,7 @@ fn gl_op_entries(cx: AvraLowering, e: int, ts: GrammarTypes, list_t: SyntaxType,
         let v? = gl_op_entry(cx, e, ts, x) else { return null }
         vals.push(v)
     }
-    gl_list(cx, e, list_t, ts.op_entry, vals)
+    cx.own_listed(e, list_t, vals)
 }
 
 fn gl_want(cx: AvraLowering, e: int, ts: GrammarTypes, w: Want) -> Reg? {
@@ -467,7 +455,7 @@ fn gl_want(cx: AvraLowering, e: int, ts: GrammarTypes, w: Want) -> Reg? {
         let v? = gl_prim(cx, e, ts, p) else { return null }
         vals.push(v)
     }
-    gl_list(cx, e, ts.want, ts.prim, vals)
+    cx.own_listed(e, ts.want, vals)
 }
 
 fn gl_wants(cx: AvraLowering, e: int, ts: GrammarTypes, list_t: SyntaxType, xs: List<Want>) -> Reg? {
@@ -476,7 +464,7 @@ fn gl_wants(cx: AvraLowering, e: int, ts: GrammarTypes, list_t: SyntaxType, xs: 
         let v? = gl_want(cx, e, ts, w) else { return null }
         vals.push(v)
     }
-    gl_list(cx, e, list_t, ts.want, vals)
+    cx.own_listed(e, list_t, vals)
 }
 
 fn gl_by_first(cx: AvraLowering, e: int, ts: GrammarTypes, m: Map<string, List<OpEntry>>) -> Reg? {
@@ -490,7 +478,7 @@ fn gl_by_first(cx: AvraLowering, e: int, ts: GrammarTypes, m: Map<string, List<O
     let entries_t = if t.args().length > 1 { t.args()[1] } else { t }
     for k, entries in m {
         let list? = gl_op_entries(cx, e, ts, entries_t, entries) else { return null }
-        let kept? = cx.laid_as(e, list, value) else { return null }
+        let kept? = cx.lying(e, list, value) else { return null }
         let _ = cx.filed_value(e, keys, made, cx.spelled_const(k), kept)
     }
     made
@@ -503,7 +491,7 @@ fn gl_operators(cx: AvraLowering, e: int, ts: GrammarTypes, o: Operators) -> Reg
         let v? = gl_tier(cx, e, ts, x) else { return null }
         tiers_v.push(v)
     }
-    let tiers? = gl_list(cx, e, tiers_t, ts.tier, tiers_v) else { return null }
+    let tiers? = cx.own_listed(e, tiers_t, tiers_v) else { return null }
 
     let entries_t = gl_mem(cx, ts.operators, 1)
     let entries? = gl_op_entries(cx, e, ts, entries_t, o.entries) else { return null }

@@ -1,0 +1,104 @@
+//! WHAT FILLS A LIST OR A MAP: the one way an item goes into one being made. A list knows the type of its items, a map those of
+//! its keys and its values, and what is put in comes with its own type and is fitted there. So a literal, a spread, a
+//! comprehension, a gathered run, a component's children and a value made anew all lay an item alike, and one that is not as
+//! its seat holds it has no way in.
+//!
+//! COST: a fit an item; a run whose items stand as the list reads them already is joined whole.
+use @std.ir.{Ins, Layout, MapKeys, Reg}
+use @std.syntax.{SyntaxType}
+use features.maps.lowers.{AvraLowering as MapsLowering}
+use fitted.mod.{AvraLowering as FittedLowering, AvraValue}
+use held_as.{AvraLaying as HeldLaying}
+use layouts.{avra_element_type, avra_layout}
+use lowers.{AvraLowering, placed_reframed, placed_seat}
+
+/// A list being filled: its register, the type of its items, and how one is laid out.
+export type AvraListing = { list: Reg, of: SyntaxType, element: Layout }
+
+/// A map being filled: its register, how it files its keys, the types of its keys and its values, and how each is laid out.
+export type AvraMapping = { map: Reg, keys: MapKeys, named: SyntaxType, of: SyntaxType, key: Layout, value: Layout }
+
+export impl AvraLowering {
+    /// A new list of the type `t`, made at `e` with room for `room` items; refused there where `t` is no list.
+    fn listing_begun(e: int, t: SyntaxType, room: Reg) -> AvraListing? {
+        let l = avra_layout(t, self.laying)
+        let of = avra_element_type(t, self.laying)
+        let element = if of == null { null } else { avra_layout(of!, self.laying) }
+        if l == null || element == null {
+            let _ = self.unlaid_at(e, of ?? t)
+            return null
+        }
+        AvraListing { list: self.list_made(l!, element!, room), of: of!, element: element! }
+    }
+
+    /// `v` put at the end of `into`, as an item of it; false where it was refused.
+    fn item_put(into: AvraListing, v: AvraValue) -> bool {
+        let x? = self.laid_fit(v, into.of, into.element) else { return false }
+        self.laid_in(v.at, into.list, x)
+        true
+    }
+
+    /// Each item of the list `v` put at the end of `into`, in order: joined whole where an item stands as `into` reads it.
+    fn items_put(into: AvraListing, v: AvraValue) -> bool {
+        let own? = avra_element_type(v.own, self.laying) else { return self.unlaid_at(v.at, v.own) != null }
+        if !self.laying.stands_as(own, into.of, true, []) { return each_put(self, into, v, own, false) }
+        self.ins.push(Ins.CallRtVoid("avra_array_extend", [into.list, v.reg]))
+        true
+    }
+
+    /// `items_put`, each box of a placed trait among them put under the frame in force here.
+    fn items_placed(into: AvraListing, v: AvraValue) -> bool {
+        let own? = avra_element_type(v.own, self.laying) else { return self.unlaid_at(v.at, v.own) != null }
+        if placed_seat(self, into.of) { each_put(self, into, v, own, true) } else { self.items_put(into, v) }
+    }
+
+    /// The value `v` filed under the key `k` in `into`, each as `into` holds it; false where one was refused.
+    fn pair_put(e: int, into: AvraMapping, k: AvraValue, v: AvraValue) -> bool {
+        let named? = self.laid_fit(k, into.named, into.key) else { return false }
+        let x? = self.laid_fit(v, into.of, into.value) else { return false }
+        let _ = self.filed_value(e, into.keys, into.map, named, x)
+        true
+    }
+
+    /// A new map of the type `t`, made at `e` with room for `room` pairs; refused there where `t` is no map.
+    fn mapping_begun(e: int, t: SyntaxType, room: Reg) -> AvraMapping? {
+        let l? = avra_layout(t, self.laying) else {
+            let _ = self.unlaid_at(e, t)
+            return null
+        }
+        let keys? = self.keys_of_type(e, t) else { return null }
+        let value? = self.value_layout(e, t) else { return null }
+        let key? = self.key_layout(t) else {
+            let _ = self.unlaid_at(e, t)
+            return null
+        }
+        let sized = [room].concat(self.shaped(keys, key))
+        let made = self.minted(l, (r) -> Ins.CallRt(r, keys.row("avra_map_sized"), sized))
+        AvraMapping { map: made, keys: keys, named: t.args()[0], of: t.args()[1], key: key, value: value }
+    }
+
+    /// A list of the type `t` of the registers `xs` this lowering made itself, each of the type its items have.
+    fn own_listed(e: int, t: SyntaxType, xs: List<Reg>) -> Reg? {
+        let into? = self.listing_begun(e, t, self.word(xs.length)) else { return null }
+        for x in xs { if !self.item_put(into, AvraValue { at: e, reg: x, own: into.of }) { return null } }
+        into.list
+    }
+}
+
+/// Each item of the list `v`, of the type `own`, put in `into` by itself; under the frame in force here where `placed`.
+fn each_put(cx: AvraLowering, into: AvraListing, v: AvraValue, own: SyntaxType, placed: bool) -> bool {
+    let have? = avra_layout(own, cx.laying) else { return cx.unlaid_at(v.at, own) != null }
+    cx
+        .looped(
+            cx.word(0),
+            cx.elements_in(v.reg, have),
+            (inner, here) -> {
+                let item? = inner.element_walked(v.at, v.reg, here, have) else { return }
+                let one? = inner.fit(AvraValue { at: v.at, reg: item, own: own }, into.of) else { return }
+                let moved? = (if placed { placed_reframed(inner, v.at, one.reg) } else { one.reg }) else { return }
+                let x? = inner.lying(v.at, moved, into.element) else { return }
+                inner.laid_in(v.at, into.list, x)
+            },
+        )
+    true
+}

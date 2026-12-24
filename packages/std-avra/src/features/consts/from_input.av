@@ -1,0 +1,88 @@
+//! A CONST MADE FROM AN INPUT: a const of a body is one value, settled before any call of its fn, so nothing a call hands over
+//! goes into it — a parameter, `self`, or a `let` worked out from one. A parameter marked `const` is settled by each caller,
+//! and may.
+//!
+//! COST: nothing of a const at the top of a file; else one pass over its definition's references for each const of a body, and
+//! one more for each `let` it is worked out from.
+use @std.syntax.{SyntaxResolved, SyntaxTree}
+use avra.{
+    AvraConst_,
+    AvraLet_,
+    AvraParam,
+    parse_avra_rule_id_block,
+    parse_avra_rule_id_const_,
+    parse_avra_rule_id_let_,
+    parse_avra_rule_id_param,
+    parse_avra_rule_id_seat,
+    parse_avra_rule_id_self_,
+}
+use bodies.{AvraTypedFile as BodiesTyped}
+use features.consts.voices.{const_from_input}
+use laws.{AvraFault, law}
+use types.{AvraTypedFile}
+use walks.{way_to}
+
+/// The const at `e` of `t`, of a body, worked out from what a call hands its fn: said where its own value reads that, or the
+/// `let` that does.
+@law(parse_avra_rule_id_const_)
+fn const_made_from_input(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let tree = t.meant.tree
+    if t.holder(e, (n) -> tree.rule_of(n) == parse_avra_rule_id_block) == null { return [] }
+    let c = AvraConst_ { tree: tree, at: e }
+    let value? = c.expr()?.at else { return [] }
+    let name? = c.ident()?.written() else { return [] }
+    let way = way_to(value, (n) -> t.lets_read(n).map(it.value), (n) -> t.input_read(n) != null)
+    let last? = way.last() else { return [] }
+    let input = t.input_read(last)!
+    let through = if way.length > 1 { t.lets_read(value).find(it.value == way[1]) } else { null }
+    [
+        AvraFault {
+            at: through?.at ?? input.at,
+            voice: const_from_input(name, input.name, through?.name),
+        },
+    ]
+}
+
+/// A read of what a call hands its fn: where it stands, and its name.
+type AvraInputRead = { at: int, name: string }
+
+/// A read of a `let`: where it stands, its name, and the node it is worked out by.
+type AvraLetRead = { at: int, name: string, value: int }
+
+/// Whether a call fills what the node `n` of `t` declares: a parameter not marked `const`, or a closure's.
+fn hands_over(t: SyntaxTree, n: int) -> bool {
+    let rule = t.rule_of(n)
+    rule == parse_avra_rule_id_seat ||
+        rule == parse_avra_rule_id_param && AvraParam { tree: t, at: n }.held() == null
+}
+
+impl AvraTypedFile {
+    /// The first read the node `n` makes of what a call hands the fn around it: a parameter not marked `const`, or `self`; none
+    /// where it makes none. A parameter of a closure inside it is its own.
+    fn input_read(n: int) -> AvraInputRead? {
+        let tree = self.meant.tree
+        let handed = [AvraInputRead { at: r.reference.at, name: r.reference.name } for r in self.reads_out_of(n) for b in [tree.around(r.definition)] if b != null && hands_over(tree, b!)]
+        if !handed.is_empty() { return handed[0] }
+        let at? = tree.subtree(n).find((x) -> tree.rule_of(x) == parse_avra_rule_id_self_) else { return null }
+        AvraInputRead { at: at, name: "self" }
+    }
+
+    /// Each read the node `n` makes of a `let` that stands outside it and is given a value.
+    fn lets_read(n: int) -> List<AvraLetRead> {
+        let tree = self.meant.tree
+        [AvraLetRead { at: r.reference.at, name: r.reference.name, value: v! } for r in self.reads_out_of(n) for b in [tree.around(r.definition)] if b != null && tree.rule_of(b!) == parse_avra_rule_id_let_ for v in [AvraLet_ { tree: tree, at: b! }.expr()?.at] if v != null]
+    }
+
+    /// Each reference in the node `n` that a definition of its body outside `n` answers, in the order they stand.
+    fn reads_out_of(n: int) -> List<SyntaxResolved> {
+        let before = n - self.meant.tree.size(n)
+        self
+            .resolved
+            .filter(
+                (r) -> !r.signed() &&
+                    before < r.reference.at &&
+                    r.reference.at <= n &&
+                    !(before < r.definition && r.definition <= n),
+            )
+    }
+}

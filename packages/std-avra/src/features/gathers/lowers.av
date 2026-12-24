@@ -1,51 +1,34 @@
 //! GATHERS' LOWERING: the list a `collect` block makes, and each value a statement inside it contributes, laid in it
 //! where that value is made.
-use @std.ir.{Ins, Layout, Reg}
-use @std.syntax.{SyntaxLowered, SyntaxType}
+use @std.ir.{Layout, Reg}
+use @std.syntax.{SyntaxLowered}
 use leaves.{leaves_under}
-use items.{AvraCause, AvraVoice}
-use layouts.{AvraWalk, avra_element, avra_element_type, avra_layout}
+use layouts.{avra_element_type}
+use filling.{AvraLowering as FillingLowering}
+use fitted.mod.{AvraValue}
 use lowers.{
     AvraGathering,
     AvraLowering,
     lowering,
-    placed_listed,
-    placed_reframed,
-    placed_seat,
     rows,
-}
-
-/// A gathered run's element that did not lower as typing said it would is the compiler's own defect.
-fn gathered_defect() -> AvraVoice {
-    AvraVoice { said: "a gathered run's element did not lower as the list's element type says", cause: AvraCause.Defect }
 }
 
 /// `v`, what node `e` answers, laid in the list `g` gathers: each of its elements where it is a list and `g` holds no
 /// lists, else itself.
-fn gathered_value(cx: AvraLowering, e: int, v: Reg, g: AvraGathering) -> Reg? {
-    let listed = avra_element_type(cx.type_of(e), cx.laying)
-    if listed != null && avra_element_type(g.wanted, cx.laying) == null {
-        cx.gathered_listed(e, v, listed!, g)
-        return null
-    }
-    let filled? = cx.filled(e, v, g.wanted, cx.type_of(e)) else { return null }
-    let x? = cx.laid_as(e, filled, g.element) else { return null }
-    cx.laid_in(e, g.list, x)
-    null
+fn gathered_value(cx: AvraLowering, e: int, v: Reg, g: AvraGathering) {
+    let given = AvraValue { at: e, reg: v, own: cx.type_of(e) }
+    let runs = avra_element_type(given.own, cx.laying) != null && avra_element_type(g.into.of, cx.laying) == null
+    let _ = if runs { cx.items_placed(g.into, given) } else { cx.item_put(g.into, given) }
 }
 
 /// `collect { … }`: a list, then the block lowered with each value its statements contribute laid in it.
 @lowering
 fn gathered_block(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
-    let l? = cx.laid(e) else { return null }
-    let t = cx.type_of(e)
-    let element? = avra_element(t, cx.laying) else { return cx.unlaid_at(e, t) }
-    let wanted? = avra_element_type(t, cx.laying) else { return cx.unlaid_at(e, t) }
-    let made = cx.list_made(l, element, cx.word(0))
+    let into? = cx.listing_begun(e, cx.type_of(e), cx.word(0)) else { return null }
     let block = cx.nodes(args[0])[0]
-    let _ = (cx with { gathering: [AvraGathering { list: made, element: element, wanted: wanted, leaves: cx.leaves_of(block) }] })
+    let _ = (cx with { gathering: [AvraGathering { into: into, leaves: cx.leaves_of(block) }] })
         .lowered(block)
-    made
+    into.list
 }
 
 impl AvraLowering {
@@ -70,45 +53,7 @@ impl AvraLowering {
         let g? = self.gathering.find((g) -> g.leaves.has(e)) else { return v }
         let held? = v else { return v }
         if self.held_layout(held) is .Void { return v }
-        let _ = gathered_value(self, e, held, g)
+        gathered_value(self, e, held, g)
         v
-    }
-
-    /// Each element of the list `xs`, its element type `listed`, laid in the list `g` gathers: the list whole where it
-    /// holds what `g` does, else each element filled into `g.wanted`.
-    fn gathered_listed(s: int, xs: Reg, listed: SyntaxType, g: AvraGathering) {
-        let src? = avra_layout(listed, self.laying) else {
-            let _ = self.refuse(s, gathered_defect())
-            return
-        }
-        if listed == g.wanted {
-            if placed_seat(self, g.wanted) {
-                let _ = placed_listed(self, s, xs, src, g.list)
-            } else {
-                self.ins.push(Ins.CallRtVoid("avra_array_extend", [g.list, xs]))
-            }
-            return
-        }
-        let walk = self.walk_source(AvraWalk.Listed, xs, Layout.Word, src)
-        self.looped(walk.from, walk.to, (inner, here) -> {
-            let item? = inner.element_walked(s, xs, here, src) else {
-                let _ = inner.refuse(s, gathered_defect())
-                return
-            }
-            let held? = inner.filled(s, item, g.wanted, listed) else {
-                let _ = inner.refuse(s, gathered_defect())
-                return
-            }
-            let moved = if placed_seat(inner, g.wanted) { placed_reframed(inner, s, held) } else { held }
-            let b? = moved else {
-                let _ = inner.refuse(s, gathered_defect())
-                return
-            }
-            let x? = inner.laid_as(s, b, g.element) else {
-                let _ = inner.refuse(s, gathered_defect())
-                return
-            }
-            inner.laid_in(s, g.list, x)
-        })
     }
 }

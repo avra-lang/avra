@@ -1,0 +1,50 @@
+//! WHAT LLVM IS TOLD OF DATA ANOTHER MODULE LAYS: that nothing writes it, how long a list of it is and where its cells
+//! stand, so a read of it is the one load it is where the data is laid out in the module that reads it.
+
+/// LLVM's own fn that takes what the optimizer may hold for true.
+const ASSUME: string = "llvm.assume"
+
+/// Where a list laid out as data keeps its length and the address of its cells, and how long the box before them is, in
+/// octets (runtime/avra_box.h's `AvraArray`, as a host of 64-bit addresses lays it).
+const LIST_LENGTH: int = 8
+const LIST_DATA: int = 16
+const LIST_BOX: int = 40
+
+impl Emit {
+    /// The address of the data `sym`. Of a list another module lays out, where this one is told how many cells it holds, the
+    /// optimizer is told that nothing writes it, that length and where its cells stand: a read of it is then the one load,
+    /// with no test an index within them would pass, as it is where the list is laid out in this module.
+    fn data_address(sym: string) -> ptr {
+        let at = avra_llvm_global_payload(self.m, mangled(sym))
+        let cells? = self.cells.get(sym) else { return at }
+        LLVMSetGlobalConstant(LLVMGetOperand(at, 0), 1)
+        let i64 = avra_llvm_int64_type(self.lc)
+        self.assumed_at(at, LIST_LENGTH, i64, avra_llvm_const_int(i64, cells, 0))
+        self.assumed_at(at, LIST_DATA, avra_llvm_pointer_type(self.lc), self.stepped(at, LIST_BOX))
+        at
+    }
+
+    /// The constant address `octets` past `base`.
+    fn stepped(base: ptr, octets: int) -> ptr {
+        let steps = avra_llvm_value_array_new(1)
+        avra_llvm_value_array_set(
+            steps,
+            0,
+            avra_llvm_const_int(avra_llvm_int64_type(self.lc), octets, 0),
+        )
+        let at = LLVMConstInBoundsGEP2(avra_llvm_int8_type(self.lc), base, steps, 1)
+        avra_llvm_value_array_free(steps)
+        at
+    }
+
+    /// The optimizer told that the word of type `ty` standing `octets` past `base` is `word`: no code in what it leaves.
+    fn assumed_at(base: ptr, octets: int, ty: ptr, word: ptr) {
+        let assume = self
+            .llvm_fn(ASSUME, avra_llvm_void_type(self.lc), [avra_llvm_int1_type(self.lc)])
+        let held = avra_llvm_build_load(self.b, ty, self.stepped(base, octets), "told")
+        let args = avra_llvm_value_array_new(1)
+        avra_llvm_value_array_set(args, 0, avra_llvm_build_icmp(self.b, INT_EQ, held, word, "is"))
+        let _ = avra_llvm_build_call(self.b, avra_llvm_fn_type_of(assume), assume, args, 1, "")
+        avra_llvm_value_array_free(args)
+    }
+}

@@ -1,0 +1,102 @@
+//! THE CONSTS A BUILD WORKS OUT ONCE, AHEAD OF ITS PROGRAM. A const is worked out where the program first reads it, so one
+//! that stops there, or has no end, stops every run the same: the build runs each itself and says so where it is declared.
+//! None that is data as written, that `@settled` or a look at the program's declarations has the build work out already, or
+//! that comes to the world, which no build reads.
+//!
+//! COST: one question a file the program reaches; of a const with something to work out, its units and their code, which its
+//! readers' code is made of too. One that gathers from its program reads what every unit of the program names.
+use @std.engine.encoding.{Encoded}
+use @std.engine.marks.{question}
+use @std.ir.{digest_bytes, digest_key, new_digest}
+use code_hash.{AvraCodesIn, AvraUnitNames}
+use features.consts.circles.{AvraPackage as CirclesPackage}
+use features.consts.package.{AvraPackage as ConstsPackage}
+use items.{AvraItemKind, AvraPackageFile}
+use package.{AvraDefiner, AvraPackage}
+use reached.{AvraUnitAt, AvraUnitId, unit_id}
+use settle.{AvraPackage as SettlingPackage}
+use walks.{walked}
+
+/// What working a const out does: its code as one key, and the units it reaches, each const it reads among them.
+@Encoded
+export type AvraConstWork = { code: string, units: List<AvraUnitId> }
+
+/// A const a build works out: its definition, the unit that answers its value, its place and its name, and what that does.
+@Encoded
+export type AvraConstWorked = { of: AvraDefiner, at: AvraUnitAt, id: AvraUnitId, work: AvraConstWork }
+
+/// A const that has something to work out: the unit that answers its value, and what that does; none where only the program that
+/// links it says.
+@Encoded
+type AvraConstUnit = { at: AvraUnitAt, id: AvraUnitId, work: AvraConstWork? }
+
+export impl AvraPackage {
+    /// The consts of the file `home` the program at `path` reaches that its build works out, in the order they stand.
+    @question
+    fn consts_worked(path: string, home: AvraPackageFile) -> List<AvraConstWorked> {
+        let owner = AvraPackage { name: home.package }
+        let consts = owner
+            .values_of_whole(home.file)
+            .keys()
+            .filter(it.declared.kind == AvraItemKind.Const)
+        if consts.is_empty() { return [] }
+        let reached = self.reached_in(path, home)
+        mut out: List<AvraConstWorked> = []
+        for n in consts {
+            let d = AvraDefiner { package: home.package, file: home.file, item: n }
+            let u? = owner.const_owed(d) else { continue }
+            if !reached.contains(u.at) { continue }
+            let work? = u.work ?? self.const_gathering(path, u.id) else { continue }
+            out.push(AvraConstWorked { of: d, at: u.at, id: u.id, work: work })
+        }
+        out
+    }
+
+    /// The const `d` of this package as a build works it out; none where there is nothing to, or no build may.
+    @question
+    fn const_owed(d: AvraDefiner) -> AvraConstUnit? {
+        if self.built(d) || self.comes_back(d) || self.written_out(d) { return null }
+        let s = self.const_symbol(d)
+        if !self.beneath_const(d).world.is_empty() { return null }
+        let id = unit_id(s.spelled())
+        let units = self.piece_calls(d, null, null).units
+        let place? = (0..units.length).find((i) -> units[i].id == id) else { return null }
+        let code = self.code_beneath(s)
+        let beneath = [u for u in self.units_beneath(s) ?? [] if u.definer.item.declared.kind == AvraItemKind.Const]
+        AvraConstUnit {
+            at: AvraUnitAt { asked: s, instance: null, place: place },
+            id: id,
+            work: if code == null {
+                null
+            } else {
+                AvraConstWork {
+                    code: code!,
+                    units: [unit_id(
+                        AvraPackage { name: u.definer.package }.const_symbol(u.definer).spelled(),
+                    ) for u in beneath]
+                        .distinct(),
+                }
+            },
+        }
+    }
+
+    /// What the unit `id` of the program at `path` of this package does there, by what the program gathers; none where it comes to
+    /// the world.
+    @question
+    fn const_gathering(path: string, id: AvraUnitId) -> AvraConstWork? {
+        let homes = self.homes_reached(path)
+        let told = homes.map((h) -> self.names_reached(path, h))
+        mut named: Map<AvraUnitId, AvraUnitNames> = {}
+        for u in told.flatten() { named.set(u.unit, u) }
+        let reached = walked([id], (n) -> named.get(n)?.refs ?? [])
+        if reached.keys().any((n) -> named.get(n)?.world != null) { return null }
+        let read = [AvraCodesIn { home: homes[j], places: [i for i, u in units if reached.has(u.unit)] } for j, units in told]
+            .filter(!it.places.is_empty())
+        AvraConstWork {
+            code: digest_key(
+                self.digests_over(path, read).map(it.saved()).fold(new_digest(), digest_bytes),
+            ),
+            units: reached.keys(),
+        }
+    }
+}

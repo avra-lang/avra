@@ -15,15 +15,15 @@ use @std.meta.{source}
 use @std.relation.engine.{list_cell}
 use @std.syntax.{SyntaxLowered, SyntaxType, void_type}
 use avra.{AvraEntry}
-use converted.{AvraLowering as ConvertedLowering}
-use held_as.{AvraLaying as HeldLaying}
 use instance_owed.{AvraLowering as OwedLowering}
 use items.{AvraVoice}
 use keyed.{AvraLaying as KeyedLaying}
 use layouts.{AvraWalk, avra_keys}
+use filling.{AvraLowering as FillingLowering}
+use fitted.mod.{AvraLowering as FittedLowering, AvraValue}
+use nullables.{AvraLowering as NullablesLowering}
 use lowers.{
     AvraLowering,
-    AvraMapping,
     AvraMemberCall,
     AvraProbe,
     AvraProbeKey,
@@ -43,15 +43,10 @@ fn mapped(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
     let l? = cx.laid(e) else { return null }
     let data = cx.laid_down(e, l)
     if data != null { return data }
-    let t = cx.shape_seen(cx.type_of(e))
-    let keys? = cx.keys_of_type(e, t) else { return null }
-    let key? = cx.key_layout(t) else { return null }
-    let value? = cx.value_layout(e, t) else { return null }
-    let sized = [cx.word(cx.nodes(args[0]).length)].concat(cx.shaped(keys, key))
-    let made = cx.minted(l, (r) -> Ins.CallRt(r, keys.row("avra_map_sized"), sized))
-    let into = cx with { mapping: AvraMapping { map: made, keys: keys, value: value, held: t.args().get(1) } }
+    let filling? = cx.mapping_begun(e, cx.shape_seen(cx.type_of(e)), cx.word(cx.nodes(args[0]).length)) else { return null }
+    let into = cx with { mapping: filling }
     for n in cx.nodes(args[0]) { let _ = into.lowered(n) }
-    made
+    filling.map
 }
 
 /// A map literal with a pair and no spread, its keys of a kind a static map holds: its box, each key in order beside its
@@ -88,12 +83,10 @@ fn map_settled(
 @lowering
 fn map_entry(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
     let into? = cx.mapping else { return cx.refuse(e, unmapped()) }
-    let k? = cx.operand(e, args[0]) else { return null }
-    let given? = cx.operand(e, args[1]) else { return null }
-    let value = cx.nodes(args[1]).first() ?? e
-    let held? = (if into.held == null { given } else { cx.filled(value, given, into.held!) }) else { return null }
-    let v? = cx.laid_as(e, held, into.value) else { return null }
-    cx.filed_value(e, into.keys, into.map, k, v)
+    let k? = cx.valued_operand(e, args[0]) else { return null }
+    let v? = cx.valued_operand(e, args[1]) else { return null }
+    let _ = cx.pair_put(e, into, k, v)
+    null
 }
 
 /// The brackets standing open after `i`, `depth` before it; none where `i` closes the arm or the region a read before
@@ -117,8 +110,7 @@ fn map_spread(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
     let t = cx.read_type(source)
     let key? = cx.key_layout(t) else { return cx.unlaid_at(e, t) }
     let value? = cx.value_layout(e, t) else { return cx.unlaid_at(e, t) }
-    let own = cx.shape_seen(t).args().get(1)
-    let turns = own != null && into.held != null && !cx.laying.stands_as(own!, into.held!, true, [])
+    let own = cx.shape_seen(t).args()
     let s = cx.walk_source(AvraWalk.Keyed, v, key, value)
     cx
         .looped(
@@ -127,8 +119,13 @@ fn map_spread(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
             (inner, here) -> {
                 let k? = inner.element_walked(e, s.keys!, here, key) else { return }
                 let val? = inner.element_walked(e, s.items!, here, value) else { return }
-                let x? = if turns { inner.part_filled(e, val, into.held!, own!, into.value) } else { val } else { return }
-                let _ = inner.filed_value(e, into.keys, into.map, k, x)
+                let _ = inner
+                    .pair_put(
+                        e,
+                        into,
+                        AvraValue { at: source, reg: k, own: own[0] },
+                        AvraValue { at: source, reg: val, own: own[1] },
+                    )
             },
         )
     null
@@ -146,8 +143,8 @@ fn map_get(cx: AvraLowering, c: AvraMemberCall) -> Reg? {
             c.l,
             cx.minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Ge, probe, zero)),
             (x) -> {
-                let found? = x.value_found(c.e, c.xs[0], probe, held) else { return null }
-                x.laid_as(c.e, found, c.l)
+                let found? = x.value_found(c.e, c.args.at(0), probe, held) else { return null }
+                x.holding(c.e, found, c.l)
             },
             (x) -> x.absent(c.l),
         )
@@ -157,7 +154,7 @@ fn map_get(cx: AvraLowering, c: AvraMemberCall) -> Reg? {
 @verb("Map", "set")
 fn map_set(cx: AvraLowering, c: AvraMemberCall) -> Reg? {
     let keys? = cx.keys_of_type(c.e, c.receiver) else { return null }
-    let _ = cx.filed_value(c.e, keys, c.xs[0], c.xs[1], c.xs[2], cx.probe_for(c.e))
+    let _ = cx.filed_value(c.e, keys, c.args.at(0), c.args.at(1), c.args.at(2), cx.probe_for(c.e))
     cx.nothing()
 }
 
@@ -165,9 +162,9 @@ fn map_set(cx: AvraLowering, c: AvraMemberCall) -> Reg? {
 @verb("Map", "has")
 fn map_has(cx: AvraLowering, c: AvraMemberCall) -> Reg? {
     let keys? = cx.keys_of_type(c.e, c.receiver) else { return null }
-    let k? = cx.key_filed(c.e, keys, c.xs[0], c.xs[1]) else { return null }
+    let k? = cx.key_filed(c.e, keys, c.args.at(0), c.args.at(1)) else { return null }
     let probe = cx
-        .minted(Layout.Word, (r) -> Ins.CallRt(r, keys.row("avra_map_slot"), [c.xs[0], k]))
+        .minted(Layout.Word, (r) -> Ins.CallRt(r, keys.row("avra_map_slot"), [c.args.at(0), k]))
     let zero = cx.word(0)
     cx.minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Ge, probe, zero))
 }
@@ -177,9 +174,9 @@ fn map_has(cx: AvraLowering, c: AvraMemberCall) -> Reg? {
 fn map_remove(cx: AvraLowering, c: AvraMemberCall) -> Reg? {
     let keys? = cx.keys_of_type(c.e, c.receiver) else { return null }
     let held? = cx.value_layout(c.e, c.receiver) else { return null }
-    let k? = cx.key_filed(c.e, keys, c.xs[0], c.xs[1]) else { return null }
+    let k? = cx.key_filed(c.e, keys, c.args.at(0), c.args.at(1)) else { return null }
     let probe = cx
-        .minted(Layout.Word, (r) -> Ins.CallRt(r, keys.row("avra_map_slot"), [c.xs[0], k]))
+        .minted(Layout.Word, (r) -> Ins.CallRt(r, keys.row("avra_map_slot"), [c.args.at(0), k]))
     let zero = cx.word(0)
     let found = cx.minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Ge, probe, zero))
     let was = cx
@@ -187,8 +184,8 @@ fn map_remove(cx: AvraLowering, c: AvraMemberCall) -> Reg? {
             c.l,
             found,
             (inner) -> {
-                let v? = inner.value_found(c.e, c.xs[0], probe, held) else { return inner.zero(c.l) }
-                inner.laid_as(c.e, v, c.l) ?? inner.zero(c.l)
+                let v? = inner.value_found(c.e, c.args.at(0), probe, held) else { return inner.zero(c.l) }
+                inner.holding(c.e, v, c.l) ?? inner.zero(c.l)
             },
             (inner) -> inner.absent(c.l),
         )
@@ -196,8 +193,8 @@ fn map_remove(cx: AvraLowering, c: AvraMemberCall) -> Reg? {
         .void_when(
             found,
             (inner) -> {
-                let again? = inner.key_filed(c.e, keys, c.xs[0], c.xs[1]) else { return }
-                inner.value_dropped(keys, c.xs[0], again, probe, held)
+                let again? = inner.key_filed(c.e, keys, c.args.at(0), c.args.at(1)) else { return }
+                inner.value_dropped(keys, c.args.at(0), again, probe, held)
             },
         )
     was
@@ -207,7 +204,7 @@ fn map_remove(cx: AvraLowering, c: AvraMemberCall) -> Reg? {
 @verb("Map", "values")
 fn map_values(cx: AvraLowering, c: AvraMemberCall) -> Reg? {
     let held? = cx.value_layout(c.e, c.receiver) else { return null }
-    cx.values_of(c.xs[0], held)
+    cx.values_of(c.args.at(0), held)
 }
 
 fn unmapped() -> AvraVoice { AvraVoice { said: "a pair stands in a map literal" } }
@@ -249,9 +246,9 @@ export impl AvraLowering {
 
     /// The slot word the map read `c` of a map filing keys by `keys` probes for, kept for the next of the same key.
     fn probe_made(c: AvraMemberCall, keys: MapKeys) -> Reg? {
-        let k? = self.key_filed(c.e, keys, c.xs[0], c.xs[1]) else { return null }
+        let k? = self.key_filed(c.e, keys, c.args.at(0), c.args.at(1)) else { return null }
         let word = self
-            .minted(Layout.Word, (r) -> Ins.CallRt(r, keys.row("avra_map_slot"), [c.xs[0], k]))
+            .minted(Layout.Word, (r) -> Ins.CallRt(r, keys.row("avra_map_slot"), [c.args.at(0), k]))
         self.probed(c.e, word)
         word
     }

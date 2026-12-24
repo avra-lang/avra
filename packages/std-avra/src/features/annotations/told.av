@@ -8,10 +8,13 @@ use @std.meta.{warnings_read}
 use avra.{parse_avra_rule_id_ty}
 use features.annotations.generated.{answered_together, generators_run}
 use features.annotations.judged.{AvraPackage as JudgedPackage}
+use features.annotations.type_reach.{AvraPackage as ReachingPackage}
 use features.annotations.voices.{warned_by}
 use items.{AvraHome, AvraSaid, AvraSourceFile, AvraVoice, avra_home_of, voiced_at}
+use homes.{PRELUDE}
+use imports.{in_tests}
 use names.{avra_resolved}
-use package.{AvraPackage, moved_said}
+use package.{AvraPackage, AvraPart, AvraPlacedSaid, moved_said}
 use run_order.{in_file_order, in_run}
 
 /// A declaration that warns who uses it: its name, and each thing it says.
@@ -25,8 +28,39 @@ fn warnings_at(home: AvraHome) -> List<AvraWarning> {
 }
 
 export impl AvraPackage {
-    /// Each use in the written file `file` of a declaration that warns who uses it, said at the name.
+    /// Whether the written file `file` holds a declaration that may warn who uses it: one an annotation judges.
     @question
+    fn file_tells(file: AvraSourceFile) -> bool { self.judgings(file).any(!it.worn.method) }
+
+    /// Whether a written file of this package outside its tests does.
+    @question
+    fn library_tells() -> bool { self.written_in(AvraPart.Package).any(self.file_tells) }
+
+    /// Whether a declaration this package's files read may warn who uses it, in the program whose entry is its file at `entry`,
+    /// or in a check of the package: where none may, no file is asked what it uses.
+    fn told_of_use(entry: string?) -> bool {
+        if !generators_run() { return false }
+        let packages = if entry == null { [AvraPart.Package, AvraPart.Tests].flat_map(self.packages_read) } else { self.linked_packages(entry) }
+        let own = if entry == null { self.listed() } else { self.program_files(entry) }
+        packages
+                .concat([PRELUDE])
+                .distinct()
+                .any((p) -> AvraPackage { name: p }.library_tells()) ||
+            own.any((f) -> f.made_by() == null && in_tests(f.path()) && self.file_tells(f))
+    }
+
+    /// What is warned of in the written files `files` of this package, each where it stands: read as the program whose entry is
+    /// its file at `entry` reads them, or as a check of the package does.
+    fn warned_placed(files: List<AvraSourceFile>, entry: string? = null) -> List<AvraPlacedSaid> {
+        let told = self.told_of_use(entry)
+        [self.placed_said(f, s) for f in files for s in if told { self.warned(f) } else { self.typing_said(f).warned }]
+    }
+
+    /// What the laws of its types warn of in the file `file`, then what each declaration it uses warns of.
+    @question
+    fn warned(file: AvraSourceFile) -> List<AvraSaid> { self.typing_said(file).warned.concat(self.uses_warned(file)) }
+
+    /// Each use in the written file `file` of a declaration that warns who uses it, said at the name.
     fn uses_warned(file: AvraSourceFile) -> List<AvraSaid> {
         if file.made_by() != null || !generators_run() { return [] }
         let told = self.warnings_met(file)

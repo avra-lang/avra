@@ -1,6 +1,7 @@
 // Nothing the new compiler or wisp2 is made of is kept by hand that something else declares: a table of names written out
 // as a literal is the one source of what it says, and carries `@source` to say so. Which packages those are is read off
-// what each imports, by the compiler's own front end, so a package joins with its first `use`.
+// what each imports, by the compiler's own front end, so a package joins with its first `use`. A list of an enum's every
+// variant is the enum's to give (`K.all()`), and no mark excuses one written out: a variant added later would be in none.
 use @std.io.{exists, is_dir}
 use @std.meta.{source}
 use @std.test.{same}
@@ -45,13 +46,37 @@ impl Source {
     fn unsourced() -> List<string> {
         [i.face.declared.name ?? "" for i in self.items if hand_kept(i, self.text) && !i.face.marks.has("source")]
     }
+
+    /// The enums it declares.
+    fn enums() -> List<AvraItem> { self.items.filter(it.face.declared.kind is .Enum) }
+
+    /// The names of the lists it writes out by hand that hold every variant of one of `enums`.
+    fn rosters(enums: List<AvraItem>) -> List<string> {
+        [i.face.declared.name ?? "" for i in self.items if enums.any((e) -> spells_out(i, self.text, e))]
+    }
+}
+
+/// What the item `i` of `text` is written to be: the text after its first ` = `, none where it has no value.
+fn value_of(i: AvraItem, text: string) -> string { text.substring(i.span.from, i.span.to).split(" = ").drop(1).join(" = ").trim() }
+
+/// Whether the item `i` of `text` is a list literal that names every variant of the enum `e`.
+fn spells_out(i: AvraItem, text: string, e: AvraItem) -> bool {
+    let value = value_of(i, text)
+    let named = i.face.signature != null &&
+        i.face.signature!.ty.spelled() == "List<${e.face.declared.name ?? ""}>"
+    if !named || !value.starts_with("[") || e.face.members.is_empty() { return false }
+    let written = value
+        .substring(1, value.length - 1)
+        .split(",")
+        .map((v) -> v.trim().split(".").last() ?? "")
+    e.face.members.all((m) -> written.contains(m.name))
 }
 
 /// Whether the item `i` of `text` is a table of names whose value is written out: a list or map literal, spreading
 /// nothing it derives from and computing nothing.
 fn hand_kept(i: AvraItem, text: string) -> bool {
     let t = if i.face.signature == null { "" } else { i.face.signature!.ty.spelled() }
-    let value = text.substring(i.span.from, i.span.to).split(" = ").drop(1).join(" = ").trim()
+    let value = value_of(i, text)
     (t.starts_with("Map<string") || t == "List<string>") &&
         (value.starts_with("[") || value.starts_with("{")) &&
         !value.contains("..") &&
@@ -78,5 +103,16 @@ spec "nothing hand-kept" {
                 .join(", "),
             "A",
         )
+    }
+    then "an enum's every variant is listed by the enum alone" {
+        let all = held(PROGRAMS)
+        let enums = all.flat_map(it.enums())
+        same([n for s in all for n in s.rosters(enums)].join(", "), "")
+    }
+    then "a list of an enum's every variant is found, marked or not, and one of some of them or made by the enum is not" {
+        let planted = source_of(
+            "enum E { X, Y }\nconst A: List<E> = [.X, .Y]\n@source\nconst B: List<E> = [\n    E.Y,\n    E.X,\n]\nconst C: List<E> = [.X]\nconst D: List<E> = E.all()",
+        )
+        same(planted.rosters(planted.enums()).join(", "), "A, B")
     }
 }

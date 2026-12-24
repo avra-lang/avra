@@ -1,0 +1,136 @@
+// Which seats a call keeps nothing of: those a body only calls, only reads the cells of, or hands to such a seat.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.test.{same}
+use items.{AvraSymbol, avra_head}
+use package.{AvraPackage, AvraSources}
+use tests.prelude_support.{real_prelude_listed}
+
+/// Whether the fn `f` of the file `text` may keep what its first argument hands, one that may be handed `on`: `kept` or `read`.
+fn first_seat(text: string, on: bool) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    real_prelude_listed()
+    ctx.engine.buffered(EnginePlace.Package("p").at("src/a.av"), text)
+    let p = AvraPackage { name: "p" }
+    p.list(AvraSources { root: "src", paths: ["src/a.av"] })
+    if p.seat_escapes(AvraSymbol { head: avra_head("f", p.name, "") }, 0, false, on) { "kept" } else { "read" }
+}
+
+/// `first_seat` of each of `texts`.
+fn first_seats(texts: List<string>, on: bool = true) -> string { texts.map(first_seat(it, on)).join(" ") }
+
+spec "seats kept — a list only read" {
+    then "an item, its length, a walk of it, a comprehension over it and a slice of it are reads of its cells" {
+        same(
+            first_seats(
+                [
+                    "fn f(xs: List<int>) -> int { xs[0] }",
+                    "fn f(xs: List<int>) -> int { xs.length }",
+                    "fn f(xs: List<int>) -> int {\n    mut n = 0\n    for x in xs { n = n + x }\n    n\n}",
+                    "fn f(xs: List<int>) -> List<int> { [x + 1 for x in xs] }",
+                    "fn f(xs: List<int>) -> List<int> { xs.slice(1, 2) }",
+                ],
+            ),
+            "read read read read read",
+        )
+    }
+    then "a sum that hands itself the rest of its list keeps nothing, nor do two fns that hand it to each other" {
+        same(
+            first_seats(
+                [
+                    "fn f(xs: List<int>) -> int { if xs.length == 0 { 0 } else { xs[0] + f(xs.slice(1, xs.length)) } }",
+                    "fn f(xs: List<int>, n: int) -> int { if n == 0 { xs[0] } else { f(xs, n - 1) } }",
+                    "fn f(xs: List<int>, n: int) -> int { if n == 0 { xs[0] } else { g(n, xs) } }\nfn g(n: int, xs: List<int>) -> int { f(xs, n - 1) }",
+                ],
+            ),
+            "read read read",
+        )
+    }
+    then "a verb that walks its list keeps nothing of it, and one that answers its list does" {
+        same(
+            first_seats(
+                [
+                    "fn f(xs: List<int>) -> bool { xs.any((x) -> x > 1) }",
+                    "fn f(xs: List<int>) -> bool { xs.any(it > 1) }",
+                    "fn f(xs: List<int>) -> int { xs.sorted().length }",
+                ],
+            ),
+            "read read kept",
+        )
+    }
+}
+
+spec "seats kept — a list that may outlive the call" {
+    then "one answered, bound, held in a value or in a list is kept" {
+        same(
+            first_seats(
+                [
+                    "fn f(xs: List<int>) -> List<int> { xs }",
+                    "fn f(xs: List<int>) -> List<int> { return xs }",
+                    "fn f(xs: List<int>) -> int {\n    let ys = xs\n    ys.length\n}",
+                    "type R = { xs: List<int> }\nfn f(xs: List<int>) -> R { R { xs: xs } }",
+                    "fn f(xs: List<int>) -> List<List<int>> { [xs] }",
+                ],
+            ),
+            "kept kept kept kept kept",
+        )
+    }
+    then "one a lambda or a task catches is kept" {
+        same(
+            first_seats(
+                [
+                    "fn f(xs: List<int>) -> fn(int) -> int { (i) -> xs[i] }",
+                    "fn f(xs: List<int>) -> int {\n    let t = spawn { xs[0] }\n    t.await\n}",
+                    "fn f(xs: List<int>, ys: List<int>) -> bool { ys.any(it == xs[0]) }",
+                ],
+            ),
+            "kept kept kept",
+        )
+    }
+    then "one written, spread into another seat or handed to a seat that keeps it is kept" {
+        same(
+            first_seats(
+                [
+                    "fn f(mut xs: List<int>) { xs[0] = 1 }",
+                    "fn f(mut xs: List<int>) { xs.push(1) }",
+                    "fn f(xs: List<int>) -> List<int> { g(xs) }\nfn g(xs: List<int>) -> List<int> { xs }",
+                    "fn f(xs: List<int>) -> int { g(..xs) }\nfn g(..ys: List<int>) -> int { ys.length }",
+                    "fn f(xs: List<int>) -> List<int> { g(xs) }\nfn g(..ys: List<List<int>>) -> List<int> { ys[0] }",
+                    "fn f(xs: List<int>, g: fn(List<int>) -> int) -> int { g(xs) }",
+                ],
+            ),
+            "kept kept kept kept kept kept",
+        )
+    }
+    then "one a ring of calls keeps in one place is kept in each" {
+        same(
+            first_seats(
+                [
+                    "fn f(xs: List<int>, n: int) -> List<int> { if n == 0 { [] } else { g(xs, n) } }\nfn g(xs: List<int>, n: int) -> List<int> { if n == 1 { xs } else { f(xs, n - 1) } }",
+                    "fn f(xs: List<int>, n: int) -> int { if n == 0 { 0 } else { g(xs, n).length } }\nfn g(xs: List<int>, n: int) -> List<int> { if f(xs, n - 1) == 0 { xs } else { [] } }",
+                ],
+            ),
+            "kept kept",
+        )
+    }
+}
+
+spec "seats kept — a closure" {
+    then "one only called is not kept; one handed on, answered or stored is" {
+        same(
+            first_seats(
+                [
+                    "fn f(g: fn(int) -> bool) -> bool { g(1) }",
+                    "fn f(g: fn(int) -> bool) -> bool { h(1, g) }\nfn h(n: int, g: fn(int) -> bool) -> bool { g(n) }",
+                    "fn f(g: fn(int) -> bool, xs: List<int>) -> bool { xs.any(g) }",
+                    "fn f(g: fn(int) -> bool) -> fn(int) -> bool { g }",
+                    "fn f(g: fn(int) -> bool) -> int { [g].length }",
+                ],
+                on: false,
+            ),
+            "read kept kept kept kept",
+        )
+    }
+}

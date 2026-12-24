@@ -4,13 +4,14 @@ use @std.link.{LinkKind}
 use tests.support.packaged.{package_run}
 
 /// A value of the type `own`, written `written`, handed to seats of the type `seat`: how a seat's value `x` is told, and
-/// what it tells.
-export type SeatKind = { name: string, seat: string, own: string, written: string, told: string, wants: string }
+/// what it tells; `gathered` is false where a `collect` block does not take it as one item: a list, taken item by item.
+export type SeatKind = { name: string, seat: string, own: string, written: string, told: string, wants: string, gathered: bool = true }
 
 /// A seat: what its module declares, what its fn does, and the value it tells last. `%T` is the seat's type, `%O` the
 /// value's own, `%V` the value written out, `%H` the value handed there, and `%N` ends each name it declares, a kind's seats
-/// standing in one module.
-type SeatPlace = { name: string, declares: string = "", does: string = "", tells: string }
+/// standing in one module; `gathers` where a `collect` block takes the value, `held` where only the nullable of the value's own
+/// type is one, `plain` where only a value written as a literal is taken, `there` where the value's own type is no nullable.
+type SeatPlace = { name: string, declares: string = "", does: string = "", tells: string, gathers: bool = false, held: bool = false, plain: bool = false, there: bool = false }
 
 const HEAD: string = "export trait Animal { fn n() -> int }\n\nexport type Dog = { v: int, w: int }\n\nexport type Pup = { v: int }\n\nimpl Animal for Dog { fn n() -> int { self.v } }\n\nimpl Animal for Pup { fn n() -> int { self.v } }\n\nexport type Count = int\n\nexport type Rows = List<int>\n\nexport type Torn = { why: string }\n"
 
@@ -27,14 +28,21 @@ const HELD_TO_TEXT: string = "match h { .int(a) -> \"i\${a}\", .string(b) -> \"s
 
 const TORN_BY: string = "fn t%N(k: int) -> Result<%O, Torn> { if k > 0 { .Err(Torn { why: \"t\" }) } else { .Ok(%H) } }"
 
-/// The values lifted, boxed or worn once.
-export fn lifted_kinds() -> List<SeatKind> {
+/// A value into a nullable.
+export fn nullable_kinds() -> List<SeatKind> {
     [
         SeatKind { name: "some_int", seat: "int?", own: "int", written: "5", told: "\"\${x ?? 0}\"", wants: "5" },
         SeatKind { name: "none_flag", seat: "bool?", own: "bool?", written: "null", told: "\"\${x == null}\"", wants: "true" },
         SeatKind { name: "some_text", seat: "string?", own: "string", written: "\"a\"", told: "x ?? \"none\"", wants: "a" },
         SeatKind { name: "some_dog", seat: "Dog?", own: "Dog", written: DOG, told: "\"\${x?.w ?? 0}\"", wants: "6" },
         SeatKind { name: "some_pup", seat: "Pup?", own: "Pup", written: "Pup { v: 5 }", told: "\"\${x?.v ?? 0}\"", wants: "5" },
+        SeatKind { name: "named_some", seat: "Count?", own: "Count", written: "Count(5)", told: "\"\${x ?? Count(0)}\"", wants: "5" },
+    ]
+}
+
+/// A value into one of several: a union, a `dyn`, a `Result`.
+export fn one_of_kinds() -> List<SeatKind> {
+    [
         SeatKind { name: "either_int", seat: "int or string", own: "int", written: "5", told: TWO_TO_TEXT, wants: "i5" },
         SeatKind {
             name: "either_dog",
@@ -62,12 +70,11 @@ export fn lifted_kinds() -> List<SeatKind> {
             told: "match x { .Ok(a) -> \"ok\${a ?? \"none\"}\", .Err(e) -> e.why }",
             wants: "oka",
         },
-        SeatKind { name: "named_some", seat: "Count?", own: "Count", written: "Count(5)", told: "\"\${x ?? Count(0)}\"", wants: "5" },
     ]
 }
 
-/// The values that hold others, and those lifted twice.
-export fn holding_kinds() -> List<SeatKind> {
+/// A list or a map into one of items held otherwise.
+export fn item_kinds() -> List<SeatKind> {
     [
         SeatKind {
             name: "list_some",
@@ -109,6 +116,12 @@ export fn holding_kinds() -> List<SeatKind> {
             told: "\"\${x.length} \${x.values()[0].n()}\"",
             wants: "1 5",
         },
+    ]
+}
+
+/// A value lifted twice, or one that holds another already.
+export fn twice_kinds() -> List<SeatKind> {
+    [
         SeatKind {
             name: "maybe_ok",
             seat: "Result<int, Torn>?",
@@ -124,6 +137,7 @@ export fn holding_kinds() -> List<SeatKind> {
             written: "[${DOG}, Dog { v: 7, w: 8 }]",
             told: "match x { .Ok(a) -> \"\${a.length} \${a[1].n()}\", .Err(e) -> e.why }",
             wants: "2 7",
+            gathered: false,
         },
         SeatKind {
             name: "wider_ok",
@@ -134,7 +148,7 @@ export fn holding_kinds() -> List<SeatKind> {
             wants: "i5",
         },
         SeatKind { name: "wider_maybe_dyn", seat: "dyn Animal?", own: "Dog?", written: DOG, told: "\"\${x?.n() ?? 0}\"", wants: "5" },
-        SeatKind { name: "named_list", seat: "Rows?", own: "Rows", written: "Rows([5, 6])", told: "\"\${x?.length ?? 0}\"", wants: "2" },
+        SeatKind { name: "named_list", seat: "Rows?", own: "Rows", written: "Rows([5, 6])", told: "\"\${x?.length ?? 0}\"", wants: "2", gathered: false },
     ]
 }
 
@@ -195,6 +209,11 @@ fn held_seats() -> List<SeatPlace> {
         SeatPlace { name: "map_value", does: "let m: Map<string, %T> = { \"k\": %H }", tells: "shown(m.values()[0])" },
         SeatPlace { name: "spread_item", does: "let a = [%H]\nlet xs: List<%T> = [..a, %H]", tells: "shown(xs[0])" },
         SeatPlace { name: "gathered", does: "let xs: List<%T> = [%H for _i in 0..2]", tells: "shown(xs[1])" },
+        SeatPlace { name: "walked_one", does: "let xs: List<%T> = [x for x in [%H]]", tells: "shown(xs[0])" },
+        SeatPlace { name: "collected", does: "let xs: List<%T> = collect { %H }", tells: "shown(xs[0])", gathers: true },
+        SeatPlace { name: "collected_each", does: "let xs: List<%T> = collect {\n    for _i in 0..2 { %H }\n}", tells: "shown(xs[1])", gathers: true },
+        SeatPlace { name: "map_spread", does: "let a = { \"k\": %H }\nlet m: Map<string, %T> = { ..a }", tells: "shown(m.values()[0])" },
+        SeatPlace { name: "rest_joined", declares: "fn g%N(..xs: List<%T>) -> string { shown(xs[0]) }", does: "let a = [%H]", tells: "g%N(..a)" },
         SeatPlace { name: "cell_new", does: "let c: Cell<%T> = Cell.new(%H)", tells: "shown(c.get())" },
     ]
 }
@@ -237,6 +256,7 @@ fn written_seats() -> List<SeatPlace> {
         SeatPlace { name: "mut_typed", does: "mut x: %T = %H", tells: "shown(x)" },
         SeatPlace { name: "assigned", does: "mut x: %T = %H\nx = %H", tells: "shown(x)" },
         SeatPlace { name: "field_write", declares: "type H%N = { k: int, x: %T }", does: "mut h = H%N { k: 1, x: %H }\nh.x = %H", tells: "shown(h.x)" },
+        SeatPlace { name: "write_there", declares: "type H%N = { k: int, x: %T }", does: "mut h: H%N? = H%N { k: own_k(), x: %H }\nh?.x = %H", tells: "match h { null -> \"no\", n? -> shown(n.x) }" },
         SeatPlace { name: "index_write", does: "mut xs: List<%T> = [%H]\nxs[0] = %H", tells: "shown(xs[0])" },
         SeatPlace { name: "pushed", does: "mut xs: List<%T> = []\nxs.push(%H)", tells: "shown(xs[0])" },
         SeatPlace { name: "map_set", does: "mut m: Map<string, %T> = {}\nm.set(\"k\", %H)", tells: "shown(m.values()[0])" },
@@ -248,6 +268,22 @@ fn written_seats() -> List<SeatPlace> {
         SeatPlace { name: "const_own", declares: "const C%N: %O = %V", tells: "shown(C%N)" },
         SeatPlace { name: "const_list", declares: "const C%N: List<%T> = [%V]", tells: "shown(C%N[0])" },
         SeatPlace { name: "const_field", declares: "type H%N = { k: int, x: %T }\nconst C%N: H%N = H%N { k: 1, x: %V }", tells: "shown(C%N.x)" },
+    ]
+}
+
+/// The seats inside a nullable of the value's own type: written through `!`, left by `??`, and what it is matched and compared with.
+fn nullable_seats() -> List<SeatPlace> {
+    [
+        SeatPlace { name: "held_name", does: "mut x: %T = %H\nx! = %H", tells: "shown(x)", held: true },
+        SeatPlace { name: "held_field", declares: "type H%N = { k: int, x: %T }", does: "mut h = H%N { k: 1, x: %H }\nh.x! = %H", tells: "shown(h.x)", held: true },
+        SeatPlace { name: "held_lone_field", declares: "type H%N = { x: %T }", does: "mut h = H%N { x: %H }\nh.x! = %H", tells: "shown(h.x)", held: true },
+        SeatPlace { name: "held_boxed", declares: "type H%N = { k: int, s: string, xs: List<int>, x: %T }", does: "mut h = H%N { k: 1, s: \"\", xs: [], x: %H }\nh.x! = %H", tells: "shown(h.x)", held: true },
+        SeatPlace { name: "held_item", does: "mut xs: List<%T> = [%H]\nxs[0]! = %H", tells: "shown(xs[0])", held: true },
+        SeatPlace { name: "null_or", tells: "shown(null ?? %H)", held: true },
+        SeatPlace { name: "absent_or", declares: "fn a%N() -> %T { null }", tells: "shown(a%N() ?? %H)", held: true },
+        SeatPlace { name: "there_or", declares: "fn a%N() -> %T { %H }", tells: "shown(a%N() ?? %H)", held: true },
+        SeatPlace { name: "matched", declares: "fn g%N(x: %T) -> string { match x { %V -> shown(x), _ -> \"no\" } }", tells: "g%N(%H)", held: true, plain: true },
+        SeatPlace { name: "compared", declares: "fn g%N(x: %T) -> string { if x == %H { shown(x) } else { \"no\" } }", tells: "g%N(%H)", held: true },
     ]
 }
 
@@ -285,14 +321,62 @@ fn answered_seats() -> List<SeatPlace> {
     ]
 }
 
+/// A way to read `x`, a nullable of `%X`: the fn that does answers a nullable of it. `beside` is what else it takes and
+/// `handed` what is handed there; `any` where a value of an open type may be read so, whatever it is.
+type ReadWay = { name: string, does: string, declares: string = "", beside: string = "", handed: string = "", any: bool = false }
+
+fn read_ways() -> List<ReadWay> {
+    [
+        ReadWay { name: "kept", does: "x", any: true },
+        ReadWay { name: "tried", does: "x?", any: true },
+        ReadWay { name: "tried_named", does: "let v = x?\nv", any: true },
+        ReadWay { name: "tried_arm", does: "if own_k() > 0 { x? } else { null }", any: true },
+        ReadWay { name: "or_else", does: "x ?? y", beside: ", y: %X", handed: ", %V", any: true },
+        ReadWay { name: "forced", does: "x!" },
+        ReadWay { name: "let_there", does: "let v? = x else { return null }\nv" },
+        ReadWay { name: "arm_there", does: "match x { null -> null, v? -> v }" },
+        ReadWay { name: "asked", declares: "type H%N<B> = { k: int, x: B }\n", does: "let h: H%N<%X>? = H%N { k: own_k(), x: x! }\nh?.x" },
+    ]
+}
+
+/// Each way a value is read, over the type written out (`plain`), over a type parameter's `A?` (`open`), over an `A` a plain
+/// value fills (`bare`) and over an `A` that is a nullable itself (`whole`).
+fn seen_seats() -> List<SeatPlace> {
+    let any = read_ways().filter(it.any)
+    let told = "{ null -> \"no\", v? -> told%N(v) }"
+    collect {
+        for w in read_ways() {
+            w.seen("plain", "", "%O", "%O?", "own()", told)
+            w.seen("open", "<A>", "A", "A?", "own()", told)
+        }
+        for w in any {
+            w.seen("bare", "<A>", "A", "A", "own()", told)
+            w.seen("whole", "<A>", "A", "A", "maybe()", "{ null -> \"no\", w? -> match w ${told} }")
+        }
+    }
+}
+
+impl ReadWay {
+    /// It over a value of the type `takes`, a nullable of `x` or `x` itself, in a fn of the type parameters `params`.
+    fn seen(over: string, params: string, x: string, takes: string, value: string, told: string) -> SeatPlace {
+        let beside = self.handed.replace("%V", if over == "whole" { "null" } else { "own()" })
+        SeatPlace {
+            name: "${self.name}_${over}",
+            declares: "${self.declares}fn maybe%N() -> %O? { own() }\n\nfn told%N(v: %O) -> string { shown(v) }\n\nfn g%N${params}(x: ${takes}${self.beside}) -> %X? {\n${self.does}\n}".replace("%X", x),
+            tells: "match g%N(${value.replace("maybe", "maybe%N")}${beside}) ${told}",
+            there: true,
+        }
+    }
+}
+
 /// The seats, each once.
-once fn seat_places() -> List<SeatPlace> { [..called_seats(), ..read_seats(), ..held_seats(), ..written_seats(), ..answered_seats()] }
+once fn seat_places() -> List<SeatPlace> { [..called_seats(), ..read_seats(), ..held_seats(), ..written_seats(), ..nullable_seats(), ..answered_seats(), ..seen_seats()] }
 
 /// What hands a value of `k` to each seat, by the seat's name: what a fn answers, whose type is known, and, as `<seat>_out`,
 /// the value written out where it stands, whose type may wait for its seat.
 fn seats_handed(k: SeatKind) -> Map<string, string> {
     mut out: Map<string, string> = {}
-    for p in seat_places() {
+    for p in seat_places().filter(!(it.gathers && !k.gathered) && !(it.held && k.seat != "${k.own}?") && !(it.plain && !["int", "string"].contains(k.own)) && !(it.there && k.own.ends_with("?"))) {
         out.set(p.name, p.handed(p.name, "own()", k))
         if p.hands() { out.set("${p.name}_out", p.handed("${p.name}_out", k.written, k)) }
     }
@@ -319,7 +403,7 @@ export type SeatsTold = { kinds: List<SeatKind>, owed: Map<string, string>, said
 
 /// The program that hands each value of `kinds` to every seat, built as `kind` and run: a line for each, its kind, its seat and
 /// what it tells.
-export fn seats_told(kinds: List<SeatKind>, kind: LinkKind) -> SeatsTold {
+fn seats_told(kinds: List<SeatKind>, kind: LinkKind) -> SeatsTold {
     mut files: Map<string, string> = { "avra.toml": "[package]\nname = \"p\"\nversion = \"0.0.1\"\n", "src/head/head.av": HEAD }
     mut uses: List<string> = ["use head.{${TYPES}}"]
     mut consts: List<string> = []
@@ -352,6 +436,9 @@ export fn seats_told(kinds: List<SeatKind>, kind: LinkKind) -> SeatsTold {
     }
     SeatsTold { kinds: kinds, owed: owed, said: said, lines: told }
 }
+
+/// What each seat tells of each of `kinds`, by the program of them all in each kind of image.
+export fn seats_built(kinds: List<SeatKind>) -> List<SeatsTold> { [seats_told(kinds, kind) for kind in [LinkKind.Development, LinkKind.Release]] }
 
 /// The names of the seats, each once.
 export fn seat_names() -> List<string> { [IN_MAIN].concat(seat_places().map(it.name)) }

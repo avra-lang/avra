@@ -1,0 +1,80 @@
+// A file as canonical text, printed an item at a time: the text a printing of the whole gives, and after an edit no item
+// printed again but the one it is in.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.test.{same}
+use avra.{avra_printer, parsed}
+use formatting.{AvraPrinted, ended_as}
+use tests.package_support.{P, listed_from, source_at}
+
+/// The file every case writes.
+const AT: string = "src/a.av"
+
+/// What `p` says of the source `text`: its canonical text, or why it has none.
+fn told(p: AvraPrinted, text: string) -> string {
+    match p { .Canonical -> text, .Text(t) -> t, .Unread -> "unread", .Unkept -> "unkept" }
+}
+
+/// The file `text` as canonical text.
+fn formatted(text: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    let _ = listed_from([AT, text])
+    told(P.formatted(source_at(AT)), text)
+}
+
+/// `text` as canonical text, its tree printed whole.
+fn at_once(text: string) -> string { ended_as(text, avra_printer().printed(parsed(text))) }
+
+/// Sources whose items are parted in every way: by one line, by many, by a line of spaces, by a comment of its own line and by
+/// one after an item, after an annotation, with trivia first and last, and with none but trivia.
+const PARTED: List<string> = [
+    "fn a( ) { 1 }\nfn b( ) { 2 }\n",
+    "fn a( ) { 1 }\n\n\n\nfn b( ) { 2 }\n\n\n",
+    "fn a( ) { 1 }\n   \nfn b( ) { 2 }\n",
+    "fn a( ) { 1 }\n\n   \n\nfn b( ) { 2 }\n",
+    "fn a( ) { 1 } // one\n// two\n\n// three\nfn b( ) { 2 }\n// four\n",
+    "\n\n// first\n\nfn a( ) { 1 }",
+    "@a\n@b(1)\n\ntype  T = { x: int }\nlet  t = 1\nt",
+    "// only\n\n\n// comments\n",
+    "",
+]
+
+spec "a file is printed an item at a time" {
+    then "as its whole tree prints, however its items are parted" {
+        same(
+            [t for t in PARTED if formatted(t) != at_once(t)]
+                .map((t) -> "${formatted(t)} for ${at_once(t)}")
+                .join(" / "),
+            "",
+        )
+    }
+    then "one blank line stays between two items, and none is made" {
+        same(
+            "${formatted(PARTED[0])}|${formatted(PARTED[1])}",
+            "fn a() { 1 }\nfn b() { 2 }\n|fn a() { 1 }\n\nfn b() { 2 }\n\n",
+        )
+    }
+    then "one item that does not parse leaves the file unread" { same(formatted("fn a( ) { 1 }\nfn b( { 2 }\n"), "unread") }
+    then "an edit in one item prints that one, and one that moves the others prints none of them" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let printed_after = (text: string) -> {
+            let before = ctx.engine.worked().length
+            ctx.engine.buffered(EnginePlace.Package("p").at(AT), text)
+            let _ = P.formatted(source_at(AT))
+            ctx.engine.worked().drop(before).filter(it.ends_with("item_formatted")).length
+        }
+        let _ = listed_from([AT, ""])
+        same(
+            [
+                "fn a( ) { 1 }\nfn b( ) { 2 }\nfn c( ) { 3 }\n",
+                "fn a( ) { 1 }\nfn b( ) { 4 }\nfn c( ) { 3 }\n",
+                "\n\nfn a( ) { 1 }\n\nfn b( ) { 4 }\n\n\nfn c( ) { 3 }\n",
+            ]
+                .map((t) -> "${printed_after(t)}")
+                .join(" "),
+            "3 1 1",
+        )
+    }
+}

@@ -1,0 +1,125 @@
+//! A CHAIN LAID: a value and what is read off it. One of a single call keeps the value and the call's name together and breaks
+//! inside the call's brackets; one of more calls, or of none, is on one line or a link a line.
+
+impl SyntaxPrinting {
+    /// A value and what is read off it, laid from the column `at`: the column after it. A comment before a link puts each
+    /// link on a line, however many are calls.
+    mut fn chained(kids: List<int>, laying: SyntaxLaying, indent: int, at: int) -> int {
+        let calls = [j for j in 1..kids.length if self.call_opens(kids, j, laying) != null]
+        if calls.length == 1 && !kids.drop(1).any(self.forced[self.heads[it]]) { self.called(kids, calls[0], laying, indent, at) } else { self.linked(kids, laying, indent, at) }
+    }
+
+    /// The chain `kids` whose one call is the step `call`: all of it on the value's line, what the call is handed broken
+    /// where it passes the edge. The call begins a line of its own where its name, and brackets that hold nothing, pass it.
+    mut fn called(kids: List<int>, call: int, laying: SyntaxLaying, indent: int, at: int) -> int {
+        mut line = indent
+        mut column = self.lay(kids[0], indent, at)
+        for j in 1..kids.length {
+            let t = self.heads[kids[j]]
+            mut start = column + self.space[t]
+            if j == call &&
+                self.leads(kids[j], laying) &&
+                self.passes(start, self.width(t, self.kept(kids, j, laying))) {
+                line = indent + INDENT_WIDTH
+                start = line
+                self.begin(t, line)
+            }
+            column = self.lay(kids[j], line, start)
+        }
+        column
+    }
+
+    /// The last token of the call `j` that stays on the line of its name, whatever breaks: the bracket that opens what it is
+    /// handed, or where that is nothing to break, the one that closes it.
+    fn kept(kids: List<int>, j: int, laying: SyntaxLaying) -> int {
+        let open = self.call_opens(kids, j, laying)!
+        when {
+            self.groups.has(open) -> open
+            self.shuts[open + 1] -> open + 1
+            _ -> self.tails[if open > self.tails[kids[j]] { kids[j + 1] } else { kids[j] }]
+        }
+    }
+
+    /// The bracket that opens what the step `j` of the chain `kids` is handed, its own or the next step's: none where it is no
+    /// call.
+    fn call_opens(kids: List<int>, j: int, laying: SyntaxLaying) -> int? {
+        let own = self.opening(kids[j], laying)
+        if own != null { return if self.leads(kids[j], laying) { own } else { null } }
+        if j + 1 < kids.length && !self.leads(kids[j + 1], laying) { self.opening(kids[j + 1], laying) } else { null }
+    }
+
+    /// The bracket of a list the step `e` begins with, or holds after its name.
+    fn opening(e: int, laying: SyntaxLaying) -> int? {
+        let first = self.heads[e]
+        if self.groups.has(first) { return first }
+        if self.token(e) >= 0 { return null }
+        let lists = self.laying(e).enclosures.filter(!it.lists.is_empty())
+        let open? = self.kids(e).find((k) -> lists.any(it.open == self.token(k))) else { return null }
+        if self.heads[open] == first || self.leads(e, laying) { self.heads[open] } else { null }
+    }
+
+    /// Each run of links of the chain `kids` — a step that leads a line, and the brackets right after it — on the value's
+    /// line, or each link on a line of its own.
+    mut fn linked(kids: List<int>, laying: SyntaxLaying, indent: int, at: int) -> int {
+        let begun = self.begun
+        let deeper = indent + INDENT_WIDTH
+        let first = self.heads[kids[0]]
+        mut column = self.lay(kids[0], indent, at)
+        mut line = indent
+        mut j = 1
+        while j < kids.length {
+            if self.trails(kids, j, laying) || !self.leads(kids[j], laying) {
+                column = self.lay(kids[j], line, column + self.space[self.heads[kids[j]]])
+                j = j + 1
+                continue
+            }
+            let from = j
+            while j < kids.length &&
+                !self.trails(kids, j, laying) &&
+                (self.leads(kids[j], laying) || self.brackets(kids[j])) {
+                let t = self.heads[kids[j]]
+                if self.leads(kids[j], laying) {
+                    self.begin_forced(t, deeper)
+                    column = self.lay(kids[j], deeper, deeper)
+                } else {
+                    column = if laying.alone { self.lay_alone(kids[j], deeper, column + self.space[t]) } else { self.lay(kids[j], deeper, column + self.space[t]) }
+                }
+                j = j + 1
+            }
+            let wide = self.width(first, self.tails[kids[j - 1]])
+            if self.begun == begun && !self.passes(at, wide) {
+                column = at + wide
+            } else {
+                line = deeper
+                for k in from..j {
+                    let t = self.heads[kids[k]]
+                    if self.leads(kids[k], laying) && self.line[t] < 0 { self.begin(t, deeper) }
+                }
+            }
+        }
+        column
+    }
+
+    /// Whether the step `e` of a chain is a link a line can begin at.
+    fn leads(e: int, laying: SyntaxLaying) -> bool { laying.leads.contains(self.token(self.at[self.heads[e]])) }
+
+    /// Whether the step `j` of the chain `kids` is its last, and a body or a link that ends with one: it goes on the line it
+    /// is on, and its body's lines are the body's own.
+    fn trails(kids: List<int>, j: int, laying: SyntaxLaying) -> bool {
+        j == kids.length - 1 &&
+            (self.body(kids[j]) || self.leads(kids[j], laying) && self.ends_with_body(kids[j]))
+    }
+
+    /// Whether the entry `e` is a body, or what it holds ends with one.
+    fn ends_with_body(e: int) -> bool {
+        if self.token(e) >= 0 { return false }
+        self.body(e) || self.ends_with_body(self.kids(e).last()!)
+    }
+
+    /// Whether the step `e` of a chain begins with a bracketed list: what is handed to the link before it.
+    fn brackets(e: int) -> bool {
+        let k = self.token(self.at[self.heads[e]])
+        self.token(e) < 0 &&
+            self.laying(e).enclosures.any((b) -> b.open == k && !b.lists.is_empty())
+    }
+}

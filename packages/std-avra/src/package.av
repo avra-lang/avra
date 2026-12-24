@@ -26,7 +26,6 @@ use @std.path.{dir_of, joined_path}
 use beside.{AvraProgramReach, causes_first}
 use avra.{
     AVRA,
-    avra_printer,
     AvraFn_,
     parse_avra_rule_id_table_,
     parse_avra_rule_id_worded,
@@ -35,7 +34,6 @@ use avra.{
     meant_of,
 }
 use avra_text.{grammar_bodies, grammars_declared}
-use feature.{CLOSES_ROLE}
 use features.trailing_block.checks.{names_layed}
 use features.trailing_block.rewrite.{bare_trails, instances_called}
 use features.generics.binders.{AvraBinders, binders_in}
@@ -53,7 +51,6 @@ use lowers.{
     AvraHoleFill,
     enclosing,
     played,
-    pronoun_of,
     folded,
     unread_in,
     AvraBuilt,
@@ -209,6 +206,7 @@ use run_order.{in_file_order, in_run}
 use settle.{for_consts}
 use walks.{walked}
 use passing.{AvraPackage as PassingPackage}
+use seats_kept.{AvraPackage as SeatsPackage}
 use unwinds.{AvraPackage as UnwindsPackage}
 use instance_homes.{AvraPackage as HomesPackage, home_layer}
 use aliases.{unaliased}
@@ -1294,18 +1292,12 @@ impl AvraPackage {
         [self.placed_said(f, s) for f in files for s in self.mistyped(f).concat(self.broken_past(f))]
     }
 
-    /// What the laws of its types warn of in the file `file`, then what each declaration it uses warns of.
-    fn warned(file: AvraSourceFile) -> List<AvraSaid> { self.typing_said(file).warned.concat(self.uses_warned(file)) }
-
-    /// What is warned of in the written files `files` of this package, each where it stands.
-    fn warned_placed(files: List<AvraSourceFile>) -> List<AvraPlacedSaid> { [self.placed_said(f, s) for f in files for s in self.warned(f)] }
-
     /// What a build of the program whose entry is this package's file at `path` warns of, as a reader reads it: all of its
     /// package's own source, whether the program reaches it or not, and nothing of a package it depends on. Read of what the
     /// build types to refuse it, so nothing is typed to be warned of.
     @question
     fn program_warned(path: string) -> List<string> {
-        [self.placed_said(f, s).told() for f in self.own_sources(AvraSourceFile.Written(path)) for s in self.warned(f)]
+        self.warned_placed(self.own_sources(AvraSourceFile.Written(path)), path).map(it.told())
     }
 
     /// How many of this package's files read unbroken.
@@ -1781,19 +1773,6 @@ impl AvraPackage {
         pieces.map((p) -> piece_text(text, p))
     }
 
-    /// The file `file` as canonical text, printed from the tree the compiler reads it as: held to it by reading the text
-    /// again, so nothing it says is lost.
-    @question
-    fn formatted(file: AvraSourceFile) -> AvraPrinted {
-        let tree = self.tree(file)
-        if tree.broken() { return AvraPrinted.Unread }
-        let text = self.text(file)
-        let printed = ended_as(text, avra_printer().printed(tree))
-        if printed == text { return AvraPrinted.Canonical }
-        let again = parsed_with(printed, self.words(file))
-        if again.broken() || !avra_printer().gives_back(tree, again) { AvraPrinted.Unkept } else { AvraPrinted.Text(printed) }
-    }
-
     /// What the item text `text` declares, `words` the block words its file reads: read from its own tree alone and
     /// kept by its text, so an edit in another item asks it nothing.
     @question
@@ -1910,26 +1889,6 @@ impl AvraPackage {
             reads_here,
             (r) -> AvraPackage { name: r.package }.reads_context(r.symbol),
         )
-    }
-
-    /// Whether the fn `symbol` names, as this package reads it, may keep the fn value its argument at place `at` holds past
-    /// the call — `received` where the call hands the receiver first: unless every read of that seat in its body calls
-    /// it, outside any closure its body makes, a closure handed there lives no longer than the call. Read from the body
-    /// as written, so every instance of a generic fn answers alike.
-    @question
-    fn seat_escapes(symbol: AvraSymbol, at: int, received: bool) -> bool {
-        let d? = defining(symbol, self.name).first() else { return true }
-        let owner = AvraPackage { name: d.package }
-        let texts = owner.definition_texts(d)
-        let t = owner.typed_file(d.file, texts).meant.tree
-        let f? = owner.fn_of(d, symbol, t) else { return true }
-        let seat = if f.implied || !received { at } else { at + 1 }
-        let bound? = f.f.param().get(seat)?.bound() else { return true }
-        let near = t.near()
-        let called = [t.span_of(b) for s in owner.resolution(d.file, texts, null).sites if s.resolved.reaches()?.held() ?? false for b in near.before_of(s.node)]
-        let read = avra_resolved(t)
-        let pronouns = [p! for r in read for p in [pronoun_of(r)] if p != null]
-        read.any((r) -> r.definition == bound.at && !called_at(t, r.reference.at, called, pronouns))
     }
 
     /// Every call site of the definition made of the item texts `texts` of the file `file`, decided before it is
@@ -2051,7 +2010,7 @@ impl AvraPackage {
             module_fns: (m: string) -> self.module_marked(m, file),
             package_fns: (m: string) -> self.package_marked(m, file),
             linked_fns: (m: string) -> self.linking(linking).linked_fns(m, linking?.path),
-            seat_escapes: (s: AvraSymbol, at: int, received: bool) -> self.seat_escapes(s, at, received),
+            seat_escapes: (s: AvraSymbol, at: int, received: bool, on: bool) -> self.seat_escapes(s, at, received, on),
             embed: (rel: string) -> self.embed_text(file, rel),
             plans: (h: SyntaxHead, f: string) -> self.plan_lookup(file, h, f),
             structural: structural,
@@ -2819,33 +2778,6 @@ export fn homed_in_tests(name: AvraSymbol) -> bool {
 /// The prelude, as a package.
 fn prelude() -> AvraPackage { AvraPackage { name: PRELUDE } }
 
-/// A source printed: it is its canonical text, or what that is, or why it has none — it does not parse, or its printing
-/// read again is not what it was printed from, which is the printer's own fault.
-@Encoded
-export enum AvraPrinted {
-    Canonical
-    Text(text: string)
-    Unread
-    Unkept
-}
-
-/// The printing `printed` of the source `text`, its last line ended, a blank one after it where `text` has one there.
-fn ended_as(text: string, printed: string) -> string {
-    let said = printed.trim()
-    if said.is_empty() { "" } else if text.ends_with("\n\n") { "${said}\n\n" } else { "${said}\n" }
-}
-
-/// The canonical text of each of `files` worked out ahead across up to `cores` processes, for who asks each after.
-export fn formatted_ahead(files: List<AvraPackageFile>, cores: int) {
-    in_force()
-        .worked_ahead(
-            AvraPackage_formatted_definition(),
-            files
-                .map((f) -> AvraPackage_formatted_question(AvraPackage { name: f.package }, f.file)),
-            cores,
-        )
-}
-
 /// The parts of a package's files: those outside every `tests/` directory — its library, and the program its manifest
 /// names — those under one, and the test files named, by path: what a tool's generators reach of its site's tests. A file
 /// outside the tests reads the first alone; a test reads both.
@@ -3494,15 +3426,6 @@ impl AvraPackage {
         }
         null
     }
-}
-
-/// Whether the read at node `r` of the tree `t` is called and caught by nothing: the whole subject of a closure call —
-/// spanning just what one of `called` spans — inside no node making a closure: one playing `CLOSES_ROLE`, or an argument
-/// among `pronouns` its `it` makes one.
-fn called_at(t: SyntaxTree, r: int, called: List<SyntaxSpan?>, pronouns: List<int>) -> bool {
-    let l = avra_lowering()
-    if enclosing(t, r).any((a) -> pronouns.contains(a) || played(t, l, a, CLOSES_ROLE)) { return false }
-    called.contains(t.span_of(r))
 }
 
 impl AvraPackage {

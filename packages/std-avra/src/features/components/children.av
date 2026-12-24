@@ -2,7 +2,7 @@
 //! written in it, and what its other statements leave, gathered for the list it lands in (fields_given.av), so a child a
 //! loop makes lands there as one written alone does.
 use @std.engine.marks.{question}
-use @std.ir.{Layout, Reg}
+use @std.ir.{Reg}
 use @std.syntax.{FN, SyntaxFill, SyntaxHead, SyntaxLowered, SyntaxMeant, SyntaxTree, SyntaxType, void_type}
 use avra.{
     AVRA,
@@ -33,7 +33,7 @@ use avra.{
     parse_avra_rule_id_stmt,
     parse_avra_rule_id_wanted,
 }
-use layouts.{AvraWalk, DYN_HEAD, LIST, avra_element, avra_element_type, avra_field_type, avra_layout}
+use layouts.{DYN_HEAD, LIST, avra_element_type, avra_field_type}
 use items.{DEFAULT, avra_shown}
 use holes.{AvraHoleWanted, holes_parsed, inside_quote, placeholder}
 use leaves.{gathered_values}
@@ -43,6 +43,8 @@ use laws.{AvraFault}
 use features.components.expand.{STATEMENTS, settings_written}
 use features.components.voices.{fn_body_left, fn_body_setting, fn_body_unfilled, unplaced_child}
 use types.{AvraDeclaredTypes}
+use filling.{AvraLowering as FillingLowering}
+use fitted.mod.{AvraLowering as FittedLowering, AvraValue}
 use lowers.{AvraChild, AvraFields, AvraGathering, AvraGiven, AvraGivenField, AvraGiving, AvraLowering, filled_role}
 
 /// A list field of a record, and the list a statement of its block gathers for it.
@@ -66,7 +68,7 @@ export impl AvraLowering {
             let c? = p.child_at(n) else {
                 let gathered = if p.gathers_in(n) { into.gathered_for(member_stmt(tree, n)?.at ?? n, p, giving) } else { [] }
                 let _ = (into with { gathering: gathered.map(it.gathering) }).lowered(n)
-                for g in gathered { children.push(AvraChild { at: n, value: g.gathering.list, slot: g.slot }) }
+                for g in gathered { children.push(AvraChild { value: AvraValue { at: n, reg: g.gathering.into.list, own: fields.type_at(g.slot) ?? self.type_of(n) }, slot: g.slot }) }
                 continue
             }
             let v? = into.lowered(c.at) else {
@@ -85,22 +87,19 @@ export impl AvraLowering {
 
     /// The value `v` as the child or the run of children `c` is: filled as the field that takes it holds it.
     fn child_given(c: AvraChildAt, v: Reg, p: AvraRecordPlacing) -> AvraChild? {
-        let slot? = c.slot else { return self.child_prepared(AvraChild { at: c.at, value: v }, p) }
-        let run? = self.run_filled(c.at, v, p.fields.type_at(slot)!) else { return null }
-        AvraChild { at: c.at, value: run, slot: slot }
+        let slot? = c.slot else { return self.child_prepared(AvraValue { at: c.at, reg: v, own: self.lowered_type(c.at) }, p) }
+        let t = p.fields.type_at(slot)!
+        let run? = self.run_filled(c.at, v, t) else { return null }
+        AvraChild { value: AvraValue { at: c.at, reg: run, own: t }, slot: slot }
     }
 
     /// The child `c` filled to the element type of the field list it lands in, so its `dyn` box is made where it
     /// is placed, under the contexts in force there.
-    fn child_prepared(c: AvraChild, p: AvraRecordPlacing) -> AvraChild? {
-        if c.slot != null { return c }
-        let slot? = p.landing(c.at, (_i) -> true) else { return c }
-        let t? = p.fields.type_at(slot) else { return c }
-        let element? = avra_element_type(t, self.laying) else { return c }
-        let elem? = avra_layout(element, self.laying) else { return c }
-        let held? = self.filled_unseated(c.at, c.value, element) else { return null }
-        let v? = self.laid_as(c.at, held, elem) else { return null }
-        c with { prepared: v }
+    fn child_prepared(c: AvraValue, p: AvraRecordPlacing) -> AvraChild? {
+        let slot? = p.landing(c.at, (_i) -> true) else { return AvraChild { value: c } }
+        let element? = p.listed_at(slot) else { return AvraChild { value: c } }
+        let held? = self.fit(c, element) else { return null }
+        AvraChild { value: held }
     }
 
     /// The run of children `v`, node `at`'s list, as the list type `t` holds them: itself where it is one, else a list of
@@ -108,25 +107,8 @@ export impl AvraLowering {
     fn run_filled(at: int, v: Reg, t: SyntaxType) -> Reg? {
         let own = self.type_of(at)
         if own == t { return v }
-        let l? = avra_layout(t, self.laying) else { return self.unlaid_at(at, t) }
-        let element? = avra_element_type(t, self.laying) else { return self.unlaid_at(at, t) }
-        let elem? = avra_layout(element, self.laying) else { return self.unlaid_at(at, element) }
-        let each? = avra_element_type(own, self.laying) else { return self.unlaid_at(at, own) }
-        let from? = avra_layout(each, self.laying) else { return self.unlaid_at(at, each) }
-        let made = self.list_made(l, elem, self.word(0))
-        let walk = self.walk_source(AvraWalk.Listed, v, Layout.Word, from)
-        self
-            .looped(
-                walk.from,
-                walk.to,
-                (inner, here) -> {
-                    let item? = inner.element_walked(at, v, here, from) else { return }
-                    let filled? = inner.fill(at, item, element, each) else { return }
-                    let laid? = inner.laid_as(at, filled, elem) else { return }
-                    inner.laid_in(at, made, laid)
-                },
-            )
-        made
+        let into? = self.listing_begun(at, t, self.word(0)) else { return null }
+        if self.items_put(into, AvraValue { at: at, reg: v, own: own }) { into.list } else { null }
     }
 
     /// A list for each field of the record `giving` makes, placed by `p`, that a value the statement `s` leaves lands in,
@@ -147,15 +129,13 @@ export impl AvraLowering {
             held.set(c.at, true)
             leaves.set(c.slot!, held)
         }
-        [AvraSlotGathering { slot: i, gathering: g! } for i, held in leaves for g in [self.gathering_of(p.fields.type_at(i)!, held)] if g != null]
+        [AvraSlotGathering { slot: i, gathering: g! } for i, held in leaves for g in [self.gathering_of(s, p.fields.type_at(i)!, held)] if g != null]
     }
 
-    /// A new list of the type `t`, gathering the values of `leaves`.
-    fn gathering_of(t: SyntaxType, leaves: Map<int, bool>) -> AvraGathering? {
-        let l? = avra_layout(t, self.laying) else { return null }
-        let element? = avra_element(t, self.laying) else { return null }
-        let wanted? = avra_element_type(t, self.laying) else { return null }
-        AvraGathering { list: self.list_made(l, element, self.word(0)), element: element, wanted: wanted, leaves: leaves }
+    /// A new list of the type `t`, gathering the values of `leaves` at `at`.
+    fn gathering_of(at: int, t: SyntaxType, leaves: Map<int, bool>) -> AvraGathering? {
+        let into? = self.listing_begun(at, t, self.word(0)) else { return null }
+        AvraGathering { into: into, leaves: leaves }
     }
 
     /// How the fields `fields` of a record made here are placed.

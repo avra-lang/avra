@@ -152,11 +152,9 @@ export fn un_symbol(op: UnOp) -> string {
 export enum Ins {
     // Values.
     ConstInt(@dst dst: Reg, v: int)
-    /// A REAL constant, carried as its IEEE-754 bit pattern because
-    /// the compiler that emits it holds no float of its own. THE
-    /// VARIANT IS THE TYPE: every value category has its own
-    /// constant, so what an instruction MEANS never depends on where
-    /// its answer is going.
+    /// A REAL constant, carried as its IEEE-754 bit pattern because the compiler that emits it holds no float of its own.
+    /// THE VARIANT IS THE TYPE: every value category has its own constant, so what an instruction MEANS never depends on
+    /// where its answer is going.
     ConstFloat(@dst dst: Reg, bits: int)
     /// A string constant is the binary's own data — immortal, so it owns nothing.
     ConstStr(@dst dst: Reg, s: string)
@@ -177,6 +175,10 @@ export enum Ins {
     /// counted, filled and released as a sized box (`avra_array_sized`) is, its storage ending with the frame. Made only
     /// where nothing that holds it can outlive the frame: a closure handed to a seat its callee only calls.
     FrameBox(@dst @owns dst: Reg, room: int)
+    /// THE ELEMENTS OF `list` FROM `lo` UP TO `hi`, clamped to it, each `cells` words: a list whose box is the frame's and
+    /// whose cells are `list`'s own. Never counted, so a writer copies it; made only for a seat that keeps nothing of it,
+    /// `list` standing for as long.
+    FrameView(@dst @view dst: Reg, list: Reg, lo: Reg, hi: Reg, cells: int)
     /// A LIST OR A BOXED RECORD OPENED ONCE: `box` itself where it may be met so for `need`, else null. Whoever makes it
     /// promises that while it is read nothing moves the box's cells, changes its length or lets another hold it, so a
     /// back end may fetch both here and keep them. A row that meets its cells alone (`RtSig.meets`) takes it as it takes
@@ -254,26 +256,21 @@ export enum Ins {
     ArmEnd(gives: Reg)
     /// End of the LAST arm: every arm's yield merges into `dst`.
     RegionEnd(@dst @owns dst: Reg, gives: Reg)
-    /// A call to an Avra fn body. A PARAMETER IS BORROWED: the caller
-    /// keeps each managed argument standing for the call, and the
-    /// callee owns none of them — what it keeps takes its own reference.
+    /// A call to an Avra fn body. A PARAMETER IS BORROWED: the caller keeps each managed argument standing for the call,
+    /// and the callee owns none of them — what it keeps takes its own reference.
     Call(@dst @owns dst: Reg, @body callee: string, @seats @lent args: List<Reg>)
     /// An INDIRECT call through a register-held fn address — dyn
     /// dispatch (and, ahead, closures). The ABI is `Call`'s.
     CallPtr(@dst @owns dst: Reg, f: Reg, @seats @lent args: List<Reg>)
     /// A fn body's answer, after its scope has settled its debts.
     RetVal(r: Reg)
-    /// An EARLY answer — `return` from anywhere in a body. The
-    /// memory pass settles every open scope's debts at the site
-    /// (nothing pops: other paths continue); the backend returns
-    /// right here and opens a dead continuation for the arm's
+    /// An EARLY answer — `return` from anywhere in a body. The memory pass settles every open scope's debts at the site
+    /// (nothing pops: other paths continue); the backend returns right here and opens a dead continuation for the arm's
     /// unreachable tail.
     FnExit(gives: Reg)
 
-    // Slots: mutation lives in MEMORY so registers stay
-    // single-assignment — a mut binding allocates a slot, loads
-    // mint fresh registers, stores update the slot. Scalars only
-    // until ownership analysis covers managed values.
+    // Slots: mutation lives in MEMORY so registers stay single-assignment — a mut binding allocates a slot, loads mint
+    // fresh registers, stores update the slot.
     Alloca(@dst dst: Reg)
     Load(@dst @owns dst: Reg, slot: Reg)
     Store(slot: Reg, src: Reg)
@@ -284,13 +281,10 @@ export enum Ins {
     LoopStart
     LoopCond(c: Reg)
     LoopEnd
-    /// An EARLY end of a loop's turn — `break` and `continue`. The
-    /// target is the loop `outward` brackets out (0 the innermost);
-    /// `again` starts its next turn at its condition, and otherwise
-    /// control stands just past its `LoopEnd`. The memory pass settles
-    /// every scope opened since that loop's `LoopCond` at the site,
-    /// exactly as the turn's own close would; the backend branches and
-    /// opens a dead continuation, as `FnExit` does.
+    /// An EARLY end of a loop's turn — `break` and `continue`. The target is the loop `outward` brackets out (0 the
+    /// innermost); `again` starts its next turn at its condition, and otherwise control stands just past its `LoopEnd`.
+    /// The memory pass settles every scope opened since that loop's `LoopCond` at the site, exactly as the turn's own
+    /// close would; the backend branches and opens a dead continuation, as `FnExit` does.
     LoopJump(outward: int, again: bool)
 
     // Memory: inserted by the memory pass, never by lowering.
@@ -335,6 +329,7 @@ fn ins_words(i: Ins) -> InsWords {
         .CallRtVoid(callee, args) -> InsWords { tag: 6, ints: indices(args), texts: [callee] },
         .CallRt(dst, callee, args) -> InsWords { tag: 7, ints: [dst.index].concat(indices(args)), texts: [callee] },
         .FrameBox(dst, room) -> InsWords { tag: 36, ints: [dst.index, room], texts: [] },
+        .FrameView(dst, list, lo, hi, cells) -> InsWords { tag: 38, ints: [dst.index, list.index, lo.index, hi.index, cells], texts: [] },
         .Viewed(dst, box, need) -> InsWords { tag: 37, ints: [dst.index, box.index, stable_word(need)], texts: [] },
         .Pack(dst, elems) -> InsWords { tag: 8, ints: [dst.index].concat(indices(elems)), texts: [] },
         .Extract(dst, src, at) -> InsWords { tag: 9, ints: [dst.index, src.index, at], texts: [] },
@@ -394,6 +389,7 @@ export fn remapped(i: Ins, m: fn(Reg) -> Reg) -> Ins {
         .CallRtVoid(callee, args) -> Ins.CallRtVoid(callee, [m(x) for x in args]),
         .CallRt(dst, callee, args) -> Ins.CallRt(m(dst), callee, [m(x) for x in args]),
         .FrameBox(dst, room) -> Ins.FrameBox(m(dst), room),
+        .FrameView(dst, list, lo, hi, cells) -> Ins.FrameView(m(dst), m(list), m(lo), m(hi), cells),
         .Viewed(dst, box, need) -> Ins.Viewed(m(dst), m(box), need),
         .Pack(dst, elems) -> Ins.Pack(m(dst), [m(x) for x in elems]),
         .Extract(dst, src, at) -> Ins.Extract(m(dst), m(src), at),
@@ -438,7 +434,7 @@ export fn resymbolled(i: Ins, s: fn(string) -> string) -> Ins {
         .OnceRead(dst, sym) -> Ins.OnceRead(dst, s(sym)),
         .OnceCommit(sym, value) -> Ins.OnceCommit(s(sym), value),
         .Call(dst, callee, args) -> Ins.Call(dst, s(callee), args),
-        .ConstInt(_, _) or .ConstFloat(_, _) or .ConstStr(_, _) or .ConstBool(_, _) or .FlagRead(_, _) or .Bin(_, _, _, _) or .Un(_, _, _) or .CallRtVoid(_, _) or .CallRt(_, _, _) or .FrameBox(_, _) or .Viewed(_, _, _) or .Pack(_, _) or .Extract(_, _, _) or .ScopeEnter(_) or .ScopeExit(_) or .Cleanup(_) or .IfStart(_) or .SwitchStart(_, _) or .ArmEnd(_) or .RegionEnd(_, _) or .CallPtr(_, _, _) or .RetVal(_) or .FnExit(_) or .Alloca(_) or .Load(_, _) or .Store(_, _) or .LoopStart or .LoopCond(_) or .LoopEnd or .LoopJump(_, _) or .Retain(_) or .Release(_) or .Owed(_, _) or .Ret(_) -> i,
+        .ConstInt(_, _) or .ConstFloat(_, _) or .ConstStr(_, _) or .ConstBool(_, _) or .FlagRead(_, _) or .Bin(_, _, _, _) or .Un(_, _, _) or .CallRtVoid(_, _) or .CallRt(_, _, _) or .FrameBox(_, _) or .FrameView(_, _, _, _, _) or .Viewed(_, _, _) or .Pack(_, _) or .Extract(_, _, _) or .ScopeEnter(_) or .ScopeExit(_) or .Cleanup(_) or .IfStart(_) or .SwitchStart(_, _) or .ArmEnd(_) or .RegionEnd(_, _) or .CallPtr(_, _, _) or .RetVal(_) or .FnExit(_) or .Alloca(_) or .Load(_, _) or .Store(_, _) or .LoopStart or .LoopCond(_) or .LoopEnd or .LoopJump(_, _) or .Retain(_) or .Release(_) or .Owed(_, _) or .Ret(_) -> i,
     }
 }
 
@@ -446,7 +442,7 @@ export fn resymbolled(i: Ins, s: fn(string) -> string) -> Ins {
 export fn symbols_of(i: Ins) -> List<string> {
     match i {
         .FnAddr(_, sym) or .StaticAddr(_, sym) or .OnceRead(_, sym) or .OnceCommit(sym, _) or .Call(_, sym, _) -> [sym],
-        .ConstInt(_, _) or .ConstFloat(_, _) or .ConstStr(_, _) or .ConstBool(_, _) or .FlagRead(_, _) or .Bin(_, _, _, _) or .Un(_, _, _) or .CallRtVoid(_, _) or .CallRt(_, _, _) or .FrameBox(_, _) or .Viewed(_, _, _) or .Pack(_, _) or .Extract(_, _, _) or .ScopeEnter(_) or .ScopeExit(_) or .Cleanup(_) or .IfStart(_) or .SwitchStart(_, _) or .ArmEnd(_) or .RegionEnd(_, _) or .CallPtr(_, _, _) or .RetVal(_) or .FnExit(_) or .Alloca(_) or .Load(_, _) or .Store(_, _) or .LoopStart or .LoopCond(_) or .LoopEnd or .LoopJump(_, _) or .Retain(_) or .Release(_) or .Owed(_, _) or .Ret(_) -> [],
+        .ConstInt(_, _) or .ConstFloat(_, _) or .ConstStr(_, _) or .ConstBool(_, _) or .FlagRead(_, _) or .Bin(_, _, _, _) or .Un(_, _, _) or .CallRtVoid(_, _) or .CallRt(_, _, _) or .FrameBox(_, _) or .FrameView(_, _, _, _, _) or .Viewed(_, _, _) or .Pack(_, _) or .Extract(_, _, _) or .ScopeEnter(_) or .ScopeExit(_) or .Cleanup(_) or .IfStart(_) or .SwitchStart(_, _) or .ArmEnd(_) or .RegionEnd(_, _) or .CallPtr(_, _, _) or .RetVal(_) or .FnExit(_) or .Alloca(_) or .Load(_, _) or .Store(_, _) or .LoopStart or .LoopCond(_) or .LoopEnd or .LoopJump(_, _) or .Retain(_) or .Release(_) or .Owed(_, _) or .Ret(_) -> [],
     }
 }
 
@@ -835,6 +831,10 @@ export fn same_ins(a: Ins, b: Ins) -> bool {
             rest -> false,
         },
         .FrameBox(d1, r1) -> match b { .FrameBox(d2, r2) -> same_reg(d1, d2) && r1 == r2, rest -> false },
+        .FrameView(d1, l1, f1, t1, c1) -> match b {
+            .FrameView(d2, l2, f2, t2, c2) -> same_reg(d1, d2) && same_reg(l1, l2) && same_reg(f1, f2) && same_reg(t1, t2) && c1 == c2,
+            rest -> false,
+        },
         .Viewed(d1, b1, u1) -> match b {
             .Viewed(d2, b2, u2) -> same_reg(d1, d2) && same_reg(b1, b2) && u1 == u2,
             rest -> false,
@@ -1536,7 +1536,7 @@ fn bracketed(brackets: List<Bracket>, ins: List<Ins>, at: int, i: Ins) -> List<B
         },
         .ArmEnd(_) -> outer.concat([fresh]),
         .ScopeExit(_) or .RegionEnd(_, _) or .LoopEnd -> closed(outer, top),
-        .ConstInt(_, _) or .ConstFloat(_, _) or .ConstStr(_, _) or .ConstBool(_, _) or .FlagRead(_, _) or .Bin(_, _, _, _) or .Un(_, _, _) or .CallRtVoid(_, _) or .CallRt(_, _, _) or .FrameBox(_, _) or .Viewed(_, _, _) or .Pack(_, _) or .Extract(_, _, _) or .FnAddr(_, _) or .StaticAddr(_, _) or .OnceRead(_, _) or .OnceCommit(_, _) or .Call(_, _, _) or .CallPtr(_, _, _) or .RetVal(_) or .FnExit(_) or .Alloca(_) or .Load(_, _) or .Store(_, _) or .LoopCond(_) or .LoopJump(_, _) or .Retain(_) or .Release(_) or .Owed(_, _) or .Ret(_) -> brackets,
+        .ConstInt(_, _) or .ConstFloat(_, _) or .ConstStr(_, _) or .ConstBool(_, _) or .FlagRead(_, _) or .Bin(_, _, _, _) or .Un(_, _, _) or .CallRtVoid(_, _) or .CallRt(_, _, _) or .FrameBox(_, _) or .FrameView(_, _, _, _, _) or .Viewed(_, _, _) or .Pack(_, _) or .Extract(_, _, _) or .FnAddr(_, _) or .StaticAddr(_, _) or .OnceRead(_, _) or .OnceCommit(_, _) or .Call(_, _, _) or .CallPtr(_, _, _) or .RetVal(_) or .FnExit(_) or .Alloca(_) or .Load(_, _) or .Store(_, _) or .LoopCond(_) or .LoopJump(_, _) or .Retain(_) or .Release(_) or .Owed(_, _) or .Ret(_) -> brackets,
     }
 }
 

@@ -1,0 +1,66 @@
+// A const of a body is made of nothing a call hands its fn, unless the parameter is marked `const`.
+use @std.test.{Verdict, all_of, same}
+use types.{mistyped_in}
+
+const HEAD: string = "type P = { v: int }\nconst N: int = 1\nfn made(n: int) -> int { n + 1 }\n"
+
+/// What typing says of `body` beneath the head, each by its kind, or its words where it has none.
+fn said(body: string) -> string { mistyped_in("${HEAD}${body}").map(it.voice.kind?.word ?? it.voice.said).join(" / ") }
+
+/// Whether each of `bodies` is refused for a const made from an input, and for nothing else.
+fn refused(bodies: List<string>) -> Verdict { all_of(bodies.map((b) -> same("${b}: ${said(b)}", "${b}: consts.from_input"))) }
+
+/// Whether nothing is said of each of `bodies`.
+fn right(bodies: List<string>) -> Verdict { all_of(bodies.map((b) -> same("${b}: ${said(b)}", "${b}: "))) }
+
+spec "a const made from what a call hands over" {
+    then "is refused for a parameter, wherever its value reads it" {
+        refused(
+            [
+                "fn f(n: int) -> int {\n    const X: int = n + 1\n    X\n}",
+                "fn f(n: int) -> int {\n    const X = made(n)\n    X\n}",
+                "fn f(ns: List<int>) -> int {\n    const X = ns.length\n    X\n}",
+                "fn f(n: int) -> int {\n    const X = [1, 2].map((x) -> x + n)\n    X[0]\n}",
+                "fn f(n: int) -> int {\n    if N > 0 {\n        const X = n\n        return X\n    }\n    0\n}",
+                "fn f() -> List<int> {\n    [1, 2].map(\n        (x) -> {\n            const X = x + 1\n            X\n        },\n    )\n}",
+            ],
+        )
+    }
+    then "is refused for `self`" { refused(["impl P { fn f() -> int {\n    const X = self.v + 1\n    X\n} }"]) }
+    then "is refused through a `let`, and a `let` of one" {
+        refused(
+            [
+                "fn f(n: int) -> int {\n    let y = n + 1\n    const X = y * 2\n    X\n}",
+                "fn f(n: int) -> int {\n    let y = n + 1\n    let z = y + 1\n    const X = z * 2\n    X\n}",
+            ],
+        )
+    }
+    then "names the input, and the `let` between" {
+        same(
+            mistyped_in(
+                "${HEAD}fn f(n: int) -> int {\n    let y = n + 1\n    const X = y * 2\n    X\n}",
+            )
+                .map(it.voice.said)
+                .join(" / "),
+            "`X` is a `const`, settled before any call, and it is made of `n`, by `y`, which each call hands over",
+        )
+    }
+    then "is right for a parameter marked `const`" {
+        right(
+            [
+                "fn f(const n: int) -> int {\n    const X = n + 1\n    X\n}",
+                "fn f(const n: int) -> int {\n    let y = n + 1\n    const X = y * 2\n    X\n}",
+            ],
+        )
+    }
+    then "is right for a const, a `let` made of none, and a closure's own parameter" {
+        right(
+            [
+                "fn f() -> int {\n    const X = N + 1\n    const Y = X * 2\n    Y\n}",
+                "fn f() -> int {\n    let y = 3\n    const X = y + 1\n    X\n}",
+                "fn f() -> int {\n    const X = [1, 2].map((x) -> x * N)\n    X[0]\n}",
+                "fn f(n: int) -> int {\n    const X = 3\n    X + n\n}",
+            ],
+        )
+    }
+}

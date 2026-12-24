@@ -1,0 +1,94 @@
+//! A LIST SEEN FROM ANOTHER'S CELLS, as the machine lays it: `Ins.FrameView` fills a list's box in the fn's own frame —
+//! its header an uncounted list's, its cells and their marks another list's from the first it sees on. It allocates and
+//! counts nothing, and a writer copies it, as it copies any uncounted box (runtime/avra_box.h).
+use @std.ir.{Reg}
+
+extern fn LLVMBuildSelect(b: ptr, test: ptr, held: ptr, other: ptr, name: string) -> ptr
+
+/// A box's header by the place of its first and last parts, its tag (`AVRA_TAG`), and the octets of an `AvraArray`.
+const HEADER_TAG: int = 0
+const HEADER_LENGTH: int = 3
+const BOX_TAG: int = 1096176193
+const LIST_OCTETS: int = 40
+
+/// `KIND_IMMORTAL(KIND_ARRAY)`: a list never counted, never let go.
+const UNCOUNTED_LIST: int = -5
+
+/// A list by the place of its room, its length and what made it, and the `site` that says its storage is a frame's (`FRAMED_SITE`).
+const LIST_ROOM: int = 0
+const LIST_LENGTH: int = 1
+const LIST_SITE: int = 4
+const FRAMED_SITE: int = 1
+
+impl Emit {
+    /// The elements of `list` from `lo` up to `hi`, clamped to it, each `cells` words, as a list in this fn's frame.
+    mut fn list_seen(list: Reg, lo: Reg, hi: Reg, cells: int) {
+        let from_box = self.vals[list.index]
+        let words = avra_llvm_int64_type(self.lc)
+        let whole = avra_llvm_build_load(
+            self.b,
+            words,
+            self.list_part(from_box, LIST_LENGTH),
+            "length",
+        )
+        let from = self.cell_within(self.vals[lo.index], whole, cells)
+        let to = self.cell_within(self.vals[hi.index], whole, cells)
+        let many = self.greater(avra_llvm_build_sub(self.b, to, from, "many"), self.word(0))
+        let none = avra_llvm_const_pointer_null(avra_llvm_pointer_type(self.lc))
+        let marks = self.loaded_ptr(self.list_part(from_box, LIST_MARKS))
+        let mem = avra_llvm_frame_storage(self.b, self.m, 0)
+        let box = self.stepped_to(avra_llvm_int8_type(self.lc), mem, [self.word(16)])
+        self.filled(self.header_part(box, HEADER_TAG), self.narrow(BOX_TAG))
+        self
+            .filled(
+                self.header_part(box, HEADER_KIND),
+                avra_llvm_const_int(avra_llvm_int32_type(self.lc), UNCOUNTED_LIST, 1),
+            )
+        self.filled(self.header_part(box, HEADER_COUNT), self.narrow(0))
+        self.filled(self.header_part(box, HEADER_LENGTH), self.narrow(LIST_OCTETS))
+        self.filled(self.list_part(box, LIST_ROOM), many)
+        self.filled(self.list_part(box, LIST_LENGTH), many)
+        self
+            .filled(
+                self.list_part(box, LIST_CELLS),
+                self
+                    .stepped_to(words, self.loaded_ptr(self.list_part(from_box, LIST_CELLS)), [from]),
+            )
+        self
+            .filled(
+                self.list_part(box, LIST_MARKS),
+                LLVMBuildSelect(
+                    self.b,
+                    self.compared(INT_EQ, marks, none),
+                    none,
+                    self.stepped_to(avra_llvm_int8_type(self.lc), marks, [from]),
+                    "marks",
+                ),
+            )
+        self
+            .filled(
+                self.list_part(box, LIST_SITE),
+                avra_llvm_build_int_to_ptr(
+                    self.b,
+                    self.word(FRAMED_SITE),
+                    avra_llvm_pointer_type(self.lc),
+                    "framed",
+                ),
+            )
+        self.define(box)
+    }
+
+    /// The first word of element `i` of a list `whole` words long, each `cells` words: the list's start or its end where
+    /// it lies outside. It is clamped before it is multiplied, so no index overflows.
+    fn cell_within(i: ptr, whole: ptr, cells: int) -> ptr {
+        let inside = self.lesser(self.greater(i, self.word(0)), whole)
+        if cells == 1 { return inside }
+        self.lesser(avra_llvm_build_mul(self.b, inside, self.word(cells), "cell"), whole)
+    }
+
+    fn lesser(x: ptr, y: ptr) -> ptr { LLVMBuildSelect(self.b, self.compared(INT_SLT, x, y), x, y, "lesser") }
+
+    fn greater(x: ptr, y: ptr) -> ptr { LLVMBuildSelect(self.b, self.compared(INT_SLT, x, y), y, x, "greater") }
+
+    fn filled(at: ptr, v: ptr) { let _ = avra_llvm_build_store(self.b, v, at) }
+}
