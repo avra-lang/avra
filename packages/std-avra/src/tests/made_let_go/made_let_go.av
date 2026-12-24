@@ -1,0 +1,332 @@
+// A fn the compiler makes itself lets go of all it is handed, reads or makes, as a written one does: each way it makes
+// one, over each kind of value one holds, leaves no octet more alive however often it is called.
+extern fn avra_mem_owed() -> int
+
+type Way = { name: string, run: fn() -> int }
+
+enum Crate<T> { none, one(T), many(List<T>) }
+
+trait Counts { fn counted(by: int) -> int }
+
+trait Grows { mut fn grown(by: string) -> int }
+
+impl Crate<T> {
+    fn count(by: int) -> int { match self { .none -> by, .one(_) -> by + 1, .many(xs) -> by + xs.length } }
+
+    static fn of(v: T) -> Crate<T> { Crate.one(v) }
+}
+
+impl Counts for Crate<T> {
+    fn counted(by: int) -> int { self.count(by) }
+}
+
+type Folder = { paths: List<string>, name: string, size: int }
+
+impl Folder {
+    fn count(by: int) -> int { self.paths.length + by }
+}
+
+impl Counts for Folder {
+    fn counted(by: int) -> int { self.count(by) }
+}
+
+impl Grows for Folder {
+    mut fn grown(by: string) -> int {
+        self.paths.push(by)
+        self.paths.length
+    }
+}
+
+type Only = { paths: List<string> }
+
+impl Only {
+    fn count(by: int) -> int { self.paths.length + by }
+}
+
+impl Counts for Only {
+    fn counted(by: int) -> int { self.count(by) }
+}
+
+/// An enum that rides registers, a variant of it holding a box.
+enum Part { all, some(List<string>), named(string) }
+
+impl Part {
+    fn count(by: int) -> int { match self { .all -> by, .some(xs) -> by + xs.length, .named(s) -> by + s.length } }
+
+    static fn of(paths: List<string>) -> Part { Part.some(paths) }
+}
+
+impl Counts for Part {
+    fn counted(by: int) -> int { self.count(by) }
+}
+
+impl Counts for Result<string, Folder> {
+    fn counted(by: int) -> int { match self { .Ok(s) -> by + s.length, .Err(f) -> by + f.count(0) } }
+}
+
+type Named = { name: string }
+
+fn tiny(_n: Named) {}
+
+@tiny
+type Num = { v: int }
+
+@tiny
+type Said = { s: string }
+
+trait Shown {
+    fn shown() -> string
+    fn twice() -> string { "${self.shown()}${self.shown()}" }
+}
+
+impl Shown for Num { fn shown() -> string { "n${self.v}" } }
+
+impl Shown for Said { fn shown() -> string { self.s } }
+
+collect enum Tiny: Shown = @tiny in self by it.name
+
+fn answered(n: int) -> Result<string, Folder> { if n > 1 { "a${n}" } else { fail folder(n) } }
+
+fn tinies() -> List<Tiny> { [.Said("s${words(1).length}"), .Num(4)] }
+
+fn words(n: int) -> List<string> { ["w${i}" for i in 0..n] }
+
+fn folder(n: int) -> Folder { Folder { paths: words(n), name: "n${n}", size: n } }
+
+fn one<T>(_v: T) -> int { 1 }
+
+fn handed<T>(v: T) -> T { v }
+
+fn through<T>(f: fn(T) -> T, v: T) -> T { f(v) }
+
+fn asked(f: fn(int) -> int) -> int { f(1) }
+
+/// The ways a value of any type `make` makes is handed to a fn the compiler makes.
+fn ways<T>(make: fn(int) -> T) -> List<Way> {
+    [
+        Way {
+            name: "a lambda over what it caught",
+            run: () -> {
+                let v = make(1)
+                one(through<T>((_a) -> v, make(2)))
+            },
+        },
+        Way {
+            name: "a lambda inside a lambda",
+            run: () -> {
+                let v = make(1)
+                let f = () -> () -> v
+                one((f())())
+            },
+        },
+        Way { name: "a lambda over `it`", run: () -> [make(1), make(2)].map(handed(it)).length },
+        Way {
+            name: "a fn read as one that answers more",
+            run: () -> {
+                let f: fn(T) -> T = (a) -> a
+                let g: fn(T) -> T? = f
+                one(g(make(1)))
+            },
+        },
+        Way { name: "a method as a value", run: () -> asked(Crate.one(make(1)).count) },
+        Way {
+            name: "a method of a list held, as a value",
+            run: () -> asked(Crate.many([make(1), make(2)]).count),
+        },
+        Way {
+            name: "a static as a value",
+            run: () -> {
+                let f: fn(T) -> Crate<T> = Crate.of
+                f(make(1)).count(0)
+            },
+        },
+        Way {
+            name: "a method through `dyn`",
+            run: () -> {
+                let d: dyn Counts = Crate.one(make(1))
+                d.counted(1) + d.counted(2)
+            },
+        },
+        Way {
+            name: "a list made anew",
+            run: () -> {
+                let xs: List<T> = [make(1), make(2)]
+                let ys: List<T?> = xs
+                ys.length
+            },
+        },
+        Way { name: "a task", run: () -> one((spawn handed(make(1))).await) },
+        Way {
+            name: "a task read as one that answers more",
+            run: () -> {
+                let t: Task<T> = spawn handed(make(1))
+                let u: Task<T?> = t
+                one(u.await)
+            },
+        },
+    ]
+}
+
+fn by_default(
+    xs: List<string> = words(2),
+    c: Crate<string> = Crate.one("d${words(1).length}"),
+    f: Folder = folder(1),
+) -> int {
+    xs.length + c.count(0) + f.count(0)
+}
+
+once fn kept() -> List<string> { words(2) }
+
+component shelf {
+    label: string = "l${words(2).length}"
+    held: Crate<string> = Crate.many(words(2))
+    each: fn(int) -> int = (n) -> n
+    folders: List<Folder> = []
+    fn size() -> int { self.label.length + self.held.count(0) + (self.each)(1) + self.folders.length }
+}
+
+/// The ways over values of one type of its own.
+fn lone_ways() -> List<Way> {
+    [
+        Way {
+            name: "a method of an enum in registers holding a list",
+            run: () -> asked(Part.some(words(2)).count),
+        },
+        Way {
+            name: "a method of an enum in registers holding text",
+            run: () -> asked(Part.named("n${words(2).length}").count),
+        },
+        Way {
+            name: "a method of an enum in registers holding nothing",
+            run: () -> asked(Part.all.count),
+        },
+        Way {
+            name: "a method of a `Result`",
+            run: () -> asked(answered(1).counted) + asked(answered(2).counted),
+        },
+        Way {
+            name: "a method handed to a walk",
+            run: () -> [1, 2, 3].map(Part.some(words(2)).count).sum(),
+        },
+        Way {
+            name: "a static of an enum in registers",
+            run: () -> {
+                let f: fn(List<string>) -> Part = Part.of
+                f(words(2)).count(0)
+            },
+        },
+        Way {
+            name: "enums in registers through `dyn`",
+            run: () -> {
+                let ds: List<dyn Counts> = [
+                    Part.some(words(2)),
+                    Part.named("n${words(1).length}"),
+                    answered(1),
+                    answered(2),
+                ]
+                ds.map(it.counted(1)).sum()
+            },
+        },
+        Way {
+            name: "a method of the member a collected enum holds",
+            run: () -> tinies().map(it.twice().length).sum(),
+        },
+        Way {
+            name: "a method of a collected enum as a value",
+            run: () -> {
+                let f = tinies()[0].shown
+                f().length + f().length
+            },
+        },
+        Way {
+            name: "equality of enums in registers",
+            run: () -> if Part.some(words(2)) == Part.some(words(2)) { 1 } else { 0 },
+        },
+        Way { name: "a method of a record", run: () -> asked(folder(2).count) },
+        Way {
+            name: "a method of a record of one",
+            run: () -> asked(Only { paths: words(2) }.count),
+        },
+        Way {
+            name: "records through `dyn`",
+            run: () -> {
+                let ds: List<dyn Counts> = [folder(2), Only { paths: words(1) }]
+                ds.map(it.counted(1)).sum()
+            },
+        },
+        Way {
+            name: "a write through `dyn`",
+            run: () -> {
+                mut d: dyn Grows = folder(2)
+                d.grown("a${1}") + d.grown("b${1}")
+            },
+        },
+        Way { name: "a seat's default", run: () -> by_default() + by_default(words(1)) },
+        Way { name: "a fn run once", run: () -> kept().length },
+        Way { name: "equality of records", run: () -> if folder(2) == folder(2) { 1 } else { 0 } },
+        Way {
+            name: "equality of enums",
+            run: () -> if Crate.many(words(2)) == Crate.many(words(2)) { 1 } else { 0 },
+        },
+        Way {
+            name: "equality of lists",
+            run: () -> if [folder(1), folder(2)].contains(folder(2)) { 1 } else { 0 },
+        },
+        Way {
+            name: "a component",
+            run: () -> {
+                let by = words(3)
+                let s = shelf {
+                    each: (n) -> n + by.length
+                    folders {
+                        for i in 0..2 { folder(i) }
+                    }
+                }
+                s.size() + (shelf {}).size()
+            },
+        },
+    ]
+}
+
+/// How many of `ways` leave something behind, each said.
+fn left_over(kind: string, ways: List<Way>) -> int {
+    mut leaking = 0
+    for w in ways {
+        for _i in 0..2 { let _ = (w.run)() }
+        let before = avra_mem_owed()
+        for _i in 0..10 { let _ = (w.run)() }
+        let left = avra_mem_owed() - before
+        if left != 0 {
+            leaking = leaking + 1
+            println("${kind}, ${w.name}: ${left}")
+        }
+    }
+    leaking
+}
+
+let leaking = [
+    left_over("int", ways<int>((n) -> n)),
+    left_over("text", ways<string>((n) -> "t${n}")),
+    left_over("list", ways<List<string>>((n) -> words(n))),
+    left_over("map", ways<Map<string, int>>((n) -> {"k${n}": n})),
+    left_over("enum", ways<Crate<string>>((n) -> Crate.many(words(n)))),
+    left_over("enum in registers", ways<Part>((n) -> Part.some(words(n)))),
+    left_over(
+        "nullable enum in registers",
+        ways<Part?>((n) -> if n > 0 { Part.named("p${n}") } else { null }),
+    ),
+    left_over("result", ways<Result<string, Folder>>((n) -> answered(n))),
+    left_over("collected enum", ways<Tiny>((n) -> tinies()[n % 2])),
+    left_over("record", ways<Folder>((n) -> folder(n))),
+    left_over("record of one", ways<Only>((n) -> Only { paths: words(n) })),
+    left_over("nullable text", ways<string?>((n) -> if n > 0 { "t${n}" } else { null })),
+    left_over(
+        "nullable enum",
+        ways<Crate<string>?>((n) -> if n > 0 { Crate.many(words(n)) } else { null }),
+    ),
+    left_over("closure", ways<fn() -> string>((n) -> () -> "c${n}")),
+    left_over("cell", ways<Cell<string>>((n) -> Cell.new("c${n}"))),
+    left_over("dyn", ways<dyn Counts>((n) -> folder(n))),
+    left_over("of its own", lone_ways()),
+]
+println("${leaking.sum()} leave something behind")

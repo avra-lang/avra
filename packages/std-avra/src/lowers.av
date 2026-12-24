@@ -5474,9 +5474,13 @@ fn slot_box(l: Layout) -> bool {
     match l { .Boxed(.Slot) -> true, rest -> false }
 }
 
-/// What a pattern is matched against: the value, whether a taken arm is binding its names, the arms after this one, and
-/// the layout the match answers in, and what is done with a value no arm takes.
-export type AvraScrutinee = { value: Reg, binds: bool, after: List<int>, answer: Layout, parts: List<int> = [], type: SyntaxType? = null, subject: SyntaxType? = null, otherwise: AvraUnmatched }
+/// What a pattern is matched against: the value, whether a taken arm is binding its names, the `record` a field's pattern
+/// reads its field of, and the arm the pattern stands in, none where no arm asks. A pattern's own type says what it is over.
+export type AvraScrutinee = { value: Reg, binds: bool, parts: List<int> = [], record: SyntaxType? = null, arm: AvraArmWants? = null }
+
+/// What an arm answers: the type, laid out `l`, every arm of its match is filled as, the arms `after` it, and what is done
+/// with a value none takes.
+export type AvraArmWants = { type: SyntaxType, l: Layout, after: List<int>, otherwise: AvraUnmatched }
 
 /// A value asked `is` a pattern, lowered: what is matched, binding nothing, the patterns, and whether one takes it.
 export type AvraAsked = { scrutinee: AvraScrutinee, patterns: List<int>, took: Reg }
@@ -5488,16 +5492,7 @@ impl AvraLowering {
     /// The value the node `e` asks `is` the patterns, `args` holding both: matched, binding nothing.
     fn ask(e: int, args: List<SyntaxLowered>) -> AvraAsked? {
         let v? = self.operand(e, args[0]) else { return null }
-        let at? = self.nodes(args[0]).first() else { return null }
-        let s = AvraScrutinee {
-            value: v,
-            binds: false,
-            after: [],
-            answer: Layout.Truth,
-            type: self.type_of(at),
-            subject: self.type_of(at),
-            otherwise: AvraUnmatched.Traps(e),
-        }
+        let s = AvraScrutinee { value: v, binds: false }
         let patterns = self.nodes(args[1])
         AvraAsked {
             scrutinee: s,
@@ -5530,19 +5525,14 @@ impl AvraLowering {
         v: Reg,
         arms: List<int>,
         l: Layout,
-        t: SyntaxType?,
-        subject: SyntaxType?,
+        t: SyntaxType,
         otherwise: AvraUnmatched,
     ) -> Reg? {
         let first? = arms.first() else { return self.unmatched(otherwise, l) }
         (self with { scrutinee: AvraScrutinee {
             value: v,
             binds: false,
-            after: arms.drop(1),
-            answer: l,
-            type: t,
-            subject: subject,
-            otherwise: otherwise,
+            arm: AvraArmWants { type: t, l: l, after: arms.drop(1), otherwise: otherwise },
         } })
             .lowered(first)
     }
@@ -6236,8 +6226,10 @@ impl AvraLowering {
         if answer == null || laid.any(it == null) { return self.unfiled(e, t) }
         if held == null { return self.unfiled(e, receiver) }
         let body = self.fresh() with { definer: symbol, me: null, answer: answered }
-        let closure = body.seated(Layout.Boxed(BoxKind.Closure))
-        let xs = laid.map((l) -> body.seated(l!))
+        let taken = [Layout.Boxed(BoxKind.Closure)].concat(laid.map(it!))
+        let handed = body.unit_opened(taken)
+        let closure = handed[0]
+        let xs = handed.drop(1)
         let stands = body.boxed_place(e, closure, receiver, held!, asked?.head(), writes)
         let me = (if writes && held!.pointer() { body.box_opened(stands, held!).box } else { body.place_value(e, stands, held!) }) ?? body.nothing()
         let places = body.seats_stood(xs, t)
@@ -6254,11 +6246,7 @@ impl AvraLowering {
         }
         let values = [AvraValue { at: e, reg: x, own: seats[i] } for i, x in xs]
         let given = keeping.method_on(e, received, callee, name, values, answer!) ?? body.nothing()
-        let back = keeping.answered_back(given)
-        body.ins.push(Ins.RetVal(back))
-        self
-            .units
-            .push(body.unit(symbol, body.layouts.get().take(xs.length + 1), body.held_layout(back)))
+        body.unit_ended(symbol, taken, keeping.answered_back(given), self)
         true
     }
 }

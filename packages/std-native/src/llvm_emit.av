@@ -899,7 +899,7 @@ impl Emit {
                 self.released(r)
                 continue
             }
-            row.push(self.counted(self.vals[r.index], self.layouts[r.index]))
+            row.push(self.vals[r.index])
             if row.length == RELEASE_ROW {
                 self.row_released(row)
                 row = []
@@ -925,7 +925,8 @@ impl Emit {
     }
 
     /// The count of `v`, laid out `l`, moved: a value enum's word by `by_tag` when its tag's variant carries a pointer,
-    /// each part of a value laid out as fields that holds a count in turn, any other value's pointer by `row`.
+    /// each part of a value laid out as fields that holds a count in turn, what a nullable riding a pair carries as it
+    /// lies — zero where it is absent, which a count skips — any other value's pointer by `row`.
     mut fn value_counted(by_tag: string, row: string, v: ptr, l: Layout) {
         match l {
             .Fields(parts) -> {
@@ -937,9 +938,9 @@ impl Emit {
                 }
             },
             .Tagged(mask) -> self.counted_by_tag(by_tag, v, mask),
-            .Void or .Word or .Truth or .Real or .Boxed(_) or .Bare or .Maybe(_) -> {
-                let _ = self.call(row, [self.counted(v, l)])
-            },
+            .Maybe(value) -> self
+                .value_counted(by_tag, row, avra_llvm_build_extract_value(self.b, v, 1, "held"), value),
+            .Void or .Word or .Truth or .Real or .Boxed(_) or .Bare -> { let _ = self.call(row, [v]) },
         }
     }
 
@@ -950,16 +951,6 @@ impl Emit {
         let word = avra_llvm_build_extract_value(self.b, v, 1, "word")
         let _ = self
             .call(row, [word, tag, avra_llvm_const_int(avra_llvm_int64_type(self.lc), mask, 0)])
-    }
-
-    /// The pointer a count lands on: the value itself, or — for a
-    /// nullable riding a pair — its carried half, whose absence is the
-    /// null pointer a count skips.
-    fn counted(v: ptr, l: Layout) -> ptr {
-        match l {
-            .Maybe(value) -> self.counted(avra_llvm_build_extract_value(self.b, v, 1, "held"), value),
-            .Void or .Word or .Truth or .Real or .Boxed(_) or .Bare or .Fields(_) or .Tagged(_) -> v,
-        }
     }
 
     /// The frame ending: each framed box's storage told so, where the guard holds that none outlives it.
@@ -1134,10 +1125,10 @@ const tagged_release: string = "avra_rc_release_tagged"
 /// How many pointers the widest release row takes.
 const RELEASE_ROW: int = 4
 
-/// Whether a value laid out `l` holds its count at one pointer, which a release row takes.
+/// Whether a value laid out `l` is one pointer a count lands on, which a release row takes.
 fn by_pointer(l: Layout) -> bool {
     match l {
-        .Fields(_) or .Tagged(_) -> false,
-        .Void or .Word or .Truth or .Real or .Boxed(_) or .Bare or .Maybe(_) -> true,
+        .Fields(_) or .Tagged(_) or .Maybe(_) -> false,
+        .Void or .Word or .Truth or .Real or .Boxed(_) or .Bare -> true,
     }
 }

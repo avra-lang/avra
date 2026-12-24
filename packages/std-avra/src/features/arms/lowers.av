@@ -13,8 +13,8 @@ use traps.{AvraLowering as TrapsLowering, AvraUnmatched, TRAP_AT}
 
 /// What an arms block answering `answer` does with a value none of its arms takes: absence under a nullable answer,
 /// `false` under a `bool`; else it traps.
-fn arms_tail(e: int, answer: SyntaxType?, l: Layout) -> AvraUnmatched {
-    if answer?.nullable() ?? false { return AvraUnmatched.Absent }
+fn arms_tail(e: int, answer: SyntaxType, l: Layout) -> AvraUnmatched {
+    if answer.nullable() { return AvraUnmatched.Absent }
     if l is .Truth { AvraUnmatched.Refuted } else { AvraUnmatched.Traps(e) }
 }
 
@@ -23,15 +23,14 @@ const UNMATCHED: string = "no arm of this `match` takes its value"
 
 export impl AvraLowering {
     /// The arms block `arms` of the call `e` over `v`, answering `answer` laid out `l`: a value none of them takes answers its tail.
-    fn tailed_arms(e: int, v: Reg, arms: List<int>, l: Layout, answer: SyntaxType?) -> Reg? {
+    fn tailed_arms(e: int, v: Reg, arms: List<int>, l: Layout, answer: SyntaxType) -> Reg? {
         self
             .arm_after(
                 v,
                 arms,
                 l,
                 answer,
-                null,
-                arms_tail(e, if answer == null { null } else { self.shape_seen(answer!) }, l),
+                arms_tail(e, self.shape_seen(answer), l),
             )
     }
 
@@ -80,8 +79,7 @@ fn takes_all(p: AvraPattern) -> bool { p.any() != null || p.bound() != null && p
 fn matched(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
     let v? = cx.operand(e, args[0]) else { return null }
     let arms = cx.arms_in(args[1])
-    let on = cx.operand_type(args[0])
-    cx.arm_after(v, arms, cx.answered_in(e), cx.type_of(e), on, AvraUnmatched.Traps(e))
+    cx.arm_after(v, arms, cx.answered_in(e), cx.type_of(e), AvraUnmatched.Traps(e))
 }
 
 /// An arm: where one of its patterns takes the value and its guard holds, its names bound and its body answered;
@@ -89,18 +87,19 @@ fn matched(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
 @lowering
 fn armed(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
     let s? = cx.scrutinee else { return cx.refuse(e, unarmed()) }
+    let arm? = s.arm else { return cx.refuse(e, unarmed()) }
     let patterns = cx.nodes(args[0])
     let took = cx.alternatives(patterns)
     let held = if cx.nodes(args[1]).is_empty() { took } else { cx.guarded(e, took, patterns, args[1]) }
     cx
         .chosen(
-            s.answer,
+            arm.l,
             held,
             (x) -> {
                 x.bind_taken(patterns)
-                x.arm(args[2], s.answer, s.type)
+                x.arm(args[2], arm.l, arm.type)
             },
-            (x) -> x.arm_after(s.value, s.after, s.answer, s.type, s.subject, s.otherwise),
+            (x) -> x.arm_after(s.value, arm.after, arm.l, arm.type, arm.otherwise),
         )
 }
 
