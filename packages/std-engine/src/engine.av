@@ -10,6 +10,7 @@ use @std.engine.hash.{EngineHash, hash}
 use @std.engine.store.{EnginePlaced, EngineStore, memory_store}
 use @std.io.{env}
 use @std.meta.{told}
+use @std.process.at_once.{cores_idle, works_alone}
 use @std.process.spent.{memory_live}
 use @std.engine.wrote.{EngineSpan, EngineWritten, EngineWrote}
 
@@ -42,6 +43,8 @@ export type EngineDefinition = {
     hand_out: fn(Engine, List<EngineAsk>) = asked_each,
     /// Whether it answers a union, kept by key (unions.av).
     unites: bool = false,
+    /// Whether its body hands what it reads to cores.
+    parallel: bool = false,
 }
 
 /// No text for what a question was asked: it is named by its query alone.
@@ -59,24 +62,6 @@ export fn unstamped(_engine: Engine, _arguments: Bytes) -> int? { null }
 /// One read a question made: the question read, and the hash of the answer it saw.
 @Encoded
 type EngineRead = { question: EngineHash, saw: EngineHash }
-
-/// A question of another engine read through it: that engine's identity and the question's key. Kept, its hash is the
-/// key a read of it is filed under, so a trace that read it is checked by asking that engine again.
-@Encoded
-@root_form
-type EngineThrough = { engine: string, question: EngineHash }
-
-impl EngineThrough {
-    /// The key a read of it is filed under: its hash, turned apart from every question's.
-    fn key() -> EngineHash {
-        let h = hash(self.saved())
-        EngineHash { high: h.high ^ THROUGH_HIGH, low: h.low ^ THROUGH_LOW }
-    }
-}
-
-/// What a read through another engine's hash is turned by: a key no question's hash meets but by chance.
-const THROUGH_HIGH: int = 3170648339529170013
-const THROUGH_LOW: int = 8813209372917360589
 
 /// What a question answered, what it read to answer it, in order, the rows it wrote, and, for an input, the stamp of what
 /// it read, how long working it out took, and the blobs it kept beside its answer, held while the trace is.
@@ -143,6 +128,11 @@ export type Engine = {
     /// Where among those frames each question open has its own.
     framed_at: Cell<Map<EngineHash, int>> = Cell.new({}),
     done: Cell<List<EngineAsk>> = Cell.new([]),
+    /// Whether this process works everything out itself, and how many cores stand idle: what a spec plays.
+    works_alone: Cell<bool> = Cell.new(works_alone()),
+    cores_idle: Cell<fn() -> int> = Cell.new(cores_idle),
+    /// How many questions were worked out when that was last looked at by a walk (`shares_by_now`).
+    idle_asked: Cell<int> = Cell.new(0),
     /// The traces kept here for each question that the store does not name yet, newest first.
     untold: Cell<Map<EngineHash, List<EngineHash>>> = Cell.new({}),
     /// Where the graph has each question answered with nothing run: found by a trace that holds, or put in doubt and found as
@@ -229,6 +219,8 @@ export type Engine = {
     folded: Cell<EngineProcessesFolded> = Cell.new(EngineProcessesFolded {}),
     /// How many times this process forked cores.
     waves: Cell<int> = Cell.new(0),
+    /// What a wave of cores costs who hands it out, in microseconds, the least any did here; none till one did. A spec plays it.
+    wave_cost: Cell<int?> = Cell.new(null),
     /// What the store had been written by the process that forked this one, which is not this one's to tell.
     wrote_from: Cell<EngineWrote> = Cell.new(EngineWrote {}),
     /// Under a timed build: what this process stood still waiting on, whether it waits now, and the child builds folded in.
@@ -381,34 +373,6 @@ impl Engine {
         let part = self.groups.get()[at] with { into: into }
         self.groups.set_at(at, part)
     }
-
-    /// The question this engine is working out, if any, records that it read the question known as `key` of `other`,
-    /// answering `answer`: a read of the key that names both, which this engine asks `other` again to check.
-    fn read_through(other: Engine, key: EngineHash, answer: EngineHash) {
-        let frame? = self.frames.get().last() else { return }
-        self.partnered(other)
-        let through = EngineThrough { engine: other.identity(), question: key }
-        self.store.name(through.key(), self.store.kept(through.saved()))
-        frame.read(through.key(), answer)
-    }
-
-    /// `other` known as an engine questions here read through: asked again whether a read of it still holds, and
-    /// telling this one what an input change there lets go.
-    fn partnered(other: Engine) {
-        reading().put(self.id, self)
-        reading().put(other.id, other)
-        self.partners.put(other.identity(), other.id)
-        if !other.watchers.get().contains(self.id) { other.watchers.push(self.id) }
-    }
-
-    /// The engine known as `named` that questions here read through, while it is open.
-    fn partner(named: string) -> Engine? { engine_reading(self.partners.get().get(named)?) }
-
-    /// The engine known as `named`, which questions here read through, moved: what read the keys `gone` there is let go.
-    fn through_moved(named: string, gone: List<EngineHash>) { self.changed([EngineThrough { engine: named, question: k }.key() for k in gone]) }
-
-    /// The read through another engine the key `key` names, where it names one.
-    fn through_at(key: EngineHash) -> EngineThrough? { EngineThrough.from_saved(self.store.blob(self.store.named(key)?)?) }
 
     /// This engine closed: nothing reads through it, it reads through nothing, the process holds it no more, what it
     /// found the questions' live tables forget, and its hold on its store is let go — the last engine over a store
@@ -638,7 +602,7 @@ impl Engine {
         let set = self.set_answer(q.key)
         if set != null { return EngineTrace { answer: set!, reads: [], rows: [], stamp: null } }
         if definition.body_print == null { return null }
-        if !definition.input { return self.trace_holding(q.key, (t) -> self.held_as(q.key, t) || self.unbroken(t)) }
+        if !definition.input { return self.trace_kept_whole(q.key, definition) }
         let now? = (definition.stamp)(self, q.question.arguments) else { return null }
         self.trace_holding(q.key, (t) -> t.stamp == now)
     }

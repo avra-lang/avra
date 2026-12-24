@@ -204,15 +204,17 @@ impl SyntaxSolving {
             self.terms.arguments(t).all(self.writes_whole)
     }
 
-    /// The seat the value of the node `e` fills, through each node that hands it on as its own: none where nothing written
-    /// takes it.
+    /// The seat the value of the node `e` fills, through each node that hands it on as its own; where nothing written takes it,
+    /// what the nearest value beside it on the way says: none where neither says.
     mut fn seat_over(e: int) -> int? {
         mut at = e
+        mut beside: int? = null
         while true {
-            let over? = self.tree.around(at) else { return null }
+            let over? = self.tree.around(at) else { return beside }
             let used? = self.use_of(over, at) ?? self.owner_use(over, at) ?? self.arm_use(over, at) ?? self
-                .lone_use(over, at) else { return null }
-            if used is .Seated(seat) { return seat }
+                .lone_use(over, at) else { return beside }
+            if used is .Seated(seat) { return if self.writes_whole(seat) { seat } else { beside ?? seat } }
+            beside = beside ?? self.beside_seat(over, at)
             if used is .Handed(on) { at = on }
         }
         null
@@ -247,8 +249,7 @@ impl SyntaxSolving {
                 self.holder_said(over, c.right)
                 let seat? = self.sided(over, c.right).first() else { continue }
                 if self.terms.head(seat) == null { return self.part_over(over, seat) }
-                self.beside_said(over, value)
-                if self.writes_whole(seat) || !all.any((o) -> self.fills_node(over, o, value)) { return SyntaxValueUse.Seated(seat) }
+                return SyntaxValueUse.Seated(seat)
             }
         }
         null
@@ -265,14 +266,9 @@ impl SyntaxSolving {
     /// Whether the node `e` is a template or a hole, which make text of what they hold.
     fn makes_text(e: int) -> bool { self.tree.flagged(e, self.opaque) || self.tree.flagged(e, self.unquoted) }
 
-    /// Whether `c` fills the node `over` itself with the value of the node `value`.
-    fn fills_node(over: int, c: SyntaxConstraint, value: int) -> bool {
-        c.fills_itself() && self.placed(over, c.left).contains(value)
-    }
-
-    /// What each part of the node `over` its rule reads as a nullable beside `value` holds, said where it is known whole: the
-    /// value before a `??` says what the one after it stands in for. Said by a copy, since a value still assumed may widen.
-    mut fn beside_said(over: int, value: int) {
+    /// The seat a value read as a nullable beside `value` in the node `over` says, where what it holds is known whole: the value
+    /// before a `??` says what the one after it stands in for. Said by a copy, since a value still assumed may widen.
+    mut fn beside_seat(over: int, value: int) -> int? {
         for c in self.holding[over] {
             if c.mark != SyntaxMark.Reads ||
                 !(c.right is .Term) ||
@@ -285,8 +281,10 @@ impl SyntaxSolving {
                 let _ = self
                     .terms
                     .unified(self.terms.arguments(r)[0], self.terms.made(head, self.terms.arguments(holds)))
+                return r
             }
         }
+        null
     }
 
     /// What the value `l` holds where it is present: where it is still open, what each value that is to fill it holds, where

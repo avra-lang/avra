@@ -6,6 +6,7 @@ use fitted.mod.{AvraArgs, AvraValue}
 use @std.engine.hash.{hash}
 use @std.ir.{BoxKind, Ins, Layout, Reg, Slot, Static, StaticBox}
 use @std.syntax.{FN, SyntaxHead, SyntaxType, NULLABLE, made_type}
+use boxes.{AvraLowering as BoxLowering}
 use calls.{AvraCallee, AvraResolved}
 use features.dyn.types.{unimplemented}
 use impl_lookup.{AvraLayers}
@@ -23,9 +24,6 @@ const TABLE_AT: int = 0
 
 /// Where a `dyn` box holds its value, from this cell on.
 const VALUE_AT: int = 1
-
-/// Where a method table says the type it is of: before its methods, so that a method more moves no read of it.
-const TAG_AT: int = 0
 
 /// Where a method table holds the code of the trait's first method.
 const METHODS_AT: int = 1
@@ -74,14 +72,21 @@ export impl AvraLowering {
     fn dyn_boxed(e: int, v: Reg, own: SyntaxType, into: SyntaxType) -> Reg? {
         let of? = into.args().first() else { return self.unlaid_at(e, into) }
         let trait_head? = of.head() else { return self.unlaid_at(e, into) }
-        if self.instancing != null && self.declared.implemented(own, of) == false { return self.refuse(e, unimplemented(avra_shown(own), avra_shown(of)) with { cause: self.blamed() }) }
+        if self.instancing != null && self.declared.implemented(own, of) == false {
+            return self.refuse(
+                e,
+                unimplemented(avra_shown(own), avra_shown(of)) with { cause: self.blamed() },
+            )
+        }
         let methods? = self.method_table(e, own, of) else { return null }
         let addr = self.laid_static(methods, Layout.Boxed(BoxKind.List))
         let placed = self.trait_placed(trait_head)
         let held = if placed && !self.held_layout(v).one_cell() {
             let boxed? = self.boxed_record(e, Layout.Boxed(BoxKind.List), [v]) else { return null }
             boxed
-        } else { v }
+        } else {
+            v
+        }
         let box? = self.boxed_record(e, Layout.Boxed(BoxKind.Dyn), [addr, held]) else { return null }
         if placed { let _ = placed_boxed(self, box) }
         box
@@ -109,10 +114,12 @@ export impl AvraLowering {
         let codes = [self.dispatch_code(e, own, type_head, of, trait_head, m) for m in self.trait_methods(trait_head)]
         if codes.any(it == null) { return null }
         Static {
-            name: (self.placed(type_head) with { dispatched: trait_head, on: own.args(), filled: of.args() }).spelled(),
+            name: (self.placed(type_head) with { dispatched: trait_head, on: own.args(), filled: of.args() })
+                .spelled(),
             boxes: [
-                StaticBox
-                    .Slots([Slot.Int(self.type_tag(own))].concat([Slot.Code(c!) for c in codes])),
+                StaticBox.Slots(
+                    [Slot.Int(self.type_tag(own))].concat([Slot.Code(c!) for c in codes]),
+                ),
             ],
         }
     }
@@ -129,24 +136,25 @@ export impl AvraLowering {
     ) -> string? {
         let symbol = self.placed(type_head) with { member: name, dispatched: trait_head, on: own.args(), filled: of.args() }
         if !self.first_filed(symbol) { return symbol.spelled() }
-        let m? = avra_reached(self.members_named(type_head, name), of).find((m) -> m.method() && m.serves(own)) else {
+        let m? = avra_reached(self.members_named(type_head, name), of).find(
+            (m) -> m.method() && m.serves(own),
+        ) else {
             let _ = self.refuse_typed(e, unfilled_member(avra_shown(own), trait_head.name(), name))
             return null
         }
         let seats = avra_seats(m.scheme.ty).drop(1)
         let answer? = avra_answer(m.scheme.ty) else { return null }
         let callee = AvraCallee.Defined(self.member_reached(type_head, m))
-        if !self
-            .eta_filed(
-                e,
-                symbol,
-                own,
-                made_type(FN, seats.map(rest_listed).concat([answer])),
-                name,
-                callee,
-                of,
-                m.writes,
-            ) { return null }
+        if !self.eta_filed(
+            e,
+            symbol,
+            own,
+            made_type(FN, seats.map(rest_listed).concat([answer])),
+            name,
+            callee,
+            of,
+            m.writes,
+        ) { return null }
         symbol.spelled()
     }
 
@@ -193,49 +201,40 @@ export impl AvraLowering {
         let owner? = r.type.head() else { return self.unlaid_at(e, r.type) }
         let of = self.type_of(given[choice.at])
         let trait_head? = of.args().first()?.head() else { return self.unlaid_at(e, of) }
-        let takes = choice.members
-            .map((m) -> avra_seats(m.scheme.ty)[self.seats_of_args(given, m.scheme.seats.drop(1))[choice.at] + 1])
-        let methods? = self.table_of(e, xs[choice.at].reg) else { return null }
-        let tag? = self.slot(e, methods, TAG_AT, Layout.Word) else { return null }
-        self
-            .switched(
-                tag,
-                takes.map(self.type_tag),
-                l,
-                (arm, i) -> {
-                    let m? = choice.members.get(i) else { return arm.unchosen(owner, trait_head, name) }
-                    let held? = avra_layout(takes[i], arm.laying) else { return arm.unlaid_at(e, takes[i]) }
-                    let value? = arm
-                        .place_value(e, arm.boxed_place(e, xs[choice.at].reg, takes[i], held, trait_head), held) else { return null }
-                    let seats = [if j == choice.at + 1 { takes[i] } else { s } for j, s in r.seats]
-                    arm
-                        .declared_called(
-                            e,
-                            r with { seats: seats },
-                            m,
-                            arm.member_reached(owner, m),
-                            name,
-                            [if j == choice.at { AvraValue { at: x.at, reg: value, own: takes[i] } } else { x } for j, x in xs],
-                            l,
-                        )
-                },
-            )
+        let takes = choice.members.map(
+            (m) -> avra_seats(m.scheme.ty)[self.seats_of_args(given, m.scheme.seats.drop(1))[choice.at] +
+                1],
+        )
+        let tag? = self.box_tag(e, xs[choice.at].reg) else { return null }
+        self.switched(
+            tag,
+            takes.map(self.type_tag),
+            l,
+            (arm, i) -> {
+                let m? = choice.members.get(i) else { return arm.unchosen(owner, trait_head, name) }
+                let value? = arm.boxed_value(e, xs[choice.at].reg, takes[i], of) else { return null }
+                let seats = [if j == choice.at + 1 { takes[i] } else { s } for j, s in r.seats]
+                arm.declared_called(
+                    e,
+                    r with { seats: seats },
+                    m,
+                    arm.member_reached(owner, m),
+                    name,
+                    [if j == choice.at { AvraValue { at: x.at, reg: value, own: takes[i] } } else { x } for j, x in xs],
+                    l,
+                )
+            },
+        )
     }
 
     /// The program stopped where a `dyn` argument's type is one no member `name` of `owner` takes.
     fn unchosen(owner: SyntaxHead, trait_head: SyntaxHead, name: string) -> Reg? {
-        self
-            .ins
-            .push(
-                Ins
-                    .CallRtVoid(
-                        "avra_trap",
-                        [
-                            self
-                                .spelled_const(no_member_takes(owner.name(), trait_head.name(), name)),
-                        ],
-                    ),
-            )
+        self.ins.push(
+            Ins.CallRtVoid(
+                "avra_trap",
+                [self.spelled_const(no_member_takes(owner.name(), trait_head.name(), name))],
+            ),
+        )
         null
     }
 
@@ -260,11 +259,14 @@ export fn placed_boxed(cx: AvraLowering, box: Reg) -> Reg? {
 /// answer, a failure or an unwind.
 export fn placed_entered(cx: AvraLowering, e: int, me: Reg, run: fn(AvraLowering) -> Reg?) -> Reg? {
     let frame? = cx.slot(e, me, 2, Layout.Boxed(BoxKind.List)) else { return null }
-    cx.framed(false, () -> {
-        let entered? = cx.row_called("avra_ctx_enter", [frame], Layout.Word) else { return null }
-        cx.ending(AvraEnding.Entered(entered))
-        run(cx)
-    })
+    cx.framed(
+        false,
+        () -> {
+            let entered? = cx.row_called("avra_ctx_enter", [frame], Layout.Word) else { return null }
+            cx.ending(AvraEnding.Entered(entered))
+            run(cx)
+        },
+    )
 }
 
 /// A `dyn` box holds a value of a named type, whose methods its table names.

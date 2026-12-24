@@ -18,6 +18,7 @@ use declarations.{AvraRefusal}
 use imports.{ITSELF, refusal_at}
 use items.{
     AvraFace,
+    AvraItem,
     AvraItemKind,
     AvraSaid,
     AvraSourceFile,
@@ -29,8 +30,9 @@ use items.{
 use package.{AvraPackage}
 use package_laws.{file_law, package_law}
 
-/// An annotation that judges: where it is worn, and what its runner is asked.
-type AvraJudging = { worn: AvraWearing, name: string, ask: AvraGeneratorAsk }
+/// An annotation that judges: where it is worn, what its runner is asked, and where in the file what it is asked of begins,
+/// which the ask never holds.
+type AvraJudging = { worn: AvraWearing, name: string, ask: AvraGeneratorAsk, from: int }
 
 /// A method wrapped by one called otherwise: whose it is, its name, and how each of the two is written.
 type AvraRecalled = { owner: string, name: string, was: string, made: string }
@@ -72,7 +74,7 @@ export impl AvraPackage {
     /// Each refusal an annotation of the file `file` answers of what it marks.
     @question
     fn judged_refused(file: AvraSourceFile) -> List<AvraSaid> {
-        [r.placed(j.ask.from) ?? said_on(j.worn, r.voice) for j in self.judgings(file) for r in j.ask.made().refusals(j.ask)]
+        [r.placed(j.from) ?? said_on(j.worn, r.voice) for j in self.judgings(file) for r in j.ask.made().refusals(j.ask)]
     }
 
     /// What each annotation of the file `file` that judges what it marks is asked: told of the file alone, so an edit that
@@ -85,7 +87,7 @@ export impl AvraPackage {
         if !self.wears_annotation(file) { return [] }
         let s = self.surface(file)
         if s.torn { return [] }
-        [AvraJudging { worn: w, name: word!, ask: self.judgement_asked(file, f!, w, word!) } for p in self.pieces_judged(file, s) for w in self.worn_in(file, p) for word in [annotation_word(w.mark)] if word != null for f in [self.worn_fn(file, s, word!)] if f != null &&
+        [AvraJudging { worn: w, name: word!, ask: self.judgement_asked(file, f!, w, word!), from: self.worn_from(file, w) } for p in self.pieces_judged(file, s) for w in self.worn_in(file, p) for word in [annotation_word(w.mark)] if word != null for f in [self.worn_fn(file, s, word!)] if f != null &&
             f!.judges() &&
             self.judgeable(file, f!, w) &&
             self.annotation_said(file, s, w).is_empty()]
@@ -129,13 +131,17 @@ export impl AvraPackage {
     /// What the runner is asked of the annotation `w`, named `word` in the file `file`, whose fn is `f`: its answer over the
     /// item, or the method, as written.
     fn judgement_asked(file: AvraSourceFile, f: AvraWornFn, w: AvraWearing, word: string) -> AvraGeneratorAsk {
-        let at = self.item_at(file, said_on(w, ANNOTATIONS_REFUSED.said({})).span)
-        let i = self.read(file).items[at]
+        let i = self.item_worn(file, w)
         let way = if w.method { AvraAskWay.Method } else { AvraAskWay.Worn }
         let site = if w.method { w.site() } else { i.sited(self.text(file)) }
-        let from = if w.method { w.site_from() } else { i.from() }
-        self.asked(file, way, i.face.declared.name, site, word, from, w.mark) with { by_name: f.taken == AvraTaken.Named }
+        self.asked(file, way, i.face.declared.name, site, word, w.mark) with { by_name: f.taken == AvraTaken.Named }
     }
+
+    /// The item of the file `file` the annotation `w` stands in.
+    fn item_worn(file: AvraSourceFile, w: AvraWearing) -> AvraItem { self.read(file).items[self.item_at(file, said_on(w, ANNOTATIONS_REFUSED.said({})).span)] }
+
+    /// Where in the file `file` what the annotation `w` marks begins: the item, or the method.
+    fn worn_from(file: AvraSourceFile, w: AvraWearing) -> int { if w.method { w.site_from() } else { self.item_worn(file, w).from() } }
 
     /// Each fn a generator of the file `file` makes to wrap a written one that is not there to be
     /// wrapped: the file declares none of its name, or declares it with no body to move. Said at the item asking. And each
@@ -188,6 +194,12 @@ export impl AvraPackage {
     /// The item of the file `file` whose generator made the wrapper named `name`: the one of that name, else the first
     /// that asks a generator.
     fn asking_wrap(file: AvraSourceFile, name: string) -> int {
-        self.read(file).items.find_index(it.face.declared.name == name && !it.face.declared.kind.names_type()) ?? self.asks(file).first()?.at ?? 0
+        let named = self
+            .read(file)
+            .items
+            .find_index(it.face.declared.name == name && !it.face.declared.kind.names_type())
+        if named != null { return named! }
+        let asked? = self.asks(file).first() else { return 0 }
+        self.item_place(file, asked.by.item)
     }
 }

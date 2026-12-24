@@ -1,0 +1,51 @@
+//! NARROWS' TYPING CHECKS: a type is asked of a `dyn` that is there, and is one its box may hold.
+//!
+//! COST: one read of each pattern naming a type, and one impl looked up for it.
+use @std.syntax.{SyntaxType}
+use avra.{AvraPattern, parse_avra_rule_id_pattern}
+use features.narrows.voices.{absent_narrowed, plain_narrowed, unboxed_target, unheld_target}
+use impl_lookup.{AvraLayers as ImplLayers}
+use items.{AvraVoice}
+use laws.{AvraFault, AvraTelling, law}
+use layouts.{DYN_HEAD, language_layout}
+use type_names.{declares_type}
+use types.{AvraLayers, AvraTypedFile}
+
+/// The pattern at `e` of `t`, asking a type of a value that is no `dyn`, or a type no box of its trait holds.
+@law(parse_avra_rule_id_pattern)
+fn narrows_none(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let target? = AvraPattern { tree: t.meant.tree, at: e }.ty() else { return [] }
+    let met = t.typed.type_at(e)
+    let own = t.typed.type_at(target.at)
+    if !known(met) || !known(own) { return [] }
+    let shape = t.seen.laying().seen(met)
+    if shape.nullable() { return [fault(e, absent_narrowed(met))] }
+    if shape.head() != DYN_HEAD { return [fault(e, plain_narrowed(met))] }
+    let of = shape.args()[0]
+    let what = no_type_held(own)
+    if what != null { return [fault(target.at, unheld_target(own, what!))] }
+    if t.seen.boxes_as(own, of) == false && !nowhere(t.seen, own) { [fault(target.at, unboxed_target(own, of))] } else { [] }
+}
+
+/// A fault of a pattern naming a type, told in place of what met there.
+fn fault(at: int, voice: AvraVoice) -> AvraFault { AvraFault { at: at, voice: voice, told: AvraTelling.Instead } }
+
+/// What the type `t` is where it is none a box's table names; none where it is one.
+fn no_type_held(t: SyntaxType) -> string? {
+    if t.nullable() { return "may be absent, and a box holds a value" }
+    if t.head() == DYN_HEAD { return "is a box itself" }
+    match t.head() {
+        .Bound(_, _) -> "is a type parameter"
+        .Fn or .Union -> "has no name an impl is written for"
+        .Named(_, _) or .Nullable or .Refused or null -> null
+    }
+}
+
+/// Whether nothing `seen` declares the type `t`, which is told where it is named.
+fn nowhere(seen: AvraLayers, t: SyntaxType) -> bool {
+    let h? = t.head() else { return false }
+    language_layout(h) == null && !seen.any(h, declares_type)
+}
+
+/// Whether the type `t` is one typing learned, and refused nothing of.
+fn known(t: SyntaxType) -> bool { !t.is_param() && !t.refused() }

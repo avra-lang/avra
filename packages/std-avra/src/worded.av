@@ -3,7 +3,8 @@
 //! a writer would write, each action named by its key (`expansion_key`), the name the block word's file takes it by
 //! through an import of its own: a name a seat takes as a declaration (`Ref<…>`) is that name, read where the
 //! block stands; any other name or word the body captured is a string, a quoted text is as written, a list is
-//! bracketed, and an absent part is `null`.
+//! bracketed, and an absent part is `null`. A hole of the body, `\${…}`, stands where a name may, and what it holds is
+//! code read where the block stands.
 use @std.meta.{code_hash, quoted}
 use @std.syntax.{
     SyntaxClass,
@@ -14,7 +15,13 @@ use @std.syntax.{
     head_named,
     notated,
 }
-use avra.{AVRA, parse_avra_rule_id_primary, parse_avra_rule_id_worded, parse_avra_token_id_name}
+use avra.{
+    AVRA,
+    meant_of,
+    parse_avra_rule_id_primary,
+    parse_avra_rule_id_worded,
+    parse_avra_token_id_name,
+}
 
 /// The type of a seat that takes a declaration by its name.
 export const REF: SyntaxHead = head_named("Ref")
@@ -97,28 +104,87 @@ export fn key_marker(i: int) -> string { "k${i}\$key" }
 /// The body `body` the grammar `n`, declared in the module `home`, reads, as the tree it stands for — `refs` the seats
 /// of each action that take a declaration by its name; none where `n` does not read it.
 export fn expanded_fill(n: SyntaxNotated, body: string, home: string, refs: Map<string, List<int>>) -> SyntaxTree? {
-    match n.expanded(body) { .Ok(x) -> worded_fill(x, home, refs), .Err(_) -> null }
+    let cut = holes_cut(body)
+    match n.expanded(cut.text) {
+        .Ok(x) -> worded_fill(x.with_code(cut.code), home, refs),
+        .Err(_) -> null,
+    }
+}
+
+/// A body whose holes are cut out: its text, a name where each stood, and the code each held, by that name.
+type AvraBodyCut = { text: string, code: Map<string, string> }
+
+/// The body `body` with a name it does not hold where each of its holes stands: a `\${` outside a quoted text, to the
+/// brace that balances it. One that never closes is left as written.
+fn holes_cut(body: string) -> AvraBodyCut {
+    if !body.contains(HOLE) { return AvraBodyCut { text: body, code: {} } }
+    let cut = AVRA.lexicon.lexed(body)
+    let texts = [body.substring(if i == 0 { 0 } else { cut.ends[i - 1] }, cut.ends[i]) for i in 0..cut.ends.length]
+    let stand = name_outside(body)
+    mut out: List<string> = []
+    mut code: Map<string, string> = {}
+    mut i = 0
+    while i < texts.length {
+        let end? = if texts[i] == HOLE { hole_end(texts, i) } else { null } else {
+            out.push(texts[i])
+            i = i + 1
+            continue
+        }
+        let name = "${stand}${code.length}"
+        code.set(name, texts.take(end).drop(i + 1).join(""))
+        out.push(name)
+        i = end + 1
+    }
+    AvraBodyCut { text: out.join(""), code: code }
+}
+
+/// What opens a hole.
+const HOLE: string = "\${"
+
+/// Which of the tokens `texts` closes the hole the token `from` opens; none where none does.
+fn hole_end(texts: List<string>, from: int) -> int? {
+    mut depth = 0
+    for i in from..texts.length {
+        if texts[i] == HOLE || texts[i] == "{" { depth = depth + 1 }
+        if texts[i] == "}" { depth = depth - 1 }
+        if depth == 0 { return i }
+    }
+    null
+}
+
+/// A name `text` holds nowhere, however it goes on.
+fn name_outside(text: string) -> string {
+    mut name = "hole_"
+    while text.contains(name) { name = name + "_" }
+    name
 }
 
 /// The expansion `x` of a block whose grammar is declared in the module `home`, as the tree it stands for: one
 /// parenthesised `primary`, each action called by its key.
 export fn worded_fill(x: SyntaxExpansion, home: string, refs: Map<string, List<int>>) -> SyntaxTree {
-    let t = AVRA.parsed_as("(${worded_source(x, refs)})", parse_avra_rule_id_primary)
-    let name = parse_avra_token_id_name
-    let tokens = [e for e in 0..t.count() if t.significant_at(e)]
+    let t = meant_of(AVRA.parsed_as("(${worded_source(x, refs)})", parse_avra_rule_id_primary)).tree
     mut keys: Map<int, string> = {}
-    for j in 0..tokens.length - 1 {
-        let at = t.place(tokens[j])
-        if t.kind(tokens[j]) == name && t.token_text(t.place(tokens[j + 1])) == "(" { keys.set(at, expansion_key(home, t.token_text(at))) }
+    for e in 0..t.count() {
+        if t.kind(e) != parse_avra_token_id_name { continue }
+        let said = t.token_text(t.place(e))
+        if said.ends_with(ACTION) {
+            keys.set(
+                t.place(e),
+                expansion_key(home, said.substring(0, said.length - ACTION.length)),
+            )
+        }
     }
     t.respelled(keys)
 }
 
-/// The expansion `x` written as Avra, each action by its own name, `refs` the seats of each that take a declaration by
-/// its name.
-export fn worded_source(x: SyntaxExpansion, refs: Map<string, List<int>>) -> string {
+/// What the name of an action ends with until it is its key: no name a writer spells does.
+const ACTION: string = "\$action"
+
+/// The expansion `x` written as Avra, each action by its own name marked, `refs` the seats of each that take a
+/// declaration by its name.
+fn worded_source(x: SyntaxExpansion, refs: Map<string, List<int>>) -> string {
     match x {
-        .Call(verb, args) -> "${verb}(${[seat_source(a, (refs.get(verb) ?? []).contains(i), refs) for i, a in args].join(", ")})",
+        .Call(verb, args) -> "${verb}${ACTION}(${[seat_source(a, (refs.get(verb) ?? []).contains(i), refs) for i, a in args].join(", ")})",
         .Captured(class, text) -> captured_source(class, text),
         .Listed(items) -> "[${items.map((i) -> worded_source(i, refs)).join(", ")}]",
         .Absent -> "null",
@@ -135,7 +201,12 @@ fn captured_name(x: SyntaxExpansion) -> string? {
     match x { .Captured(.Name, text) -> text, rest -> null }
 }
 
-/// A token a body captured, as Avra: a quoted text and a number as written, any other its text as a string.
+/// What a body captured, as Avra: a quoted text and a number as written, code in parentheses, any other its text as a
+/// string.
 fn captured_source(class: SyntaxClass, text: string) -> string {
-    match class { .Text or .Number -> text, .Name or .Package or .Literal -> quoted(text) }
+    match class {
+        .Text or .Number -> text,
+        .Code -> "(${text})",
+        .Name or .Package or .Literal -> quoted(text),
+    }
 }

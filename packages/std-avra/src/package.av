@@ -69,7 +69,7 @@ use lowers.{
 use code_hash.{code_hashes_answered}
 use gate.{gate_refused, unread_of}
 use calls.{AvraCallSite, AvraCallee, AvraResolution, Calls, Reads}
-use cuts.{names_in_order}
+use cuts.{methods_in_order, names_in_order}
 use features.ctxs.package.{AvraPackage as CtxsPackage}
 use features.asset.embed.{embed_read, embed_spot}
 use features.asset.voices.{EMBED_UNDECLARED}
@@ -81,7 +81,8 @@ use features.manifest.package.{AvraPackage as ManifestPackage}
 use features.manifest.read.{manifest_read}
 use features.manifest.shape.{MANIFEST, PROGRAM_ENTRY}
 use features.manifest.voices.{misnamed}
-use unheld.{AvraPackage as UnheldPackage, UNBROKEN}
+use features.tasks.unbroken.{AvraPackage as UnbrokenPackage}
+use unheld.{AvraPackage as UnheldPackage}
 use features.failures.fill.{AvraTypeEntry as FailingEntry, failing_member}
 use features.failures.package.{AvraPackage as FailuresPackage}
 use features.collects.lowers.{AvraGathered, CLOSURE, gathered_of}
@@ -145,7 +146,7 @@ use imports.{
     tests_unread,
     unscoped,
 }
-use features.annotations.marks.{AvraMarkArg, COMPOSES, DERIVE, moved_aside, moved_key, nths_of}
+use features.annotations.marks.{AvraMarkArg, COMPOSES, DERIVE, moved_aside, moved_key}
 use homes.{PRELUDE}
 use items.{
     avra_lowering,
@@ -2039,21 +2040,6 @@ impl AvraPackage {
         }
     }
 
-    /// Each fn, method or static among the definition made of `texts` of `file` that carries the `@unbroken` mark:
-    /// `@std/meta`'s, never another fn of that name.
-    fn definition_unbroken_names(file: AvraSourceFile, texts: List<string>) -> List<string> {
-        let marked = self.definition_marked(file, texts, UNBROKEN)
-        if marked.is_empty() || !self.placed(file).reads_mark(UNBROKEN) { [] } else { marked }
-    }
-
-    /// Each fn, method or static among the definition made of `texts` of `file` that wears a mark written `mark`.
-    fn definition_marked(file: AvraSourceFile, texts: List<string>, mark: string) -> List<string> {
-        let words = self.words(file)
-        [n for t in texts for f in self.signature(t, words).items.map(it.face) for n in [if f.marks.has(mark) { f.declared.name ?? "" } else { "" }]
-            .concat([m.name for m in f.members if m.marks.has(mark)]) if n != ""]
-            .distinct()
-    }
-
     /// The package of the program whose entry is `entry`: this one where it names none.
     fn linking(entry: EngineLocation?) -> AvraPackage {
         let at? = entry else { return self }
@@ -2350,8 +2336,17 @@ impl AvraPackage {
     /// Each item of the file `file`, by its name, beside its face.
     fn faced_items(file: AvraSourceFile) -> List<AvraFacedItem> {
         let names = self.item_names(file)
-        [AvraFacedItem { item: names[at], face: f } for at, faces in self.item_faces(file) for f in faces]
+        let items = self.item_faces(file)
+        let methods = methods_in_order(
+            names,
+            items.map((faces) -> faces.flat_map(it.methods()).map(it.name)),
+        )
+        [AvraFacedItem { item: names[at], face: f, methods: methods[at] } for at, faces in items for f in faces]
     }
+
+    /// Where the item `item` of the file `file` stands among its items, a method where its impl does: the first where none is
+    /// known so.
+    fn item_place(file: AvraSourceFile, item: AvraItemName) -> int { self.faced_items(file).find_index((i) -> i.item == item || i.methods.contains(item)) ?? 0 }
 
     /// Each item of the file `file` as a definition of its own, an impl's each method one: the file cut once for every
     /// definition it holds.
@@ -2360,7 +2355,16 @@ impl AvraPackage {
         let names = self.item_names(file)
         mut out: Map<AvraItemName, AvraDefinition> = {}
         let text = self.text(file)
-        for at, p in self.pieces(file) { for n, d in piece_definitions(text, p, names[at]) { out.set(n, d) } }
+        let pieces = self.pieces(file)
+        let cuts = pieces.map((p) -> methods_cut(p.tree))
+        let methods = methods_in_order(names, cuts.map((c) -> c?.methods?.map(it.name) ?? []))
+        for at, p in pieces {
+            if cuts[at] == null {
+                out.set(names[at], definition_of(text, [p]))
+            } else {
+                for k, d in method_definitions(text, p, cuts[at]!) { out.set(methods[at][k], d) }
+            }
+        }
         out
     }
 
@@ -2573,51 +2577,34 @@ export fn laid_end_to_end(texts: List<string>, froms: List<int>) -> AvraDefiniti
     AvraDefinition { texts: texts, segments: segments }
 }
 
-/// The definitions the piece `p` of the file written `text` holds, `name` what the piece is known by: each method of an
-/// impl alone under the impl's header, known by its name beside the impl's; any other piece whole.
-fn piece_definitions(text: string, p: SyntaxPiece, name: AvraItemName) -> Map<
-    AvraItemName,
-    AvraDefinition,
-> {
-    mut out: Map<AvraItemName, AvraDefinition> = {}
-    let cut? = methods_cut(p.tree) else {
-        out.set(name, definition_of(text, [p]))
-        return out
-    }
+/// The definitions of the impl the piece `p` of the file written `text` holds, cut as `cut`: each method alone under the
+/// impl's header, in order.
+fn method_definitions(text: string, p: SyntaxPiece, cut: AvraMethodCut) -> List<AvraDefinition> {
     let piece = piece_text(text, p)
     let header = piece.substring(0, cut.opens + 1)
-    for m in cut.methods {
-        let body = piece.substring(m.span.from, m.span.to)
-        out
-            .set(
-                m.named(name),
-                AvraDefinition {
-                    texts: ["${header}\n${body}\n}"],
-                    segments: [
-                        AvraSegment { text_at: 0, file_at: p.item.from, length: header.length },
-                        AvraSegment {
-                            text_at: header.length + 1,
-                            file_at: p.item.from + m.span.from,
-                            length: body.length,
-                        },
-                        AvraSegment { text_at: header.length + body.length + 2, file_at: p.item.from + cut.closes, length: 1 },
-                    ],
-                },
-            )
-    }
-    out
+    [AvraDefinition {
+        texts: ["${header}\n${body}\n}"],
+        segments: [
+            AvraSegment { text_at: 0, file_at: p.item.from, length: header.length },
+            AvraSegment {
+                text_at: header.length + 1,
+                file_at: p.item.from + m.span.from,
+                length: body.length,
+            },
+            AvraSegment {
+                text_at: header.length + body.length + 2,
+                file_at: p.item.from + cut.closes,
+                length: 1,
+            },
+        ],
+    } for m in cut.methods for body in [piece.substring(m.span.from, m.span.to)]]
 }
 
 /// An impl's block as its methods cut it: where its two braces stand in the impl's text, and each method.
 type AvraMethodCut = { opens: int, closes: int, methods: List<AvraMethodAt> }
 
-/// A method of an impl: its written name, which it is of those its block writes under that name, and its span.
-type AvraMethodAt = { name: string, nth: int, span: AvraSpan }
-
-impl AvraMethodAt {
-    /// What it is known by in its file, the impl it stands in known by `owner`.
-    fn named(owner: AvraItemName) -> AvraItemName { owner.method(self.name, self.nth) }
-}
+/// A method of an impl: its written name, and its span.
+type AvraMethodAt = { name: string, span: AvraSpan }
 
 /// The methods of the impl the tree `t` holds: none for a tree holding anything else, or an impl writing
 /// no method.
@@ -2629,11 +2616,10 @@ fn methods_cut(t: SyntaxTree) -> AvraMethodCut? {
     let methods = block.stmt().filter((s) -> s.decl()?.fn_()?.word() != null)
     if methods.is_empty() { return null }
     let names = methods.map((s) -> s.decl()!.fn_()!.word()!.written())
-    let nths = nths_of(names)
     AvraMethodCut {
         opens: braces.from,
         closes: braces.to - 1,
-        methods: [AvraMethodAt { name: n, nth: nths[i], span: avra_span(t.span_of(methods[i].at)) } for i, n in names],
+        methods: [AvraMethodAt { name: n, span: avra_span(t.span_of(methods[i].at)) } for i, n in names],
     }
 }
 
@@ -2642,7 +2628,8 @@ fn methods_cut(t: SyntaxTree) -> AvraMethodCut? {
 fn cut_short(p: SyntaxPiece) -> bool {
     let cut? = methods_cut(p.tree) else { return false }
     let members = statements(p.tree)[0].decl()?.impl_()?.block()?.stmt() ?? []
-    members.length > cut.methods.length || cut.methods.any(it.nth > 0)
+    members.length > cut.methods.length ||
+        cut.methods.map(it.name).distinct().length < cut.methods.length
 }
 
 /// A file's pieces gathered into the definitions typed apart, by index: each piece that declares alone, then every
@@ -2663,28 +2650,17 @@ export fn loose_instance_piece(p: SyntaxPiece) -> bool {
 }
 
 /// What an item is known by in its file, wherever it stands there: what it declares, and which it is of those declaring
-/// the same — and for a method of an impl, its name and which it is of the impl's methods so named.
+/// the same — and a method of an impl, what the impl is of, its own name, and which it is of the file's methods so named.
 @Encoded
-export type AvraItemName = { declared: AvraDeclared, nth: int, member: string? = null, member_nth: int = 0 }
+export type AvraItemName = { declared: AvraDeclared, nth: int, member: string? = null }
 
-/// An item by its name, and what it offers.
-export type AvraFacedItem = { item: AvraItemName, face: AvraFace }
-
-impl AvraFacedItem {
-    /// The methods it declares, each by its name, in order: none for any item but an impl.
-    fn methods() -> List<AvraItemName> {
-        let names = self.face.methods().map(it.name)
-        let nths = nths_of(names)
-        [self.item.method(n, nths[i]) for i, n in names]
-    }
-}
+/// An item by its name, what it offers, and the methods it declares, each by its name, in order: none for any item but
+/// an impl.
+export type AvraFacedItem = { item: AvraItemName, face: AvraFace, methods: List<AvraItemName> }
 
 impl AvraItemName {
-    /// The item it stands in: the impl of a method, itself for any other.
-    fn whole() -> AvraItemName { AvraItemName { declared: self.declared, nth: self.nth } }
-
-    /// The method `name` of the impl it names, `nth` of those so named.
-    fn method(name: string, nth: int) -> AvraItemName { self with { member: name, member_nth: nth } }
+    /// The method `name` of what the impl it names is of, `nth` of the file's methods so named.
+    fn method(name: string, nth: int) -> AvraItemName { AvraItemName { declared: self.declared, nth: nth, member: name } }
 
     /// It as a reader is shown it: a method's name, else its own.
     fn shown() -> string { self.member ?? self.declared.name ?? "the file" }
@@ -2694,8 +2670,8 @@ impl AvraItemName {
 /// with one literal shape stand at sites apart while an edit inside either moves no other definition's sites.
 fn item_salt(item: AvraItemName?) -> string {
     let named? = item else { return "" }
-    let member = if named.member == null { "" } else { ".${named.member!}#${named.member_nth}" }
-    "${named.declared.name ?? ""}#${named.nth}${member}"
+    let member = if named.member == null { "" } else { ".${named.member!}" }
+    "${named.declared.name ?? ""}${member}#${named.nth}"
 }
 
 /// A definition, as a program finds it: the package and file it stands in, its item there, and whether each fn it

@@ -4,7 +4,8 @@
 //! by itself. A name standing over a union is filled by a literal as the union is, and its members are read through the name.
 //!
 //! COST: nothing where no seat is a union; else one fit filed for each value not yet known that fills one, and one look at
-//! what a name stands over where a read of it finds no member of its own.
+//! what a name stands over where a read of it finds no member of its own. A literal beside a value of a
+//! named type costs one pass over the fills still waiting, once a file.
 use terms.{SyntaxMismatch}
 use types.{NULLABLE, UNION, SyntaxHead}
 
@@ -106,12 +107,14 @@ impl SyntaxSolving {
                 .all((m) -> self.terms.head(m)?.name() != name && self.lacked(self.terms.seen(m, null), name))
     }
 
-    /// The named types, standing over what `given` is, that the declared seat the value `root` fills awaits, filled by it or
-    /// through the joins it fills: none where no such seat waits. One walk of the fills still waiting, each value met once.
+    /// The named types, standing over what `given` is, that the declared seat the value `root` fills awaits, or a value beside
+    /// it in a join is of, filled by it or through the joins it fills: none where no such seat waits. One walk of the fills
+    /// still waiting, each value met once.
     mut fn named_awaited(root: int, given: int) -> List<int> {
         let named = self
             .expected
             .concat(self.own_parts.map((p) -> waiting(p.at, p.have, p.want)))
+            .concat(self.named_joins)
             .filter((x) -> !self.names_over(x.want, given).is_empty())
         if named.is_empty() { return [] }
         mut met = [root]
@@ -125,6 +128,23 @@ impl SyntaxSolving {
         }
         []
     }
+
+    /// Each value the value `root` fills by a fill still waiting.
+    mut fn joins_filled(root: int) -> List<int> {
+        let fills = self.pending.filter((p) -> p.constraint.mark == SyntaxMark.Fills)
+        [self.terms.root(w) for p in fills if self.sided(p.at, p.constraint.left).any((s) -> self.terms.root(s) == root) for w in self.sided(p.at, p.constraint.right)]
+            .concat([self.terms.root(l.want) for l in self.later if self.terms.root(l.have) == root])
+    }
+
+    /// Each join not known yet that a value of a named type waits to fill, with that type: one pass, before any literal
+    /// says its own.
+    mut fn names_awaited() -> List<SyntaxLater> {
+        let fills = self.pending.filter((p) -> p.constraint.mark == SyntaxMark.Fills)
+        [waiting(p.at, w, h) for p in fills for h in self.sided(p.at, p.constraint.left) if self.is_named(h) for w in self.sided(p.at, p.constraint.right) if self.terms.head(w) == null]
+    }
+
+    /// Whether the type `t` holds is a name standing over another.
+    fn is_named(t: int) -> bool { self.terms.head(t) != null && self.terms.shaped(t, null) != t }
 
     /// The literal at `e`, of slot `slot` and the type `given`, that each of the named types `named` would take: refused.
     mut fn undivided(e: int, slot: int, given: int, named: List<int>) {

@@ -14,7 +14,7 @@ syntax Mixed {
     token text { pattern: interpolated("\"") }
     token body { pattern: balanced("{", "}"), after: ["raw"] }
     rule items { shape: shape { item* } }
-    rule item { shape: shape { "raw" "{" body? "}" | "{" item* "}" | word | text | spliced } }
+    rule item { shape: shape { "raw" "{" body? "}" | "{" item* "}" | "\${" item* "}" | word | text | spliced } }
     rule spliced { shape: shape { text.begin item* (text.middle item*)* text.end } }
 }
 
@@ -25,15 +25,11 @@ fn shown(source: string) -> string { MIXED.shown(MIXED.parsed(source)) }
 
 /// The tree a whole parse of `source` with `edit` made.
 fn edited(source: string, edit: SyntaxEdit) -> string {
-    MIXED
-        .shown(
-            MIXED
-                .parsed(
-                    source.substring(0, edit.from) +
-                        edit.text +
-                        source.substring(edit.to, source.length),
-                ),
-        )
+    MIXED.shown(
+        MIXED.parsed(
+            source.substring(0, edit.from) + edit.text + source.substring(edit.to, source.length),
+        ),
+    )
 }
 
 spec "syntax — lexer modes and raw bodies, attacked" {
@@ -50,6 +46,15 @@ spec "syntax — lexer modes and raw bodies, attacked" {
         then "a mark just before the opener's second byte, and an escape at the very end, print back" {
             let sources = ["\"a\$\"", "\"a\\", "\"\$\${x}\""]
             facts({"print back": sources.all((s) -> MIXED.parsed(s).printed() == s)})
+        }
+        then "a hole's opener standing as code is a bracket the hole around it, and a body, count" {
+            facts(
+                {
+                    "in a hole": shown("\"a \${ \${x} } b\"") == "(items (item (spliced \"a \${ (item \${ (item x) }) } b\")))",
+                    "in a body": !MIXED.parsed("raw { a \${b} c } d").broken(),
+                    "left open": MIXED.parsed("raw { a \${b c } d").broken(),
+                },
+            )
         }
         then "a hundred holes deep" {
             let deep = ["\"\${" for _i in 0..100].join("") + "x" + ["}\"" for _i in 0..100].join("")
@@ -85,9 +90,9 @@ spec "syntax — lexer modes and raw bodies, attacked" {
         }
         then "every fuzzed edit to every made and broken source" {
             let differ = [e for i, s in MIXED.sources(40) for e in edits(s, i) for t in [MIXED.parsed(s)] if MIXED.shown(MIXED.reparsed(t, e)) != edited(s, e) ||
-                MIXED.reparsed(t, e).cells != MIXED
-                    .parsed(t.text.substring(0, e.from) + e.text + t.text.substring(e.to, t.text.length))
-                    .cells]
+                MIXED.reparsed(t, e).cells != MIXED.parsed(
+                    t.text.substring(0, e.from) + e.text + t.text.substring(e.to, t.text.length),
+                ).cells]
             same("${differ.length} differ", "0 differ")
         }
         then "inside a raw body" {

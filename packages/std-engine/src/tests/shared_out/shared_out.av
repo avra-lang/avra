@@ -1,0 +1,132 @@
+// What an edit owes, shared out once it is worth its cores: a list whose reader hands it to cores. Few owed are worked out by
+// the asking process alone, and nothing is forked; of many it works out as many as make them worth it, then its reader runs
+// again and hands out the rest. Either way each answer is the one a single core makes, whether the order or the walk
+// decides, and the next build finds every one of them standing. Where the other cores are at work, or one process works alone,
+// all of them are worked out here; and so they are where they took less, when they were last worked out, than a wave costs.
+use @std.engine.asks.{EngineAsk}
+use @std.engine.encoding.{Encoded}
+use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion}
+use @std.engine.parallel.{WORTH_CORES}
+use @std.engine.ran.{code_print}
+use @std.engine.store.{EnginePath, disk_store}
+use @std.io.{removed_tree, this_process}
+use @std.time.{now_ms}
+
+extern fn setenv(name: string, value: string, over: i32) -> i32
+
+extern fn unsetenv(name: string) -> i32
+
+@Encoded
+type Number = { n: int }
+
+/// How many parts the whole has: far more than are worth cores.
+const PARTS: int = 2 * WORTH_CORES
+
+fn asking(query: string, n: int) -> EngineAsk { EngineQuestion { query: query, arguments: Number { n: n }.saved() }.keyed() }
+
+fn told(e: Engine, query: string, n: int) -> int { Number.from_saved(e.asked(asking(query, n)))!.n }
+
+fn defined(query: string, run: fn(Engine, int) -> int) -> EngineDefinition {
+    EngineDefinition {
+        query: query,
+        body_print: code_print("1"),
+        input: false,
+        run: (e, a) -> Number { n: run(e, Number.from_saved(a)!.n) }.saved(),
+    }
+}
+
+/// What a part is read by: it stands in doubt where the piece under it moved, its own code as it was.
+fn part() -> EngineDefinition { defined("part", (e, i) -> 2 * told(e, "piece", i)) }
+
+/// A whole of `PARTS` parts, each over a piece: the pieces below `moved` read one input, and only the last of them answers
+/// otherwise by more than whether it is odd. The whole ran `begun` times.
+fn definitions(holds: int, moved: int, begun: Cell<int>) -> List<EngineDefinition> {
+    [
+        EngineDefinition {
+            query: "input",
+            body_print: code_print("1"),
+            input: true,
+            run: (_e, _a) -> Number { n: holds }.saved(),
+            stamp: (_e, _a) -> holds,
+        },
+        defined(
+            "piece",
+            (e, i) -> {
+                if i >= moved { return i }
+                let held = told(e, "input", 0)
+                i + if i == moved - 1 { held } else { held % 2 }
+            },
+        ),
+        part(),
+        defined(
+            "whole",
+            (e, _n) -> {
+                begun.set(begun.get() + 1)
+                if e.shares_now() {
+                    e
+                        .vouched(() -> e.worked_ahead(part(), [asking("part", i) for i in 0..PARTS], 4))
+                }
+                (0..PARTS).fold(0, (sum, i) -> sum + told(e, "part", i))
+            },
+        ) with { parallel: true },
+    ]
+}
+
+/// The build over the store at `path` once the input holds `holds`, the order deciding where `ordered`: whether its answer is
+/// the sum, how often it forked, how often the whole ran, and how many pieces the asking process worked out itself.
+fn built(
+    path: string,
+    holds: int,
+    moved: int,
+    ordered: bool,
+    idle: int = 64,
+    alone: bool = false,
+    cost: int? = null,
+) -> string {
+    let begun = Cell.new(0)
+    let e = Engine.opened(disk_store(EnginePath(path)), definitions(holds, moved, begun))
+    e.works_alone.set(alone)
+    e.cores_idle.set(() -> idle)
+    e.wave_cost.set(cost)
+    if ordered { e.by_the_order() } else { e.by_the_walk() }
+    e.resumed("w")
+    let said = told(e, "whole", 0)
+    let here = e.worked().filter(it == "piece").length
+    e.kept_frontier("w")
+    let right = said == PARTS * (PARTS - 1) + 2 * ((moved - 1) * (holds % 2) + holds)
+    "${if right { "right" } else { "WRONG ${said}" }}, forked ${e.waves.get()}, the whole ran ${begun.get()}, ${if here < moved { "not all" } else { "all" }} of them here"
+}
+
+/// This run's own directory.
+once fn run_base() -> string { "/tmp/avra-engine-shared-${this_process()}-${now_ms()}" }
+
+// four cores of its own: the budget it was handed may be lent out to the last by what runs beside it
+let _ = setenv("AVRA_WORK_AHEAD_CORES", "4", 1)
+let _ = unsetenv("AVRA_JOBS")
+for ordered in [true, false] {
+    println(if ordered { "the order decides" } else { "the walk decides" })
+    for moved in [100, PARTS] {
+        let path = "${run_base()}/${moved} ${ordered}"
+        let _ = built(path, 1, moved, ordered)
+        println(
+            "${if moved == PARTS { "all" } else { "few" }} moved: ${built(path, 3, moved, ordered)}",
+        )
+        println("asked again: ${built(path, 3, moved, ordered)}")
+    }
+}
+for alone in [false, true] {
+    let idle = if alone { 64 } else { 0 }
+    let path = "${run_base()}/idle ${idle}"
+    let _ = built(path, 1, PARTS, true, idle: idle, alone: alone)
+    println(
+        "${if alone { "one process alone" } else { "no core idle" }}: ${built(path, 3, PARTS, true, idle: idle, alone: alone)}",
+    )
+}
+for cost in [0, 1000000000000] {
+    let path = "${run_base()}/cost ${cost}"
+    let _ = built(path, 1, PARTS, true)
+    println(
+        "a wave costs ${if cost == 0 { "nothing" } else { "more" }}: ${built(path, 3, PARTS, true, cost: cost)}",
+    )
+}
+let _ = removed_tree(run_base())

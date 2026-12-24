@@ -15,13 +15,15 @@ use words.{word_of}
 const LETTERS: string = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_"
 const DIGITS: string = "0123456789"
 
-/// What a captured token is: a name, a quoted text, a package's name, a number, or one of its grammar's own literals.
+/// What a captured token is: a name, a quoted text, a package's name, a number, one of its grammar's own literals, or
+/// code of its host's, which a hole of the body holds.
 export enum SyntaxClass {
     Name
     Text
     Package
     Number
     Literal
+    Code
 }
 
 /// A terminal class: the word a grammar names it by, its class, and the bytes that make one.
@@ -39,8 +41,9 @@ fn class_rows() -> List<SyntaxClassRow> {
 
 /// The tokens a grammar in the notation reads by: the trivia between them, and its terminal classes.
 fn classes() -> List<token> {
-    [token_of("SPACE", whitespace(), true), token_of("COMMENT", line("//"), true)]
-        .concat(class_rows().map((r) -> token_of(r.word, r.pattern, false)))
+    [token_of("SPACE", whitespace(), true), token_of("COMMENT", line("//"), true)].concat(
+        class_rows().map((r) -> token_of(r.word, r.pattern, false)),
+    )
 }
 
 /// The class of a token whose kind is named `kind`: a terminal class's, else one of the grammar's literals.
@@ -220,27 +223,28 @@ impl NotationRead {
         let firsts = [i for i in 0..heads.length if heads.index_of(heads[i]) == i]
         if firsts.length == 1 && heads[0] != "" {
             let head = alts[0].items[0]
-            let rest = self
-                .factored(
-                    "${name}/0",
-                    alts.map((a) -> a with { items: a.items.drop(1) }),
-                    before.concat([head]),
-                )
+            let rest = self.factored(
+                "${name}/0",
+                alts.map((a) -> a with { items: a.items.drop(1) }),
+                before.concat([head]),
+            )
             return NotationRules {
                 rules: [rule_of(name, seq([head, SyntaxShape.Ref("${name}/0")]))].concat(rest.rules),
                 alternatives: rest.alternatives.map((a) -> a with { path: [name].concat(a.path) }),
             }
         }
-        let each = [self
-            .factored("${name}/${g}", [alts[i] for i in 0..alts.length if heads[i] == heads[f]], before) for g, f in firsts]
+        let each = [self.factored(
+            "${name}/${g}",
+            [alts[i] for i in 0..alts.length if heads[i] == heads[f]],
+            before,
+        ) for g, f in firsts]
         NotationRules {
             rules: [
                 rule_of(
                     name,
                     choice_of([SyntaxShape.Ref("${name}/${g}") for g in 0..firsts.length]),
                 ),
-            ]
-                .concat(each.flat_map(it.rules)),
+            ].concat(each.flat_map(it.rules)),
             alternatives: each.flat_map(it.alternatives).map((a) -> a with { path: [name].concat(a.path) }),
         }
     }
@@ -343,6 +347,19 @@ impl SyntaxExpansion {
             .Captured(_class, text) -> text,
             .Listed(items) -> "[${items.map(it.shown()).join(", ")}]",
             .Absent -> "_",
+        }
+    }
+
+    /// This expansion with each name captured that `code` holds the code it names.
+    fn with_code(code: Map<string, string>) -> SyntaxExpansion {
+        match self {
+            .Call(verb, args) -> .Call(verb, args.map((a) -> a.with_code(code))),
+            .Listed(items) -> .Listed(items.map((i) -> i.with_code(code))),
+            .Captured(class, text) -> match class {
+                .Name -> if code.has(text) { .Captured(.Code, code.get(text)!) } else { self }
+                .Text or .Package or .Number or .Literal or .Code -> self
+            },
+            .Absent -> self,
         }
     }
 }

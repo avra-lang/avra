@@ -1,0 +1,154 @@
+//! A PIECE WITHOUT ITS CODE: what a definition asks of a program, and which of its units each is — its own, or the one so
+//! named, never its place among them. What walks a program reads these alone, so an edit that calls what it called before
+//! moves nothing that names it.
+use @std.engine.encoding.{Encoded}
+use @std.engine.hash.{EngineHash, hash}
+use @std.ir.{Ins, hosted_symbol, rt_links}
+use features.defers.members.{LEFT}
+use items.{AvraSpan, AvraSymbol}
+use lowers.{AvraInstanceCall, AvraInstanced, AvraNameCalled, AvraPiece, AvraUnit, called_by}
+use package.{asked_by}
+
+/// A unit as a link knows it, sixteen octets long: the hash of the name its symbol spells, which no two share.
+@Encoded
+export type AvraUnitId = { of: EngineHash }
+
+/// The unit named `name`.
+export fn unit_id(name: string) -> AvraUnitId { AvraUnitId { of: hash(name.bytes()) } }
+
+/// WHICH UNIT OF ITS DEFINITION a unit is: the one of the definition's own name, where one alone is, else the one so named.
+/// Never its place among them, which a closure written in the definition moves.
+@Encoded
+export enum AvraUnitPart { Own, Named(AvraUnitId) }
+
+/// A unit without its code: which it is, the units its code calls, those it asks, whether anything in it is refused, each
+/// fn in it whose context reads are refused where a question reaches that fn, whether it calls a row of the scheduler's,
+/// the units a program that reaches it runs once its entry is done, among those it calls, and whether it is its
+/// definition's own (`AvraUnitPart`).
+@Encoded
+export type AvraUnitCalls = { id: AvraUnitId, calls: List<AvraUnitId>, asks: List<AvraUnitId>, refused: bool, untold: List<AvraSymbol> = [], waits: bool = false, leaves: List<AvraSymbol> = [], own: bool = false }
+
+/// What a definition asks of a program: the symbol declaring each fn its code asks and each instance it wants, the calls
+/// an instance of a generic makes of one, its units without their code, each fn it leaves to the host, by name, whether it is
+/// refused, and whether it breaks a law past its own types (`unheld.av`). No place in a file is part of it, so moving one
+/// moves nothing.
+@Encoded
+export type AvraPieceCalls = {
+    asks: List<AvraSymbol>,
+    wanted: List<AvraInstanced>,
+    grows: List<AvraInstanceCall>,
+    units: List<AvraUnitCalls>,
+    hosted: List<string>,
+    refused: bool,
+    astray: bool = false,
+}
+
+impl AvraUnit {
+    /// Whether its name is a declaration's own: no closure's, no default's, and nothing made to carry or to call one.
+    fn undivided() -> bool {
+        let s = self.symbol
+        s.lambdas.is_empty() &&
+            !s.value &&
+            !s.ran &&
+            s.into == null &&
+            s.defaulted == null &&
+            s.field == null &&
+            s.dispatched == null
+    }
+
+    /// It without its code, `own` where it is its definition's own.
+    fn without_code(own: bool) -> AvraUnitCalls {
+        let leaves = [a.symbol for a in self.asked if a.symbol.field == LEFT]
+        AvraUnitCalls {
+            id: unit_id(self.symbol.spelled()),
+            calls: called_by(self).concat(leaves.map(it.spelled())).distinct().map(unit_id),
+            asks: ids_asked(self.asked),
+            refused: !self.refused.is_empty(),
+            untold: self.untold.map(it.definer).distinct(),
+            waits: self.ins.any(row_waits),
+            leaves: leaves,
+            own: own,
+        }
+    }
+
+    /// It in a program a question of which reaches each fn `reaches` answers: refused at each context read such a fn owes.
+    fn owed(reaches: fn(AvraSymbol) -> bool) -> AvraUnit { self with { refused: self.refused.concat([o.said for o in self.untold if reaches(o.definer)]) } }
+}
+
+impl AvraUnitCalls {
+    /// It in a program a question of which reaches each fn `reaches` answers.
+    fn owed(reaches: fn(AvraSymbol) -> bool) -> AvraUnitCalls { self with { refused: self.refused || self.untold.any(reaches) } }
+
+    /// Which of its definition's units it is.
+    fn part() -> AvraUnitPart { if self.own { AvraUnitPart.Own } else { AvraUnitPart.Named(self.id) } }
+}
+
+/// `units` in a program a question of which reaches each fn `reaches` answers.
+export fn units_owed(units: List<AvraUnitCalls>, reaches: fn(AvraSymbol) -> bool) -> List<
+    AvraUnitCalls,
+> { if units.any(!it.untold.is_empty()) { units.map((u) -> u.owed(reaches)) } else { units } }
+
+impl AvraPiece {
+    /// The one unit of its definition's own name: none where none is, or several are.
+    fn own() -> AvraUnit? {
+        let named = self.lowered.units.filter(it.undivided())
+        if named.length == 1 { named[0] } else { null }
+    }
+
+    /// Which unit each of its units is, in order.
+    fn parts() -> List<AvraUnitPart> {
+        let alone = self.own() != null
+        self
+            .lowered
+            .units
+            .map(
+                (u) -> if alone && u.undivided() { AvraUnitPart.Own } else { AvraUnitPart.Named(unit_id(u.symbol.spelled())) },
+            )
+    }
+
+    /// The unit `part` of it, one of `parts`.
+    fn unit(part: AvraUnitPart) -> AvraUnit {
+        match part {
+            .Own -> self.own()!,
+            .Named(id) -> self.lowered.units.find(unit_id(it.symbol.spelled()) == id)!,
+        }
+    }
+
+    /// What `told` says of each of its units, by which it is, in order.
+    fn by_part<T>(told: fn(AvraUnit) -> T) -> Map<AvraUnitPart, T> {
+        let parts = self.parts()
+        mut out: Map<AvraUnitPart, T> = {}
+        for k, u in self.lowered.units { out.set(parts[k], told(u)) }
+        out
+    }
+
+    /// It in a program a question of which reaches each fn `reaches` answers.
+    fn owed(reaches: fn(AvraSymbol) -> bool) -> AvraPiece { self with { lowered: self.lowered with { units: self.lowered.units.map((u) -> u.owed(reaches)) } } }
+
+    /// What it asks, its code and its places left out.
+    fn without_code() -> AvraPieceCalls {
+        let alone = self.own() != null
+        AvraPieceCalls {
+            asks: asked_by(self).map((s) -> s.declaring()).distinct_by(it.spelled()),
+            wanted: self.wanted,
+            grows: self.calls.map((c) -> c with { span: AvraSpan { from: 0, to: 0 } }),
+            units: self.lowered.units.map((u) -> u.without_code(alone && u.undivided())),
+            hosted: self
+                .lowered
+                .hosted
+                .concat([h for u in self.lowered.units for h in u.hosted])
+                .map(it.name)
+                .distinct(),
+            refused: !self.lowered.refused.is_empty(),
+        }
+    }
+}
+
+/// The units `asked` names, each once.
+export fn ids_asked(asked: List<AvraNameCalled>) -> List<AvraUnitId> { asked.map((a) -> a.symbol.spelled()).distinct().map(unit_id) }
+
+/// Whether `i` calls a runtime row that is the scheduler's.
+export fn row_waits(i: Ins) -> bool {
+    let row? = hosted_symbol(i) else { return false }
+    rt_links(row)
+}

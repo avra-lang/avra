@@ -844,6 +844,7 @@ impl SyntaxTree {
         solving.mixed_parts_met()
         solving.wanted_in(order, typing.defaults)
         solving.settled(typing.defaults)
+        solving.named_joins = solving.names_awaited()
         // A default over arguments settles before a literal's, so a literal meets the seat its container learned.
         for e in order { solving.each(e, .Defaults, typing.defaults, (c) -> c.defaulted() == null) }
         solving.settled(typing.defaults)
@@ -1004,6 +1005,8 @@ type SyntaxSolving = {
     /// Fills of a value not yet known into a seat not yet known, or only assumed: each an edge its value flows along once
     /// the value is known, or the seat is for certain — an assumed seat is a sibling's guess and never teaches a value.
     flows: List<SyntaxLater> = [],
+    /// Joins a value of a named type waits to fill, each with that type: what a literal filling the same join is of.
+    named_joins: List<SyntaxLater> = [],
     /// Fills of a seat not yet known by a value only assumed: each seat follows its value, widened where the value widens.
     followers: List<SyntaxLater> = [],
     /// Each type parameter a read left open that its declaration gives a default.
@@ -1730,13 +1733,6 @@ impl SyntaxSolving {
         if defaults.contains(head) || head == FN || self.terms.facts.known(head) { self.missed(e, self.terms.met(given, slot)) }
     }
 
-    /// Each value the value `root` fills by a fill still waiting.
-    mut fn joins_filled(root: int) -> List<int> {
-        let fills = self.pending.filter((p) -> p.constraint.mark == SyntaxMark.Fills)
-        [self.terms.root(w) for p in fills if self.sided(p.at, p.constraint.left).any((s) -> self.terms.root(s) == root) for w in self.sided(p.at, p.constraint.right)]
-            .concat([self.terms.root(l.want) for l in self.later if self.terms.root(l.have) == root])
-    }
-
     /// The default `given` checked against the seat `slot` it meets, of its own constructor: each argument it leaves open
     /// made the seat's in its place, so what the seat names is never inferred — the rest of it still fills the seat. A fn's
     /// seat left open holds what the wanted seat marks, never the mark: a seat that may write takes a value that does not.
@@ -1758,8 +1754,8 @@ impl SyntaxSolving {
             .Right -> self.operands(e).drop(self.operands(e).length - 1),
             .Preceding -> self.near.before_of(e),
             .Inner(of, paths) -> self.inner(e, of, paths),
-            .Seat(value, _name) -> self.placed(e, value),
-            .Itself or .Written or .WrittenPart(_, _) or .Binder or .Outer(_) or .Term(_) or .Formed(_, _, _) or .Member(_, _, _) or .Applied(_, _) -> [],
+            .Seat(value, _) or .Applied(_, value) -> self.placed(e, value),
+            .Itself or .Written or .WrittenPart(_, _) or .Binder or .Outer(_) or .Term(_) or .Formed(_, _, _) or .Member(_, _, _) -> [],
         }
     }
 
@@ -2353,11 +2349,13 @@ impl SyntaxSolving {
     }
 
     /// What the type function `function` gives of each type the side `arg` stands for at node `e`, each said at the node
-    /// that holds it where the side names nodes, else at `e`.
+    /// that holds it where the side names nodes, else at `e` — one standing in a node refused already is refused with it.
     mut fn applied_over(e: int, function: string, arg: SyntaxSide) -> List<int> {
         let sides = self.sided(e, arg)
         let at = self.placed(e, arg)
-        [self.applied(if at.length == sides.length { at[i] } else { e }, function, s) for i, s in sides]
+        if at.length != sides.length { return [self.applied(e, function, s) for s in sides] }
+        let around = [self.slots[self.tree.around(n) ?? n] for n in at]
+        [if self.terms.is_refused(around[i]) { around[i] } else { self.applied(at[i], function, s) } for i, s in sides]
     }
 
     /// What the type function `function` gives of the type slot `s` at `e`: the first row whose shape agrees with it, or

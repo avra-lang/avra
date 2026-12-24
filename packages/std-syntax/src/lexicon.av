@@ -14,12 +14,9 @@ export alias SyntaxTokenId = int
 /// Whether the literal `glyph` holds a letter or an underscore: a word, not punctuation.
 export fn wordy(glyph: string) -> bool {
     let b = glyph.bytes()
-    (0..b.length)
-        .any(
-            (i) -> b.at(i) >= 97 && b.at(i) <= 122 ||
-                b.at(i) >= 65 && b.at(i) <= 90 ||
-                b.at(i) == 95,
-        )
+    (0..b.length).any(
+        (i) -> b.at(i) >= 97 && b.at(i) <= 122 || b.at(i) >= 65 && b.at(i) <= 90 || b.at(i) == 95,
+    )
 }
 
 /// The literal that closes the bracket the literal `glyph` ends by opening; none where it opens none.
@@ -53,8 +50,8 @@ export type SyntaxLexicon = {
     resumes: List<int>,
     /// Each `balanced` token: its kind, the literals it opens after and the one that closes it, and its `after` words.
     raws: List<SyntaxRaw>,
-    /// The literals that open and close a bracket inside a text's hole, which the hole counts: -1 where none is.
-    nest: SyntaxTokenId,
+    /// The literals that open a bracket a text's hole counts, and the one that closes it: -1 where none does.
+    nests: List<SyntaxTokenId>,
     close: SyntaxTokenId,
     /// Which kinds do anything to the holes of an interpolated text — open, end, or count as their brackets.
     touches_holes: List<bool>,
@@ -99,7 +96,7 @@ export fn lexicon(lang: syntax) -> SyntaxLexicon {
     let rows = lang.kind_rows()
     let patterns = rows.map(it.pattern)
     let marks = lang.tokens.flat_map((t) -> hole_marks(t.pattern))
-    let nest = literals.index_of(marks.first() ?? "")
+    let nests = openers_of(marks.first() ?? "", literals)
     let close = literals.index_of(marks.last() ?? "")
     let openers = [k for k in 0..rows.length if rows[k].role.opens()]
     let opener = (j: int) -> openers.filter(it <= j).last() ?? -1
@@ -112,16 +109,15 @@ export fn lexicon(lang: syntax) -> SyntaxLexicon {
         roles: rows.map(it.role),
         dfa: automaton(
             patterns,
-            [rows.map(!it.role.after_hole())]
-                .concat(
-                    [[!rows[j].role.after_hole() || opener(j) == o for j in 0..rows.length] for o in openers],
-                ),
+            [rows.map(!it.role.after_hole())].concat(
+                [[!rows[j].role.after_hole() || opener(j) == o for j in 0..rows.length] for o in openers],
+            ),
         ),
         resumes: [2 + (openers.find_index(it == k) ?? -1) for k in 0..rows.length],
         raws: [r! for k in 0..rows.length for r in [raw_of(k, rows[k], literals)] if r != null],
-        nest: nest,
+        nests: nests,
         close: close,
-        touches_holes: [!rows[k].role.plain() || k == nest || k == close for k in 0..rows.length],
+        touches_holes: [!rows[k].role.plain() || nests.contains(k) || k == close for k in 0..rows.length],
     }
 }
 
@@ -175,8 +171,20 @@ fn texts(p: SyntaxPattern) -> List<SyntaxPattern>? {
     }
 }
 
-/// A `balanced` token by its kind: the literal opening it, the one closing it, and the words it stands after.
-export type SyntaxRaw = { kind: SyntaxTokenId, open: SyntaxTokenId, close: SyntaxTokenId, after: List<SyntaxTokenId> }
+/// The literals the closer of `bracket` ends: `bracket`, and each literal ending in it, as a hole's `\${` does in `{`.
+fn openers_of(bracket: string, literals: List<string>) -> List<SyntaxTokenId> {
+    if bracket == "" { [] } else { [k for k in 0..literals.length if literals[k].ends_with(bracket)] }
+}
+
+/// A `balanced` token by its kind: the literal opening it, the one closing it, those a closer inside it ends, and the
+/// words it stands after.
+export type SyntaxRaw = {
+    kind: SyntaxTokenId,
+    open: SyntaxTokenId,
+    close: SyntaxTokenId,
+    nests: List<SyntaxTokenId>,
+    after: List<SyntaxTokenId>,
+}
 
 /// The `balanced` token kind `k`'s row is, its literals found among `literals`; none for any other row.
 fn raw_of(k: SyntaxTokenId, row: SyntaxKindRow, literals: List<string>) -> SyntaxRaw? {
@@ -185,6 +193,7 @@ fn raw_of(k: SyntaxTokenId, row: SyntaxKindRow, literals: List<string>) -> Synta
             kind: k,
             open: literals.index_of(open),
             close: literals.index_of(close),
+            nests: openers_of(open, literals),
             after: row.after.map((w) -> literals.index_of(w)),
         },
         _ -> null,
@@ -306,7 +315,7 @@ impl SyntaxLexicon {
                 if inside >= 0 && !closes {
                     nesting = nesting +
                         when {
-                            kind == raws[inside].open -> 1
+                            raws[inside].nests.contains(kind) -> 1
                             kind == raws[inside].close -> -1
                             _ -> 0
                         }
@@ -349,7 +358,7 @@ impl SyntaxLexicon {
         }
         let open? = holes.last() else { return holes }
         let inside = holes.take(holes.length - 1)
-        if kind == self.nest { return inside.concat([open with { depth: open.depth + 1 }]) }
+        if self.nests.contains(kind) { return inside.concat([open with { depth: open.depth + 1 }]) }
         if kind != self.close { return holes }
         if open.depth == 0 { inside } else { inside.concat([open with { depth: open.depth - 1 }]) }
     }
@@ -521,11 +530,10 @@ impl syntax {
         for t in self.tokens {
             let classes = run_classes(t.pattern)
             if !classes.is_empty() {
-                runs
-                    .set(
-                        t.name,
-                        [k for k in 0..literals.length if runs_over(literals[k].bytes(), classes[0], classes[1])],
-                    )
+                runs.set(
+                    t.name,
+                    [k for k in 0..literals.length if runs_over(literals[k].bytes(), classes[0], classes[1])],
+                )
             }
         }
         runs

@@ -71,6 +71,16 @@ impl Engine {
         !graph.stands_now(place)
     }
 
+    /// What the question known as `key` waits for, settled by its reads alone and nothing worked out: the first under it that is
+    /// gone or held nowhere, itself among them; none where it stands.
+    fn waits_for(key: EngineHash) -> EngineHash? {
+        let graph = self.graph.get()
+        let place? = graph.place_of(key) else { return key }
+        let gone = if self.settling_begun(place) { self.settled_down(place, by_reads: true) } else { null }
+        if gone != null { return graph.key_at(gone!) }
+        if graph.stands_now(place) { null } else { key }
+    }
+
     /// Whether what `q` answers is held here, what an edit put in doubt settled first.
     fn held_here(q: EngineAsk) -> bool {
         let was = ran_aside()
@@ -148,18 +158,28 @@ impl Engine {
 
     /// Whether `place` stands, settled by its reads where it is suspect: each, in order, settled or asked, until one
     /// answers otherwise than it did. One met again while it is settled is on a cycle, which its traces answer for. Those
-    /// being settled are a list, each over the one that read it, so a long chain of reads takes no stack.
+    /// being settled are a list, each over the one that read it, so a long chain of reads takes no stack. Where one of them
+    /// `hands_out` its reads and there are cores for them, it is settled no further, and is gone.
     fn settled_at(place: int) -> bool {
         let graph = self.graph.get()
         if !self.settling_begun(place) { return graph.stands(place) }
-        if !self.cpu_timed.get() { return self.settled_down(place) }
-        self.step(SETTLED, () -> self.settled_down(place))
+        if !self.cpu_timed.get() { return self.settled_whole(place) }
+        self.step(SETTLED, () -> self.settled_whole(place))
     }
 
     /// `place`, marked as being settled, settled by its reads: whether it stands.
-    fn settled_down(place: int) -> bool {
+    fn settled_whole(place: int) -> bool {
+        let _ = self.settled_down(place, by_reads: false)
+        self.graph.get().stands(place)
+    }
+
+    /// `place`, marked as being settled, settled by its reads. Settled `by_reads` alone, none is asked: it ends at the first under
+    /// it that is gone, which it answers.
+    fn settled_down(place: int, by_reads: bool) -> int? {
         let graph = self.graph.get()
         let opened = Cell.new([place])
+        // how many of those open, from the first, are known not to hand out what they read
+        mut alone = 0
         mut open = [place]
         mut taken = [0]
         // how often a place that stood had stopped when each was opened
@@ -183,6 +203,7 @@ impl Engine {
                 let _ = open.pop()
                 let _ = taken.pop()
                 let _ = since.pop()
+                if alone > open.length { alone = open.length }
                 continue
             }
             graph.edges_walked(1)
@@ -196,16 +217,32 @@ impl Engine {
                 continue
             }
             if !graph.stands(read) {
+                if by_reads { return read }
                 // whoever hands it out makes it: what rests on it stays in doubt till then
-                if self.handed_out(read) { return false }
+                if self.handed_out(read) { return null }
+                if self.worth_cores() {
+                    let sharing = self.sharing_among(open, alone)
+                    if sharing != null && self.shares_by_now() {
+                        for p in open.drop(sharing! + 1) { graph.settling.drop(p) }
+                        open = open.take(sharing! + 1)
+                        taken = taken.take(sharing! + 1)
+                        since = since.take(sharing! + 1)
+                        graph.lost(open[sharing!])
+                        continue
+                    }
+                    alone = sharing ?? open.length
+                }
                 let key = graph.key_at(read)
                 if !self.checked_now.get().has(key) && self.open_at(key) == null { self.asked_whole(key) }
                 if !graph.stands(read) { graph.lost(at) }
             }
             taken.set(top, next + 1)
         }
-        graph.stands(place)
+        null
     }
+
+    /// Which of `open`, from the one at `from` on, first hands out what it reads; none where none does.
+    fn sharing_among(open: List<int>, from: int) -> int? { (from..open.length).find((i) -> self.hands_out(open[i])) }
 
     /// Whether `place` is suspect and its reads may say it stands, marked as being settled. One whose reads alone do not say
     /// is gone, and so is one whose code moved: what it read then may be nothing it reads now, so none of it is asked.

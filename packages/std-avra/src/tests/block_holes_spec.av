@@ -1,0 +1,84 @@
+// A hole in a block word's body stands where its grammar reads a name, and is code of the file the block stands in.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.test.{same}
+use package.{AvraPackage, AvraSources}
+
+/// A module declaring block words: a pair, and a run of names.
+const WORDS: string = "export type Eq = { col: string, value: int }\n\nexport fn eq(col: string, value: int) -> Eq { Eq { col: col, value: value } }\n\nexport grammar cond { written = c:NAME \"=\" v:NAME -> eq(c, v) }\n\nexport fn all(xs: List<int>) -> List<int> { xs }\n\nexport grammar run { written = x:NAME ( \",\" x:NAME )* -> all(x) }\n\nexport fn told(s: string) -> string { s }\n\nexport grammar tell { written = s:STRING -> told(s) }\n"
+
+/// What the last line of a file writing `line` beside a fn `f` and an int `n` means, then what typing the file says.
+fn meant(line: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    let me = AvraPackage { name: "p" }
+    let at = EnginePlace.Package("p")
+    ctx.engine.buffered(
+        at.at("src/a.av"),
+        "use w.b.{cond, run, tell}\n\nconst n: int = 7\n\nfn f(x: int) -> int { x }\n\nfn eq(x: int) -> int { x }\n\n${line}\n",
+    )
+    ctx.engine.buffered(at.at("src/w/b.av"), WORDS)
+    me.list(AvraSources { root: "src", paths: ["src/a.av", "src/w/b.av"] })
+    if me.read(source_at("src/a.av")).broken { return "broken" }
+    let t = me.meant(source_at("src/a.av")).tree
+    "${t.text_of(t.root()).trim().split("\n").last()!} / ${me.mistyped(source_at("src/a.av")).map(it.voice.said).join(" | ")}"
+}
+
+spec "blocks — a hole in the body" {
+    then "is the action's argument, its code in the block's file" {
+        same(
+            meant("export const q = cond { id = \${n + 1} }"),
+            "export const q = (p.w.b.eq(\"id\", (n + 1))) / ",
+        )
+    }
+    then "is typed by the seat it fills" {
+        same(
+            meant("export const q = cond { id = \${\"no\"} }").split(" / ")[0],
+            "export const q = (p.w.b.eq(\"id\", (\"no\")))",
+        )
+    }
+    then "a value of another type in its seat is refused" {
+        same(
+            meant("export const q = cond { id = \${\"no\"} }").split(" / ")[1],
+            "this is `string`, and `int` is wanted here — the two cannot be one",
+        )
+    }
+    then "holds a call the block's file reads, whatever the grammar's own fns are named" {
+        same(
+            meant("export const q = cond { id = \${eq(f(n))} }"),
+            "export const q = (p.w.b.eq(\"id\", (eq(f(n))))) / ",
+        )
+    }
+    then "holds braces and a text with a hole of its own" {
+        same(
+            meant("export const q = cond { id = \${{ \"}\${n}\".length }} }"),
+            "export const q = (p.w.b.eq(\"id\", ({ \"}\${n}\".length }))) / ",
+        )
+    }
+    then "each of a run fills one of its list" {
+        same(
+            meant("export const q = run { \${n}, \${f(2)}, \${3} }"),
+            "export const q = (p.w.b.all([(n), (f(2)), (3)])) / ",
+        )
+    }
+    then "is a pipe read as the call it feeds" {
+        same(
+            meant("export const q = run { \${n |> f} }"),
+            "export const q = (p.w.b.all([( f(n))])) / ",
+        )
+    }
+    then "in a quoted text the body captures is that text's own" {
+        same(
+            meant("export const q = tell { \"a \${n}\" }"),
+            "export const q = (p.w.b.told(\"a \${n}\")) / ",
+        )
+    }
+    then "where the grammar reads no name leaves the block unread" {
+        same(
+            "${meant("export const q = tell { \${n} }").starts_with("export const q = tell {")}",
+            "true",
+        )
+    }
+    then "that never closes leaves the file broken" { same(meant("export const q = run { \${n }"), "broken") }
+}

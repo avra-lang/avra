@@ -11,8 +11,9 @@
 use @std.engine.drafts.{drafts_standing}
 use @std.engine.store.{EngineStore}
 use @std.io.{this_process}
-use @std.process.at_once.{jobs_given, jobs_taken}
+use @std.process.at_once.{cores_at_once, cores_here, enough_idle, jobs_given, jobs_taken}
 use @std.process.spent.{memory_live}
+use @std.time.{now_ns}
 
 impl Engine {
     /// The answers to `questions`, each of the query `of` defines, worked out ahead across up to `cores` processes, then read in order.
@@ -22,20 +23,21 @@ impl Engine {
     }
 
     /// `questions`, each of the query `of` defines, worked out ahead, in the order given, across up to `cores` processes — as many as the machine's
-    /// budget lends — so asking any of them after finds it worked out. Only what does not stand is handed out, each
-    /// once, and nothing forks for fewer than two: a warm build forks nothing. One that stands is held from here on, so
+    /// budget lends — so asking any of them after finds it worked out. Only
+    /// what may not stand (`unsettled`) is handed out, each once, and nothing forks for fewer than two: a warm build forks nothing. One that stands is held from here on, so
     /// it is looked at once. Largest first is the caller's order to give. EACH IS ONE THE ASKER READS: it is read back
     /// here, so the asking process holds it and its frontier keeps it. An answer worked out ahead that nothing read would be
     /// let go by the next compaction, and worked out again after it. A core holding `room` octets more than it began with
-    /// takes no more.
+    /// takes no more. A list shorter than a wave costs (`worth_wave`) is left to who asks each.
     fn worked_ahead(of: EngineDefinition, questions: List<EngineAsk>, cores: int, room: int = CORE_ROOM) {
         let was = ran_aside()
         defer ran_again(was)
         self.defined(of)
-        let open = questions.distinct_by(it.key.spelled()).filter((q) -> !self.stands(q))
+        let open = self.unsettled(questions.distinct_by(it.key.spelled()), (q) -> q)
         let wanted = [cores, open.length].min()! - 1
         // a refused place to draft ends the run here: said once, not by each core, and with none of the machine's budget taken
-        if wanted > 0 { let _ = drafts_standing() }
+        if wanted <= 0 || !self.worth_wave(open, wanted + 1) { return }
+        let _ = drafts_standing()
         let lent = jobs_taken(wanted)
         if lent > 0 {
             mut left = open
@@ -48,10 +50,115 @@ impl Engine {
         jobs_given(lent)
     }
 
+    /// Whether so many questions were worked out in this process that a list of others is worth its cores: counted, never timed.
+    fn worth_cores() -> bool { !self.works_alone.get() && self.done.get().length >= WORTH_CORES }
+
+    /// Whether a list is to be shared out now: worth its cores, and enough of them idle as it is asked. ASKED AT EACH LIST, so a
+    /// build begun alone keeps to itself once others came, and one begun beside others shares once they ended. Its answers are
+    /// the same either way.
+    fn shares_now() -> bool {
+        let was = ran_aside()
+        defer ran_again(was)
+        self.worth_cores() && enough_idle(self.idle(), cores_here()) && cores_at_once() > 1
+    }
+
+    /// `shares_now` for one that goes from question to question: the machine is looked at once in `LOOK_EACH` worked out, and
+    /// between two looks nothing is shared.
+    fn shares_by_now() -> bool {
+        let done = self.done.get().length
+        if done < self.idle_asked.get() + LOOK_EACH { return false }
+        self.idle_asked.set(done)
+        self.shares_now()
+    }
+
+    /// How many processes may take from a list that one works out alone where it is not shared: this one, and as many more as
+    /// stand idle. A list that is handed out whatever the machine does is not bound by it: what runs beside the build for a
+    /// moment would hold one long wave to fewer cores till its end.
+    fn cores_spare() -> int {
+        let was = ran_aside()
+        defer ran_again(was)
+        if self.shares_now() { [cores_at_once(), self.idle() + 1].min()! } else { 1 }
+    }
+
+    /// How many cores stand idle at this moment.
+    fn idle() -> int {
+        let asked = self.cores_idle.get()
+        asked()
+    }
+
+    /// Which of `items` are to be handed out, each asked for by `asked`. Where they are shared, one in doubt is settled by its
+    /// reads alone and nothing is worked out for it: what still stands is no core's to settle again, and what waits for more
+    /// is left to the core that takes it.
+    fn unsettled<T>(items: List<T>, asked: fn(T) -> EngineAsk) -> List<T> {
+        let was = ran_aside()
+        defer ran_again(was)
+        let shared = self.shares_now()
+        items
+            .filter(
+                (i) -> {
+                    // what is asked for is code of who calls, so it is noted
+                    ran_again(was)
+                    let q = asked(i)
+                    let _ = ran_aside()
+                    if shared { self.waits_for(q.key) != null } else { !self.stands(q) }
+                },
+            )
+    }
+
+    /// Whether `owed`, shared by `cores` processes, is thought to spare more than a wave costs: by how long what each waits for took
+    /// when it was last worked out, one that several wait for told once. What no process timed is thought long, and so is all
+    /// before a first wave was timed here.
+    fn worth_wave(owed: List<EngineAsk>, cores: int) -> bool {
+        let cost? = self.wave_cost.get() else { return true }
+        mut told: Set<EngineHash> = Set.new()
+        mut spared = 0
+        for q in owed {
+            let waits = self.waits_for(q.key) ?? q.key
+            if told.has(waits) { continue }
+            told.add(waits)
+            let micros? = self.trace_last(waits)?.micros else { return true }
+            spared = spared + micros * (cores - 1) / cores
+            if spared > cost { return true }
+        }
+        false
+    }
+
+    /// `micros`, what a wave cost here beside what its cores worked, told: the least of them is what one costs.
+    fn wave_told(micros: int) { self.wave_cost.set([self.wave_cost.get() ?? micros, micros].min()!) }
+
+    /// The trace of `key` that stands with every octet it answers by; none where its body hands what it reads to cores now, so it
+    /// runs and hands them out.
+    fn trace_kept_whole(key: EngineHash, definition: EngineDefinition) -> EngineTrace? {
+        if definition.parallel && self.shares_now() { return null }
+        self.trace_holding(key, (t) -> self.held_as(key, t) || self.unbroken(t))
+    }
+
+    /// Whether the body of what stands at `place` hands what it reads to cores: where it `shares_by_now` it runs again, rather
+    /// than have a read of it worked out here.
+    fn hands_out(place: int) -> bool { self.definition_at(place)?.parallel ?? false }
+
+    /// Whether the order gave way to the walk, for there are cores for what is owed: the walk comes to whoever hands it to them.
+    fn way_given() -> bool {
+        if !self.worth_cores() || !self.shares_by_now() { return false }
+        self.graph.get().way_given(true)
+    }
+
+    /// Whether `place`, which reads what is owed at `read`, is gone rather than have it worked out here: it hands it to cores.
+    fn left_to_cores(place: int, read: int) -> bool {
+        let graph = self.graph.get()
+        if !self.worth_cores() ||
+            !graph.owed.told(read) ||
+            !self.hands_out(place) ||
+            !self.shares_by_now() { return false }
+        graph.lost(place)
+        true
+    }
+
     /// The first of `questions` worked out by `cores` forked processes, into the store, until each holds `room` octets more
     /// than it began with: how many. All of them where nothing could be forked or no core lived to take one, left to who
     /// asks each.
     fn worked_across(questions: List<EngineAsk>, cores: int, room: int) -> int {
+        let began = now_ns()
         let wave = self.waves.get()
         self.waves.set(wave + 1)
         self.traces_told()
@@ -64,19 +171,20 @@ impl Engine {
         if core < cores {
             self.work_forked()
             self.step(CORE_SEGMENT, () -> self.store.forked())
-            let began = memory_live()
+            let held = memory_live()
             let unkept = self.store.unkept()
             mut turn = avra_cores_claimed(group)
             while turn < questions.length {
                 let _ = self.answer_of(questions[turn])
                 // what the store refused this core no other process reads: it leaves, and works no more in vain
-                let ends = memory_live() - began > room || self.store.unkept() > unkept
+                let ends = memory_live() - held > room || self.store.unkept() > unkept
                 turn = if ends { questions.length } else { avra_cores_claimed(group) }
             }
             self.traces_told()
             self.work_left(core_work(process, wave, core))
             let _ = avra_cores_leave(group, core, 0, 0)
         }
+        let handed = now_ns()
         self
             .waited(
                 EngineWaited.Cores,
@@ -97,12 +205,14 @@ impl Engine {
                         },
                     ),
             )
+        let ended = now_ns()
         self.step(CORES_READ_BACK, () -> self.store.refreshed())
         self
             .step(
                 CORES_JOINED,
                 () -> { for c in 0..cores { let _ = self.work_joined(core_work(process, wave, c)) } },
             )
+        self.wave_told((handed - began + now_ns() - ended) / 1000)
         let claimed = avra_cores_claimed(group)
         if claimed == 0 { questions.length } else { [claimed, questions.length].min()! }
     }
@@ -131,6 +241,13 @@ const CORE_SEGMENT: string = "a core's store segment opened"
 const CORES_READ_BACK: string = "the cores' answers read back"
 
 const CORES_JOINED: string = "the cores' work folded in"
+
+/// How many questions one process works out before others are worth cores: what most edits owe is fewer, and is done sooner
+/// than cores are begun.
+export const WORTH_CORES: int = 6000
+
+/// How many questions are worked out between two looks at what the machine has idle: a look costs some ten microseconds.
+const LOOK_EACH: int = 64
 
 /// The octets a core may come to hold beyond what it began with: with a core on each of eight processors, 1 GB.
 const CORE_ROOM: int = 134217728

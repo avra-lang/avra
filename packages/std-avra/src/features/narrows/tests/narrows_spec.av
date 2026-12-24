@@ -1,0 +1,101 @@
+// What a pattern naming a type is held to: a `dyn` that is there, a type an impl puts in its box, and an arm for the rest.
+use @std.test.{same}
+use tests.prelude_support.{prelude_built}
+use types.{mistyped_in}
+
+/// Two traits, a type of each, a type of none, and a generic one of the first.
+const SHAPES: string = "trait Shape {\n    fn area() -> int\n}\ntrait Other {\n    fn o() -> int\n}\ntype Sq = { s: int }\ntype Dot = { n: int }\ntype Held<T> = { held: T }\nimpl Shape for Sq {\n    fn area() -> int { self.s }\n}\nimpl Shape for Held<T> {\n    fn area() -> int { 1 }\n}\nimpl Other for Dot {\n    fn o() -> int { self.n }\n}\n"
+
+/// What typing says of the fn `f<T>` over `x` of the type `of` matching `arms`, each at the text it stands at.
+fn over(of: string, arms: string) -> string {
+    let text = "${SHAPES}fn f<T>(x: ${of}, t: T) -> int { match x { ${arms} } }"
+    let found = mistyped_in(text)
+        .map((s) -> "${text.substring(s.span.from, s.span.to)}: ${s.voice.kind?.word ?? s.voice.said}")
+        .join(" / ")
+    if found == "" { "none" } else { found }
+}
+
+spec "narrows — a type asked of a `dyn`" {
+    then "binds the name to the type asked, a generic one's instance too" { same(over("dyn Shape", "q: Sq -> q.s, h: Held<int> -> h.held, _ -> 0"), "none") }
+    then "inside a payload, and with a guard" {
+        same(
+            over(
+                "Result<dyn Shape, string>",
+                ".Ok(q: Sq) if q.s > 1 -> q.s, .Ok(_) -> 1, .Err(_) -> 2",
+            ),
+            "none",
+        )
+    }
+    then "a value that is no `dyn` is matched by its own shape" { same(over("Sq", "q: Sq -> q.s, _ -> 0"), "q: Sq: narrows.plain") }
+    then "one that may be absent is taken first" {
+        same(
+            "${over("dyn Shape?", "q: Sq -> q.s, _ -> 0")} | ${over("dyn Shape?", "v? -> v.area(), null -> 0")}",
+            "q: Sq: narrows.absent | none",
+        )
+    }
+    then "a type with no impl of the trait is in no box of it" { same(over("dyn Shape", "d: Dot -> d.n, _ -> 0"), "Dot: narrows.unboxed") }
+    then "a name nothing declares is told as that alone" {
+        same("${over("dyn Shape", "n: Nope -> 1, _ -> 0").contains("narrows")}", "false")
+    }
+    then "a box, a nullable and a type parameter are none a box holds" {
+        same(
+            [
+                over("dyn Shape", "d: dyn Shape -> 1, _ -> 0"),
+                over("dyn Shape", "q: Sq? -> 1, _ -> 0"),
+                over("dyn Shape", "p: T -> 1, _ -> 0"),
+            ].join(" | "),
+            "dyn Shape: narrows.target | Sq?: narrows.target | T: narrows.target",
+        )
+    }
+}
+
+spec "narrows — a type and a trait another package declares" {
+    then "are asked as one's own are" {
+        same(
+            prelude_built(
+                "use @q.shapes.{Shape, Sq}\nfn f(x: dyn Shape) -> int { match x { q: Sq -> q.s, _ -> 0 } }\nf(Sq { s: 3 })",
+                {
+                    "@q.shapes": "export trait Shape {\n    fn area() -> int\n}\nexport type Sq = { s: int }\nimpl Shape for Sq {\n    fn area() -> int { self.s }\n}\n",
+                },
+            )
+                .refused
+                .map(it.voice.said)
+                .join(" / "),
+            "",
+        )
+    }
+}
+
+spec "narrows — a box may hold any type" {
+    then "so arms that name types alone leave some value with none" {
+        same(
+            "${over("dyn Shape", "q: Sq -> q.s, h: Held<int> -> 1").contains("arms.missed")}",
+            "true",
+        )
+    }
+    then "and a second arm of one type takes nothing, where one of another instance does" {
+        same(
+            "${over("dyn Shape", "q: Sq -> 1, r: Sq -> 2, _ -> 0") == "none"} ${over("dyn Shape", "a: Held<int> -> 1, b: Held<string> -> 2, _ -> 0")}",
+            "false none",
+        )
+    }
+}
+
+spec "narrows — a name bound to a type" {
+    then "is a binder's, though a const of its name stands beside it" {
+        same(
+            mistyped_in(
+                "${SHAPES}const q: int = 3\nfn f(x: dyn Shape) -> int { match x { q: Sq -> q.s, _ -> 0 } }",
+            )
+                .map(it.voice.said)
+                .join(" / "),
+            "",
+        )
+    }
+    then "is bound once in a pattern, and alike in each alternative" {
+        same(
+            over("Result<dyn Shape, dyn Shape>", ".Ok(q: Sq) or .Err(q: Held<int>) -> 1, _ -> 0"),
+            "q: patterns.alternative_types",
+        )
+    }
+}

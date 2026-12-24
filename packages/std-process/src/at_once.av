@@ -6,6 +6,9 @@ use @std.text.{parse_int}
 
 extern fn avra_cores_online() -> int
 
+/// The mean of the tasks that ran, over the last minute, in `load`: how many means it told, `n` asked for.
+extern fn getloadavg(mut load: f64, n: i32) -> i32
+
 /// HOW MANY PROCESSES MAY RUN AT ONCE, the one count every fork site asks: one under
 /// `AVRA_WORK_AHEAD_OFF`, `AVRA_WORK_AHEAD_CORES` where said, else the machine's cores, no more
 /// than its available memory holds a slot of `AVRA_SLOT_MB` for.
@@ -14,6 +17,50 @@ export fn processes_at_once() -> int { at_once_of(process_settings().debug.slot_
 /// HOW MANY FORKED CORES MAY WORK AT ONCE, as `processes_at_once` says it of whole processes: a core shares all its parent
 /// holds, so it is priced at what it writes of its own, `AVRA_CORE_MB`.
 export fn cores_at_once() -> int { at_once_of(process_settings().debug.core_mb) }
+
+/// Whether one process works alone here, whatever else the machine does: told so, or on a machine of one core.
+export fn works_alone() -> bool {
+    let s = process_settings().debug
+    // LICENSED input.work_ahead: the machine's cores decide how many processes work, never an answer
+    processes_held(s.work_ahead_off, s.work_ahead_cores, avra_cores_online(), null) < 2
+}
+
+/// HOW MANY CORES THE MACHINE HAS IDLE AT THIS MOMENT, whoever keeps the others at work: all but this process's own where a
+/// count is told; none where the machine does not say.
+export fn cores_idle() -> int {
+    let s = process_settings().debug
+    // LICENSED input.work_ahead: the machine's load decides how many processes work, never an answer
+    if s.work_ahead_cores != null { return idle_among(s.work_ahead_cores!, 1) }
+    idle_among(avra_cores_online(), running_of(text_at("/proc/loadavg") ?? "") ?? mean_load())
+}
+
+/// How many of `cores` are idle where `running` tasks run, the asking one among them; none where that is not known.
+export fn idle_among(cores: int, running: int?) -> int { [cores - [running ?? cores, 1].max()!, 0].max()! }
+
+/// The mean of the tasks that ran over the last minute, a part of one counted whole: what a Mac says of its load. Absent
+/// where the machine tells none.
+export fn mean_load() -> int? {
+    // LICENSED input.work_ahead: the machine's load decides how many processes work, never an answer
+    mut load = 0.0
+    if getloadavg(load, 1) < 1 { return null }
+    match load.ceil() { .Ok(n) -> n, .Err(_) -> null }
+}
+
+/// The cores this process may ever have: those told, else the machine's.
+export fn cores_here() -> int {
+    // LICENSED input.work_ahead: the machine's cores decide how many processes work, never an answer
+    process_settings().debug.work_ahead_cores ?? avra_cores_online()
+}
+
+/// How many tasks run as `/proc/loadavg` says it, the asking one among them; absent where it says nothing.
+export fn running_of(said: string) -> int? {
+    let tasks? = said.split(" ").drop(3).first() else { return null }
+    parse_int(tasks.split("/").first() ?? "")
+}
+
+/// Whether `idle` of `cores` are enough to share work out: half of them. A core shared to costs more than one that works
+/// alone, so where most are at work the work stays where it is.
+export fn enough_idle(idle: int, cores: int) -> bool { idle > 0 && 2 * idle >= cores }
 
 /// How many processes that each take `slot_mb` of the machine's memory may run at once.
 fn at_once_of(slot_mb: int) -> int {

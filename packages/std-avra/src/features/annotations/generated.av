@@ -117,8 +117,6 @@ export type AvraGeneratorAsk = {
     /// The file the site stands in, as the engine spells a place: what names the declarations made of it apart from
     /// another file's.
     file: string = "",
-    /// Where the site begins in that file, so body templates carry the file's own places.
-    from: int = 0,
     /// The annotation's own arguments, as the tool hands them on after the site: one naming a declaration of its file
     /// that declaration as a generator reads it, one naming a const the literal it is, any other as written.
     arguments: List<string> = [],
@@ -173,11 +171,11 @@ impl AvraGivenFn {
 export type AvraMade = { text: string, runs: List<AvraTemplateRun> = [] }
 
 /// A text a generator made of the item `item` of a file.
-type AvraMadeText = { item: int, woven: Woven }
+type AvraMadeText = { item: AvraItemName, woven: Woven }
 
 /// Where in a companion's text as made what was made of the item `item` of its written file begins.
 @Encoded
-export type AvraAskedFrom = { from: int, item: int }
+export type AvraAskedFrom = { from: int, item: AvraItemName }
 
 /// What stands between two texts made, in the companion holding both.
 const MADE_BETWEEN: string = "\n\n"
@@ -303,11 +301,11 @@ export enum AvraAskWay { Worn, Composed, Instance, Method }
 @Encoded
 type AvraAsking = { item: AvraItemName, way: AvraAskWay, name: string }
 
-/// An ask of a file, beside the item's place there and the module the generator is taken from: an annotation's fn's, an
-/// instance's component's — what the file imports it from, else where it is declared. What it is asked with is read by the
-/// generator that wants it (`whole_ask`).
+/// An ask of a file, beside the module the generator is taken from: an annotation's fn's, an instance's component's — what
+/// the file imports it from, else where it is declared. What it is asked with is read by the generator that wants it
+/// (`whole_ask`), and where its item stands by whoever says something there (`item_place`).
 @Encoded
-type AvraItemAsk = { at: int, source: AvraModulePath, by: AvraAsking }
+type AvraItemAsk = { source: AvraModulePath, by: AvraAsking }
 
 /// A `use` a companion writes beyond its own context's imports: its refusal, and the package it names.
 @Encoded
@@ -751,20 +749,8 @@ impl AvraPackage {
             let text = self.whole_texts_at(file, i.item)!
             let written = self.signature(text, words).items.first()
             if written != null { out.set(i.item, written!.sited(text)) }
-            if i.face.methods().any(!it.marks.is_empty()) { for m in self.methods_marked(text, words) { out.set(i.item.method(m.name, m.nth), m.text) } }
+            if i.face.methods().any(!it.marks.is_empty()) { for m in self.methods_marked(text, words) { out.set(i.methods.filter(it.member == m.name)[m.nth], m.text) } }
         }
-        out
-    }
-
-    /// Where each item of the file `file` that hands its generator a place begins there, its doc first, read by one item.
-    @question
-    @by_key
-    fn places_handed(file: AvraSourceFile) -> Map<AvraItemName, int> {
-        let faced = self.faced_items(file)
-        if !faced.any(it.face.hands_place()) { return {} }
-        let items = self.read(file).items
-        mut out: Map<AvraItemName, int> = {}
-        for at, i in faced { if i.face.hands_place() { out.set(i.item, items[at].from()) } }
         out
     }
 
@@ -772,10 +758,9 @@ impl AvraPackage {
     @question
     fn whole_ask(file: AvraSourceFile, by: AvraAsking) -> AvraGeneratorAsk {
         let written = self.asking_texts_at(file, by.item)!
-        let from = if by.way == AvraAskWay.Method { 0 } else { self.places_handed_at(file, by.item) ?? 0 }
         match by.way {
             .Instance -> self.declares_asked(file, by.item.declared.name!, written),
-            .Worn or .Composed or .Method -> self.asked(file, by.way, by.item.declared.name, written, by.name, from),
+            .Worn or .Composed or .Method -> self.asked(file, by.way, by.item.declared.name, written, by.name),
         }
     }
 
@@ -863,26 +848,25 @@ impl AvraPackage {
         let s = self.surface(file)
         if s.torn { return [] }
         let items = self.faced_items(file)
-        [self.item_ask(file, at, AvraAsking { item: i.item, way: .Worn, name: n }) for at, i in items if i.face.annotated && i.face.instance == null for n in generators_named(i.face.marks) if self.generator(file, s, n)]
+        [self.item_ask(file, AvraAsking { item: i.item, way: .Worn, name: n }) for i in items if i.face.annotated && i.face.instance == null for n in generators_named(i.face.marks) if self.generator(file, s, n)]
             .concat(
-                [self.item_ask(file, at, AvraAsking { item: i.item, way: .Composed, name: n }) for at, i in items if i.face.bodied && i.face.instance == null for cs in [self.composing(file, s)] for n in self.composed_names(file, cs) if !generators_named(i.face.marks).contains(n) && self.generator(file, cs, n)],
+                [self.item_ask(file, AvraAsking { item: i.item, way: .Composed, name: n }) for i in items if i.face.bodied && i.face.instance == null for cs in [self.composing(file, s)] for n in self.composed_names(file, cs) if !generators_named(i.face.marks).contains(n) && self.generator(file, cs, n)],
             )
             .concat(
                 [AvraItemAsk {
-                    at: at,
                     source: self.instance_source(file, s, i.face.instance!),
                     by: AvraAsking { item: i.item, way: .Instance, name: DECLARES },
-                } for at, i in items if i.face.instance != null &&
+                } for i in items if i.face.instance != null &&
                     self.instances_declare(file, s, i.face.instance!) &&
                     i.face.declared.name != null],
             )
             .concat(
-                [self.item_ask(file, at, AvraAsking { item: m, way: .Method, name: n }) for at, i in items for k, m in i.methods() for n in generators_named(i.face.members[k].marks) if self.generator(file, s, n)],
+                [self.item_ask(file, AvraAsking { item: m, way: .Method, name: n }) for i in items for k, m in i.methods for n in generators_named(i.face.members[k].marks) if self.generator(file, s, n)],
             )
     }
 
-    /// The ask `by` of the item at `at` of the file `file`, its generator taken from the module its annotation's fn is.
-    fn item_ask(file: AvraSourceFile, at: int, by: AvraAsking) -> AvraItemAsk { AvraItemAsk { at: at, source: self.word_read(file, by.way == AvraAskWay.Composed, by.name).source(file), by: by } }
+    /// The ask `by` of the file `file`, its generator taken from the module its annotation's fn is.
+    fn item_ask(file: AvraSourceFile, by: AvraAsking) -> AvraItemAsk { AvraItemAsk { source: self.word_read(file, by.way == AvraAskWay.Composed, by.name).source(file), by: by } }
 
     /// Whether an instance of the component `word`, read in the file `file` whose surface is `s`, makes declarations:
     /// the component has a `declares` — or cannot be read.
@@ -1133,14 +1117,14 @@ impl AvraPackage {
         let made = self.made(file)
         if made.all(it.failure() == null) { return [] }
         let uncalled = self.annotations_refused(file).map((s) -> self.item_at(file, s.span))
-        [r for i, a in self.asks(file) if !uncalled.contains(a.at) for r in self.unmade_by(file, a, made[i])]
+        [r for i, a in self.asks(file) if made[i].failure() != null for at in [self.item_place(file, a.by.item)] if !uncalled.contains(at) for r in self.unmade_by(file, at, a.by, made[i])]
     }
 
-    /// Each refusal `made` says of the ask `a` of the file `file`: at the place it names, a method's at the item asking.
-    fn unmade_by(file: AvraSourceFile, a: AvraItemAsk, made: AvraGenerated) -> List<AvraRefusal> {
-        if made.failure() == null { return [] }
-        let from = self.read(file).items[a.at].from()
-        [if at == null { refusal_at(ITSELF, a.at, r.voice) } else { self.refused_within(ITSELF, file, at!) } for r in made.refusals(self.whole_ask(file, a.by)) for at in [if a.by.way == AvraAskWay.Method { null } else { r.placed(from) }]]
+    /// Each refusal `made` says of the ask `by` of the item at `at` of the file `file`: at the place it names, a method's at
+    /// the item asking.
+    fn unmade_by(file: AvraSourceFile, at: int, by: AvraAsking, made: AvraGenerated) -> List<AvraRefusal> {
+        let from = self.read(file).items[at].from()
+        [if said == null { refusal_at(ITSELF, at, r.voice) } else { self.refused_within(ITSELF, file, said!) } for r in made.refusals(self.whole_ask(file, by)) for said in [if by.way == AvraAskWay.Method { null } else { r.placed(from) }]]
     }
 
     /// What the annotations of the file `file` make, as one text: each declaration made, in the order its item
@@ -1242,7 +1226,7 @@ impl AvraPackage {
     fn made_apart(file: AvraSourceFile, sources: List<AvraModulePath>) -> List<AvraMadeText> {
         let made = self.made(file)
         [AvraMadeText {
-            item: a.at,
+            item: a.by.item,
             woven: self.whole_ask(file, a.by).placed(w, () -> self.site_written(file, a)).dedented(),
         } for i, a in self.asks(file) if sources.contains(a.source) for w in made[i].woven()]
     }
@@ -1808,12 +1792,12 @@ export type AvraHanded = { site: string, types: List<string>, keys: List<string>
 fn handed_read(ask: AvraGeneratorAsk) -> AvraHanded? {
     let reading = ask.reading()
     let site? = const_site(ask) ?? if ask.by_name {
-        site_named(ask.site, reading with { file: ask.file, offset: ask.from })
+        site_named(ask.site, reading with { file: ask.file })
     } else {
         site_literal(
             ask.site,
             ask.owner,
-            reading with { home: ask.home, file: ask.file, offset: ask.from, keys: ask.keys, impls: ask.reach.impls(), variants: ask.variants, rules: ask.rules },
+            reading with { home: ask.home, file: ask.file, keys: ask.keys, impls: ask.reach.impls(), variants: ask.variants, rules: ask.rules },
         )
     } else { return null }
     AvraHanded {
