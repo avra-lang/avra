@@ -1,0 +1,59 @@
+//! A LOCK OF THIS MACHINE, ASKED FOR: taken by one asker at a time, by the script of `remote/net.av`. What asking comes to is one of
+//! three, and only one of them is worth waiting for: a lock that cannot be made is never let go, so whoever waited for it
+//! would wait without end.
+use @std.time.{Duration, secs, sleep}
+use commands.children.{bounded}
+use commands.steps.{run_of}
+use remote.net.{lock_drop_script, lock_take_script}
+
+/// What asking for a lock came to.
+export enum LockAsked {
+    /// It is this process's now.
+    Taken
+    /// Another holds it, and may let it go.
+    Held
+    /// It could not be taken from anybody: the lock, and why in the host's own words.
+    Unable(why: string)
+}
+
+/// What asking for the lock at `lock` comes to: one whose process is gone, or that is older than `most` seconds, is taken.
+export fn lock_taken(lock: string, most: int) -> LockAsked {
+    let unable = (why: string) -> LockAsked.Unable("the lock ${lock} could not be taken: ${why}")
+    let asked = run_of("sh", ["-c", lock_take_script(lock, most)]) catch why -> { return unable(why) }
+    match bounded(asked) {
+        .Ok(o) -> match o.out.stdout.trim() {
+            "yes" -> .Taken,
+            "no" -> .Held,
+            _ -> unable(o.out.stderr.trim()),
+        },
+        .Err(e) -> unable(e.describe().message),
+    }
+}
+
+/// The lock at `lock` let go, where it is this process's.
+export fn lock_let_go(lock: string) {
+    let asked = run_of("sh", ["-c", lock_drop_script(lock)]) catch { return }
+    // one that stays is this process's, and the next to ask takes it once that is gone
+    let _ = bounded(asked) catch { return }
+}
+
+/// The lock at `lock` this process's, `held` said once where another has it, which is waited for and `looked` at so often. Refused
+/// where nobody could take it.
+export fn alone_at(lock: string, held: string, most: int, looked: Duration = secs(10)) -> Result<
+    bool,
+    string,
+> {
+    mut told = false
+    while true {
+        match lock_taken(lock, most) {
+            .Taken -> { return .Ok(true) },
+            .Unable(why) -> { fail why },
+            .Held -> {
+                if !told { println("    ${held}") }
+                told = true
+                sleep(looked)
+            },
+        }
+    }
+    .Ok(true)
+}

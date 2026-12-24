@@ -47,20 +47,23 @@ fn lock_guard(lock: string) -> List<string> {
         "l='${lock}'",
         "me=\"\$PPID\"",
         "exec 9>> \"\$l.guard\" || exit 1",
-        "perl -e 'use Fcntl qw(:flock); open my \$f, \">&=\", 9 or exit 1; flock(\$f, LOCK_EX) or exit 1' || exit 1",
+        "perl -e 'use Fcntl qw(:flock); open my \$f, \">&=\", 9 or die \"\$!\n\"; flock(\$f, LOCK_EX) or die \"\$!\n\"' || exit 1",
     ]
 }
 
 /// The script that says `yes` to the one asker the build lock at `lock` is taken for, and `no` to every other. One whose recorded
-/// process is gone, or that is older than `most` seconds, is taken from it.
+/// process is gone, or that is older than `most` seconds, is taken from it. Where the lock cannot be made or given its owner it
+/// says neither, and why goes to its errors.
 export fn lock_take_script(lock: string, most: int) -> string {
     lock_guard(lock)
         .concat(
             [
-                "if mkdir \"\$l\" 2>/dev/null; then record_identity \"\$l/owner\" \"\$me\"; echo yes; exit 0; fi",
+                "took() { why=\$(mkdir \"\$l\" 2>&1) || return 1; record_identity \"\$l/owner\" \"\$me\" || { rm -rf \"\$l\"; exit 1; }; echo yes; exit 0; }",
+                "took",
+                "[ -d \"\$l\" ] || { echo \"\$why\" >&2; exit 1; }",
                 "t=\$(perl -e 'print int((stat(shift))[9] // 0)' \"\$l\" 2>/dev/null)",
                 "n=\$(date +%s)",
-                "if ! still_identity \"\$l/owner\" || [ \$((n - \${t:-0})) -gt ${most} ]; then rm -rf \"\$l\"; if mkdir \"\$l\" 2>/dev/null; then record_identity \"\$l/owner\" \"\$me\"; echo yes; exit 0; fi; fi",
+                "if ! still_identity \"\$l/owner\" || [ \$((n - \${t:-0})) -gt ${most} ]; then rm -rf \"\$l\"; took; echo \"\$why\" >&2; exit 1; fi",
                 "echo no",
             ],
         )

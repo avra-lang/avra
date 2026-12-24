@@ -711,7 +711,7 @@ linked_from_any() { # <dir> <root> <names> <commit>
   t=$(mktemp -d "$TEMP/aside.XXXXXX"); trunk_aside "$4" "$t" && WARM_OVER=$t with_lock "$1/said" "$SELF" linked_line "$1" "$2" "$3"; s=$?
   emptied "$t"; return $s
 }
-. "${SELF%/*}/packs.sh"
+. "${SELF%/*}/packs.sh" || { echo "there.sh: its part packs.sh cannot be read, so it answers nothing" >&2; exit 1; }
 # What the pool holds of <commit>'s trunk unpacked in <dir>, and nothing of it laid here.
 trunk_aside() { # <commit> <dir>
   local told; told=$(packs_told "$1"); [ -n "$told" ] && [ "$(free_mb)" -ge $(($(lacked_mb "$told") * 5 / 4 + FLOOR)) ] && trunk_unpacked "$told" "$2"

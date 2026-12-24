@@ -1,0 +1,71 @@
+// Asking for a lock: it is taken, another holds it, or nobody could take it, and only the second is waited for.
+use @std.io.{make_dirs}
+use @std.path.{joined_path}
+use @std.process.{cmd, tool_at}
+use @std.test.{all_of, case_dir, must, same, write_file}
+use @std.time.{ms, secs}
+use remote.locks.{alone_at, lock_let_go, lock_taken}
+use remote.net.{lock_take_script}
+
+/// What asking for the lock at `lock` comes to.
+fn asked(lock: string) -> string {
+    match lock_taken(lock, 600) { .Taken -> "taken", .Held -> "held", .Unable(why) -> why }
+}
+
+/// What waiting for the lock at `lock` comes to, which nothing here ever lets go.
+fn waited(lock: string) -> string {
+    match within secs(20) { alone_at(lock, "it is waited for", 600, ms(50)) } {
+        .Ok(.Ok(_)) -> "taken",
+        .Ok(.Err(why)) -> why,
+        .Err(_) -> "waited for without end",
+    }
+}
+
+spec "a lock of this machine" {
+    then "is taken once, held until it is let go, and taken again" {
+        let lock = joined_path(case_dir(), "k.lock")
+        let first = asked(lock)
+        let second = asked(lock)
+        lock_let_go(lock)
+        same("${first} ${second} ${asked(lock)}", "taken held taken")
+    }
+}
+
+spec "a lock nobody can take" {
+    // each with what stands in its way, and what the host calls that
+    let refused = (lock: string, word: string) -> {
+        let why = waited(lock)
+        let whole = why.starts_with("the lock ${lock} could not be taken: ") && why.contains(word)
+        same(if whole { "refused" } else { why }, "refused")
+    }
+    then "is refused and not waited for where its folder cannot be made" {
+        write_file(joined_path(case_dir(), "held"), "")
+        refused(joined_path(case_dir(), "held/k.lock"), "k.lock.guard: ")
+    }
+    then "is refused where the file beside it cannot be opened" {
+        must(make_dirs(joined_path(case_dir(), "k.lock.guard")))
+        refused(joined_path(case_dir(), "k.lock"), "Is a directory")
+    }
+    then "is refused where something else stands in its place" {
+        write_file(joined_path(case_dir(), "k.lock"), "")
+        refused(joined_path(case_dir(), "k.lock"), "File exists")
+    }
+    then "is given to nobody where its owner cannot be written down, and nothing of it stays" {
+        let at = case_dir()
+        let full = "mv() { echo 'No space left on device' >&2; return 1; }\n"
+        write_file(
+            joined_path(at, "take.sh"),
+            "${full}${lock_take_script(joined_path(at, "k.lock"), 600)}",
+        )
+        let o = must(
+            cmd(tool_at("sh", "/bin/sh"), ["-c", "cd '${at}' && sh take.sh; echo \$?; ls"])
+                .outcome(),
+        )
+        all_of(
+            [
+                same(o.out.stdout.trim(), "1\nk.lock.guard\ntake.sh"),
+                same(o.out.stderr.trim(), "No space left on device"),
+            ],
+        )
+    }
+}

@@ -10,7 +10,7 @@ use @std.io.{make_dirs, text_at}
 use @std.path.{dir_of, joined_path}
 use @std.time.{duration_text, now_ms, secs, sleep}
 use commands.land_apart.{ran_apart}
-use commands.land_debt.{LandLast, last_landing, lock_let_go, lock_taken}
+use commands.land_debt.{LandLast, last_landing}
 use commands.land_kept.{LandKept, LandStore, kept_as}
 use commands.steps.{git_told, git_told_over}
 use remote.asked.{RemoteAsked}
@@ -19,6 +19,7 @@ use remote.own_pool.{pool_holds}
 use remote.placing.{PUT_DISK_MB}
 use remote.room.{RemoteRoom, RemoteStore}
 use remote.known.{main_checkout}
+use remote.locks.{alone_at, lock_let_go, lock_taken}
 use remote.landing_suites.{settled_key}
 use remote.runner.{Runner}
 use remote.trunk.{TRUNK}
@@ -130,8 +131,12 @@ impl LandKept {
     fn put_of(tip: WispCommit) -> LandPut {
         let held? = self.stored() else { return .Done }
         if self.proven() == tip { return .Done }
-        if !lock_taken(self.put_lock(), PUT_MOST_S) { return .Going }
-        lock_let_go(self.put_lock())
+        match lock_taken(self.put_lock(), PUT_MOST_S) {
+            .Held -> { return .Going },
+            .Taken -> lock_let_go(self.put_lock()),
+            // whoever puts it is told why it cannot
+            .Unable(_) -> {},
+        }
         .Owed(held)
     }
 
@@ -317,7 +322,11 @@ fn ahead_put(kept: LandKept, tip: WispCommit) -> string {
     let key = settled_key(tip.of) catch why -> { return why }
     let main = main_checkout() catch why -> { return why }
     let _ = make_dirs(kept.own) catch { return "${kept.own} could not be made" }
-    if !lock_taken(kept.put_lock(), PUT_MOST_S) { return "another process puts it now" }
+    match lock_taken(kept.put_lock(), PUT_MOST_S) {
+        .Taken -> {},
+        .Held -> { return "another process puts it now" },
+        .Unable(why) -> { return why },
+    }
     let why = put_alone(main, put_tries(kept, held, key, tip, PROOF_ENDS_MS), () -> "")
     if why.is_empty() { kept.proves(tip) }
     lock_let_go(kept.put_lock())
@@ -327,7 +336,11 @@ fn ahead_put(kept: LandKept, tip: WispCommit) -> string {
 /// `held` put as `tip`'s, from a tree of its own; the pool then holds what `kept` says.
 fn put_by(kept: LandKept, held: LandStore, tree: string, tip: WispCommit) -> Result<string, string> {
     let _ = make_dirs(kept.own) catch { fail "${kept.own} could not be made" }
-    if !lock_taken(kept.put_lock(), PUT_MOST_S) { fail "another process began to put the compiler of ${tip.short()}" }
+    match lock_taken(kept.put_lock(), PUT_MOST_S) {
+        .Taken -> {},
+        .Held -> { fail "another process began to put the compiler of ${tip.short()}" },
+        .Unable(why) -> { fail why },
+    }
     let began = now_ms()
     let why = ran_apart(tree, "put", tip, ["land", "put", "--put"]) catch why -> why
     if why.is_empty() { kept.proves(tip) }
@@ -395,7 +408,12 @@ const PACKS_LOCK: string = "build/remote/packs.lock"
 fn put_alone(main: string, tries: List<fn() -> string>, left: fn() -> string) -> string {
     let lock = joined_path(main, PACKS_LOCK)
     let _ = make_dirs(dir_of(lock)) catch { return "${lock} could not be made" }
-    while !lock_taken(lock, PUT_MOST_S) { sleep(secs(5)) }
+    let _ = alone_at(
+        lock,
+        "another writes the pool's packs from this machine; it is waited for",
+        PUT_MOST_S,
+        secs(5),
+    ) catch why -> { return why }
     let why = put_tried(tries, left)
     lock_let_go(lock)
     why
