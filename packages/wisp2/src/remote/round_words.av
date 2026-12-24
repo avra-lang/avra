@@ -5,7 +5,7 @@ use commands.steps.{tenths}
 use remote.hand.{HandTold, wall_expected}
 use remote.placing.{needed_disk_mb}
 use remote.pool.{POOL}
-use remote.progress.{PROGRESS_MS, ended_line, progress_line, red_line}
+use remote.progress.{PROGRESS_MS, behind_line, ended_line, progress_line, red_line}
 use remote.round.{ROUND_MOST_MS, RemoteRound, SHORT_MS}
 use remote.spec_verdict.{told_green}
 use runs.verdict.{SpecRun, without}
@@ -77,7 +77,7 @@ impl RemoteRound {
     fn last_news() -> List<string> {
         when {
             self.progress -> self.ended_since()
-            self.reds -> self.reds_since()
+            self.reds -> self.reds_since().concat(self.behind_told())
             _ -> []
         }
     }
@@ -85,15 +85,30 @@ impl RemoteRound {
     /// Each file that ended since this was last asked.
     fn newly_ended() -> List<Entry<string, HandTold>> {
         let fresh = self.told_of.get().entries().filter((e) -> !self.spoken.get().has(e.key))
-        for e in fresh { self.spoken.put(e.key, true) }
+        for e in fresh { self.spoken.put(e.key, "") }
         fresh
     }
 
     /// A line for each file that ended since this was last asked and is not green, naming what failed of it. One that stopped
-    /// for memory is run again, so nothing is said of it yet.
+    /// for memory is run again, so nothing is said of it yet, and what stopped another file too is not said again.
     fn reds_since() -> List<string> {
         let runs = [file!.told_run(e.value, self.compile_only) for e in self.newly_ended() for file in [self.files.find(it.file.of == e.key)] if file != null]
-        [red_line(self.package.of, r!) for r in runs if r != null]
+        [red_line(self.package.of, r!) for r in runs if r != null && self.newly_refused(r!)]
+    }
+
+    /// Whether what stopped `run` was said of no other file yet; it is said of this one from here on.
+    fn newly_refused(run: SpecRun) -> bool {
+        let why? = run.verdict.refusal() else { return true }
+        let new = !self.spoken.get().values().any((said) -> said == why)
+        self.spoken.put(run.file, why)
+        new
+    }
+
+    /// Of each refusal said, how many files it stopped besides the one it was said of.
+    fn behind_told() -> List<string> {
+        let stopped = self.spoken.get().entries().filter(!it.value.is_empty())
+        [behind_line(self.package.of, e.key, stopped.filter((o) -> o.value == e.value).length - 1) for i, e in stopped if !stopped.take(i).any((o) -> o.value == e.value)]
+            .filter(!it.is_empty())
     }
 
     /// A line for each file that ended since this was last asked.

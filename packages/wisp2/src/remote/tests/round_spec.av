@@ -53,7 +53,7 @@ use remote.wire.{RemoteLaneId}
 use commands.children.{room_for, width}
 use runs.peak.{PEAKED}
 use runs.verdict.{SpecRun, SpecVerdict}
-use @std.test.{HostKind, Proof, ProofKind, same, write_file}
+use @std.test.{HostKind, Proof, ProofKind, same, write_file, must}
 
 /// A package, in a tree of the bench's own.
 const PACKAGE: RemotePackage = "p"
@@ -72,16 +72,16 @@ const FILES: List<string> = [
 fn listed(from: string = "") -> List<RemoteTest> {
     let root = joined_path(env("PWD") ?? ".", "build/round-spec-${now_ns()}")
     let at = joined_path(joined_path(root, from), PACKAGE.dir())
-    let _ = removed_tree(root)
+    must(removed_tree(root))
     for f in FILES.concat(["avra.toml", "src/tests/inner/avra.toml"]) {
-        let _ = make_dirs(dir_of("${at}/${f}"))
+        must(make_dirs(dir_of("${at}/${f}")))
         write_file("${at}/${f}", "x")
     }
     let named = FILES
         .filter(!it.ends_with("a.av") && !it.ends_with("main.av"))
         .concat(["src/tests/deleted_spec.av"])
     let tests = PACKAGE.tests_among(named.map("${PACKAGE.dir()}/${it}"), root, from) catch []
-    let _ = removed_tree(root)
+    must(removed_tree(root))
     tests
 }
 
@@ -190,7 +190,7 @@ spec "the tests of a commit's sources, laid in the tree" {
 /// What a program run comes to, where it ended by `status`, printed `out` and said `err`, held to a proof of `kind`.
 fn judged(kind: ProofKind, text: string, status: int, out: string, err: string) -> SpecVerdict {
     let root = joined_path(env("PWD") ?? ".", "build/round-judged-${now_ns()}")
-    let _ = make_dirs(joined_path(root, "log"))
+    must(make_dirs(joined_path(root, "log")))
     write_file(joined_path(root, "log/out"), out)
     write_file(joined_path(root, "log/err"), err)
     let run = spec_run(
@@ -199,7 +199,7 @@ fn judged(kind: ProofKind, text: string, status: int, out: string, err: string) 
         "log",
         status,
     )
-    let _ = removed_tree(root)
+    must(removed_tree(root))
     run.verdict
 }
 
@@ -249,6 +249,48 @@ spec "a program run held to its proof" {
             "${line("avra: boom\n", 2)} ${line("avra: other\n", 2)} ${line("", 0)}",
             "true false false",
         )
+    }
+}
+
+/// A round of the files `names`, none of which builds, each told as its runner told it.
+fn unbuilt_round(names: List<string>) -> RemoteRound {
+    let told = HandTold {
+        at: 0,
+        status: 1,
+        compile_ms: 1,
+        run_ms: 0,
+        compiler: "",
+        root: "",
+        out: "",
+        err: base64("p/src/a.av:12:1: error[imports.no_name]: `b` declares no `c`\n".bytes()),
+    }
+    mut all: Map<string, HandTold> = {}
+    for n in names { all.set(n, told) }
+    RemoteRound {
+        lane: RemoteLane { id: RemoteLaneId("l"), root: ".", home: "." },
+        room: RemoteRoom.Share,
+        store: RemoteStore.Shared,
+        package: "p",
+        judge: SpecJudge.Avra3,
+        files: [RemoteTest { file: RemoteSpecFile(n), home: "", proofs: [] } for n in names],
+        progress: false,
+        reds: true,
+        told_of: Cell.new(all),
+    }
+}
+
+spec "a package that does not build" {
+    then "says its refusal of one file, and at the end how many more it stopped" {
+        let round = unbuilt_round(["a_spec.av", "b_spec.av", "c_spec.av"])
+        let news = round.news(0)
+        same(
+            "${news.join("\n")}\n${round.last_news().join("\n")}",
+            "✗ p a_spec.av  did not run: p/src/a.av:12:1: error[imports.no_name]: `b` declares no `c`; the trunk's own is looked at next\n✗ p  2 more file(s) did not run, by the refusal told of a_spec.av",
+        )
+    }
+    then "says of no more where it stopped one" {
+        let round = unbuilt_round(["a_spec.av"])
+        round.news(0).length == 1 && round.last_news().is_empty()
     }
 }
 
@@ -457,7 +499,7 @@ spec "a round on fewer runners than it wants" {
 
 spec "a stale builder stopped note" {
     let note = joined_path(env("PWD") ?? ".", "build/round-stopped-${now_ns()}.note")
-    let _ = removed_tree(note)
+    must(removed_tree(note))
     then "is cleared through @std.io, and none there is already clear" {
         let clear_missing = stop_note_cleared(note)
         write_file(note, "old failure\n")
@@ -470,9 +512,9 @@ spec "a waiter for the tree's own avra3" {
     let at = joined_path(env("PWD") ?? ".", "build/round-election-${now_ns()}")
     let local = joined_path(at, "avra3")
     let lock = "${at}.lock"
-    let _ = removed_tree(at)
-    let _ = make_dirs(at)
-    let _ = make_dirs(lock)
+    must(removed_tree(at))
+    must(make_dirs(at))
+    must(make_dirs(lock))
     then "waits while the elected builder holds its lock, and times out if it never builds" {
         election(false, true, 0) == "wait" &&
             election(false, true, OWN_SECS - 1) == "wait" &&
@@ -482,13 +524,13 @@ spec "a waiter for the tree's own avra3" {
     }
     then "a builder cancelled mid-build drops its lock with no avra3, so the waiter elects itself on the same runner" {
         let dropped = "${at}.dropped"
-        let _ = make_dirs(dropped)
-        let _ = removed_tree(dropped)
+        must(make_dirs(dropped))
+        must(removed_tree(dropped))
         election(exists(local), exists(dropped), 5) == "lost"
     }
     then "and its own build stands there in place, with no other runner taken" {
         let chosen = joined_path(at, "built")
-        let _ = make_dirs(lock)
+        must(make_dirs(lock))
         write_file(chosen, "built")
         election(exists(chosen), exists(lock), 5) == "built" && exists(chosen)
     }
@@ -612,32 +654,32 @@ spec "a round orders its files longest first" {
 
 spec "a compiler source reached by a re-export" {
     let at = joined_path(env("PWD") ?? ".", "build/round-sources-${now_ns()}")
-    let _ = removed_tree(at)
-    let _ = make_dirs("${at}/tools")
+    must(removed_tree(at))
+    must(make_dirs("${at}/tools"))
     write_file("${at}/packages/avra3/src/main.av", "export use @std.reached.{f}\n")
     write_file("${at}/packages/std-reached/src/a.av", "fn f() -> int { 1 }\n")
-    let _ = cmd(
+    must(cmd(
         tool_at("sh", "/bin/sh"),
         ["-c", "cp ../../tools/compiler-sources.sh '${at}/tools/'"],
     )
-        .outcome()
+        .outcome())
     let sources = compiler_sources_at(at) catch _why -> []
     then "is in the compiler's source set" { sources.contains("packages/std-reached/src/a.av") }
 }
 
 spec "a draft under packages is in the compiler's source set" {
     let at = joined_path(env("PWD") ?? ".", "build/round-draft-${now_ns()}")
-    let _ = removed_tree(at)
-    let _ = make_dirs("${at}/tools")
+    must(removed_tree(at))
+    must(make_dirs("${at}/tools"))
     write_file("${at}/packages/avra3/src/main.av", "fn main() -> int { 1 }\n")
-    let _ = cmd(
+    must(cmd(
         tool_at("sh", "/bin/sh"),
         [
             "-c",
             "cp ../../tools/compiler-sources.sh '${at}/tools/' && cd '${at}' && git init -q && git add -A && git -c user.email=a@b -c user.name=a commit -q -m init",
         ],
     )
-        .outcome()
+        .outcome())
     write_file("${at}/packages/avra3/src/draft.av", "use @std.draft.{f}\n")
     write_file("${at}/packages/std-draft/src/a.av", "fn f() -> int { 1 }\n")
     let sources = compiler_sources_at(at) catch _why -> []
@@ -649,23 +691,23 @@ spec "a draft under packages is in the compiler's source set" {
 
 spec "the key of a tree's own avra3" {
     let at = joined_path(env("PWD") ?? ".", "build/round-key-${now_ns()}")
-    let _ = removed_tree(at)
-    let _ = make_dirs("${at}/tools")
+    must(removed_tree(at))
+    must(make_dirs("${at}/tools"))
     write_file("${at}/packages/avra3/src/main.av", "use @std.avra.{f}\nfn main() -> int { 1 }\n")
     write_file("${at}/packages/std-avra/src/a.av", "fn f() -> int { 1 }\n")
     write_file("${at}/Makefile", "all:\n")
-    let _ = cmd(
+    must(cmd(
         tool_at("sh", "/bin/sh"),
         [
             "-c",
             "cp ../../tools/compiler-sources.sh '${at}/tools/' && cd '${at}' && git init -q && git add -A && git -c user.email=a@b -c user.name=a commit -q -m init",
         ],
     )
-        .outcome()
+        .outcome())
     let base = compiler_key_at(at, SpecJudge.Avra3, "own") catch why -> "no: ${why}"
     // a tree of its own: the cases of a spec run at once, and one of them writes in the other
     let listed = "${at}-listed"
-    let _ = cmd(tool_at("cp", "/bin/cp"), ["-R", at, listed]).outcome()
+    must(cmd(tool_at("cp", "/bin/cp"), ["-R", at, listed]).outcome())
     write_file("${at}/.bisect_sha", "a1b2\n")
     write_file("${at}/wisp-judge-w-123", "sha\n")
     write_file("${at}/packages/avra3/src/tests/x_spec.av", "x\n")
@@ -699,14 +741,14 @@ spec "the key of a tree's own avra3" {
             by != changed
     }
     then "fold the runner's warm list to the key git folds" {
-        let _ = cmd(
+        must(cmd(
             tool_at("sh", "/bin/sh"),
             [
                 "-c",
                 "cd '${listed}' && for f in \$(git ls-files); do h=\$(git hash-object --no-filters -- \"\$f\"); printf '%s %s\\n' \"\$h\" \"\$f\"; done | LC_ALL=C sort > .warm-list",
             ],
         )
-            .outcome()
+            .outcome())
         let warm = compiler_key_warm(listed, SpecJudge.Avra3, "own") catch why -> "no: ${why}"
         let git = compiler_key_at(listed, SpecJudge.Avra3, "own") catch why -> "no: ${why}"
         warm == git && !warm.starts_with("no:")
@@ -730,12 +772,12 @@ fn laid_said(at: string, line: string) -> string {
 /// run's compiler and stamp stand. It lies in the case's own TMPDIR, where no case that runs beside it writes.
 fn kept_bench(name: string, body: string) -> string {
     let at = joined_path(env("TMPDIR") ?? "/tmp", "kept/${name}")
-    for d in ["store/wisp2-build/k1", "lane/build"] { let _ = make_dirs("${at}/${d}") }
+    for d in ["store/wisp2-build/k1", "lane/build"] { let _ = must(make_dirs("${at}/${d}")) }
     write_file("${at}/store/wisp2-build/k1/avra3", "#!/bin/sh\n${body}\n")
     write_file("${at}/lane/build/avra3", "an older one")
     write_file("${at}/lane/build/avra3.stamp", "an older run")
-    let _ = cmd(tool_at("chmod", "/bin/chmod"), ["+x", "${at}/store/wisp2-build/k1/avra3"])
-        .outcome()
+    must(cmd(tool_at("chmod", "/bin/chmod"), ["+x", "${at}/store/wisp2-build/k1/avra3"])
+        .outcome())
     at
 }
 
@@ -745,14 +787,14 @@ spec "a compiler kept for other runners" {
         let status = laid_said(at, kept_laid("k1", "build/avra3"))
         let new = (read_text("${at}/lane/build/avra3") catch "").contains("exit 0")
         let stamped = exists("${at}/lane/build/avra3.stamp")
-        let _ = removed_tree(at)
+        must(removed_tree(at))
         same("${status} ${new} ${stamped}", "0 true false")
     }
     then "is refused where it does not start there, or where none is kept" {
         let at = kept_bench("stops", "echo 'it runs only where it was built' >&2; exit 2")
         let stops = laid_said(at, kept_laid("k1", "build/avra3"))
         let none = laid_said(at, kept_laid("k2", "build/avra3"))
-        let _ = removed_tree(at)
+        must(removed_tree(at))
         same("${stops}; ${none.starts_with("0")}", "2 it runs only where it was built; false")
     }
     then "that does not start is told as the round's fault, with its own last word and no spec's name" {
@@ -787,8 +829,8 @@ spec "a compiler kept on the runner that built it" {
             other,
             "mkdir \"\$AVRA_MACHINE_STORE_DIR/wisp2-build/k9\" && gzip -dc '${at}/store/wisp2-build/k9/${KEPT_PACK}' | tar xf - -C \"\$AVRA_MACHINE_STORE_DIR/wisp2-build/k9\" && ${kept_laid("k9", "build/avra3")}",
         )
-        let _ = removed_tree(at)
-        let _ = removed_tree(other)
+        must(removed_tree(at))
+        must(removed_tree(other))
         same("${put}; ${kept}; ${went}", "0; ./k1/avra3 ./k9/avra3 ./k9/avra3.tgz; 0")
     }
     then "takes the place of an older one of its key, and leaves it where there is none to keep" {
@@ -798,14 +840,14 @@ spec "a compiler kept on the runner that built it" {
         let old = (read_text("${at}/store/wisp2-build/k1/avra3") catch "").contains("exit 3")
         let put = laid_said(at, kept_put("k1", "build/avra3"))
         let new = (read_text("${at}/store/wisp2-build/k1/avra3") catch "").contains("exit 0")
-        let _ = removed_tree(at)
+        must(removed_tree(at))
         same("${none} ${old} ${put} ${new}", "false true 0 true")
     }
     then "is known here by the names of those that hold it alone, each once, and by none where nothing says it" {
         let at = kept_bench("note", "exit 0")
         write_file("${at}/k1.on", "p13\np4\np13\n")
         let told = "${names_of(holders_at("${at}/k1.on"))}; ${names_of(holders_at("${at}/k2.on"))}"
-        let _ = removed_tree(at)
+        must(removed_tree(at))
         same(told, "p13 p4; ")
     }
     then "is packed there where it was only laid, so that one that was handed it hands it on" {
@@ -813,7 +855,7 @@ spec "a compiler kept on the runner that built it" {
         let before = standing(at)
         let said = "${laid_said(at, kept_packed("k1"))} ${laid_said(at, kept_packed("k1"))} ${laid_said(at, kept_packed("k2")).starts_with("0")}"
         let after = standing(at)
-        let _ = removed_tree(at)
+        must(removed_tree(at))
         same("${before}; ${said}; ${after}", "./k1/avra3; 0 0 false; ./k1/avra3 ./k1/avra3.tgz")
     }
 }
@@ -868,7 +910,7 @@ fn built_under(free: bool, ended: bool) -> string {
         },
         () -> let_go.set(true),
     ) catch true
-    let _ = removed_tree(at)
+    must(removed_tree(at))
     "${if builds { "builds" } else { "waits" }}${if let_go.get() { ", the lock let go" } else { "" }}"
 }
 
@@ -960,7 +1002,7 @@ spec "a compiler of a known key" {
         write_file("${at}/lane/build/avra3.by", "605e2310ab6e\n")
         let put = laid_said(at, kept_put("k1", "build/avra3"))
         let by = (read_text("${at}/store/wisp2-build/k1/by") catch "none").trim()
-        let _ = removed_tree(at)
+        must(removed_tree(at))
         "${put} ${by}" == "0 605e2310ab6e" &&
             tree_build("t")
                 .contains(
@@ -1005,7 +1047,7 @@ spec "a file worked ahead" {
             "chmod +x build/avra3 && PATH=\"\$PWD/build:\$PATH\" && mkdir -p pkg && ${ahead_line("k9", "pkg", "src/a_spec.av")}",
         )
         let told = (read_text("${at}/lane/pkg/told") catch "").trim()
-        let _ = removed_tree(at)
+        must(removed_tree(at))
         same("${ended} ${told.ends_with("/lane/pkg/src/a_spec.av")}", "0 true")
     }
     then "is let go of as the tree's own compiler stands in the store" {
@@ -1015,7 +1057,7 @@ spec "a file worked ahead" {
             at,
             "chmod +x build/avra3 && PATH=\"\$PWD/build:\$PATH\" && mkdir -p pkg && ${ahead_line("k1", "pkg", "src/a_spec.av")}",
         )
-        let _ = removed_tree(at)
+        must(removed_tree(at))
         same(ended, "0")
     }
 }

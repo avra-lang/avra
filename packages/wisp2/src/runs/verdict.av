@@ -28,6 +28,21 @@ const WHYS: List<string> = [
     "internal compiler error",
 ]
 
+/// Whether `line` says what stopped a run: by the word it begins with, or as a refusal after the place it names.
+fn says_why(line: string) -> bool { WHYS.any((w) -> line.starts_with(w)) || refuses(line) }
+
+/// Whether `line` is a compiler's refusal, `<file>.av:<line>:<column>: <why>`, and no warning.
+fn refuses(line: string) -> bool {
+    let place = line.split(" ").first() ?? ""
+    let at = place.split(".av:")
+    let numbers = (at.last() ?? "").split(":")
+    at.length == 2 &&
+        numbers.length == 2 &&
+        numbers.all(parse_int(it) != null) &&
+        place.ends_with(":") &&
+        !line.contains(": warning[")
+}
+
 /// How a line begins that names a case that failed.
 const FAILED = "FAIL "
 
@@ -55,7 +70,7 @@ impl SpecLog {
 
     /// Why it counts nothing: its first line that says what stopped it, or the status it ended by.
     fn why(status: int) -> string {
-        let said? = self.lines().find((l) -> WHYS.any((w) -> l.starts_with(w))) else { return "no count, ended by ${status}" }
+        let said? = self.lines().find((l) -> says_why(l)) else { return "no count, ended by ${status}" }
         said.substring(0, [said.length, WHY_WIDE].min()!)
     }
 
@@ -75,7 +90,7 @@ impl SpecLog {
     fn first_error() -> List<string> {
         let lines = self.lines().filter(!it.trim().is_empty())
         let at = lines.find_index((l) -> l.starts_with(FAILED)) ?? lines
-            .find_index((l) -> WHYS.any((w) -> l.starts_with(w)))
+            .find_index((l) -> says_why(l))
         if at == null { return lines.drop([lines.length - SAID, 0].max()!) }
         lines.drop(at!).take(SAID)
     }
@@ -106,6 +121,14 @@ impl SpecVerdict {
     fn passed() -> int { match self { .Ran(_, p) -> p, .Broke(_) or .NotHost -> 0 } }
 
     fn failed() -> int { match self { .Ran(f, _) -> f, .Broke(_) or .NotHost -> 0 } }
+
+    /// What stopped it before its first case, where its log says; files that say the same were stopped by one thing.
+    fn refusal() -> string? {
+        match self {
+            .Broke(why) -> if says_why(why) { why } else { null },
+            .Ran(_, _) or .NotHost -> null,
+        }
+    }
 
     /// The mark its line wears.
     fn mark() -> string {
@@ -155,6 +178,28 @@ export fn test_status(verdict: Result<string, string>, runs: List<SpecRun>) -> i
     if red_files(runs).is_empty() { 0 } else { 1 }
 }
 
+/// Those of `runs` that are told: of the files one refusal stopped, the first alone.
+fn leading(runs: List<SpecRun>) -> List<SpecRun> {
+    [r for i, r in runs if r.verdict.refusal() == null ||
+        !runs.take(i).any((o) -> o.verdict.refusal() == r.verdict.refusal())]
+}
+
+/// How many of `runs` the refusal of `r` stopped besides it, in words; none where it is alone.
+fn behind(r: SpecRun, runs: List<SpecRun>) -> List<string> {
+    if r.verdict.refusal() == null { return [] }
+    let more = runs.filter((o) -> o.verdict.refusal() == r.verdict.refusal()).length - 1
+    if more == 0 { [] } else { ["        ${more} more file(s) did not run, by the same refusal"] }
+}
+
+/// Why `runs` are refused where the trunk's own could not be looked at, which `why` says: first what they came to here.
+export fn unlooked(runs: List<SpecRun>, why: string) -> string {
+    let red = runs.filter(!it.verdict.is_green())
+    let told = leading(red)
+        .take(NAMED)
+        .flat_map((r) -> ["    ${r.file}: ${r.verdict.told()}"].concat(behind(r, red)))
+    "${red.length} file(s) not green here:\n${told.join("\n")}\n    and the trunk's own could not be looked at: ${why}"
+}
+
 /// What `runs` came to together: the files, the cases, and the files that did not run; then each that is not green, with
 /// the first lines it said of why and its log. An error where any is not.
 export fn summed(runs: List<SpecRun>) -> Result<string, string> {
@@ -168,14 +213,16 @@ export fn summed(runs: List<SpecRun>) -> Result<string, string> {
         }
         return .Ok(count)
     }
-    let more = if red.length > NAMED { ["    and ${red.length - NAMED} more not green"] } else { [] }
-    .Err([count].concat(red.take(NAMED).map(told_red)).concat(more).join("\n"))
+    let told = leading(red)
+    let more = if told.length > NAMED { ["    and ${told.length - NAMED} more not green"] } else { [] }
+    .Err([count].concat(told.take(NAMED).map((r) -> told_red(r, red))).concat(more).join("\n"))
 }
 
-/// A file that is not green: what it came to, the first lines it said of why, and its log.
-fn told_red(r: SpecRun) -> string {
+/// A file that is not green: what it came to, the first lines it said of why, how many of `red` that stopped too, and its log.
+fn told_red(r: SpecRun, red: List<SpecRun>) -> string {
     ["    ${r.file}  ${r.verdict.told()}"]
         .concat(r.said.map("        ${it}"))
+        .concat(behind(r, red))
         .concat(["        log: ${r.log}"])
         .join("\n")
 }
@@ -288,6 +335,12 @@ fn section_run(section: string, path: string) -> SpecRun {
 /// not now, or a failure before had not. A file before did not run is worse in nothing, since before tells nothing of it.
 export fn worse(before: List<SpecRun>, now: List<SpecRun>) -> List<string> {
     [w! for r in now for w in [worse_file(before.find(it.file == r.file), r)] if w != null]
+}
+
+/// What `worse` says of `now` beside `before`, one refusal told once, with how many files it stopped.
+export fn worse_told(before: List<SpecRun>, now: List<SpecRun>) -> List<string> {
+    let red = now.filter((r) -> worse_file(before.find(it.file == r.file), r) != null)
+    leading(red).flat_map((r) -> worse(before, [r]).concat(behind(r, red).map(it.trim())))
 }
 
 /// How `now` is worse than `was`, if it is.

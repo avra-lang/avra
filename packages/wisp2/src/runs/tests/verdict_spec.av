@@ -12,13 +12,18 @@ use runs.verdict.{
     summed,
     test_status,
     together,
+    unlooked,
     untold,
     worse,
+    worse_told,
 }
 
 const GREEN: SpecLog = "a development image\n0 failed, 11 passed in @std/engine\n1.2 s\n"
 const RED: SpecLog = "FAIL src/tests/a_spec.av:57 a > holds in @std/engine\n  got = 1\n\nFAIL src/tests/a_spec.av:9 a > it crashed in @std/engine\n\n2 failed, 5 passed in @std/engine\n"
 const UNBUILT: SpecLog = "error[type.mismatch]: wants `int`\n  ╭─[a.av:1]\n"
+
+/// What a compiler that names the place first says of a package that does not build.
+const REFUSED: SpecLog = "p/src/a.av:12:1: error[imports.no_name]: `b` declares no `c`\n    |\n 12 | use b.{c}\n"
 
 fn run(file: string, log: SpecLog, status: int) -> SpecRun { log.run_of(file, log.verdict(status), "build/${file}/out") }
 
@@ -82,6 +87,38 @@ spec "a package's runs together" {
                 why.contains("        a line\n        Segmentation fault") &&
                 !why.contains("a development image"),
         }
+    }
+    then "a refusal after its place is why, and words that hold the like are not" {
+        told(REFUSED, 1) == "did not run: p/src/a.av:12:1: error[imports.no_name]: `b` declares no `c`" &&
+            told("a.av:27:3: this is `string`\n", 1) == "did not run: a.av:27:3: this is `string`" &&
+            ["it said a.av:1:2: no\n", "a.av:1: no\n", "a.av:1:2: warning[x]: so\n"]
+                .all(told(it, 1) == "did not run: no count, ended by 1")
+    }
+    then "one refusal is told once, with how many files it stopped" {
+        let all = [
+            run("a", REFUSED, 1),
+            run("b", REFUSED, 1),
+            run("c", RED, 1),
+            run("d", REFUSED, 1),
+        ]
+        let once = (said: string) -> said.split("declares no").length == 2 &&
+            said.contains("2 more file(s) did not run, by the same refusal")
+        let green = ["a", "b", "c", "d"].map(run(it, GREEN, 0))
+        let looked = unlooked(all, "it is being built")
+        worse_told(green, all).length == 3 &&
+            once(worse_told(green, all).join("\n")) &&
+            once(looked) &&
+            looked.starts_with("4 file(s) not green here:\n    a: did not run: p/src/a.av:12:1") &&
+            looked.ends_with("the trunk's own could not be looked at: it is being built") &&
+            match summed(all) {
+                .Ok(_) -> false,
+                .Err(why) -> why.split("a.av:12:1").length == 3 && why.contains("2 more file(s)"),
+            }
+    }
+    then "files that name no refusal are each told" {
+        let silent = [run("a", "", 1), run("b", "", 1)]
+        !unlooked(silent, "x").contains("more file(s)") &&
+            unlooked(silent, "x").contains("b: did not run: no count, ended by 1")
     }
     then "from its first failed case, past what it said before" {
         SpecLog("avra2: 3 kept answers audited\n${RED.of}").first_error().first() == "FAIL src/tests/a_spec.av:57 a > holds in @std/engine"
