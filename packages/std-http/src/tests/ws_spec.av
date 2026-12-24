@@ -2,6 +2,7 @@
 //! by their close codes, messages joined across fragments with control
 //! frames between, and a client socket against the server. Every
 //! server reply is compared as exact octets.
+use @std.test.{must}
 use @std.http_message.message.{Header}
 use @std.net.{Conn, Listener, NetError, listen, connect}
 use @std.time.{ms, secs, sleep}
@@ -88,7 +89,7 @@ fn close_frame(code: int) -> Bytes { from_server(8, [code >> 8, code & 255].byte
 /// server answered until it closed.
 fn session(seen: Cell<List<string>>, lim: WsLimits, frames: Bytes) -> Result<Bytes, NetError> {
     let b = ws_bed(seen, lim)?
-    spawn b.s.run(cores: 1)
+    spawn must(b.s.run(cores: 1))
     defer b.done()
     exchanged_bytes(b.c, opening_line().bytes().concat(frames), 100000)
 }
@@ -115,7 +116,7 @@ fn opening_is_switched() -> Result<bool, NetError> { answers_with(from_client(tr
 fn refused_opening(sent: string) -> Result<string, NetError> {
     let seen: Cell<List<string>> = Cell.new([])
     let b = ws_bed(seen, ws_limits())?
-    spawn b.s.run(cores: 1)
+    spawn must(b.s.run(cores: 1))
     defer b.done()
     let got = (exchanged(b.c, sent, 1)?).text() ?? ""
     .Ok(got.substring(0, got.index_of("\r\n")))
@@ -136,7 +137,7 @@ fn blind_switch(ran: Cell<int>) -> Response {
 fn blindly_switched(sent: string) -> Result<string, NetError> {
     let ran = Cell.new(0)
     let b = bed_with((_app: App, _q: Request<Unrouted>) -> blind_switch(ran), limits(), timing())?
-    spawn b.s.run(cores: 1)
+    spawn must(b.s.run(cores: 1))
     defer b.done()
     let got = (exchanged(b.c, sent, 100000)?).text() ?? ""
     .Ok("${undated(got).replace("\r\n", "|")}ran=${ran.get()}")
@@ -250,7 +251,7 @@ fn a_pong_is_dropped() -> Result<bool, NetError> {
 fn split_at_every_octet() -> Result<bool, NetError> {
     let seen: Cell<List<string>> = Cell.new([])
     let b = ws_bed(seen, ws_limits())?
-    spawn b.s.run(cores: 1)
+    spawn must(b.s.run(cores: 1))
     defer b.done()
     b.c.write(opening_line().bytes())?
     let frames = from_client(true, 1, octets("torn"))
@@ -313,7 +314,7 @@ fn ended_socket_is_closed() -> Result<bool, NetError> {
         limits(),
         timing(),
     )?
-    spawn b.s.run(cores: 1)
+    spawn must(b.s.run(cores: 1))
     defer b.done()
     let got = exchanged_bytes(
         b.c,
@@ -341,8 +342,8 @@ fn unsayable_openings_are_refused() -> Result<bool, NetError> {
     )
     let bad_authority = opened_over(plainly(c), "a\r\nx-evil: 1", "/x", secs(1), ws_limits())
     let empty_target = opened_over(plainly(c), "a", "", secs(1), ws_limits())
-    let _ = c.close()
-    let _ = l.close()
+    c.dropped()
+    must(l.close())
     .Ok([bad_target, bad_authority, empty_target].all(opening_word(it) == "unsendable"))
 }
 
@@ -355,7 +356,7 @@ fn opening_word(r: Result<Socket, WsError>) -> string {
 fn closed_client_stays_closed() -> Result<bool, NetError> {
     let seen: Cell<List<string>> = Cell.new([])
     let b = ws_bed(seen, ws_limits())?
-    spawn b.s.run(cores: 1)
+    spawn must(b.s.run(cores: 1))
     defer b.done()
     match dialed("127.0.0.1", b.s.listener.port, "/chat", secs(2), ws_limits()) {
         .Ok(s) -> {
@@ -425,7 +426,7 @@ fn too_big_is_1009() -> Result<bool, NetError> {
 fn client_round_trip() -> Result<bool, NetError> {
     let seen: Cell<List<string>> = Cell.new([])
     let b = ws_bed(seen, ws_limits())?
-    spawn b.s.run(cores: 1)
+    spawn must(b.s.run(cores: 1))
     defer b.done()
     let port = b.s.listener.port
     match dialed("127.0.0.1", port, "/chat", secs(2), ws_limits()) {
@@ -473,10 +474,10 @@ fn faking(reply: string) -> Result<string, NetError> {
 
 fn fake_server(l: Listener, reply: string) -> int {
     let c? = l.accept() catch null else { return 0 }
-    let _ = c.read(4096)
-    let _ = c.write(reply.bytes())
-    let _ = c.close()
-    let _ = l.close()
+    must(c.read(4096))
+    must(c.write(reply.bytes()))
+    must(c.close())
+    must(l.close())
     1
 }
 
@@ -498,10 +499,10 @@ fn accepting_then(l: Listener, frames: Bytes) -> int {
     let from = asked.index_of("sec-websocket-key: ") + 19
     let key = asked.substring(from, from + 24)
     let reply = "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: upgrade\r\nsec-websocket-accept: ${accept_of(key)}\r\n\r\n"
-    let _ = c.write(reply.bytes().concat(frames))
+    must(c.write(reply.bytes().concat(frames)))
     let _ = within quiet() { c.read(4096) }
-    let _ = c.close()
-    let _ = l.close()
+    must(c.close())
+    must(l.close())
     1
 }
 

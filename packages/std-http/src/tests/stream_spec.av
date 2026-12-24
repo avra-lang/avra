@@ -1,6 +1,7 @@
 //! A streamed response: pulled by the connection one piece at a time,
 //! framed by its length or in chunks, and ended ONCE however the
 //! pulling stops. Every exchange is exact bytes.
+use @std.test.{must}
 use @std.http_message.message.{Header}
 use @std.net.{Conn, NetError, listen, connect}
 
@@ -68,7 +69,7 @@ fn counted(t: Tally, answer: Response) -> Response {
 /// `sent` answered, read to the peer's end or `expected` bytes.
 fn streamed(t: Tally, answer: Response, sent: string, expected: int) -> Result<string, NetError> {
     let b = streaming_bed(t, answer, timing())?
-    spawn b.s.run(cores: 1)
+    spawn must(b.s.run(cores: 1))
     defer b.done()
     let got = exchanged(b.c, sent, expected)?
     .Ok(undated(got.text() ?? "<not text>"))
@@ -194,7 +195,7 @@ fn mixed(t: Tally, q: Request<Unrouted>) -> Response {
 fn pipelined_in_order() -> Result<bool, NetError> {
     let t = tally()
     let b = bed_with((_app: App, q: Request<Unrouted>) -> mixed(t, q), limits(), timing())?
-    spawn b.s.run(cores: 1)
+    spawn must(b.s.run(cores: 1))
     defer b.done()
     let sent = "GET /a HTTP/1.1\r\nHost: a\r\n\r\nGET /s HTTP/1.1\r\nHost: a\r\n\r\nGET /b HTTP/1.1\r\nHost: a\r\n\r\n"
     let got = (exchanged(b.c, sent, 1000)?).text() ?? ""
@@ -207,7 +208,7 @@ fn pipelined_in_order() -> Result<bool, NetError> {
 fn keeps_alive_after_a_stream() -> Result<bool, NetError> {
     let t = tally()
     let b = bed_with((_app: App, q: Request<Unrouted>) -> mixed(t, q), limits(), timing())?
-    spawn b.s.run(cores: 1)
+    spawn must(b.s.run(cores: 1))
     defer b.done()
     let first = (exchanged(b.c, get_line(), 60 + date_width)?).text() ?? ""
     let second = reply(b.c, "GET /next HTTP/1.1\r\nHost: a\r\n\r\n")?
@@ -224,14 +225,14 @@ fn slow_peer_stops_the_pulls() -> Result<bool, NetError> {
         Response { stream: endless(piece_of(65536)) },
         Timing { idle: ms(400) },
     )?
-    spawn b.s.run(cores: 1)
+    spawn must(b.s.run(cores: 1))
     defer b.done()
     b.c.write(get_line().bytes())?
     sleep(ms(300))
     let early = t.pulls.get()
     sleep(ms(200))
     let late = t.pulls.get()
-    let _ = b.c.close()
+    must(b.c.close())
     .Ok(early > 0 && early == late && settles_to(b.s, 0) && t.ends.get() == 1)
 }
 
@@ -255,9 +256,9 @@ fn quiet_source_is_cut() -> Result<bool, NetError> {
     let t = tally()
     let l = listen("127.0.0.1", 0)?
     let quiet = connect("127.0.0.1", l.port, secs(2))?
-    defer { let _ = quiet.close() }
+    defer must(quiet.close())
     let b = streaming_bed(t, Response { stream: silent_source(quiet) }, Timing { idle: ms(150) })?
-    spawn b.s.run(cores: 1)
+    spawn must(b.s.run(cores: 1))
     defer b.done()
     let got = undated((exchanged(b.c, get_line(), 1000)?).text() ?? "")
     .Ok(
@@ -296,12 +297,12 @@ fn spinner_starves_nobody() -> Result<bool, NetError> {
         limits(),
         Timing { idle: ms(300) },
     )?
-    spawn b.s.run(cores: 1)
+    spawn must(b.s.run(cores: 1))
     defer b.done()
     b.c.write("GET /spin HTTP/1.1\r\nHost: a\r\n\r\n".bytes())?
     sleep(ms(20))
     let other = connect("127.0.0.1", b.s.listener.port, secs(2))?
-    defer { let _ = other.close() }
+    defer must(other.close())
     let answered = reply(other, "GET /other HTTP/1.1\r\nHost: a\r\n\r\n")?
     let while_spinning = t.ends.get() == 0
     let spun = undated((exchanged(b.c, "", 1000)?).text() ?? "")

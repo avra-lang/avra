@@ -2,6 +2,7 @@
 //! gathered under its bound, a `100 Continue` written only for the
 //! first read, what the handler left unread dropped or the connection
 //! closed, and a body that broke answered by its own law.
+use @std.test.{must}
 use @std.net.{NetError, connect}
 use @std.time.{ms, secs, sleep}
 use @std.http.frame.{limits, Limits}
@@ -77,7 +78,7 @@ fn filler(n: int) -> string { ["x" for _i in 0..n].join("") }
 fn pieces_across_reads() -> Result<bool, NetError> {
     let s = seen()
     let b = body_bed(piecewise(s), limits(), timing())?
-    spawn b.s.run(cores: 1)
+    spawn must(b.s.run(cores: 1))
     defer b.done()
     b.c.write(chunked_post().bytes())?
     b.c.write("3\r\nhel\r\n".bytes())?
@@ -90,7 +91,7 @@ fn pieces_across_reads() -> Result<bool, NetError> {
 fn a_piece_is_one_read_at_most() -> Result<bool, NetError> {
     let s = seen()
     let b = body_bed(piecewise(s), limits(), timing())?
-    spawn b.s.run(cores: 1)
+    spawn must(b.s.run(cores: 1))
     defer b.done()
     let got = reply(b.c, post_head(200000) + filler(200000))?
     .Ok(got.ends_with("end 200000") && s.largest.get() <= 16384 && s.pieces.get() > 1)
@@ -99,7 +100,7 @@ fn a_piece_is_one_read_at_most() -> Result<bool, NetError> {
 fn a_giant_chunk_arrives_in_pieces() -> Result<bool, NetError> {
     let s = seen()
     let b = body_bed(piecewise(s), limits(), timing())?
-    spawn b.s.run(cores: 1)
+    spawn must(b.s.run(cores: 1))
     defer b.done()
     let got = reply(b.c, chunked_post() + "30d40\r\n" + filler(200000) + "\r\n0\r\n\r\n")?
     .Ok(got.ends_with("end 200000") && s.largest.get() <= 16384)
@@ -107,7 +108,7 @@ fn a_giant_chunk_arrives_in_pieces() -> Result<bool, NetError> {
 
 fn gathered_whole() -> Result<bool, NetError> {
     let b = body_bed((q: Request<Unrouted>) -> text(200, q.body.text() ?? "?"), limits(), timing())?
-    spawn b.s.run(cores: 1)
+    spawn must(b.s.run(cores: 1))
     defer b.done()
     let got = reply(b.c, chunked_post() + "3\r\nhel\r\n2\r\nlo\r\n0\r\n\r\n")?
     .Ok(got.ends_with("\r\n\r\nhello"))
@@ -116,7 +117,7 @@ fn gathered_whole() -> Result<bool, NetError> {
 fn pipelined_after_a_read_body() -> Result<bool, NetError> {
     let s = seen()
     let b = body_bed(piecewise(s), limits(), timing())?
-    spawn b.s.run(cores: 1)
+    spawn must(b.s.run(cores: 1))
     defer b.done()
     let sent = chunked_post() + "2\r\nhi\r\n0\r\n\r\n" + post_head(3) + "abc"
     let got = (exchanged(b.c, sent, 1000)?).text() ?? ""
@@ -129,7 +130,7 @@ fn pipelined_after_an_empty_length() -> Result<bool, NetError> {
         limits(),
         timing(),
     )?
-    spawn b.s.run(cores: 1)
+    spawn must(b.s.run(cores: 1))
     defer b.done()
     let got = (exchanged(b.c, post_head(0) + post_head(2) + "hi", 1000)?).text() ?? ""
     .Ok(got.contains("[]") && got.ends_with("[hi]") && b.s.connections() == 1)
@@ -141,7 +142,7 @@ fn pipelined_after_trailers() -> Result<bool, NetError> {
         limits(),
         timing(),
     )?
-    spawn b.s.run(cores: 1)
+    spawn must(b.s.run(cores: 1))
     defer b.done()
     let sent = chunked_post() + "2\r\nab\r\n0\r\nX-T: 1\r\n\r\n" + post_head(2) + "cd"
     let got = (exchanged(b.c, sent, 1000)?).text() ?? ""
@@ -156,11 +157,11 @@ fn a_kept_body_reads_no_other_socket() -> Result<bool, NetError> {
     let kept: Cell<List<Body>> = Cell.new([])
     let answer = (q: Request<Unrouted>) -> kept_or_read(q, kept)
     let b = body_bed(answer, Limits { body: 2 }, timing())?
-    spawn b.s.run(cores: 1)
+    spawn must(b.s.run(cores: 1))
     defer b.done()
     let first = (exchanged(b.c, post_head(10) + "abc", 1000)?).text() ?? ""
     let other = connect("127.0.0.1", b.s.listener.port, secs(2))?
-    defer { let _ = other.close() }
+    defer must(other.close())
     let second = reply(other, "GET /late HTTP/1.1\r\nHost: a\r\n\r\nsecret")?
     .Ok(first.ends_with("kept") && second.ends_with("late: closed closed"))
 }
@@ -183,7 +184,7 @@ fn unread(_q: Request<Unrouted>) -> Response { text(200, "unread") }
 
 fn unread_small_body_is_skipped() -> Result<bool, NetError> {
     let b = body_bed(unread, limits(), timing())?
-    spawn b.s.run(cores: 1)
+    spawn must(b.s.run(cores: 1))
     defer b.done()
     let first = reply(b.c, post_head(5) + "hello")?
     let second = reply(b.c, "GET /next HTTP/1.1\r\nHost: a\r\n\r\n")?
@@ -192,7 +193,7 @@ fn unread_small_body_is_skipped() -> Result<bool, NetError> {
 
 fn unread_large_body_closes() -> Result<bool, NetError> {
     let b = body_bed(unread, Limits { body: 1000 }, timing())?
-    spawn b.s.run(cores: 1)
+    spawn must(b.s.run(cores: 1))
     defer b.done()
     let got = (exchanged(b.c, post_head(5000) + filler(5000), 1000)?).text() ?? ""
     .Ok(
@@ -205,7 +206,7 @@ fn unread_large_body_closes() -> Result<bool, NetError> {
 fn half_read_body_is_skipped() -> Result<bool, NetError> {
     let answer = (q: Request<Unrouted>) -> text(200, "first ${first_length(q.body)}")
     let b = body_bed(answer, limits(), timing())?
-    spawn b.s.run(cores: 1)
+    spawn must(b.s.run(cores: 1))
     defer b.done()
     b.c.write((post_head(10) + "abc").bytes())?
     sleep(ms(30))
@@ -225,7 +226,7 @@ fn expecting(n: int) -> string { "POST /u HTTP/1.1\r\nHost: a\r\nContent-Length:
 
 fn continue_only_for_a_read() -> Result<bool, NetError> {
     let b = body_bed((_q: Request<Unrouted>) -> Response { status: 401 }, limits(), timing())?
-    spawn b.s.run(cores: 1)
+    spawn must(b.s.run(cores: 1))
     defer b.done()
     let got = (exchanged(b.c, expecting(5), 1000)?).text() ?? ""
     .Ok(got.starts_with("HTTP/1.1 401 ") && !got.contains("100 Continue") && settles_to(b.s, 0))
@@ -234,7 +235,7 @@ fn continue_only_for_a_read() -> Result<bool, NetError> {
 fn continue_before_the_first_read() -> Result<bool, NetError> {
     let s = seen()
     let b = body_bed(piecewise(s), limits(), timing())?
-    spawn b.s.run(cores: 1)
+    spawn must(b.s.run(cores: 1))
     defer b.done()
     let first = reply(b.c, expecting(2))?
     let second = reply(b.c, "ok")?
@@ -247,7 +248,7 @@ fn too_large_to_gather_is_never_invited() -> Result<bool, NetError> {
         Limits { body: 4 },
         timing(),
     )?
-    spawn b.s.run(cores: 1)
+    spawn must(b.s.run(cores: 1))
     defer b.done()
     let got = (exchanged(b.c, expecting(5), 1000)?).text() ?? ""
     .Ok(got.starts_with("HTTP/1.1 413 ") && !got.contains("100 Continue") && settles_to(b.s, 0))
@@ -261,7 +262,7 @@ fn chunks_past_the_gathered_bound_are_413() -> Result<bool, NetError> {
         Limits { body: 4 },
         timing(),
     )?
-    spawn b.s.run(cores: 1)
+    spawn must(b.s.run(cores: 1))
     defer b.done()
     let got = (exchanged(b.c, chunked_post() + "3\r\nhel\r\n2\r\nlo\r\n0\r\n\r\n", 1000)?).text() ?? ""
     .Ok(got.starts_with("HTTP/1.1 413 ") && !got.contains("none") && settles_to(b.s, 0))
@@ -276,7 +277,7 @@ fn one_chunk_past_the_gathered_bound_is_413() -> Result<bool, NetError> {
         Limits { body: 4 },
         timing(),
     )?
-    spawn b.s.run(cores: 1)
+    spawn must(b.s.run(cores: 1))
     defer b.done()
     let got = (exchanged(b.c, chunked_post() + "a\r\n0123456789\r\n0\r\n\r\n", 1000)?).text() ?? ""
     .Ok(got.starts_with("HTTP/1.1 413 ") && !got.contains("0123456789") && settles_to(b.s, 0))
@@ -285,7 +286,7 @@ fn one_chunk_past_the_gathered_bound_is_413() -> Result<bool, NetError> {
 fn chunks_past_the_stream_bound_are_413() -> Result<bool, NetError> {
     let s = seen()
     let b = body_bed(piecewise(s), Limits { stream: 4 }, timing())?
-    spawn b.s.run(cores: 1)
+    spawn must(b.s.run(cores: 1))
     defer b.done()
     let got = (exchanged(b.c, chunked_post() + "3\r\nhel\r\n2\r\nlo\r\n0\r\n\r\n", 1000)?).text() ?? ""
     .Ok(got.starts_with("HTTP/1.1 413 ") && s.ending.get() == "too-large" && s.total.get() == 3)
@@ -294,7 +295,7 @@ fn chunks_past_the_stream_bound_are_413() -> Result<bool, NetError> {
 fn a_length_past_the_stream_bound_is_refused_at_its_head() -> Result<bool, NetError> {
     let s = seen()
     let b = body_bed(piecewise(s), Limits { stream: 4 }, timing())?
-    spawn b.s.run(cores: 1)
+    spawn must(b.s.run(cores: 1))
     defer b.done()
     let got = (exchanged(b.c, post_head(5) + "hello", 1000)?).text() ?? ""
     .Ok(got.starts_with("HTTP/1.1 413 ") && s.ending.get() == "")
@@ -303,7 +304,7 @@ fn a_length_past_the_stream_bound_is_refused_at_its_head() -> Result<bool, NetEr
 fn a_malformed_chunk_is_400() -> Result<bool, NetError> {
     let s = seen()
     let b = body_bed(piecewise(s), limits(), timing())?
-    spawn b.s.run(cores: 1)
+    spawn must(b.s.run(cores: 1))
     defer b.done()
     let got = (exchanged(b.c, chunked_post() + "3\r\nhel\r\nZZ\r\n", 1000)?).text() ?? ""
     .Ok(got.starts_with("HTTP/1.1 400 ") && s.ending.get() == "malformed" && s.total.get() == 3)
@@ -312,7 +313,7 @@ fn a_malformed_chunk_is_400() -> Result<bool, NetError> {
 fn a_silent_body_is_408() -> Result<bool, NetError> {
     let s = seen()
     let b = body_bed(piecewise(s), limits(), Timing { body: ms(100) })?
-    spawn b.s.run(cores: 1)
+    spawn must(b.s.run(cores: 1))
     defer b.done()
     let got = (exchanged(b.c, post_head(10) + "abc", 1000)?).text() ?? ""
     .Ok(got.starts_with("HTTP/1.1 408 ") && s.ending.get() == "timed-out" && settles_to(b.s, 0))
@@ -321,7 +322,7 @@ fn a_silent_body_is_408() -> Result<bool, NetError> {
 fn a_vanished_peer_is_answered_nothing() -> Result<bool, NetError> {
     let s = seen()
     let b = body_bed(piecewise(s), limits(), timing())?
-    spawn b.s.run(cores: 1)
+    spawn must(b.s.run(cores: 1))
     defer b.done()
     b.c.write((post_head(10) + "abc").bytes())?
     let _ = b.c.shutdown_write()?
@@ -333,7 +334,7 @@ fn a_failure_answers_every_later_read() -> Result<bool, NetError> {
     let again = Cell.new("")
     let answer = (q: Request<Unrouted>) -> twice_failed(q.body, again)
     let b = body_bed(answer, limits(), Timing { body: ms(100) })?
-    spawn b.s.run(cores: 1)
+    spawn must(b.s.run(cores: 1))
     defer b.done()
     let _ = exchanged(b.c, post_head(10) + "abc", 1000)?
     .Ok(again.get() == "abc timed-out timed-out")

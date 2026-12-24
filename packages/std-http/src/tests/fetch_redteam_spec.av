@@ -3,6 +3,7 @@
 // a reply head or body past its bound, a reply dribbled a byte at a
 // time, and a pool whose last slot is lent — each refused by name,
 // promptly, and with nothing sent that the caller did not write.
+use @std.test.{must}
 use @std.net.{Conn, Listener, NetError, listen}
 use @std.time.{ms, secs, now_ms, sleep}
 use @std.text.{repeat}
@@ -29,7 +30,7 @@ fn cr_listener() -> Listener? {
 fn cr_echoed(path: string) -> string {
     let l? = cr_listener() else { return "no listener" }
     let s = served(l, () -> CrApp {}, limits(), timing()) { _a, q -> text(200, q.target() ?? "?") }
-    spawn s.run(1)
+    spawn must(s.run(1))
     defer s.stop()
     let o = Options { pool: pool() }
     defer { let _ = within secs(5) { o.pool.close_all() } }
@@ -52,6 +53,12 @@ fn cr_peer(l: Listener, reply: Bytes, gap: int) -> Result<int, NetError> {
     c.close()
 }
 
+/// `cr_peer`, whose client may leave before its answer is out.
+fn cr_answering(l: Listener, reply: Bytes, gap: int) -> int {
+    let r = cr_peer(l, reply, gap)
+    match r { .Err(e) if e.reset() -> 0, _ -> must(r) }
+}
+
 fn cr_written(c: Conn, reply: Bytes) -> Result<int, NetError> {
     c.write(reply)?
     sleep(ms(200))
@@ -63,13 +70,13 @@ type CrTimed = { shown: string, ms: int }
 /// A fetch against a peer answering `reply`, under `total`.
 fn cr_against(reply: Bytes, gap: int, total: int) -> CrTimed {
     let l? = cr_listener() else { return CrTimed { shown: "no listener", ms: 0 } }
-    spawn cr_peer(l, reply, gap)
+    spawn cr_answering(l, reply, gap)
     let o = Options { pool: pool(), timeouts: Timeouts { total: ms(total) } }
     let t0 = now_ms()
     let r = fetch(.Get, "http://127.0.0.1:${l.port}/", .Empty, o)
     let took = now_ms() - t0
     o.pool.close_all()
-    let _ = l.close()
+    must(l.close())
     CrTimed { shown: cr_shown(r), ms: took }
 }
 
@@ -86,7 +93,7 @@ fn cr_one_slot(p: Pool) -> string {
         if q.target() == "/slow" { sleep(ms(300)) }
         text(200, q.target() ?? "?")
     }
-    spawn s.run(1)
+    spawn must(s.run(1))
     defer s.stop()
     let o = Options { pool: p }
     defer { let _ = within secs(5) { o.pool.close_all() } }
@@ -118,13 +125,13 @@ fn cr_drop_then_answer(l: Listener) -> Result<int, NetError> {
 /// another: the failure gave its slot back.
 fn cr_failed_frees() -> string {
     let l? = cr_listener() else { return "no listener" }
-    spawn cr_drop_then_answer(l)
+    spawn must(cr_drop_then_answer(l))
     let o = Options { pool: Pool { per_host: 1 }, retry: Retry { attempts: 1 } }
     let url = "http://127.0.0.1:${l.port}/"
     let first = cr_shown(fetch(.Get, url, .Empty, o))
     let second = cr_shown(fetch(.Get, url, .Empty, o))
     o.pool.close_all()
-    let _ = l.close()
+    must(l.close())
     "${first}, ${second}"
 }
 

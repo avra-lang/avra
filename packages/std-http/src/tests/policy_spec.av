@@ -4,6 +4,7 @@
 // dropped across one; a request the peer drops retried only when it
 // is idempotent, only within its attempts and its deadline, and the
 // answer saying how many it took.
+use @std.test.{must}
 use @std.http_message.message.{Header, Method}
 use @std.net.{NetError, Listener, listen}
 use @std.time.{ms, secs, now_ms}
@@ -69,7 +70,7 @@ fn pp_opts(o: Options) -> Options { o with { pool: pool() } }
 /// chain it followed, or the refusal's kind.
 fn pp_asked(m: Method, path: string, body: Payload, o: Options) -> string {
     let s? = pp_ok(pp_server()) else { return "no server" }
-    spawn s.run(cores: 1)
+    spawn must(s.run(cores: 1))
     defer s.stop()
     let opts = pp_opts(o)
     defer { let _ = within secs(5) { opts.pool.close_all() } }
@@ -108,17 +109,23 @@ fn pp_dropper(l: Listener, drops: int) -> Result<int, NetError> {
     .Ok(drops)
 }
 
+/// `pp_dropper` until the client is done with it: the listener closed under it is its end.
+fn pp_dropping(l: Listener, drops: int) -> int {
+    let r = pp_dropper(l, drops)
+    match r { .Err(e) if e.closed() -> drops, _ -> must(r) }
+}
+
 type PpTried = { shown: string, ms: int }
 
 fn pp_tried(m: Method, drops: int, retry: Retry, total: int) -> PpTried {
     let l? = pp_listener() else { return PpTried { shown: "no listener", ms: 0 } }
-    spawn pp_dropper(l, drops)
+    spawn pp_dropping(l, drops)
     let o = Options { pool: pool(), retry: retry, timeouts: Timeouts { total: ms(total) } }
     let t0 = now_ms()
     let r = fetch(m, "http://127.0.0.1:${l.port}/", .Empty, o)
     let took = now_ms() - t0
     o.pool.close_all()
-    let _ = l.close()
+    must(l.close())
     PpTried { shown: pp_attempts(r), ms: took }
 }
 

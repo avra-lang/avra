@@ -18,5 +18,7 @@ if ! own; then
   own || { echo "fill: the compiler does not build itself to the same file" >&2; exit 1; }
 fi
 # The suite is run for what it leaves in the store; whether it passes was the landing's to judge.
-"$OWN" test packages/std-engine > build/cloud/fill.log 2>&1 || true; grep -a "passed in" build/cloud/fill.log | tail -n 1 || true
+"$OWN" test packages/std-engine > build/cloud/fill.log 2>&1 || true
+grep -aE "^FAIL|got =|want =|TRAP|trapped" build/cloud/fill.log | head -n 60 | cut -c1-300 || true
+grep -a "passed in" build/cloud/fill.log | tail -n 1 || true
 bash "$HERE/pack.sh" "$OWN" "$OUT"

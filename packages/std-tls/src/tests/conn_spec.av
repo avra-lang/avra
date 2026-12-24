@@ -3,6 +3,7 @@
 // that never speaks, a stream cut without close_notify, a transfer
 // larger than the socket holds, and a close repeated. Each server
 // runs as its own task, so every verb parks as it would in service.
+use @std.test.{must}
 use @std.net.{Listener, Conn, NetError, listen, connect, timely}
 use @std.time.{Clock, Duration, secs, ms, sleep, host_ms}
 use @std.tls.{TlsConn, TlsError, dial, handshake, wired, tls_timely}
@@ -15,7 +16,7 @@ fn bound() -> Result<Listener, TlsError> { wired(listen("127.0.0.1", 0)) }
 fn served_words(l: Listener) -> string {
     match accepted_tls(l) {
         .Ok(c) -> {
-            let _ = c.close()
+            must(c.close())
             "<ok>"
         },
         .Err(e) -> e.describe().message,
@@ -29,7 +30,7 @@ fn accepted_tls(l: Listener) -> Result<TlsConn, TlsError> {
 fn accepted_tls_within(l: Listener, d: Duration) -> string {
     match tls_timely(within d { accepted_tls(l) }) {
         .Ok(c) -> {
-            let _ = c.close()
+            must(c.close())
             "<ok>"
         },
         .Err(e) -> if e.timed_out() { "timed out" } else { e.describe().message },
@@ -79,7 +80,7 @@ fn cut_stream_is_cut() -> Result<bool, TlsError> {
     let first = c.read(64)?
     let after = c.read(64)
     server.await?
-    let _ = c.close()
+    must(c.close())
     first?.text() == "partial" &&
         match after { .Err(e) -> e.describe().kind == "tls.cut", .Ok(_) -> false }
 }
@@ -152,7 +153,7 @@ fn an_outrun_write_frees_the_flush() -> Result<bool, TlsError> {
     let held = c.flushing.get()
     done.set(true)
     server.await?
-    let _ = c.close()
+    must(c.close())
     !held && match outran { .Err(e) -> e.timed_out(), .Ok(_) -> false }
 }
 
@@ -171,7 +172,7 @@ fn asked(l: Listener) -> Result<bool, TlsError> {
     let free = !c.flushing.get()
     c.write("hello".bytes())?
     let answer = c.read(64)?
-    let _ = c.close()
+    must(c.close())
     free && answer?.text() == "5"
 }
 
@@ -182,20 +183,22 @@ fn a_held_flush_is_its_own_connections() -> Result<bool, TlsError> {
     let done: Cell<bool> = Cell.new(false)
     let silent = spawn deaf(deaf_at, done)
     let stuck = dial("localhost", deaf_at.port, secs(5), trusting_localhost()?)?
-    let parked = spawn tls_timely(within secs(10) { stuck.write([i % 256 for i in 0..4000000].bytes()!) })
+    let parked = spawn tls_timely(
+        within secs(10) { stuck.write([i % 256 for i in 0..4000000].bytes()!) },
+    )
     let until = host_ms() + 5000
     while !stuck.flushing.get() && !parked.done && host_ms() < until {
         sleep(ms(1), Clock.Host)
     }
     let held = stuck.flushing.get()
     let l = bound()?
-    let _server = spawn answering(l)
+    let _server = spawn must(answering(l))
     let answered = tls_timely(within secs(5) { asked(l) })
     done.set(true)
     silent.await?
-    let _ = parked.await
-    let _ = stuck.close()
-    held && answered?
+    let cut = match parked.await { .Err(_) -> true, .Ok(_) -> false }
+    must(stuck.close())
+    held && cut && answered?
 }
 
 fn closed_twice() -> Result<bool, TlsError> {

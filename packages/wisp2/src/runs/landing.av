@@ -24,13 +24,13 @@
 //! answer of the first that their change does not reach; over copies of the machine's, the compiler that store knows is ahead of
 //! one it has never met. In one tree each would find the other's program where its own stood.
 use @std.cli.{option}
-use @std.io.{exists, make_dirs, read_text, text_at, write_text}
+use @std.io.{exists, make_dirs, read_text, stamp, text_at, write_text}
 use @std.text.{pad_left, pad_right, parse_int}
 use @std.path.{dir_of, joined_path}
 use @std.engine.work.{EngineWorkDone}
 use @std.process.{Command, Env, cmd, inherited, tool_at}
 use commands.children.{ended_well}
-use @std.time.{secs}
+use @std.time.{Duration, ms, secs, sleep}
 use commands.steps.{printed, run_of, step, tree_root}
 use measure.limit.{LANDING_LIMIT, MeasureJudged}
 use measure.reading.{MeasureReading, MeasureSeat}
@@ -431,7 +431,8 @@ fn disk_let_go() -> string {
 }
 
 /// The two sides, and whether each began with the answers the pool holds of its compiler. `counts`, the machine
-/// counts what each build runs. `afresh`, it lets go of what it holds of its disk before a build that is timed once.
+/// counts what each build runs. `afresh`, it lets go of what it holds of its disk before a build that is timed once, and an edit is
+/// aged before it is built.
 type WispLandingRun = {
     before: WispLandingSide,
     after: WispLandingSide,
@@ -581,10 +582,12 @@ impl WispLandingRun {
         .Ok(made)
     }
 
-    /// `file` made `text` in both sides' trees.
+    /// `file` made `text` in both sides' trees, and as old in both as a build knows a file by its times.
     fn written(file: WispPath, text: WispSource) -> Result<bool, string> {
         self.before.writes(file, text)?
-        self.after.writes(file, text)
+        self.after.writes(file, text)?
+        if self.afresh { aged([joined_path(s.at, file) for s in [self.before, self.after]])? }
+        .Ok(true)
     }
 
     /// The trees built by the before, then by the after, once `edit` was made or `undone`. A before that builds none is told and
@@ -652,6 +655,20 @@ impl WispLandingRun {
             },
         )
     }
+}
+
+/// How often a file is asked whether it is aged, and how long apart: longer in all than any file stays young.
+const AGED_ASKED: int = 200
+const AGED_APART: Duration = ms(50)
+
+/// Each of `files` old enough that its times tell it. A build reads a younger one again in each process that asks for it, so the
+/// side that builds first would read more than the second, whose file the first's build has aged.
+fn aged(files: List<WispPath>) -> Result<bool, string> {
+    for _n in 0..AGED_ASKED {
+        if files.all(stamp(it) != null) { return .Ok(true) }
+        sleep(AGED_APART, .Host)
+    }
+    fail "${files.join(" or ")} is not told by its times"
 }
 
 /// What a line of the screen calls the build by `side` after `edit` was made or `undone`.

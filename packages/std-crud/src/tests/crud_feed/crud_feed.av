@@ -2,6 +2,7 @@
 // count as the event id, never a row). The first event says where the database stands, a write through the router reaches
 // an open stream at once, a write from outside it within the router's interval, a reconnect with the last id seen is told every
 // table written since, a cursor the database has not reached is told expired, and a caller the router's access refuses gets 401
+use @std.test.{must}
 use @std.crud.{crud}
 use @std.db.apply.{commits}
 use @std.crud.routes.{belongs_to, subscribed}
@@ -69,7 +70,7 @@ fn opened(port: int, extra: string) -> Result<Conn, NetError> {
 
 fn posted(port: int) -> Result<string, NetError> {
     let c = connect("127.0.0.1", port, secs(2))?
-    defer { let _ = c.close() }
+    defer must(c.close())
     let body = "{\"owner\":1,\"title\":\"t\"}"
     c
         .write(
@@ -87,7 +88,7 @@ fn said(events: List<Heard>) -> string {
 
 fn status_of(port: int) -> Result<string, NetError> {
     let c = connect("127.0.0.1", port, secs(2))?
-    defer { let _ = c.close() }
+    defer must(c.close())
     c.write("GET /own/events HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n".bytes())?
     let got = timely(within secs(5) { c.read(65536) })
     .Ok(
@@ -101,7 +102,7 @@ fn status_of(port: int) -> Result<string, NetError> {
 /// A database file of its own under the tree's scratch directory.
 fn scratch() -> string {
     let dir = "${env("PWD") ?? "."}/build/scratch"
-    let _ = make_dirs(dir)
+    must(make_dirs(dir))
     "${dir}/crud_feed_${now_ns()}.db"
 }
 
@@ -111,7 +112,7 @@ fn scratch() -> string {
 fn released(db: Db) -> int {
     let until = now_ms() + 20000
     while subscribed() > 0 && now_ms() < until {
-        let _ = Job { owner: 3, title: "wake" }.insert(db)
+        must(Job { owner: 3, title: "wake" }.insert(db))
         sleep(ms(60))
     }
     subscribed()
@@ -130,13 +131,13 @@ fn counted(db: Db) -> Result<string, NetError> {
         .Ok(up) -> up,
         .Err(e) -> { return .Err(refused(e.describe().message)) },
     }
-    spawn s.run(1)
+    spawn must(s.run(1))
     defer s.stop()
     let p = s.listener.port
     let watchers = [opened(p, "")? for _n in 0..3]
     for w in watchers { let _ = heard(w, 1) }
     let open_now = subscribed() - was
-    for w in watchers { let _ = w.close() }
+    for w in watchers { must(w.close()) }
     .Ok("${open_now} -> ${released(db) - was}")
 }
 
@@ -145,7 +146,7 @@ fn seen(db: Db) -> string { match commits(db) { .Ok(n) -> "${n}", .Err(e) -> e.m
 fn shown() -> Result<string, NetError> {
     let path = scratch()
     let db = match Db.open(path) { .Ok(d) -> d, .Err(e) -> { return .Err(refused(e.message)) } }
-    let _ = Job.create_table(db)
+    must(Job.create_table(db))
     server app {
         port: 0
         group "/jobs" { Job.routes(db, every: ms(50)) }
@@ -166,7 +167,7 @@ fn shown() -> Result<string, NetError> {
         .Ok(up) -> up,
         .Err(e) -> { return .Err(refused(e.describe().message)) },
     }
-    spawn s.run(8)
+    spawn must(s.run(8))
     defer s.stop()
     let p = s.listener.port
     let a = opened(p, "")?
@@ -184,9 +185,9 @@ fn shown() -> Result<string, NetError> {
     let resumed = heard(b, 1)
     let c = opened(p, "Last-Event-ID: 99999\r\n")?
     let expired = heard(c, 2)
-    let _ = a.close()
-    let _ = b.close()
-    let _ = c.close()
+    must(a.close())
+    must(b.close())
+    must(c.close())
     .Ok(
         [
             "the writes: through the router ${router_status}, from outside ${outside_wrote}, the database stands at ${seen(db)}",
