@@ -10,11 +10,14 @@ use @std.avra.features.annotations.generated.{
     AvraRunner,
     per_ask,
 }
+use @std.engine.disk_asks.{disk_asks}
 use @std.engine.engine.{Engine}
 use @std.engine.marks.{definitions}
 use @std.engine.store.{EnginePath, disk_store}
+use @std.io.{stamp}
 use @std.path.{dir_of, joined_path}
 use @std.test.{in_folder, same, write_file}
+use @std.time.{ms, sleep}
 
 /// A file of a world: where it stands under the world's packages, and its text.
 type WorldFile = { path: string, text: string }
@@ -165,6 +168,35 @@ fn starts_others(lib: string) -> string {
     )
 }
 
+/// How often a check of a folder asks the disk with nothing edited since the one before, for a folder of each of `counts`
+/// packages, over one store. The files are old enough to be told by their stamps before the first is checked.
+fn asked_of_disk(counts: List<int>) -> List<int> {
+    in_folder(
+        (root) -> {
+            let worlds = [world_of(root, i, Kind { files: libraries(n) }) for i, n in counts]
+            let newest = worlds.last()!.at
+            while stamp(newest) == null || stamp("${newest}/p0/src/lib.av") == null { sleep(ms(50)) }
+            worlds
+                .map(
+                    (w) -> {
+                        let _ = w.checked()
+                        let before = disk_asks()
+                        let _ = w.checked()
+                        disk_asks() - before
+                    },
+                )
+        },
+    )
+}
+
+/// `n` clean libraries, none named as one of another count is: a store lets go of a name kept often.
+fn libraries(n: int) -> List<WorldFile> {
+    [f for i in 0..n for f in [
+        WorldFile { path: "p${i}/avra.toml", text: manifest("of${n}p${i}") },
+        WorldFile { path: "p${i}/src/lib.av", text: CLEAN },
+    ]]
+}
+
 /// A type mistake in a fn of its own.
 const MISTAKEN: string = "/// Two.\nexport fn two() -> int { \"x\" }\n"
 
@@ -187,6 +219,10 @@ spec "avra3 check, asked again" {
     }
     then "a package nothing is refused of is where another checkout of it starts, a refused one its own alone" {
         same("${starts_others(CLEAN)} ${starts_others(MISTAKEN)}", "true false")
+    }
+    then "each package below a folder asks the disk as often, however many stand beside it" {
+        let asked = asked_of_disk([3, 6, 9])
+        same("${asked[0] > 0}, ${asked[2] - asked[1] - (asked[1] - asked[0])} more", "true, 0 more")
     }
     then "a component, written and written wrongly" {
         same(

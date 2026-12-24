@@ -174,7 +174,7 @@ spec "compaction — what the kept frontiers reach" {
             (dir) -> {
                 let first = ran(dir, "one")
                 let _ = ran(dir, "three")
-                for w in ["sixsix", "sevenxx", "eightxxx"] { let _ = ran(dir, w) }
+                for w in ["sixsix", "sevenxx", "eightxxx", "ninexxxxx", "tenxxxxxxx"] { let _ = ran(dir, w) }
                 let kept = holds(dir, first.blob)
                 let job = Engine.opened(disk_store(dir), definitions())
                 let owed = job.outgrown()
@@ -1412,8 +1412,15 @@ fn owed_in(dir: EnginePath) -> string {
     "${e.outgrown()} ${e.let_go_of() ?? true}"
 }
 
+/// How many octets the store in `dir` was last told to hold, all of it kept.
+fn told_in(dir: EnginePath) -> int {
+    let store = disk_store(dir)
+    defer store.closed()
+    Engine.opened(store, definitions()).compacted_octets()
+}
+
 spec "a compaction is owed by what was let go of" {
-    then "a store that let go of nothing is owed none, whatever it holds; once a frontier went, it is owed one at twice what it held before" {
+    then "a store that let go of nothing is owed none, whatever it holds; once a frontier went, it is owed one at twice what it held then" {
         in_dir(
             "nothing_went",
             (dir) -> {
@@ -1426,7 +1433,7 @@ spec "a compaction is owed by what was let go of" {
                 let before = owed_in(dir)
                 let _ = ran_kept(dir, "a", null, "eeeee")
                 let went = owed_in(dir)
-                for w in ["ffffff", "ggggggg", "hhhhhhhh", "iiiiiiiii", "jjjjjjjjjj"] { let _ = ran_kept(dir, "a", null, w) }
+                for w in ["ffffff", "ggggggg", "hhhhhhhh", "iiiiiiiii", "jjjjjjjjjj", "kkkkkkkkkkk"] { let _ = ran_kept(dir, "a", null, w) }
                 same(
                     "${one}, ${three}, ${before}, ${went}, ${owed_in(dir)}",
                     "false false, false false, false false, false true, true true",
@@ -1434,7 +1441,28 @@ spec "a compaction is owed by what was let go of" {
             },
         )
     }
-    then "one whose program is gone is let go of by the next, so one is owed" {
+    then "what the store holds is told as its first frontier is kept and as the first is let go of, by no keep between" {
+        in_dir(
+            "told_once",
+            (dir) -> {
+                let _ = ran_kept(dir, "a", null, "a")
+                let first = told_in(dir)
+                for i, w in ["bb", "ccc", "dddd"] { let _ = ran_kept(dir, "n${i}", null, w) }
+                let _ = ran_kept(dir, "a", null, "eeeee")
+                let between = told_in(dir)
+                let _ = ran_kept(dir, "a", null, "ffffff")
+                let went = told_in(dir)
+                facts(
+                    {
+                        "told by the first": first > 0,
+                        "by none after": between == first,
+                        "as one went": went > 5 * first,
+                    },
+                )
+            },
+        )
+    }
+    then "one whose program is gone is told by the store's job, and a compaction owed at twice what it held then" {
         in_dir(
             "retired_owed",
             (dir) -> {
@@ -1445,6 +1473,11 @@ spec "a compaction is owed by what was let go of" {
                 let _ = ran_kept(dir, "q", root, "bbbb")
                 let stood = owed_in(dir)
                 must(removed_tree(root))
+                let unasked = owed_in(dir)
+                let job = disk_store(dir)
+                Engine.opened(job, definitions()).retired_told()
+                job.closed()
+                let asked = owed_in(dir)
                 for i, w in ["ccccc", "dddddd", "eeeeeee"] { let _ = ran_kept(dir, "n${i}", null, w) }
                 let went = owed_in(dir)
                 let store = disk_store(dir)
@@ -1452,7 +1485,10 @@ spec "a compaction is owed by what was let go of" {
                 store.closed()
                 let _ = ran_kept(dir, "r", null, "ffffffff")
                 let _ = ran_kept(dir, "s", null, "ggggggggg")
-                same("${stood}, ${went}, ${owed_in(dir)}", "false false, true false, false false")
+                same(
+                    "${stood}, ${unasked}, ${asked}, ${went}, ${owed_in(dir)}",
+                    "false false, false false, false true, true true, false false",
+                )
             },
         )
     }

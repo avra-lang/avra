@@ -6,7 +6,7 @@ use @std.engine.asks.{EngineAsk}
 use @std.engine.engine.{engine, in_force}
 use @std.engine.files.{EngineLocation}
 use @std.engine.hash.{EngineHash, hash}
-use @std.engine.marks.{question}
+use @std.engine.marks.{by_key, question}
 use @std.ir.{Ins, RtFlag, RtKind, hosted_symbol, rt_links}
 use @std.process.at_once.{cores_at_once}
 use ahead.{AvraPieceAhead, largest_first}
@@ -46,7 +46,7 @@ use package.{
     program_path,
     unjudged,
 }
-use rounds.{AvraClosureSite, AvraGoing, AvraRound}
+use rounds.{AvraClosureSite, AvraReachedPiece, AvraRound, AvraRoundOf, AvraWalked}
 use walks.{walked}
 
 /// A unit as a link knows it, sixteen octets long: the hash of the name its symbol spells, which no two share.
@@ -73,10 +73,6 @@ export type AvraPieceCalls = {
     hosted: List<string>,
     refused: bool,
 }
-
-/// A definition a program reaches: the symbol that asks it, the instance of it, and which of its units, by place.
-@Encoded
-export type AvraReachedPiece = { asked: AvraSymbol, instance: AvraInstanced?, units: List<int> }
 
 /// What a program reaches of one file.
 @Encoded
@@ -336,22 +332,15 @@ fn reads_tick(i: Ins) -> bool {
     match i { .FlagRead(_, flag) -> flag == RtFlag.Tick, rest -> false }
 }
 
-/// A piece the walk took: the symbol asking it, the definition it is of but for the entry's, where it stands, its units
+/// A piece the walk took: its site, written, and the definition it is of, but for the entry's; where it stands, its units
 /// without their code and each fn it leaves to the host.
 type AvraTaken = {
-    asked: AvraSymbol,
+    site: Bytes?,
     definer: AvraDefinerId?,
-    instance: AvraInstanced?,
     home: AvraPackageFile,
     units: List<AvraUnitCalls>,
     hosted: List<string>,
 }
-
-/// A definition the walk goes to this round: the file it stands in, whether it gathers, and its site, written.
-type AvraWalked = { home: AvraPackageFile, gathers: bool, site: Bytes }
-
-/// Those of a round one question answers: of one file, and gathering alike.
-type AvraRoundOf = { home: AvraPackageFile, gathers: bool }
 
 /// A unit among the pieces taken: which piece, and its place there.
 type AvraTakenUnit = { piece: int, place: int }
@@ -402,7 +391,7 @@ fn closure_walked(c: AvraClosure) -> AvraClosureTaken {
     mut round: List<AvraWalked> = []
     for g in c.begun.next {
         met.set(g.id, true)
-        round.push(walked_to(c.begun, g))
+        round.push(c.begun.walked_to(g))
     }
     while !round.is_empty() {
         // so no piece is worked out that nothing reaches
@@ -412,16 +401,13 @@ fn closure_walked(c: AvraClosure) -> AvraClosureTaken {
         for i, w in round {
             let r = said[i].round
             let gone = r.gone[said[i].place]
-            let site = AvraClosureSite.from_saved(w.site)!
-            if site.other != null { falls.push(AvraFall.Answered(site.name, site.definer, site.other!)) }
             gathers = gathers || w.gathers
-            if gone.refused { falls.push(AvraFall.Refused(site.name)) }
+            if w.twice || gone.refused { falls.extend(AvraClosureSite.from_saved(w.site)!.falls(gone.refused)) }
             taken
                 .push(
                     AvraTaken {
-                        asked: site.name,
+                        site: w.site,
                         definer: gone.definer,
-                        instance: site.instance,
                         home: w.home,
                         units: units_owed(gone.units, c.reaches),
                         hosted: gone.hosted,
@@ -431,7 +417,7 @@ fn closure_walked(c: AvraClosure) -> AvraClosureTaken {
                 let g = r.next[n]
                 if met.has(g.id) { continue }
                 met.set(g.id, true)
-                after.push(walked_to(r, g))
+                after.push(r.walked_to(g))
             }
             grows.extend(gone.grows)
             if judged.judges_now(grows.length, gone.widest) && endless(grows) {
@@ -446,9 +432,6 @@ fn closure_walked(c: AvraClosure) -> AvraClosureTaken {
     }
     AvraClosureTaken { taken: taken, gathers: gathers, falls: if endless(grows) { falls.concat([AvraFall.Endless]) } else { falls } }
 }
-
-/// `g`, which `r` goes to next.
-fn walked_to(r: AvraRound, g: AvraGoing) -> AvraWalked { AvraWalked { home: r.homes[g.home], gathers: g.gathers, site: g.site } }
 
 /// How much of the definition `d` there is to lower: the length of its text.
 fn text_length(d: AvraDefiner) -> int { AvraPackage { name: d.package }.definition_texts(d).map(it.length).sum() }
@@ -563,9 +546,8 @@ impl AvraPackage {
         let entry = self.entry_calls(path)
         let parts = parts_at(path)
         let own = AvraTaken {
-            asked: AvraSymbol { head: null },
+            site: null,
             definer: null,
-            instance: null,
             home: self.in_package(AvraSourceFile.Written(path)),
             units: units_owed(entry.piece.units, reaches),
             hosted: entry.piece.hosted,
@@ -603,9 +585,8 @@ impl AvraPackage {
             AvraClosure {
                 own: [
                     AvraTaken {
-                        asked: site.name,
+                        site: site.saved(),
                         definer: definer_id(site.definer),
-                        instance: site.instance,
                         home: site.definer.in_package(),
                         units: own.units,
                         hosted: own.hosted,
@@ -628,12 +609,12 @@ impl AvraPackage {
         let at = (u: AvraTakenUnit) -> taken[u.piece].units[u.place]
         if units.any((u) -> at(u).refused || at(u).asks.any((id) -> !answered.has(id))) { return null }
         [AvraUnitBeneath {
-            definer: d,
-            instance: taken[u.piece].instance,
+            definer: s.definer,
+            instance: s.instance,
             place: u.place,
             names: calls_of(u, taken).filter_map((n) -> placed.get(n)),
-            settled: u.piece > 0 && AvraPackage { name: d.package }.settled_piece(d) != null,
-        } for u in units for d in [defining_in(taken[u.piece].asked, self.name, parts).first()!]]
+            settled: u.piece > 0 && AvraPackage { name: s.definer.package }.settled_piece(s.definer) != null,
+        } for u in units for s in [AvraClosureSite.from_saved(taken[u.piece].site!)!]]
     }
 
     /// What the round `round` of a walk reading the parts `parts` learns of each definition it goes to, asked a file at a
@@ -692,17 +673,15 @@ impl AvraPackage {
     fn linked(entry: AvraEntryCalls, taken: List<AvraTaken>, path: string) -> AvraReached {
         let answered = answering(taken)
         let at = (u: AvraTakenUnit) -> taken[u.piece].units[u.place]
-        let bodies = self.hosted_body_symbols(path).grouped_by(it.spelled())
-        let base = walked(entry.calls, (n) -> calls_of(answered.get(n), taken)).keys()
-        let called = [u!.piece for n in base for u in [answered.get(n)] if u != null].distinct()
-        let homes = [taken[0].home].concat(called.map((i) -> taken[i].home)).grouped_by((h) -> h)
-        let hosts = [
-            u.id
-            for t in taken
-            if bodies.has(t.asked.spelled()) && homes.has(t.home)
-            for u in t.units
-        ]
-        let ids = walked(entry.calls.concat(hosts), (n) -> calls_of(answered.get(n), taken)).keys()
+        let from = (ids: List<AvraUnitId>) -> walked(ids, (n) -> calls_of(answered.get(n), taken))
+            .keys()
+        let base = from(entry.calls)
+        let hosts = hosts_kept(
+            self.hosted_body_symbols(path),
+            taken,
+            base.filter_map((n) -> answered.get(n)),
+        )
+        let ids = if hosts.is_empty() { base } else { from(entry.calls.concat(hosts)) }
         let units = [u! for n in ids for u in [answered.get(n)] if u != null]
         let unanswered = entry.own.filter((s) -> !answered.has(s)).length +
             [s for u in units for s in at(u).asks if !answered.has(s)].length
@@ -716,8 +695,7 @@ impl AvraPackage {
                 pieces: theirs
                     .map(
                         (i) -> AvraReachedPiece {
-                            asked: taken[i].asked,
-                            instance: taken[i].instance,
+                            site: taken[i].site,
                             units: pieces.get(i)!.map(it.place),
                         },
                     ),
@@ -782,13 +760,19 @@ impl AvraPackage {
         AvraPlacedSaid { file: homes[at], voice: s.voice, span: s.span }.told()
     }
 
-    /// The units of the file `home` the program at `path` reaches, in the order it reaches them: the file's alone, so a
-    /// file whose units stayed asks nothing of one whose did not.
+    /// The definitions of each file the program at `path` reaches, asked of a file at a time.
     @question
-    fn reached_in(path: string, home: AvraPackageFile) -> List<AvraUnitAt> {
-        let h? = self.reached(path).homes.find(it.home == home) else { return [] }
-        [AvraUnitAt { asked: p.asked, instance: p.instance, place: k } for p in h.pieces for k in p.units]
+    @by_key
+    fn reached_pieces(path: string) -> Map<AvraPackageFile, List<AvraReachedPiece>> {
+        mut out: Map<AvraPackageFile, List<AvraReachedPiece>> = {}
+        for h in self.reached(path).homes { out.set(h.home, h.pieces) }
+        out
     }
+
+    /// The units of the file `home` the program at `path` reaches, in the order it reaches them: worked out where the
+    /// file's own moved, and nowhere else.
+    @question
+    fn reached_in(path: string, home: AvraPackageFile) -> List<AvraUnitAt> { (self.reached_pieces_at(path, home) ?? []).flat_map((p) -> p.ats()) }
 
     /// The word of each of `reached_in`, which says the run it is asked in (`cut_runs`): worked out where those moved.
     @question
@@ -941,6 +925,20 @@ fn row_waits(i: Ins) -> bool {
 fn calls_of(u: AvraTakenUnit?, taken: List<AvraTaken>) -> List<AvraUnitId> {
     let at? = u else { return [] }
     taken[at.piece].units[at.place].calls
+}
+
+/// The units of each host body of `bodies` among `taken` that stands in the entry's file or in one of a unit of `called`: the
+/// link keeps them though no call reaches them.
+fn hosts_kept(bodies: List<AvraSymbol>, taken: List<AvraTaken>, called: List<AvraTakenUnit>) -> List<AvraUnitId> {
+    if bodies.is_empty() { return [] }
+    let named = bodies.grouped_by(it.spelled())
+    let homes = [taken[0].home].concat(called.map((u) -> taken[u.piece].home)).grouped_by((h) -> h)
+    [
+        u.id
+        for t in taken
+        if t.site != null && homes.has(t.home) && named.has(AvraClosureSite.from_saved(t.site!)!.name.spelled())
+        for u in t.units
+    ]
 }
 
 /// Each unit of the piece `p`, one of them asked as `at`, by its name.

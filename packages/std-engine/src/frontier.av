@@ -17,6 +17,7 @@
 //! still a root. An answer whose blob is gone all the same — a file
 //! removed by hand — is let go where it is missed (`placed`), so it is asked again.
 use @std.engine.chain.{EngineChain, EngineChainAt, EngineLink}
+use @std.engine.disk_asks.{disk_asked}
 use @std.engine.encoding.{Encoded, viewed}
 use @std.engine.graph.{
     EngineGraph,
@@ -28,7 +29,6 @@ use @std.engine.graph.{
     laid_columns,
 }
 use @std.engine.hash.{EngineHash, EngineHashes, hash, hashes}
-use @std.engine.outgrown.{EngineOwed}
 use @std.engine.roots.{EngineOutside}
 use @std.engine.store.{COPY_MOST, EngineStore, EngineSwept}
 use @std.io.{exists, is_dir, list_dir, real_path}
@@ -167,17 +167,6 @@ type EngineStanding = { name: string, held: int }
 @root_form
 type EngineStandings = { all: List<EngineStanding> }
 
-/// What a store held when nothing it kept was let go of: when it was last compacted, or a frontier was last kept in it since.
-@Encoded
-@root_form
-type EngineCompacted = { octets: int }
-
-/// How many segments a store kept its records in when it was last compacted, or, before the first time, while nothing
-/// was let go of: what its segments are judged against (`EngineOwed.owed`).
-@Encoded
-@root_form
-type EngineCompactedSegments = { segments: int }
-
 /// Who keeps a frontier, and when it last did: the directory it goes with (`goes_with`, else its program's), none where no program
 /// named one, and the wall clock in milliseconds, since a clock counting from a boot says nothing after the next.
 @Encoded
@@ -238,50 +227,29 @@ impl Engine {
         if !self.frontier_names().contains(name) || !self.told_rooted(name) { self.frontier_listed(name) }
     }
 
-    /// `body` run, which names the frontiers `names` anew. A store that let go of none so far is told whole as it stands after,
-    /// or told that one went: one it kept under `names` that is kept under none of them now. The first frontier a store keeps is
-    /// kept in one that let go of none. To be asked in turn.
+    /// `body` run, which names the frontiers `names` anew. A store that let go of none so far is told once one went: one it
+    /// kept under `names` that is kept under none of them now. The first frontier a store keeps is kept in one that let go of
+    /// none, and tells so; a keep that lets go of none asks nothing of what the store holds. To be asked in turn.
     fn named_anew(names: List<string>, body: fn()) {
-        let whole = if self.let_go_of() == null { self.frontier_names().is_empty() } else { self.let_go_of() == false }
+        let gone = self.let_go_of()
+        let whole = if gone == null { self.frontier_names().is_empty() } else { gone == false }
         let before = if whole { self.kept_under(names) } else { [] }
         body()
         if !whole { return }
         let after = self.kept_under(names)
         let went = before.find((h) -> !after.contains(h))
-        if went != null {
-            self.store.name(let_go_key(), went!)
-            return
-        }
-        if self.any_retired() { return }
-        self.told_whole()
+        if went != null || gone == null { self.held_told(went) }
+    }
+
+    /// What the store holds told as what is kept of it, `went` the first frontier of it let go of, none where all is kept.
+    fn held_told(went: EngineHash?) {
+        self.told_whole(went: went)
         // each keep adds segments, so those a compaction kept stand as the measure
-        if self.store.named(standing_key()) == null { self.segments_told() }
+        if went != null && self.store.named(standing_key()) == null { self.segments_told() }
     }
 
     /// Every frontier kept under `names` by this layout, last, before or by another image.
     fn kept_under(names: List<string>) -> List<EngineHash> { [h! for n in names for k in kept_keys(n, LAYOUT) for h in [self.store.named(k)] if h != null] }
-
-    /// Whether a frontier was let go of since the store was last told whole; none where nobody told.
-    fn let_go_of() -> bool? {
-        let told? = self.store.named(let_go_key()) else { return null }
-        told != self.store.named(compacted_key())
-    }
-
-    /// What the store holds now told as what is kept of it, `went` a frontier among it that is kept no more already.
-    fn told_whole(went: EngineHash? = null) {
-        let held = self.store.kept(EngineCompacted { octets: self.store.octets() }.saved())
-        self.store.name(compacted_key(), held)
-        self.store.name(let_go_key(), went ?? held)
-    }
-
-    fn segments_told() {
-        self
-            .store
-            .name(
-                compacted_segments_key(),
-                self.store.kept(EngineCompactedSegments { segments: self.store.segments() }.saved()),
-            )
-    }
 
     /// Where another image kept `was`, the last frontier `name`, it is the newest of the others', this image's own none of
     /// them: to be asked in turn.
@@ -390,33 +358,10 @@ impl Engine {
             )
     }
 
-    /// Whether a compaction is owed (`compaction_owed`).
-    fn outgrown() -> bool { self.compaction_owed().owed() }
-
-    /// What the store holds against what it held when it was last told whole: `owed` says whether a compaction is owed. While
-    /// nothing is let go of each keep tells it whole, so it is owed none.
-    fn compaction_owed() -> EngineOwed {
-        EngineOwed {
-            octets: self.store.octets(),
-            kept_octets: self.compacted_octets(),
-            segments: self.store.segments(),
-            kept_segments: self.compacted_segments(),
-        }
-    }
-
-    /// Whether a frontier that lies here yet is retired: a compaction lets go of it.
-    fn any_retired() -> bool {
-        self
-            .frontier_names()
-            .any(
-                (n) -> LAYOUTS
-                    .any(
-                        (l) -> {
-                            let kept = self.store.named(frontier_key(n, l))
-                            kept != null && !self.store.gone(kept!) && self.retired(n, l)
-                        },
-                    ),
-            )
+    /// A frontier that lies here yet and is retired: a compaction lets go of it.
+    fn retired_one() -> EngineHash? {
+        [kept! for n in self.frontier_names() for l in LAYOUTS for kept in [self.store.named(frontier_key(n, l))] if kept != null && !self.store.gone(kept!) && self.retired(n, l)]
+            .first()
     }
 
     /// The frontier kept as the blob `h`, its chain folded: none where `h` is none, or a link of it is gone.
@@ -929,19 +874,6 @@ impl Engine {
     /// A compaction stood back, and why: what the next one asks before it marks anything.
     fn stood_back(why: EngineStoodBack) { self.store.name(stood_back_key(), self.store.kept(why.saved())) }
 
-    /// The octets the store held when it was last compacted; none where it never was.
-    fn compacted_octets() -> int {
-        let saved? = self.named_blob(compacted_key()) else { return 0 }
-        EngineCompacted.from_saved(saved)?.octets ?? 0
-    }
-
-    /// How many segments the store kept when it was last compacted; none where it never was, or where the compaction
-    /// that kept it did not say.
-    fn compacted_segments() -> int {
-        let saved? = self.named_blob(compacted_segments_key()) else { return 0 }
-        EngineCompactedSegments.from_saved(saved)?.segments ?? 0
-    }
-
     /// The blob the name `key` names, where it names one the store holds.
     fn named_blob(key: EngineHash) -> Bytes? { self.store.blob(self.store.named(key)?) }
 
@@ -1425,8 +1357,12 @@ fn keeper_key(name: string) -> EngineHash { hash("frontier keeper ${name}".bytes
 /// Whether a program lies at `root`: a directory that holds a file, as every program's does. One emptied and left standing
 /// is as gone as one removed; one that cannot be listed is taken to stand.
 fn program_stands(root: string) -> bool {
+    disk_asked(1)
     match list_dir(root) {
-        .Ok(names) -> names.any((n) -> !is_dir("${root}/${n}")),
+        .Ok(names) -> {
+            disk_asked(names.length)
+            names.any((n) -> !is_dir("${root}/${n}"))
+        },
         .Err(_) -> exists(root),
     }
 }
@@ -1452,16 +1388,6 @@ fn standing_key() -> EngineHash { hash("frontiers standing".bytes()) }
 
 /// The name the store's list of frontier names is kept under.
 fn frontiers_key() -> EngineHash { hash("frontiers".bytes()) }
-
-/// The name what the store held at its last compaction is kept under.
-fn compacted_key() -> EngineHash { hash("compacted".bytes()) }
-
-/// The name how many segments the store kept at its last compaction is kept under.
-fn compacted_segments_key() -> EngineHash { hash("compacted segments".bytes()) }
-
-/// The name of the frontier let go of since the store was last told whole; of what it was told as (`compacted_key`) where none was.
-/// Each keeper tells it, so a store that names nothing so was kept by one that does not.
-fn let_go_key() -> EngineHash { hash("let go of".bytes()) }
 
 /// How `inputs` are asked as a link keeps it, `asked` saying how by an input's key: each pair of a query and its layout
 /// once, and each input's place among them; an input `asked` does not know is laid at -1.

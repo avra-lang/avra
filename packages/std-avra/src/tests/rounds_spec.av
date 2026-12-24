@@ -139,3 +139,70 @@ spec "rounds — a call more in one fn" {
         )
     }
 }
+
+/// A program of `n` files under one fn that calls each, every file's units and what each names asked, then asked again once
+/// `edit`, each file by its path, stands: how many units there are beside the `n`, the entry's own not among them, and how many files' are worked again. The
+/// one fn's file is told by what it calls first.
+fn files_woken(n: int, edit: Map<string, string>) -> string {
+    let hub = (first: string) -> "use m0.{${first}}\n${(1..n).map((i) -> "use m${i}.{f${i}}\n").join("")}\nexport fn hub() -> int { ${first}(1) + ${(1..n).map((i) -> "f${i}(1)").join(" + ")} }\n"
+    ctx engine = Engine.opened(memory_store(), definitions())
+    mut texts: Map<string, string> = {"src/hub.av": hub("f0")}
+    for i in 0..n { texts.set("src/m${i}.av", "export fn f${i}(x: int) -> int { x }\n") }
+    let listed = (all: Map<string, string>) -> all
+        .entries()
+        .flat_map((e) -> [e.key, e.value])
+        .concat(["src/main.av", "use hub.{hub}\n\nlet _ = hub()\n"])
+    let asked = () -> P
+        .reached("src/main.av")
+        .homes
+        .map((h) -> P.names_reached("src/main.av", h.home).length)
+        .sum()
+    let _ = reached_of(listed(texts))
+    let _ = asked()
+    let standing = ctx.engine.worked().length
+    for path, text in edit { texts.set(path, if path == "src/hub.av" { hub(text) } else { text }) }
+    let _ = reached_of(listed(texts))
+    let units = asked()
+    let again = ctx.engine.worked().drop(standing).map(it.split(".").last()!)
+    let counts = ["reached_in", "names_reached"].map((q) -> "${q} ${again.filter(it == q).length}")
+    "${units - n} ${counts.join(", ")}"
+}
+
+/// `files_woken` over four files and over sixteen: one answer where the count of files changes nothing.
+fn woken(edit: Map<string, string>) -> string { [files_woken(4, edit), files_woken(16, edit)].distinct().join(" | ") }
+
+spec "rounds — what a file's units name" {
+    then "is worked again for the file that calls one more fn that was there, and no file's units are" {
+        same(
+            woken({"src/m0.av": "use m1.{f1}\n\nexport fn f0(x: int) -> int { x + f1(x) }\n"}),
+            "1 reached_in 0, names_reached 1",
+        )
+    }
+    then "is worked again, its units too, for the file a fn is added to and called in" {
+        same(
+            woken(
+                {
+                    "src/m0.av": "fn own(x: int) -> int { x }\n\nexport fn f0(x: int) -> int { own(x) }\n",
+                },
+            ),
+            "2 reached_in 1, names_reached 1",
+        )
+    }
+    then "is worked again for the file of a fn renamed and for the one that calls it" {
+        same(
+            woken({"src/m0.av": "export fn r0(x: int) -> int { x }\n", "src/hub.av": "r0"}),
+            "1 reached_in 1, names_reached 2",
+        )
+    }
+    then "is worked for a file added, and again for the one that calls it" {
+        same(
+            woken(
+                {
+                    "src/m0.av": "use more.{more}\n\nexport fn f0(x: int) -> int { more(x) }\n",
+                    "src/more.av": "export fn more(x: int) -> int { x }\n",
+                },
+            ),
+            "2 reached_in 1, names_reached 2",
+        )
+    }
+}

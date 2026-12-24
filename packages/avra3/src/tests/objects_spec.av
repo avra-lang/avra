@@ -36,9 +36,7 @@ use objects.{
     module_of,
     profile_set,
     places_object,
-    quiet_prints,
     rows_linked,
-    small_prints,
     unit_at,
     unit_beside,
     unit_list,
@@ -48,6 +46,7 @@ use objects.{
     UnitWhole,
 }
 use quiet.{NotingChange, steps_aside}
+use quiet_module.{quiet_module, quiet_prints, small_prints}
 
 let _ = standing()
 
@@ -1277,4 +1276,82 @@ spec "objects — a map a const lays is a unit a row" {
         )
     }
     then "a row taken away: the one left stands" { same(map_edited("\"two\": [2, 3]"), "5 units, objects ROWS, rows right ROWS, 1 made") }
+}
+
+/// Small fns each calling the one below, `one` five above the last; and one that opens a question's level.
+const STEPS: string = "extern fn avra_engine_units_open() -> int\nexport fn opened() -> int { avra_engine_units_open() }\nexport fn five(n: int) -> int { n * 7 }\nexport fn four(n: int) -> int { five(n) + 5 }\nexport fn three(n: int) -> int { four(n) + 3 }\nexport fn two(n: int) -> int { three(n) + 2 }\nexport fn one(n: int) -> int { two(n) + 1 }\n"
+
+/// What `shown` says of the units of a file whose first fn calls `one` of `steps`, the fns `beside` it in one module with it.
+fn of_company(
+    beside: Map<string, string>,
+    shown: fn(List<ProgramUnit>) -> string,
+    steps: string = STEPS,
+) -> string {
+    let lib = ["export fn first(n: int) -> int { one(n) - 1 }"]
+        .concat(["export fn ${name}(n: int) -> int { ${body} }" for name, body in beside])
+    let names = ["first"].concat(beside.keys())
+    of_lib(
+        "use steps.{four, one, opened, two}\n${lib.join("\n")}\n",
+        "use lib.{${names.join(", ")}}\nlet _n = ${names.map("${it}(1)").join(" + ")}\n",
+        (at) -> shown(at.map((a) -> unit_at("p", "src/main.av", a))),
+        ["src/steps.av", steps],
+    )
+}
+
+/// The name and the print of each unit of that file, a row each.
+fn company_prints(beside: Map<string, string>, steps: string = STEPS) -> List<string> {
+    of_company(
+        beside,
+        (units) -> {
+            let made = unit_objects(units, FINISHED) catch []
+            ["${u!.name} ${u!.print}" for u in made if u != null].join("\n")
+        },
+        steps: steps,
+    )
+        .split("\n")
+}
+
+/// The row of the unit `first` of that file.
+fn first_print(beside: Map<string, string>, steps: string = STEPS) -> string { company_prints(beside, steps: steps).find(it.starts_with("first")) ?? "" }
+
+/// Which of the steps note nothing in that file's module.
+fn quiet_steps(beside: Map<string, string>) -> string {
+    of_company(
+        beside,
+        (units) -> match quiet_module(units.map((u) -> u.whole(FINISHED)!), FINISHED) {
+            .Ok(m) -> ["one", "two", "three", "four", "five"]
+                .filter((n) -> m.quiet.any(it.key.contains(n)))
+                .join(" "),
+            .Err(why) -> why,
+        },
+    )
+}
+
+spec "objects — a unit's print holds what is laid into it whatever stands beside it" {
+    then "a neighbour that calls one of them past a level opened makes it note itself, and moves no print but its own" {
+        let late = {"late": "opened() + two(n)"}
+        same(
+            "${quiet_steps({})}, ${quiet_steps(late)}, ${first_print({}) != ""} ${first_print({}) == first_print(late)}",
+            "one two three, one, true true",
+        )
+    }
+    then "of three that stand together, one that turns what the others hold loud moves no print but its own" {
+        let prints = (late: string) -> company_prints({"calm": "two(n) * 5", "late": late})
+        let before = prints("n + 1")
+        same(
+            "${before.length}: ${prints("opened() + two(n)").filter((row) -> !before.contains(row)).map((row) -> row.split("@").first() ?? "").join(" ")}",
+            "3: late",
+        )
+    }
+    then "one call past what it carries, a body a neighbour carries notes nothing there; two past, it notes itself" {
+        let beside = {"other": "four(n) + 1"}
+        same(
+            "${quiet_steps(beside)}, ${first_print({}) == first_print(beside)}",
+            "one two three four, true",
+        )
+    }
+    then "an edit one call past what it carries moves its print, and one two past does not" {
+        let moved = (was: string, now: string) -> first_print({}, steps: STEPS.replace(was, now)) != first_print({})
+        same("${moved("five(n) + 5", "five(n) + 6")} ${moved("n * 7", "n * 8")}", "true false")
+    }
 }

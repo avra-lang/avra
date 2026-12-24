@@ -1,5 +1,8 @@
 //! WHEN A STORE IS OWED A COMPACTION: what it holds against what it held when nothing of it was let go of. Octets say how
 //! much of it may be dead; segments say how many files a process opens to read it.
+use @std.engine.encoding.{Encoded}
+use @std.engine.engine.{Engine}
+use @std.engine.hash.{EngineHash, hash}
 
 /// How many times the octets a store held after its last compaction it holds before it is compacted again.
 export const OUTGROWN: int = 2
@@ -30,3 +33,89 @@ impl EngineOwed {
                 self.segments >= OUTGROWN_SEGMENTS * self.kept_segments
     }
 }
+
+/// What a store held when all of it was kept: when it was last compacted, or as the first frontier since was let go of.
+@Encoded
+@root_form
+type EngineCompacted = { octets: int }
+
+/// How many segments a store kept its records in when it was last compacted, or, before the first time, as the first frontier
+/// was let go of: what its segments are judged against (`EngineOwed.owed`).
+@Encoded
+@root_form
+type EngineCompactedSegments = { segments: int }
+
+impl Engine {
+    /// Whether a frontier was let go of since the store was last told whole; none where nobody told.
+    fn let_go_of() -> bool? {
+        let told? = self.store.named(let_go_key()) else { return null }
+        told != self.store.named(compacted_key())
+    }
+
+    /// What the store holds now told as what is kept of it, `went` a frontier among it that is kept no more already.
+    fn told_whole(went: EngineHash? = null) {
+        let held = self.store.kept(EngineCompacted { octets: self.store.octets() }.saved())
+        self.store.name(compacted_key(), held)
+        self.store.name(let_go_key(), went ?? held)
+    }
+
+    fn segments_told() {
+        self
+            .store
+            .name(
+                compacted_segments_key(),
+                self.store.kept(EngineCompactedSegments { segments: self.store.segments() }.saved()),
+            )
+    }
+
+    /// A frontier found retired told as let go of, where none was: what the store's job asks before whether one is owed.
+    fn retired_told() {
+        self
+            .store
+            .in_turn(
+                () -> {
+                    if self.let_go_of() != false { return }
+                    let went? = self.retired_one() else { return }
+                    self.held_told(went)
+                },
+            )
+    }
+
+    /// Whether a compaction is owed (`compaction_owed`).
+    fn outgrown() -> bool { self.compaction_owed().owed() }
+
+    /// What the store holds against what it held when it was last told whole: `owed` says whether a compaction is owed. All it
+    /// holds is kept while it let go of nothing, so its octets owe it none.
+    fn compaction_owed() -> EngineOwed {
+        let octets = self.store.octets()
+        EngineOwed {
+            octets: octets,
+            kept_octets: if self.let_go_of() == false { octets } else { self.compacted_octets() },
+            segments: self.store.segments(),
+            kept_segments: self.compacted_segments(),
+        }
+    }
+
+    /// The octets the store held when it was last compacted; none where it never was.
+    fn compacted_octets() -> int {
+        let saved? = self.named_blob(compacted_key()) else { return 0 }
+        EngineCompacted.from_saved(saved)?.octets ?? 0
+    }
+
+    /// How many segments the store kept when it was last compacted; none where it never was, or where the compaction
+    /// that kept it did not say.
+    fn compacted_segments() -> int {
+        let saved? = self.named_blob(compacted_segments_key()) else { return 0 }
+        EngineCompactedSegments.from_saved(saved)?.segments ?? 0
+    }
+}
+
+/// The name what the store held at its last compaction is kept under.
+fn compacted_key() -> EngineHash { hash("compacted".bytes()) }
+
+/// The name how many segments the store kept at its last compaction is kept under.
+fn compacted_segments_key() -> EngineHash { hash("compacted segments".bytes()) }
+
+/// The name of the frontier let go of since the store was last told whole; of what it was told as (`compacted_key`) where none was.
+/// Each keeper tells it, so a store that names nothing so was kept by one that does not.
+fn let_go_key() -> EngineHash { hash("let go of".bytes()) }

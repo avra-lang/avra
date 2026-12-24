@@ -11,7 +11,7 @@ use @std.engine.marks.{question}
 use items.{AvraPackageFile, AvraSymbol}
 use lowers.{AvraInstanceCall, AvraInstanced}
 use package.{AvraAsk, AvraDefiner, AvraPackage, AvraPart, asking_of, widest_wanted}
-use reached.{AvraDefinerId, AvraUnitCalls, definer_id}
+use reached.{AvraDefinerId, AvraFall, AvraUnitAt, AvraUnitCalls, definer_id, entry_at}
 
 /// The definition that answers a symbol of a program, over which instance, another that answers it too, and whether it
 /// gathers in the closure of the program: one transition of the walked closure, shared by every entry that reads the same
@@ -26,10 +26,37 @@ export type AvraClosureSite = {
     gathers: bool = false,
 }
 
-/// A definition a walk goes to, as what asks it says it: known by the hash of what is asked, the file it stands in by its
-/// place among the round's, whether it gathers, and the site itself, written.
+impl AvraClosureSite {
+    /// The unit at `place` of it.
+    fn unit(place: int) -> AvraUnitAt { AvraUnitAt { asked: self.name, instance: self.instance, place: place } }
+
+    /// Why a program that goes to it does not stand: another answers its symbol, or its piece is `refused`.
+    fn falls(refused: bool) -> List<AvraFall> {
+        let twice = if self.other == null { [] } else { [AvraFall.Answered(self.name, self.definer, self.other!)] }
+        if refused { twice.concat([AvraFall.Refused(self.name)]) } else { twice }
+    }
+}
+
+/// A definition a program reaches: its site, written, and which of its units, by place. The program's own entry, which
+/// nothing asks, has no site. So what a program reaches is read, kept and compared with no name in it opened.
 @Encoded
-export type AvraGoing = { id: EngineHash, home: int, gathers: bool, site: Bytes }
+export type AvraReachedPiece = { site: Bytes?, units: List<int> }
+
+impl AvraReachedPiece {
+    /// The unit at `place` of its definition.
+    fn unit(place: int) -> AvraUnitAt { if self.site == null { entry_at(place) } else { AvraClosureSite.from_saved(self.site!)!.unit(place) } }
+
+    /// Each unit it names, in order.
+    fn ats() -> List<AvraUnitAt> {
+        let at = self.unit(0)
+        self.units.map((k) -> at with { place: k })
+    }
+}
+
+/// A definition a walk goes to, as what asks it says it: known by the hash of what is asked, the file it stands in by its
+/// place among the round's, whether it gathers, whether another answers its symbol too, and the site itself, written.
+@Encoded
+export type AvraGoing = { id: EngineHash, home: int, gathers: bool, twice: bool, site: Bytes }
 
 /// What a definition gone to says to the walk: itself, what it goes to next by place among the round's, the calls an
 /// instance of a generic makes of one, how wide the widest instance it wants is, its units without their code, each fn it
@@ -49,6 +76,20 @@ export type AvraGone = {
 /// definition they go to, once, in the order first gone to, the files those stand in beside them.
 @Encoded
 export type AvraRound = { gone: List<AvraGone>, next: List<AvraGoing>, homes: List<AvraPackageFile> }
+
+/// A definition a walk goes to this round: the file it stands in, whether it gathers, whether another answers its symbol
+/// too, and its site, written.
+export type AvraWalked = { home: AvraPackageFile, gathers: bool, twice: bool, site: Bytes }
+
+/// Those of a round one question answers: of one file, and gathering alike.
+export type AvraRoundOf = { home: AvraPackageFile, gathers: bool }
+
+impl AvraRound {
+    /// `g`, which it goes to next, with the file it stands in.
+    fn walked_to(g: AvraGoing) -> AvraWalked {
+        AvraWalked { home: self.homes[g.home], gathers: g.gathers, twice: g.twice, site: g.site }
+    }
+}
 
 /// What a round goes to next, as it is gathered: each definition once, and each file they stand in.
 type AvraRoundNext = {
@@ -74,6 +115,7 @@ impl AvraRoundNext {
                     id: id,
                     home: self.home(site.definer.in_package()),
                     gathers: site.gathers,
+                    twice: site.other != null,
                     site: site.saved(),
                 },
             )

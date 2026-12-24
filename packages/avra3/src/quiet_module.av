@@ -1,0 +1,189 @@
+//! THE SMALL BODIES A MODULE CARRIES FOR ITS UNITS, WHICH OF THEM NOTE NOTHING THERE (quiet.av says by what law), and what
+//! each unit's print holds of them.
+//!
+//! A UNIT'S PRINT IS ITS OWN: it holds the bodies that are quiet were the unit alone in its module, those one call past what
+//! it carries among them, so what else the module holds moves no print. A module is quiet of no more than its units' prints
+//! hold: a body one of them reaches farther off, by what another carries, is loud there, and notes itself.
+use @std.avra.lowers.{AvraUnit}
+use @std.avra.items.{AvraSymbol}
+use @std.engine.hash.{hash}
+use objects.{CarriedUnit, ObjectKind, UnitWhole, level}
+use quiet.{
+    NotingChange,
+    called_in,
+    carried_from,
+    loud_among,
+    noting_changed,
+    reached_in,
+    steps_aside,
+}
+
+/// What a module of units says of the small bodies in it: those whose copies are `quiet`, those that may be laid into a
+/// loop, and those the print of each unit holds, in the units' order.
+export type QuietModule = { quiet: Map<string, CarriedPrint>, small: Map<string, CarriedPrint>, prints: List<List<CarriedPrint>> }
+
+/// What a module of `units` says of its small bodies in an image of `kind`.
+export fn quiet_module(units: List<UnitWhole>, kind: ObjectKind) -> Result<QuietModule, string> {
+    let quiet = quiet_prints(units, kind)?
+    let small = if level(kind) == 0 { quiet } else { small_prints(units, quiet, kind)? }
+    if !kind.noted || units.all(it.farther == null) && (units.length == 1 || small.is_empty()) {
+        return .Ok(
+            QuietModule {
+                quiet: quiet,
+                small: small,
+                prints: units.map((w) -> laid_into(w.own.unit, small)),
+            },
+        )
+    }
+    let alone = [(quiet_module([w.farther ?? w], kind)?).prints[0] for w in units]
+    let past = past_own(units, small, alone)
+    .Ok(
+        QuietModule {
+            quiet: quiet.filter((e) -> !past.contains(e.key)),
+            small: small.filter((e) -> !past.contains(e.key)),
+            prints: alone,
+        },
+    )
+}
+
+/// Those of `small` that one of `units` reaches and its print, which holds those of `alone`, does not; and what they reach.
+fn past_own(
+    units: List<UnitWhole>,
+    small: Map<string, CarriedPrint>,
+    alone: List<List<CarriedPrint>>,
+) -> List<string> {
+    mut held: Map<string, AvraUnit> = {}
+    for n, c in small { held.set(n, c.unit) }
+    mut past: Map<string, bool> = {}
+    for i, w in units {
+        mut own: Map<string, bool> = {}
+        own.set(w.own.unit.symbol.spelled(), true)
+        for c in alone[i] { own.set(c.unit.symbol.spelled(), true) }
+        for n in carried_from(reached_in(w.own.unit), held, reached_in) { if !own.has(n) { past.set(n, true) } }
+    }
+    carried_from(past.keys(), held, reached_in)
+}
+
+/// THE QUIET BODIES A MODULE OF `units` CARRIES, by name, each with the word of its code; one whose code no word is told of
+/// notes itself, and so does what it calls.
+export fn quiet_prints(units: List<UnitWhole>, kind: ObjectKind) -> Result<
+    Map<string, CarriedPrint>,
+    string,
+> {
+    quiet_among(units, carried_beside(units), kind)
+}
+
+/// The bodies an optimized module of `units` may lay into a loop: those it carries that are `quiet`, and of its own units each
+/// that another carries, where a copy of it would be quiet; that one notes itself still where it is called, and so does a
+/// closure's code where it is called through its box.
+export fn small_prints(units: List<UnitWhole>, quiet: Map<string, CarriedPrint>, kind: ObjectKind) -> Result<
+    Map<string, CarriedPrint>,
+    string,
+> {
+    mut out = quiet_among(units, carried_in(units), kind, laid: true)?
+    for name, c in quiet { out.set(name, c) }
+    .Ok(out)
+}
+
+/// The bodies `units` hold, their own and those they carry.
+fn held_in(units: List<UnitWhole>) -> List<AvraUnit> { units.flat_map((w) -> [w.own.unit].concat(w.carried.map(it.code.unit))) }
+
+/// What each body `units` hold or call leaves the noting as, by name, where it changes it.
+export fn changes_in(units: List<UnitWhole>) -> Map<string, NotingChange> {
+    mut out: Map<string, NotingChange> = {}
+    for w in units { for f in w.faces { if f.changes != null { out.set(f.name, f.changes!) } } }
+    for u in held_in(units) {
+        let change = noting_changed(u)
+        if change != null { out.set(u.symbol.spelled(), change!) }
+    }
+    out
+}
+
+/// The bodies `units` hold that step aside, by name, where bodies leave the noting as `changes` says.
+export fn aside_in(units: List<UnitWhole>, changes: Map<string, NotingChange>) -> Map<string, bool> {
+    mut out: Map<string, bool> = {}
+    for u in held_in(units) { if steps_aside(u, (n) -> changes.get(n)) { out.set(u.symbol.spelled(), true) } }
+    out
+}
+
+/// Those of `carried` whose copies in a module of `units` are quiet, or would be `laid` into it: every one where nothing
+/// notes, and nobody asks its word.
+fn quiet_among(
+    units: List<UnitWhole>,
+    carried: List<CarriedUnit>,
+    kind: ObjectKind,
+    laid: bool = false,
+) -> Result<Map<string, CarriedPrint>, string> {
+    if carried.is_empty() { return .Ok({}) }
+    mut told: Map<string, CarriedPrint> = {}
+    if !kind.noted {
+        for c in carried {
+            told
+                .set(
+                    c.code.unit.symbol.spelled(),
+                    CarriedPrint { unit: c.code.unit, print: 0, reads: [] },
+                )
+        }
+        return .Ok(told)
+    }
+    let own = units.map(it.own.unit)
+    mut held: Map<string, AvraUnit> = {}
+    for c in carried { held.set(c.code.unit.symbol.spelled(), c.code.unit) }
+    let changes = changes_in(units)
+    let aside = aside_in(units, changes)
+    let loud = loud_among(
+        own.concat(held.values()),
+        held,
+        (n) -> changes.get(n) == NotingChange.Opened,
+        (n) -> aside.has(n),
+        laid: laid,
+    )
+    mut untold: List<string> = []
+    for c in carried {
+        let name = c.code.unit.symbol.spelled()
+        if loud.contains(name) { continue }
+        let print = c.by.print_told()?
+        if print == null {
+            untold.push(name)
+        } else {
+            told
+                .set(
+                    name,
+                    CarriedPrint {
+                        unit: c.code.unit,
+                        print: print!,
+                        reads: c.by.data_read(c.code.unit),
+                    },
+                )
+        }
+    }
+    let also = carried_from(untold, held, if laid { reached_in } else { called_in })
+    .Ok(told.filter((e) -> !also.contains(e.key)))
+}
+
+/// A quiet body, the word of its code, and the consts whose data it reads by name.
+export type CarriedPrint = { unit: AvraUnit, print: int, reads: List<AvraSymbol> }
+
+/// The bodies `units` carry in one module, each once: none that is one of `units` itself.
+fn carried_beside(units: List<UnitWhole>) -> List<CarriedUnit> {
+    let own = units.map(it.own.unit.symbol.spelled())
+    carried_in(units).filter((c) -> !own.contains(c.code.unit.symbol.spelled()))
+}
+
+/// The bodies `units` carry, each once.
+fn carried_in(units: List<UnitWhole>) -> List<CarriedUnit> {
+    units.flat_map(it.carried).distinct_by((c) -> c.code.unit.symbol.spelled())
+}
+
+/// The bodies of `small` that may be laid into the code of `u`, in the order it first calls them.
+fn laid_into(u: AvraUnit, small: Map<string, CarriedPrint>) -> List<CarriedPrint> {
+    if small.is_empty() { return [] }
+    mut held: Map<string, AvraUnit> = {}
+    for n, c in small { held.set(n, c.unit) }
+    carried_from(reached_in(u), held, reached_in).map((n) -> small.get(n)!)
+}
+
+/// The print of a unit whose own code's word is `own`: with that of each body `laid` into it.
+export fn laid_print(own: int, laid: List<CarriedPrint>) -> int {
+    if laid.is_empty() { own } else { hash([own].concat(laid.map(it.print)).map((p) -> "${p}").join(" ").bytes()).high }
+}

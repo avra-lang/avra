@@ -4,10 +4,10 @@
 //! inside a type that names no other moves no reach.
 use @std.engine.encoding.{Encoded}
 use @std.engine.marks.{question, whole}
-use features.annotations.generated.{AvraSited, gathered_by, named_types}
+use features.annotations.generated.{AvraGivenFn, AvraSited, gathered_by, gathered_fns, named_types}
 use features.annotations.meta_literal.{AvraSiteTypes, AvraSiteVariant}
 use features.annotations.reached_literals.{aliases_written, reading_among}
-use items.{AvraPackageFile, AvraScheme, AvraSourceFile}
+use items.{AvraImport, AvraPackageFile, AvraScheme, AvraSourceFile}
 use package.{AvraPackage, AvraPart, part_of}
 use walks.{walked}
 
@@ -18,6 +18,11 @@ export type AvraTypePlace = { at: AvraPackageFile, name: string }
 /// What a file reads a type name as: where that is declared, and each type name its text holds.
 @Encoded
 type AvraTypeNode = { place: AvraTypePlace, names: List<string> }
+
+/// What a const's tool is told of the types of a file, by their names: the fns the annotations of each name, and those of the
+/// declarations it gathers; and what each alias stands over.
+@Encoded
+type AvraTypesTold = { fns: Map<string, List<AvraGivenFn>>, aliases: Map<string, AvraScheme> }
 
 /// The types an ask may ask for by name, in the order a name is looked for in.
 @Encoded
@@ -37,6 +42,9 @@ impl AvraTypePlace {
     /// What it stands over; none of a type that is no alias, whatever is edited in it.
     @question
     fn alias() -> AvraScheme? { aliases_written(self.sited()?.text ?? "").get(self.name) }
+
+    /// What a const's tool is told of the types declared beside it.
+    fn told() -> AvraTypesTold { AvraPackage { name: self.at.package }.types_told(self.at.file) }
 
     /// Whether a generator asking for `name` asks for it: its name, or its module's and then its own.
     fn answers(name: string) -> bool {
@@ -67,7 +75,7 @@ impl AvraTypeReach {
     fn aliases() -> Map<string, AvraScheme> {
         mut out: Map<string, AvraScheme> = {}
         for t in self.types() {
-            let stands? = t.alias() else { continue }
+            let stands? = self.stands(t) else { continue }
             out.set(t.name, stands)
         }
         out
@@ -76,6 +84,23 @@ impl AvraTypeReach {
     /// The declarations its type `t` is handed with: a const reads what each type gathers, a generator what its site does.
     fn gathered(t: AvraSited) -> List<AvraSiteVariant> {
         match self { .Const(_) -> gathered_by(t), .Nothing or .Site(_, _, _) -> [] }
+    }
+
+    /// What the type `t` of them stands over.
+    fn stands(t: AvraTypePlace) -> AvraScheme? {
+        match self {
+            .Const(_) -> t.told().aliases.get(t.name),
+            .Nothing or .Site(_, _, _) -> t.alias(),
+        }
+    }
+
+    /// The fns their annotations name, and those of the declarations each gathers: a const, which sees most types of each
+    /// file it reads, is told them a file at a time.
+    fn fns() -> List<AvraGivenFn> {
+        match self {
+            .Const(_) -> self.types().flat_map((t) -> t.told().fns.get(t.name) ?? []),
+            .Nothing or .Site(_, _, _) -> self.types().filter_map(it.sited()).flat_map(it.fns()),
+        }
     }
 
     /// The traits the first of them implements.
@@ -102,9 +127,34 @@ export impl AvraPackage {
     fn type_node(file: AvraSourceFile, name: string) -> AvraTypeNode? {
         node_of(
             self.type_written(file, name) ?? self.type_imported(file, name) ?? self
-                .packages_read(part_of(file.path()))
-                .find_map((p) -> AvraPackage { name: p }.written_type(name)),
+                .type_read(part_of(file.path()), name),
         )
+    }
+
+    /// The type the packages a reader of the part `part` reads declare as `name`, the first of them that does.
+    @question
+    fn type_read(part: AvraPart, name: string) -> AvraSited? { self.packages_read(part).find_map((p) -> AvraPackage { name: p }.written_type(name)) }
+
+    /// The type the module `module` of this package gives as `name`, written or made, from the module that declares it where
+    /// that one passes it on: one answer a name, whichever file imports it.
+    @question
+    fn type_given(module: string, name: string) -> AvraSited? {
+        let i = AvraImport { package: self.name, path: module.split("."), names: [name] }
+        self.sited_import(i, name) ?? self.made_import(i, name)
+    }
+
+    /// What a const's tool is told of the types the file `file` declares, beside their text.
+    @question
+    fn types_told(file: AvraSourceFile) -> AvraTypesTold {
+        mut fns: Map<string, List<AvraGivenFn>> = {}
+        mut aliases: Map<string, AvraScheme> = {}
+        for n, t in self.types_written(file) {
+            let named = t.fns().concat(gathered_by(t).flat_map(gathered_fns))
+            if !named.is_empty() { fns.set(n, named) }
+            let stands? = aliases_written(t.text).get(n) else { continue }
+            aliases.set(n, stands)
+        }
+        AvraTypesTold { fns: fns, aliases: aliases }
     }
 
     /// What the generator file `gen` reads the type name `name` as: what it imports of its own package, else what that

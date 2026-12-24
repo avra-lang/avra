@@ -19,6 +19,7 @@ use features.annotations.generated.{
     refused_again,
 }
 use features.annotations.type_reach.{AvraTypeReach}
+use features.consts.beneath.{AvraPackage as BeneathPackage}
 use features.consts.folds.{AvraFold}
 use lifts.{AvraLift}
 use features.consts.lookups.{AvraPackage as LookupPackage}
@@ -44,9 +45,6 @@ use written.{AvraWriting}
 /// The mark of a const worked out while the program is built.
 const SETTLED: string = "settled"
 
-/// `@std.meta`'s fn that answers a type by the module declaring it.
-const TYPE_DECLARED: string = "type_declared"
-
 /// Set in the build of a tool that reads consts: it settles none, so no tool is built to build one.
 export const SETTLING: string = "AVRA_SETTLING"
 
@@ -58,7 +56,7 @@ export fn for_consts() -> bool { env(SETTLING) != null }
 /// its own text does not say — a trait's method, by a `dyn` value or a type parameter — and each definition it names, called
 /// or handed on.
 @Encoded
-type AvraMentions = { looks: bool, open: bool, names: List<AvraDefiner> }
+export type AvraMentions = { looks: bool, open: bool, names: List<AvraDefiner> }
 
 /// A const no wave holds yet, and each const its working out may read.
 type AvraWaiting = { of: AvraDefiner, reads: List<AvraDefiner> }
@@ -175,23 +173,6 @@ export impl AvraPackage {
             .distinct()
     }
 
-    /// Each definition the definition `d` of this package names, however far.
-    fn named_beneath(d: AvraDefiner) -> List<AvraDefiner> {
-        let names = (at: AvraDefiner) -> AvraPackage { name: at.package }
-            .mentions(at)
-            .names
-            .filter(it != at)
-        walked(names(d), names).keys()
-    }
-
-    /// Whether a tool can work the const `d` of this package out: nothing it names comes back to it, and it asks for no type
-    /// by the module that declares it, which may be any module there is, and no tool is handed them all.
-    fn workable(d: AvraDefiner) -> bool {
-        let reached = self.named_beneath(d)
-        !reached.contains(d) &&
-            !reached.any((at) -> at.package == META && at.item.declared.name == TYPE_DECLARED)
-    }
-
     /// The consts of the part `part` of this package the build works out, in the waves they are worked out in: those that
     /// read no other of them, then those that read only what a wave before holds. One run of the tool works a wave out, so a
     /// part takes as many as its longest line of consts, each reading the next. One that comes back to itself, or may by a
@@ -215,6 +196,7 @@ export impl AvraPackage {
     /// The consts the written files of the part `part` of this package declare that the build works out, in the order they
     /// stand. One a generator makes is asked alone where it is read: which there are is known once the generators have run,
     /// and one of those may read a const of these.
+    @question
     fn consts_built(part: AvraPart) -> List<AvraDefiner> { [d for f in self.written_in(part) for d in self.consts_of(f) if self.built(d)] }
 
     /// WHAT THE ONE TOOL OF A PROGRAM'S CONSTS HOLDS: the asks of every const its part `part` reads, of this package and each
@@ -223,7 +205,7 @@ export impl AvraPackage {
     @question
     fn settling(part: AvraPart) -> List<AvraGeneratorAsk> {
         let packages = match part {
-            .Package -> self.reached_written([part]),
+            .Package -> self.packages_read(part),
             .Tests or .Reached(_) -> [self.name],
         }
         [a for n in packages for p in [AvraPackage { name: n }] for d in p.consts_built(part) if p.workable(d) && p.unmistaken(d) for a in p.asks_held(d)]
@@ -236,32 +218,6 @@ export impl AvraPackage {
             .settle_ask(d)
             .asked()
             .concat(if self.marked_settled(d) { [] } else { [self.looking_ask(d)] })
-    }
-
-    /// Whether typing refuses nothing of the const `d` of this package nor of what it names, however far: a tool that held
-    /// one it refuses would be refused for every other.
-    @question
-    fn unmistaken(d: AvraDefiner) -> bool {
-        [d]
-            .concat(self.named_beneath(d))
-            .all(
-                (at) -> {
-                    let owner = AvraPackage { name: at.package }
-                    owner.definition_said(at.file, owner.definition_texts(at)).is_empty()
-                },
-            )
-    }
-
-    /// Each const of this package the working out of the const `d` may read: those it names, however far, and where a value
-    /// chooses a method, those any method of a trait in the part `part` names.
-    fn read_beneath(d: AvraDefiner, part: AvraPart) -> List<AvraDefiner> {
-        let beneath = self.named_beneath(d)
-        let open = beneath
-            .concat([d])
-            .any((at) -> AvraPackage { name: at.package }.mentions(at).open)
-        beneath
-            .concat(if open { self.chosen_beneath(part) } else { [] })
-            .filter((c) -> c.package == self.name && c.item.declared.kind == AvraItemKind.Const)
     }
 
     /// Each const of this package an `impl` or a trait in its part `part` names, however far.
@@ -446,6 +402,7 @@ export impl AvraPackage {
 
     /// Each const the file `file` of this package declares that may look up a declaration, as a definition, and each it marks
     /// `@settled`.
+    @question
     fn consts_of(file: AvraSourceFile) -> List<AvraDefiner> {
         let asked = self.values_asked(file).filter(it.item.declared.kind == AvraItemKind.Const)
         asked.concat(self.consts_marked(file).filter((d) -> !asked.contains(d)))
@@ -502,14 +459,7 @@ export impl AvraPackage {
     /// Each type name that is one type where the const `d` of this package stands and another in a file whose fn, reached from
     /// it, asks for types by name: the table it is answered by holds the first alone.
     fn names_apart(d: AvraDefiner) -> List<string> {
-        let names = (at: AvraDefiner) -> AvraPackage { name: at.package }.mentions(at).names
-        let asking = (at: AvraDefiner) -> AvraPackage { name: at.package }.mentions(at).looks ||
-            names(at).any((n) -> n.package == META && AvraPackage { name: META }.looks_up(n))
-        let from = walked([d], names)
-            .keys()
-            .filter((at) -> at.package != META && at.in_package() != d.in_package() && asking(at))
-            .map(it.in_package())
-            .distinct()
+        let from = self.named_beneath(d).asking
         if from.is_empty() { return [] }
         let seen = self.types_seen(d.file)
         [n for f in from for n, t in AvraPackage { name: f.package }.types_seen(f.file) if seen.has(n) && seen.get(n)!.at != t.at]
