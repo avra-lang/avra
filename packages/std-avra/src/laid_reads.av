@@ -2,11 +2,13 @@
 //! of its own, asked where the type is at home, so every file that reads it reads one answer. What holds, passes, copies or
 //! releases a value asks the first; what reads or writes one field asks where that field stands; what builds a value, or
 //! goes through all of it, asks the whole layout. So a field added after the others moves only what builds the type or reads
-//! all of it. A trait's methods are read the same way: a call through a box asks where one stands in its table, and what
-//! lays a table out asks them all.
+//! all of it. What compares two values asks how the type does, so it moves only where that does. A trait's methods are read
+//! the same way: a call through a box asks where one stands in its table, and what lays a table out asks them all.
 use @std.engine.marks.{by_key, question, whole}
-use @std.syntax.{SyntaxHead}
+use @std.syntax.{SyntaxHead, made_type}
 use features.dyn.lowers.{AvraLayers as DynLayers}
+use features.equality.lowers.{AvraLaying as EqualityLaying}
+use features.equality.parts.{AvraAlikeRead, AvraPartsRead}
 use homes.{PRELUDE}
 use instance_homes.{home_directory}
 use items.{AvraHome, AvraSourceFile, avra_home_of}
@@ -25,7 +27,14 @@ use types.{AvraLayerKey, AvraLayers}
 
 /// Each declared type read one part at a time, where it is at home.
 export fn laid_at_home() -> AvraLaidReads {
-    AvraLaidReads { declares: declared_at_home, field: field_at_home, methods: methods_at_home, method: method_at_home }
+    AvraLaidReads {
+        declares: declared_at_home,
+        field: field_at_home,
+        alike: alike_at_home,
+        parts: parts_at_home,
+        methods: methods_at_home,
+        method: method_at_home,
+    }
 }
 
 export impl AvraPackage {
@@ -47,6 +56,25 @@ export impl AvraPackage {
     @by_key
     fn field_places(dir: string, h: SyntaxHead) -> Map<string, AvraFieldPlace> {
         self.directory_layers(dir).laying(laid_at_home()).places_of(h) ?? {}
+    }
+
+    /// The parts of a value of the type `h`, declared in the directory `dir`, that may compare by no value; none where that
+    /// lays out no such type.
+    @question
+    fn open_parts(dir: string, h: SyntaxHead) -> AvraPartsRead? {
+        let layers = self.directory_layers(dir)
+        if !layers.any(h, it.lays) { return null }
+        AvraPartsRead { open: layers.laying(laid_at_home()).parts_open(made_type(h)) }
+    }
+
+    /// How the values of the type `h`, declared in the directory `dir`, compare; none where that lays out no such type. It
+    /// walks the open parts of each type `h` holds and asks how none of them compares, so a type that holds itself ends.
+    @question
+    fn declared_alike(dir: string, h: SyntaxHead) -> AvraAlikeRead? {
+        let layers = self.directory_layers(dir)
+        if !layers.any(h, it.lays) { return null }
+        let laying = layers.laying(laid_at_home() with { alike: (_h) -> null })
+        AvraAlikeRead { compared: laying.unalike(made_type(h), false), filed: laying.unalike(made_type(h), true) }
     }
 
     /// Where each method of the trait `h`, declared in the directory `dir`, stands in a table of it, by name, in that order.
@@ -77,6 +105,19 @@ fn field_at_home(h: SyntaxHead, n: string) -> AvraFieldRead? {
     if declared_at_home(h) == null { return null }
     let home? = home_read(h) else { return null }
     AvraFieldRead { at: AvraPackage { name: home.package }.field_places_at(home_directory(home), h, n) }
+}
+
+/// The parts of a value of the type `h` that may compare by no value, read where it is at home; none for one with no home
+/// but the floor's.
+fn parts_at_home(h: SyntaxHead) -> AvraPartsRead? {
+    let home? = home_read(h) else { return null }
+    AvraPackage { name: home.package }.open_parts(home_directory(home), h)
+}
+
+/// How the values of the type `h` compare, read where it is at home; none for one with no home but the floor's.
+fn alike_at_home(h: SyntaxHead) -> AvraAlikeRead? {
+    let home? = home_read(h) else { return null }
+    AvraPackage { name: home.package }.declared_alike(home_directory(home), h)
 }
 
 /// The methods of the trait `h` in the order a table of it holds them, read where it is at home; none for one with no home

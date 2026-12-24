@@ -1,10 +1,12 @@
-// What reads one field of a record rests on where that field stands: a field added after it, or another's type held in as
-// many cells, lowers again only what builds the record or reads all of it.
+// What reads one field of a record, or makes one again with it given, rests on where that field stands, and what compares
+// two rests on whether they compare: a field added after it, or another's type held in as many cells, lowers again only
+// what builds the record.
 use @std.engine.engine.{Engine, engine}
 use @std.engine.files.{EnginePlace}
 use @std.engine.marks.{definitions}
 use @std.engine.store.{memory_store}
 use @std.test.{same}
+use @std.text.{ascii_lower}
 use package.{AvraPackage, AvraSources}
 
 const H: AvraPackage = AvraPackage { name: "h" }
@@ -12,7 +14,7 @@ const H: AvraPackage = AvraPackage { name: "h" }
 /// Fns that hold a `Page`, each in a way of its own.
 const USES: string = "use page.{Page}\n\nexport fn read(p: Page) -> int { p.count }\n\nexport fn written(mut p: Page, n: int) { p.count = n }\n\nexport fn passed(p: Page) -> Page { p }\n\nexport fn listed(p: Page) -> List<Page> { [p] }\n"
 
-/// Fns that go through all of a `Page`.
+/// Fns that take a `Page` whole: one made again with a field given, and two compared.
 const WHOLE: string = "use page.{Page}\n\nexport fn turned(p: Page) -> Page { p with { count: 2 } }\n\nexport fn alike(a: Page, b: Page) -> bool { a == b }\n"
 
 /// A generic fn, whose directory sees no `Page`.
@@ -23,49 +25,113 @@ const MAIN: string = "use page.{page}\nuse uses.{listed, passed, read, written}\
 /// A program whose generic holds a `Page`.
 const HELD: string = "use far.generic.{kept}\nuse page.{page}\n\nlet _ = kept(page())\n"
 
-fn placed(path: string, text: string) { ctx.engine.buffered(EnginePlace.Package("h").at(path), text) }
-
-/// `Page` of the fields `fields`, and the fn that builds one, giving them `given`.
-fn paged(fields: string, given: string) {
-    placed(
-        "src/page.av",
-        "export type Page = { ${fields} }\n\nexport fn page() -> Page { Page { ${given} } }\n",
-    )
+/// Two pages compared, a field of each of another record.
+const DEEP: Map<string, string> = {
+    "page": "use inner.{Inner, inner}\n\nexport type Page = { name: string, inner: Inner }\n\nexport fn page() -> Page { Page { name: \"a\", inner: inner() } }\n"
+    "whole": "use page.{Page}\n\nexport fn alike(a: Page, b: Page) -> bool { a == b }\n"
+    "main": "use page.{page}\nuse whole.{alike}\n\nlet _ = alike(page(), page())\n"
 }
+
+/// A match over a page that may not be there, no field of it named.
+const MATCHED: Map<string, string> = {
+    "page": built("Page", "name: string", "name: \"a\"")
+    "some": "use page.{Page}\n\nexport fn some(p: Page?) -> int {\n    match p {\n        null -> 0\n        _ -> 1\n    }\n}\n"
+    "main": "use page.{page}\nuse some.{some}\n\nlet _ = some(page())\n"
+}
+
+/// The record `name` of the fields `fields`, and the fn that builds one, giving them `given`.
+fn built(name: string, fields: string, given: string) -> string { "export type ${name} = { ${fields} }\n\nexport fn ${ascii_lower(name)}() -> ${name} { ${name} { ${given} } }\n" }
 
 /// What the program `main` is refused for, and how many pieces it lowers again once `Page` is of the fields `fields`.
 fn again(fields: string, given: string, main: string = MAIN) -> string {
+    edited(
+        {
+            "uses": USES,
+            "whole": WHOLE,
+            "far/generic": GENERIC,
+            "main": main,
+            "page": built("Page", "name: string, count: int", "name: \"a\", count: 1"),
+        },
+        "page",
+        built("Page", fields, given),
+    )
+}
+
+/// What the program of the files `sources` is refused for, and how many of the questions `asked` it works again, its
+/// pieces where none are named, once its file `name` is `text`.
+fn edited(sources: Map<string, string>, name: string, text: string, asked: string = ".piece") -> string {
     ctx engine = Engine.opened(memory_store(), definitions())
-    let sources = {"uses": USES, "whole": WHOLE, "far/generic": GENERIC, "main": main}
-    for name, text in sources { placed("src/${name}.av", text) }
-    paged("name: string, count: int", "name: \"a\", count: 1")
-    let paths = sources.keys().concat(["page"]).map("src/${it}.av")
-    H.list(AvraSources { root: "src", paths: paths })
+    let placed = (n: string, t: string) -> ctx.engine
+        .buffered(EnginePlace.Package("h").at("src/${n}.av"), t)
+    for n, t in sources { placed(n, t) }
+    H.list(AvraSources { root: "src", paths: sources.keys().map("src/${it}.av") })
     let refused = H.program_refused("src/main.av").join("; ")
     let first = ctx.engine.worked()
-    paged(fields, given)
+    placed(name, text)
     let refused_then = H.program_refused("src/main.av").join("; ")
-    let later = ctx.engine.worked().drop(first.length).filter(it.ends_with(".piece"))
+    let later = ctx.engine.worked().drop(first.length).filter(it.ends_with(asked))
     "${refused}${refused_then}${later.length}"
 }
 
 spec "what a read of a field rests on" {
-    then "a field added last lowers again what builds the record or reads all of it, and no more" {
+    then "a field added last lowers again what builds the record, and no more" {
         let more = again(
             "name: string, count: int, more: string",
             "name: \"a\", count: 1, more: \"\"",
         )
-        same(more, "3")
+        same(more, "1")
     }
-    then "a field before it of another type in as many cells moves no reader" { same(again("name: List<int>, count: int", "name: [], count: 1"), "3") }
+    then "a field before it of another type in as many cells moves no reader" { same(again("name: List<int>, count: int", "name: [], count: 1"), "1") }
+    then "a field added in the midst moves what reads, writes or gives one after it" {
+        let more = again(
+            "name: string, more: string, count: int",
+            "name: \"a\", more: \"\", count: 1",
+        )
+        same(more, "4")
+    }
     then "a field added before it moves its reader and its writer too" {
         let more = again(
             "more: string, name: string, count: int",
             "more: \"\", name: \"a\", count: 1",
         )
-        same(more, "5")
+        same(more, "4")
     }
     then "one that moves how a value of the record is held moves all that holds one" { same(again("name: int, count: int", "name: 1, count: 1"), "8") }
+    then "a field that holds the record itself moves nothing that compares two" {
+        same(
+            again("name: string, count: int, kids: List<Page>", "name: \"a\", count: 1, kids: []"),
+            "1",
+        )
+    }
+    then "a field that compares by no value refuses what compares two" {
+        same(
+            "${again("name: string, count: int, by: fn(int) -> int", "name: \"a\", count: 1, by: (x) -> x").contains("`Page.by` holds one")}",
+            "true",
+        )
+    }
+    then "and so does one inside what a field holds, where any other there moves only what builds it" {
+        let sources = {..DEEP, "inner": built("Inner", "n: int, of: string", "n: 1, of: \"\"")}
+        let of = (fields: string, given: string) -> edited(
+            sources,
+            "inner",
+            built("Inner", fields, given),
+        )
+        same(
+            "${of("n: int, of: string, more: string", "n: 1, of: \"\", more: \"\"")} | ${of("n: int, of: string, by: fn(int) -> int", "n: 1, of: \"\", by: (x) -> x").contains("`Inner.by` holds one")}",
+            "1 | true",
+        )
+    }
+    then "a field added types a match over the record no more often than a fn with none" {
+        let wider = built("Page", "name: string, count: int", "name: \"a\", count: 1")
+        let unmatched = {
+            ..MATCHED,
+            "some": "use page.{Page}\n\nexport fn some(p: Page?) -> int { 1 }\n",
+        }
+        same(
+            edited(MATCHED, "page", wider, ".typed_file"),
+            edited(unmatched, "page", wider, ".typed_file"),
+        )
+    }
     then "a field added last lowers no instance of a generic that holds one" {
         let more = again(
             "name: string, count: int, more: string",

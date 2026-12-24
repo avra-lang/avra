@@ -1,17 +1,24 @@
 //! A RECORD MADE AGAIN WITH SOME OF ITS FIELDS GIVEN. One held in registers is packed anew. One that stands in a box is that
 //! box opened, and the fields given are written over it: opening copies the box for as long as another holds it, and is the
 //! memory pass's to drop where the record it is made from ends there (`avra_array_opened`), so a record its last holder
-//! updates is written where it stands.
+//! updates is written where it stands. So a boxed record made again rests on the fields given and on no other: the box says
+//! which of its own cells a copy holds.
 use @std.ir.{Layout, Reg}
-use @std.syntax.{SyntaxLowered}
+use @std.syntax.{SyntaxLowered, SyntaxType}
+use avra.{AvraInit}
+use field_reads.{AvraLowering as FieldsLowering}
 use lowers.{AvraFields, AvraGiven, AvraLowering, updated_child}
+
+/// The field the init `i` gives a value; none where it is of another form.
+fn field_set(i: AvraInit) -> string? { if i.expr() == null { null } else { i.word()?.written() } }
 
 export impl AvraLowering {
     /// The record `me` of the type `e` has, made again: each field `inits` gives its value and every other as `me` has it.
     fn record_updated(e: int, me: Reg, inits: SyntaxLowered) -> Reg? {
         let t = self.type_of(e)
-        let fields? = self.fields(t) else { return self.unlaid_at(e, t) }
         let l? = self.laid(e) else { return null }
+        let named = if l is .Boxed { self.fields_given(t, inits) } else { null }
+        let fields? = named ?? self.fields(t) else { return self.unlaid_at(e, t) }
         let given? = self.inits_given(inits, fields, false) else { return null }
         let child = given.children.first()
         if child != null { return self.refuse(child!.at, updated_child()) }
@@ -19,6 +26,13 @@ export impl AvraLowering {
         let values = [if given.values.has(f) { self.field_updated(e, fields, i, given) } else { self.field_kept(e, me, fields, i) } for i, f in fields.names]
         if values.any(it == null) { return null }
         self.made_record(e, l, values.map(it!), t)
+    }
+
+    /// The fields of `t` the inits `inits` name; none where one names no field of it, for all of them to say why.
+    fn fields_given(t: SyntaxType, inits: SyntaxLowered) -> AvraFields? {
+        let tree = self.file.meant.tree
+        let named = self.nodes(inits).map((at) -> field_set(AvraInit { tree: tree, at: at }))
+        if named.any(it == null) { null } else { self.fields_named(t, named.map(it!)) }
     }
 
     /// What `given` gives the field `i` of `fields`, as the record holds it.
@@ -35,7 +49,8 @@ export impl AvraLowering {
         if values.any(it == null) { return null }
         let opened? = self.row_called("avra_array_opened", [me, self.word(0)], l) else { return null }
         for k, i in set {
-            let from? = self.slot_of(fields, i) else { return self.unlaid_before(e, fields.owner, i) }
+            let at? = self.field_at(fields.owner, fields.names[i]) else { return self.unlaid_at(e, fields.owner) }
+            let from? = self.laying.cells_before(at, fields.owner) else { return self.unlaid_before(e, fields.owner, at.index) }
             self.laid_at(e, opened, from, values[k]!)
         }
         opened

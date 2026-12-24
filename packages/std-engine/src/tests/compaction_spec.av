@@ -175,7 +175,7 @@ spec "compaction — what the kept frontiers reach" {
             (dir) -> {
                 let first = ran(dir, "one")
                 let _ = ran(dir, "three")
-                let _ = ran(dir, "sixsix")
+                for w in ["sixsix", "sevenxx", "eightxxx"] { let _ = ran(dir, w) }
                 let kept = holds(dir, first.blob)
                 let job = Engine.opened(disk_store(dir), definitions())
                 let owed = job.outgrown()
@@ -1365,6 +1365,90 @@ spec "what a compaction asks its store" {
                         "the world stands": holds(dir, blob),
                     },
                 )
+            },
+        )
+    }
+}
+
+/// Whether the store in `dir` is owed a compaction, and whether it was told that a frontier was let go of.
+fn owed_in(dir: EnginePath) -> string {
+    let store = disk_store(dir)
+    defer store.closed()
+    let e = Engine.opened(store, definitions())
+    "${e.outgrown()} ${e.let_go_of() ?? true}"
+}
+
+spec "a compaction is owed by what was let go of" {
+    then "a store that let go of nothing is owed none, whatever it holds; once a frontier went, it is owed one at twice what it held before" {
+        in_dir(
+            "nothing_went",
+            (dir) -> {
+                let _ = ran_kept(dir, "a", null, "a")
+                let one = owed_in(dir)
+                let _ = ran_kept(dir, "b", null, "bb")
+                let _ = ran_kept(dir, "c", null, "ccc")
+                let three = owed_in(dir)
+                let _ = ran_kept(dir, "a", null, "dddd")
+                let before = owed_in(dir)
+                let _ = ran_kept(dir, "a", null, "eeeee")
+                let went = owed_in(dir)
+                for w in ["ffffff", "ggggggg", "hhhhhhhh", "iiiiiiiii", "jjjjjjjjjj"] { let _ = ran_kept(dir, "a", null, w) }
+                same(
+                    "${one}, ${three}, ${before}, ${went}, ${owed_in(dir)}",
+                    "false false, false false, false false, false true, true true",
+                )
+            },
+        )
+    }
+    then "one whose program is gone is let go of by the next, so one is owed" {
+        in_dir(
+            "retired_owed",
+            (dir) -> {
+                let root = "${run_base()}/gone-program"
+                let _ = make_dirs(root)
+                let _ = write_text("${root}/a-manifest", "")
+                let _ = ran_kept(dir, "p", null, "a")
+                let _ = ran_kept(dir, "q", root, "bbbb")
+                let stood = owed_in(dir)
+                let _ = removed_tree(root)
+                for i, w in ["ccccc", "dddddd", "eeeeeee"] { let _ = ran_kept(dir, "n${i}", null, w) }
+                let went = owed_in(dir)
+                let store = disk_store(dir)
+                let _ = Engine.opened(store, definitions()).compacted()
+                store.closed()
+                let _ = ran_kept(dir, "r", null, "ffffffff")
+                let _ = ran_kept(dir, "s", null, "ggggggggg")
+                same("${stood}, ${went}, ${owed_in(dir)}", "false false, true false, false false")
+            },
+        )
+    }
+    then "a store that holds something nobody told of is owed one" {
+        in_dir(
+            "untold_owed",
+            (dir) -> {
+                let store = disk_store(dir)
+                let _ = store.kept(octets(1))
+                let owed = Engine.opened(store, definitions()).outgrown()
+                store.closed()
+                facts({"owed": owed})
+            },
+        )
+    }
+    then "a frontier a build let go of while a compaction ran is told as it ends, and none where no build did" {
+        in_dir(
+            "went_meanwhile",
+            (dir) -> {
+                let _ = ran(dir, "one")
+                let _ = ran(dir, "three")
+                let store = disk_store(dir)
+                let alone = Engine.opened(store, definitions()).compacting()
+                let _ = alone.ended()
+                let quiet = owed_in(dir)
+                let beside = Engine.opened(store, definitions()).compacting()
+                let _ = ran(dir, "sixsix")
+                let ended = beside.ended() != null
+                store.closed()
+                same("${quiet}, ${ended} ${owed_in(dir)}", "false false, true false true")
             },
         )
     }

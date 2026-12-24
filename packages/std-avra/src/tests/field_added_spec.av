@@ -1,5 +1,5 @@
-// A field added to a record after its others lowers again what makes, copies or compares the record whole; what names the
-// type, calls it, or reads another field of it stands as it was.
+// A field added to a record after its others lowers again what makes the record; what names the type, calls it, copies
+// it, compares it, or reads another field of it stands as it was.
 use @std.engine.engine.{Engine, engine}
 use @std.engine.files.{EnginePlace}
 use @std.engine.marks.{definitions}
@@ -8,6 +8,18 @@ use @std.test.{same}
 use package.{AvraSources}
 
 const FIELD_ADDED_LIB: string = "export type Node = { name: string, rank: int, kids: List<Node> }\n\nexport impl Node {\n    static fn none() -> Node { Node { name: \"\", rank: 0, kids: [] } }\n    fn high() -> int { self.rank }\n}\n\nexport enum Said {\n    Here(at: Node)\n    None\n}\n\nexport fn node(n: string) -> Node { Node { name: n, rank: 1, kids: [] } }\n\nexport fn said(b: bool) -> Said { if b { Said.Here(node(\"a\")) } else { Said.None } }\n"
+
+/// A record held in registers, and what the fns beside it read of it.
+const FLAT_LIB: string = "export type Node = { name: int, rank: int }\n\nexport fn node(n: int) -> Node { Node { name: n, rank: 1 } }\n\nexport fn said(n: int) -> int { n }\n"
+
+/// Uses of it.
+const FLAT_USES: Map<string, string> = {
+    "called": "said(1)"
+    "read": "node(1).rank"
+    "copied": "(node(1) with { name: 2 }).rank"
+    "compared": "if node(1) == node(2) { 1 } else { 0 }"
+    "made": "Node { name: 2, rank: 1 }.rank"
+}
 
 /// Uses of a record from beside it, each by the name of the file that holds it alone.
 fn field_added_uses() -> Map<string, string> {
@@ -18,13 +30,14 @@ fn field_added_uses() -> Map<string, string> {
         "pattern": "match node(\"a\") { Node { rank, .. } -> rank }",
         "payload": "match said(true) { .Here(at) -> at.rank, .None -> 0 }",
         "tested": "if said(true) is .None { 1 } else { 0 }",
+        "made": "Node { name: \"b\", rank: 1, kids: [] }.rank",
         "copied": "(node(\"a\") with { name: \"b\" }).rank",
         "compared": "if node(\"a\") == node(\"b\") { 1 } else { 0 }",
     }
 }
 
-fn field_added_built(lib: string) -> List<string> {
-    let uses = field_added_uses()
+/// What the program of `uses` over `lib` is refused for.
+fn field_added_built(lib: string, uses: Map<string, string>) -> List<string> {
     mut files: Map<string, string> = { "src/lib.av": lib }
     for name, body in uses {
         files
@@ -41,23 +54,61 @@ fn field_added_built(lib: string) -> List<string> {
     APP.program("src/main.av").refused.map(it.voice.said)
 }
 
+/// What the program of `uses` over `lib`, and over `wider` after it, is refused for, and which of the uses it lowers again.
+fn lowered_again(lib: string, wider: string, uses: Map<string, string>) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    let first = field_added_built(lib, uses)
+    let standing = ctx.engine.done.get().length
+    let after = field_added_built(wider, uses)
+    let pieces = ctx.engine
+        .done
+        .get()
+        .drop(standing)
+        .filter(it.question.query.ends_with(".piece"))
+        .map((q) -> ctx.engine.named(q))
+    let lowered = uses.keys().filter((n) -> pieces.any((p) -> p.contains("\"src/${n}.av\"")))
+    "${first.concat(after).join(" / ")}|${lowered.join(", ")}"
+}
+
+/// Which uses of the boxed record are lowered again once `field` stands last in it.
+fn widened(field: string) -> string {
+    lowered_again(
+        FIELD_ADDED_LIB,
+        FIELD_ADDED_LIB.replace("kids: List<Node> }", "kids: List<Node>, ${field} }"),
+        field_added_uses(),
+    )
+}
+
 spec "a field added to a record after its others" {
-    then "lowers again what copies or compares it whole, and no other use" {
-        ctx engine = Engine.opened(memory_store(), definitions())
-        let first = field_added_built(FIELD_ADDED_LIB)
-        let standing = ctx.engine.done.get().length
-        let after = field_added_built(
-            FIELD_ADDED_LIB.replace("kids: List<Node> }", "kids: List<Node>, more: int = 0 }"),
+    then "lowers again what makes one, and no other use" { same(widened("more: int = 0"), "|made") }
+    then "whatever the field holds: a list, a text, a truth, a word that may be absent, or the record itself" {
+        let fields = [
+            "more: List<string> = []",
+            "more: string = \"\"",
+            "more: bool = true",
+            "more: int? = null",
+            "more: Node? = null",
+        ]
+        same(fields.map(widened(it)).join(" "), fields.map((_f) -> "|made").join(" "))
+    }
+    then "lowers again every use that holds one in registers, and no fn that holds none" {
+        same(
+            lowered_again(
+                FLAT_LIB,
+                FLAT_LIB.replace("rank: int }", "rank: int, more: int = 0 }"),
+                FLAT_USES,
+            ),
+            "|read, copied, compared, made",
         )
-        let pieces = ctx.engine
-            .done
-            .get()
-            .drop(standing)
-            .filter(it.question.query.ends_with(".piece"))
-            .map((q) -> ctx.engine.named(q))
-        let lowered = field_added_uses()
-            .keys()
-            .filter((n) -> pieces.any((p) -> p.contains("\"src/${n}.av\"")))
-        same("${first.concat(after).join(" / ")}|${lowered.join(", ")}", "|copied, compared")
+    }
+    then "and so where the field puts such a record in a box" {
+        same(
+            lowered_again(
+                FLAT_LIB,
+                FLAT_LIB.replace("rank: int }", "rank: int, more: string = \"\" }"),
+                FLAT_USES,
+            ),
+            "|read, copied, compared, made",
+        )
     }
 }

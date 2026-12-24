@@ -2,11 +2,24 @@
 //! names seen through, a record's fields, an enum's payloads, what a list, a nullable or a `Result` holds — each type
 //! asked once, so a type that holds itself ends.
 use @std.ir.{BoxKind, Ins, Layout, Operation, Reg}
-use @std.syntax.{NULLABLE, SyntaxType}
+use @std.syntax.{NULLABLE, SyntaxHead, SyntaxType}
+use features.equality.parts.{AvraUnalike, AvraValuePart}
 use features.equality.voices.{BITWISE, ORDERED, unalike_said, unfiled_said}
 use items.{AvraCause, AvraVoice}
-use layouts.{AvraLaying, LIST, MAP, RESULT_HEAD, avra_field_type, avra_layout, avra_payloads}
+use layouts.{
+    AvraLaying,
+    LIST,
+    MAP,
+    RESULT_HEAD,
+    avra_field_type,
+    avra_layout,
+    avra_payloads,
+    language_layout,
+}
 use lowers.{AvraLowering}
+
+/// The language's own types whose values compare as what they hold does.
+const HOLDERS: List<SyntaxHead> = [NULLABLE, LIST, RESULT_HEAD]
 
 /// How `==` compares two boxes of a kind: by the runtime row that reads them alike — one no map files as a key, its hash
 /// hearing an order `==` does not, by that row too — or never: the part that compares by no value, named.
@@ -50,13 +63,8 @@ fn never_alike(l: Layout, filed: bool, whole: bool) -> AvraUnalike? {
     }
 }
 
-/// A part of a value: its type, and the field or variant it stands in, none where it is one of many of one type; or the
-/// `whole` value.
-type AvraValuePart = { type: SyntaxType, inside: string?, whole: bool = false }
-
-/// A part that compares by no value: what it is, and the field or variant that holds it; or one that compares and is no
-/// key, `hashless` saying what a hash of it hears that `==` does not.
-export type AvraUnalike = { what: string, inside: string?, hashless: string? = null }
+/// Whether a value laid out `l` has no part, read off its layout, that compares by no value or is no key.
+fn unbroken(l: Layout) -> bool { never_alike(l, true, false) == null && l.parts().all(unbroken(it)) }
 
 impl AvraUnalike {
     /// What is said of it where it is compared, or filed as a key.
@@ -68,30 +76,54 @@ export impl AvraLaying {
     /// is, or a part's type is not known here.
     fn unalike(t: SyntaxType, filed: bool) -> AvraUnalike? {
         let none: Map<SyntaxType, bool> = {}
-        self
-            .unalike_part(AvraValuePart { type: t, inside: null, whole: true }, filed, Cell.new(none))
+        self.unalike_part(AvraValuePart { type: t, inside: null }, true, filed, Cell.new(none))
     }
 
-    /// `unalike` of the part `p`, the types `met` asked on the way.
-    fn unalike_part(p: AvraValuePart, filed: bool, met: Cell<Map<SyntaxType, bool>>) -> AvraUnalike? {
+    /// `unalike` of the part `p`, or of the `whole` value, the types `met` asked on the way: a declared type of no arguments
+    /// answers it at its home.
+    fn unalike_part(p: AvraValuePart, whole: bool, filed: bool, met: Cell<Map<SyntaxType, bool>>) -> AvraUnalike? {
         let t = self.seen(p.type)
         if met.get().has(t) { return null }
         met.put(t, true)
         let l = avra_layout(t, self)
-        let never = if l == null { null } else { never_alike(l!, filed, p.whole) }
+        let never = if l == null { null } else { never_alike(l!, filed, whole) }
         if never != null { return never! with { inside: p.inside } }
+        let declared = if t.args().is_empty() { t.head() } else { null }
+        let read = if declared == null { null } else { (self.reads.alike)(declared!) }
+        if read != null { return read!.unalike(filed) }
+        let open = if declared == null { null } else { (self.reads.parts)(declared!)?.open }
         // a nullable is there or not, and then its value: whole where it is compared, a part where it is filed
-        let whole = p.whole && !filed && t.nullable()
-        self
-            .value_parts(t, p.inside)
-            .find_map((q) -> self.unalike_part(q with { whole: whole }, filed, met))
+        let all = whole && !filed && t.nullable()
+        (open ?? self.value_parts(t, p.inside))
+            .find_map((q) -> self.unalike_part(q, all, filed, met))
+    }
+
+    /// The parts of a value of `t` that may compare by no value, or be no key: each type once, where it first stands.
+    fn parts_open(t: SyntaxType) -> List<AvraValuePart> {
+        let all = self.value_parts(t, null)
+        [p for i, p in all if all.take(i).all(it.type != p.type) && !self.settled(p.type, [])]
+    }
+
+    /// Whether every value of `t` compares and is a key whatever a program declares: a word, text, or what a list, a
+    /// nullable or a `Result` holds of such, read inside the types `beneath`.
+    fn settled(t: SyntaxType, beneath: List<SyntaxType>) -> bool {
+        let s = self.seen(t)
+        if beneath.contains(s) { return true }
+        let l? = avra_layout(s, self) else { return false }
+        if !unbroken(l) { return false }
+        let head? = s.head() else { return false }
+        if HOLDERS.contains(head) { return s.args().all((a) -> self.settled(a, beneath.concat([s]))) }
+        match l {
+            .Word or .Truth or .Real or .Fields(_) -> true,
+            .Void or .Bare or .Boxed(_) or .Tagged(_) or .Maybe(_) -> language_layout(head) != null,
+        }
     }
 
     /// The parts a value of `t` is made of, itself standing `inside`: a record's fields, an enum's payloads, what a list, a
     /// nullable or a `Result` holds; none of a type whose values are whole.
     fn value_parts(t: SyntaxType, inside: string?) -> List<AvraValuePart> {
         let head? = t.head() else { return [] }
-        if head == NULLABLE || head == LIST || head == RESULT_HEAD { return t.args().map((a) -> AvraValuePart { type: a, inside: inside }) }
+        if HOLDERS.contains(head) { return t.args().map((a) -> AvraValuePart { type: a, inside: inside }) }
         // a map's keys are filed, so each compares: its values are what may not
         if head == MAP { return t.args().drop(1).map((a) -> AvraValuePart { type: a, inside: inside }) }
         let laid? = self.laid(head) else { return [] }

@@ -143,46 +143,74 @@ spec "a thousand edits, a build after each" {
 }
 
 /// A build that reads every parity, then asks which tools stand, makes those that do not in one go, and asks the shelf they
-/// lie on: what it answers, how many it made together, and how many were made alone.
-fn shelved(store: EngineMemoryStore, holds: Cell<List<int>>, edits: List<List<int>>) -> string {
+/// lie on: what it answers, how many it made together, and how many were made alone. Where `nested`, every other
+/// tool rests on the one before it, and a question that reads every parity asks which stand, makes those, and reads them all.
+fn shelved(
+    store: EngineMemoryStore,
+    holds: Cell<List<int>>,
+    edits: List<List<int>>,
+    nested: bool,
+    walked: bool,
+) -> string {
     for edit in edits { holds.set_at(edit[0], edit[1]) }
     let alone = Cell.new(0)
+    let worth = (e: Engine, i: int) -> {
+        if nested && i % 2 == 1 { let _ = told(e, "tool", i - 1) }
+        7 + told(e, "parity", i)
+    }
     let tool = defined(
         "tool",
         (e, i) -> {
             alone.set(alone.get() + 1)
-            7 + told(e, "parity", i)
+            worth(e, i)
         },
     ) with { together: true }
+    let parities = (e: Engine) -> (0..LEAVES).fold(0, (sum, i) -> sum + told(e, "parity", i))
+    let together = Cell.new(0)
+    let made = (e: Engine) -> {
+        let open = [i for i in 0..LEAVES if !e.stands(asking("tool", i))]
+        together.set(open.length)
+        for i in open { e.settled(asking("tool", i), () -> Number { n: worth(e, i) }.saved()) }
+    }
     let shelf = defined(
         "shelf",
-        (e, _n) -> (0..LEAVES).fold(0, (sum, i) -> sum + told(e, "tool", i)),
+        (e, _n) -> {
+            if nested {
+                let _ = parities(e)
+                e.vouched(() -> made(e))
+            }
+            (0..LEAVES).fold(0, (sum, i) -> sum + told(e, "tool", i))
+        },
     )
     let e = Engine.opened(store, definitions(holds).concat([tool, shelf]))
+    if walked { e.by_the_walk() } else { e.graph.get().owed.decides.set(true) }
     e.resumed("w")
-    for i in 0..LEAVES { let _ = told(e, "parity", i) }
-    let open = [i for i in 0..LEAVES if !e.held_here(asking("tool", i))]
-    for i in open { e.settled(asking("tool", i), () -> Number { n: 7 + told(e, "parity", i) }.saved()) }
+    if !nested {
+        let _ = parities(e)
+        made(e)
+    }
     let said = told(e, "shelf", 0)
     e.kept_frontier("w")
-    "${said}: ${open.length} together, ${alone.get()} alone"
+    "${said}: ${together.get()} together, ${alone.get()} alone"
 }
+
+/// `shelved` from nothing, then over no edit, three that move a tool, one that moves one back, and one that moves it on.
+fn shelved_after(nested: bool, walked: bool) -> string {
+    let store = memory_store()
+    let holds = Cell.new([0 for _i in 0..LEAVES])
+    [shelved(store, holds, e, nested, walked) for e in [[], [], [[3, 1], [5, 1], [30, 1]], [[5, 2]], [[5, 9]]]]
+        .join("\n")
+}
+
+const SHELVED: string = "280: 40 together, 0 alone\n280: 0 together, 0 alone\n283: 3 together, 0 alone\n282: 0 together, 0 alone\n291: 1 together, 0 alone"
 
 spec "questions worked out together" {
     then "are left to whoever asked if they stand, however many moved, and none is worked out alone" {
-        let store = memory_store()
-        let holds = Cell.new([0 for _i in 0..LEAVES])
-        same(
-            [shelved(store, holds, e) for e in [[], [], [[3, 1], [5, 1], [30, 1]], [[5, 2]]]]
-                .join("\n"),
-            [
-                "280: 40 together, 0 alone",
-                "280: 0 together, 0 alone",
-                "283: 3 together, 0 alone",
-                "282: 1 together, 0 alone",
-            ]
-                .join("\n"),
-        )
+        same("${shelved_after(false, false)}\n${shelved_after(false, true)}", "${SHELVED}\n${SHELVED}")
+    }
+    then "are left to a question that asks if they stand, as to the program itself, and what it reads of them after wakes it" {
+        let nested = SHELVED.replace("283: 3", "283: 4")
+        same("${shelved_after(true, false)}\n${shelved_after(true, true)}", "${nested}\n${nested}")
     }
     then "are made by none who asks if what rests on them stands, two questions up, where the order decides and where the walk does" {
         let told_of = [

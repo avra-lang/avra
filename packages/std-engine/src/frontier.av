@@ -167,13 +167,13 @@ type EngineStanding = { name: string, held: int }
 @root_form
 type EngineStandings = { all: List<EngineStanding> }
 
-/// What a store held when it was last compacted.
+/// What a store held when nothing it kept was let go of: when it was last compacted, or a frontier was last kept in it since.
 @Encoded
 @root_form
 type EngineCompacted = { octets: int }
 
-/// How many segments a store kept its records in when it was last compacted: a store whose segments stand at
-/// `OUTGROWN_SEGMENTS` times this is owed a compaction though its octets have not doubled.
+/// How many segments a store kept its records in when it was last compacted, or, before the first time, while nothing
+/// was let go of: a store whose segments stand at `OUTGROWN_SEGMENTS` times this is owed a compaction though its octets have not doubled.
 @Encoded
 @root_form
 type EngineCompactedSegments = { segments: int }
@@ -210,10 +210,14 @@ impl Engine {
         self
             .store
             .in_turn(
-                () -> {
-                    self.frontier_replaced(name, now)
-                    if shared != null { self.frontier_replaced(shared!, now) }
-                },
+                () -> self
+                    .named_anew(
+                        if shared == null { [name] } else { [name, shared!] },
+                        () -> {
+                            self.frontier_replaced(name, now)
+                            if shared != null { self.frontier_replaced(shared!, now) }
+                        },
+                    ),
             )
         // LICENSED input.clock: when a frontier was last kept, read only by compaction to retire one nobody keeps
         let at_ms = wall_secs() * 1000
@@ -229,6 +233,51 @@ impl Engine {
         if was != null { self.others_told(name, was!) }
         self.store.name(frontier_key(name), now)
         if !self.frontier_names().contains(name) || !self.told_rooted(name) { self.frontier_listed(name) }
+    }
+
+    /// `body` run, which names the frontiers `names` anew. A store that let go of none so far is told whole as it stands after,
+    /// or told that one went: one it kept under `names` that is kept under none of them now. The first frontier a store keeps is
+    /// kept in one that let go of none. To be asked in turn.
+    fn named_anew(names: List<string>, body: fn()) {
+        let whole = if self.let_go_of() == null { self.frontier_names().is_empty() } else { self.let_go_of() == false }
+        let before = if whole { self.kept_under(names) } else { [] }
+        body()
+        if !whole { return }
+        let after = self.kept_under(names)
+        let went = before.find((h) -> !after.contains(h))
+        if went != null {
+            self.store.name(let_go_key(), went!)
+            return
+        }
+        if self.any_retired() { return }
+        self.told_whole()
+        // each keep adds segments, so those a compaction kept stand as the measure
+        if self.store.named(standing_key()) == null { self.segments_told() }
+    }
+
+    /// Every frontier kept under `names` by this layout, last, before or by another image.
+    fn kept_under(names: List<string>) -> List<EngineHash> { [h! for n in names for k in kept_keys(n, LAYOUT) for h in [self.store.named(k)] if h != null] }
+
+    /// Whether a frontier was let go of since the store was last told whole; none where nobody told.
+    fn let_go_of() -> bool? {
+        let told? = self.store.named(let_go_key()) else { return null }
+        told != self.store.named(compacted_key())
+    }
+
+    /// What the store holds now told as what is kept of it, `went` a frontier among it that is kept no more already.
+    fn told_whole(went: EngineHash? = null) {
+        let held = self.store.kept(EngineCompacted { octets: self.store.octets() }.saved())
+        self.store.name(compacted_key(), held)
+        self.store.name(let_go_key(), went ?? held)
+    }
+
+    fn segments_told() {
+        self
+            .store
+            .name(
+                compacted_segments_key(),
+                self.store.kept(EngineCompactedSegments { segments: self.store.segments() }.saved()),
+            )
     }
 
     /// Where another image kept `was`, the last frontier `name`, it is the newest of the others', this image's own none of
@@ -338,9 +387,42 @@ impl Engine {
             )
     }
 
-    /// Whether the store holds `OUTGROWN` times the octets or `OUTGROWN_SEGMENTS` times the segments it held after its
-    /// last compaction: a compaction is owed.
-    fn outgrown() -> bool { compaction_owed(self.store).owed }
+    /// Whether a compaction is owed (`compaction_owed`).
+    fn outgrown() -> bool { self.compaction_owed().owed }
+
+    /// Whether a compaction is owed: the store holds `OUTGROWN` times the octets it held when it was last told whole, or
+    /// `OUTGROWN_SEGMENTS` times the segments. While nothing is let go of each keep tells it whole, so it is owed none. An empty
+    /// store is owed nothing; one that holds anything and was never told whole is owed one; one told whole that did not say how
+    /// many segments it kept is judged by octets alone.
+    fn compaction_owed() -> EngineOwed {
+        let kept_octets = self.compacted_octets()
+        let kept_segments = self.compacted_segments()
+        let octets = self.store.octets()
+        let segments = self.store.segments()
+        EngineOwed {
+            owed: octets > 0 && octets >= OUTGROWN * kept_octets ||
+                kept_segments > 0 && segments >= OUTGROWN_SEGMENTS * kept_segments,
+            octets: octets,
+            kept_octets: kept_octets,
+            segments: segments,
+            kept_segments: kept_segments,
+        }
+    }
+
+    /// Whether a frontier that lies here yet is retired: a compaction lets go of it.
+    fn any_retired() -> bool {
+        self
+            .frontier_names()
+            .any(
+                (n) -> LAYOUTS
+                    .any(
+                        (l) -> {
+                            let kept = self.store.named(frontier_key(n, l))
+                            kept != null && !self.store.gone(kept!) && self.retired(n, l)
+                        },
+                    ),
+            )
+    }
 
     /// What this engine knows over the columns it resumed, as a frontier resting on them. None where it resumed none, where
     /// what it learned beyond what it resumed has outgrown a share of them, where all it knows over them has outgrown
@@ -394,15 +476,19 @@ impl Engine {
         self
             .store
             .in_turn(
-                () -> {
-                    for k in self
-                        .frontier_names()
-                        .flat_map((n) -> [frontier_key(n), ..other_keys(n)]) {
-                        if self.store.named(k) != laid.from { continue }
-                        self.store.name(k, laid.now)
-                        done.set(true)
-                    }
-                },
+                () -> self
+                    .named_anew(
+                        self.frontier_names(),
+                        () -> {
+                            for k in self
+                                .frontier_names()
+                                .flat_map((n) -> [frontier_key(n), ..other_keys(n)]) {
+                                if self.store.named(k) != laid.from { continue }
+                                self.store.name(k, laid.now)
+                                done.set(true)
+                            }
+                        },
+                    ),
             )
         done.get()
     }
@@ -1119,6 +1205,8 @@ export type EngineCompaction = {
     /// Whether the frontiers may hold far less than they did after the last compaction: where someone said so.
     less: bool = false,
     roots: Cell<Map<EngineHash, EngineHash>> = Cell.new({}),
+    /// Every frontier it marked.
+    frontiers: Cell<List<EngineHash>> = Cell.new([]),
     /// Whether each frontier is retired, by the name it is kept under, as it was found when first asked: what says so may
     /// go with it, so it is not asked again but where its keeper told another note since.
     judged: Cell<Map<EngineHash, EngineJudged>> = Cell.new({}),
@@ -1180,20 +1268,7 @@ impl EngineCompaction {
             match self.stepped() {
                 .Done(gone) -> {
                     for set in [self.reached, self.asked, self.held, self.found.here] { set.freed() }
-                    e
-                        .store
-                        .name(
-                            compacted_key(),
-                            e.store.kept(EngineCompacted { octets: e.store.octets() }.saved()),
-                        )
-                    e
-                        .store
-                        .name(
-                            compacted_segments_key(),
-                            e
-                                .store
-                                .kept(EngineCompactedSegments { segments: e.store.segments() }.saved()),
-                        )
+                    self.told_whole()
                     e
                         .store
                         .name(
@@ -1216,6 +1291,20 @@ impl EngineCompaction {
             }
         }
         null
+    }
+
+    /// The store told whole as this ends: a frontier it marked that a build let go of meanwhile lies here yet, and is told.
+    fn told_whole() {
+        let e = self.engine
+        e
+            .store
+            .in_turn(
+                () -> {
+                    let now = [h! for r in e.named_roots((n, k) -> self.retired(n, k)) if r.frontier for h in [e.store.named(r.key)] if h != null]
+                    e.told_whole(went: self.frontiers.get().find((h) -> !now.contains(h)))
+                    e.segments_told()
+                },
+            )
     }
 
     /// Whether it may not go on: told so once, it stays so.
@@ -1279,6 +1368,7 @@ impl EngineCompaction {
         }
         for set in [self.reached, self.asked, self.held] { set.cleared() }
         self.roots.set({})
+        self.frontiers.set([])
         self.standing.set({})
         self.told()
     }
@@ -1301,7 +1391,12 @@ impl EngineCompaction {
             if self.roots.get().get(r.key) == now { continue }
             self.roots.put(r.key, now)
             self.reached.mark(r.key)
-            if r.frontier { self.frontier_met(r, now, fresh) } else { self.reached.mark(now) }
+            if !r.frontier {
+                self.reached.mark(now)
+                continue
+            }
+            self.frontiers.push(now)
+            self.frontier_met(r, now, fresh)
         }
         for h in e.every_held() { held_marked(h.key, h.answer, self.reached, fresh, self.held) }
         self.asked.each((k) -> { if e.traces_moved(k, self.reached) { self.traces_met(k) } })
@@ -1447,49 +1542,18 @@ fn compacted_key() -> EngineHash { hash("compacted".bytes()) }
 /// The name how many segments the store kept at its last compaction is kept under.
 fn compacted_segments_key() -> EngineHash { hash("compacted segments".bytes()) }
 
-/// What a store holds against what its last compaction kept: whether a compaction is owed, and both sides of both
-/// measures (its octets and segments, and the octets and segments the last compaction kept).
+/// The name of the frontier let go of since the store was last told whole; of what it was told as (`compacted_key`) where none was.
+/// Each keeper tells it, so a store that names nothing so was kept by one that does not.
+fn let_go_key() -> EngineHash { hash("let go of".bytes()) }
+
+/// What a store holds against what it held when it was last told whole: whether a compaction is owed, and both sides of both
+/// measures (its octets and segments, and the octets and segments it held then).
 export type EngineOwed = {
     owed: bool,
     octets: int,
     kept_octets: int,
     segments: int,
     kept_segments: int,
-}
-
-/// Whether the store `store` holds `OUTGROWN` times the octets or `OUTGROWN_SEGMENTS` times the segments it held after
-/// its last compaction: a compaction is owed. An empty store holds no positive basis and is owed nothing; a store never
-/// compacted that holds anything is owed one; a last compaction that did not say how many segments it kept is judged by
-/// octets alone.
-export fn compaction_owed(store: dyn EngineStore) -> EngineOwed {
-    let kept_octets = compacted_octets_saved(store)
-    let kept_segments = compacted_segments_saved(store)
-    let octets = store.octets()
-    let segments = store.segments()
-    let owed = octets > 0 && octets >= OUTGROWN * kept_octets ||
-        kept_segments > 0 && segments >= OUTGROWN_SEGMENTS * kept_segments
-    EngineOwed {
-        owed: owed,
-        octets: octets,
-        kept_octets: kept_octets,
-        segments: segments,
-        kept_segments: kept_segments,
-    }
-}
-
-fn named_blob_saved(store: dyn EngineStore, key: EngineHash) -> Bytes? {
-    let named? = store.named(key) else { return null }
-    store.blob(named)
-}
-
-fn compacted_octets_saved(store: dyn EngineStore) -> int {
-    let saved? = named_blob_saved(store, compacted_key()) else { return 0 }
-    EngineCompacted.from_saved(saved)?.octets ?? 0
-}
-
-fn compacted_segments_saved(store: dyn EngineStore) -> int {
-    let saved? = named_blob_saved(store, compacted_segments_key()) else { return 0 }
-    EngineCompactedSegments.from_saved(saved)?.segments ?? 0
 }
 
 /// How `inputs` are asked as a link keeps it, `asked` saying how by an input's key: each pair of a query and its layout
