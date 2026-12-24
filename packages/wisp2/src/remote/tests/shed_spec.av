@@ -1,0 +1,73 @@
+// What a runner whose disk is short lets go of by itself, and what it keeps for whoever is at work: over the benches of
+// `remote_spec.av`.
+use @std.io.{exists, make_dirs}
+use @std.test.{awaited, must, same}
+use @std.text.{base64}
+
+/// More room than any disk has, so a runner told to want it is short.
+const SHORT: string = "WARM_ROOMY=999999999 "
+
+/// The store `name` of the bench `at`, last used `minutes` ago.
+fn used_ago(at: string, name: string, minutes: int) {
+    must(make_dirs("${at}/own/${name}/store"))
+    let _ = by_sh("touch -d '${minutes} minutes ago' '${at}/own/${name}'")
+}
+
+/// A bench of stores beside a run at work since 50 minutes: its own, those of runs that ended, a landing's, and two made by hand.
+fn stores_bench(name: string) -> string {
+    let at = laid_bench(name)
+    for s in ["beside-old", "beside-live", "line-1"] { used_ago(at, s, 40) }
+    used_ago(at, "leafs.before", 60)
+    used_ago(at, "beside-now", 20)
+    used_ago(at, "leafs.since", 40)
+    let _ = by_sh(
+        "mkdir -p '${at}/warm/live' && echo 'u share tok own:beside-live' > '${at}/warm/live/r1' && touch -d '50 minutes ago' '${at}/warm/live/r1'",
+    )
+    at
+}
+
+fn stores_of(at: string) -> string { by_sh("ls '${at}/own'").trim().split("\n").join(" ") }
+
+spec "wisp2/remote, a runner whose disk is short" {
+    given "stores of its own, some at work" {
+        let short = stores_bench("shed-short")
+        let _ = there(short, "roomy asked", SHORT)
+        let roomy = stores_bench("shed-roomy")
+        let _ = there(roomy, "roomy asked", "WARM_ROOMY=1 ")
+        let placed = laid_bench("shed-placed")
+        for s in ["beside-old", "line-1"] { used_ago(placed, s, 40) }
+        let _ = there(placed, "place t tok share", "", 999999999)
+        then "keeps the one a run names, the one just used, a landing's, and what a run at work may have made by hand" {
+            same(stores_of(short), "beside-live beside-now leafs.since line-1")
+        }
+        then "lets go of none while there is room" {
+            same(
+                stores_of(roomy),
+                "beside-live beside-now beside-old leafs.before leafs.since line-1",
+            )
+        }
+        then "makes the same room before it refuses a place" {
+            same(stores_of(placed), "line-1")
+        }
+    }
+    given "stores unused for four hours and for half an hour, where one gone is room enough" {
+        let at = laid_bench("shed-order")
+        used_ago(at, "beside-a", 40)
+        used_ago(at, "beside-b", 240)
+        let left = bash(
+            "eval \"\$(sed -n '/^stale_stores()/,/^}/p; /^emptied()/p' src/remote/host/there.sh)\"; . src/remote/host/packs.sh; lays_tree() { false; }; W=${at}/warm; NAMED=${at}/own; TEMP=${at}/tmp; LINE_MINUTES=60; free_mb() { ls \"\$NAMED\" | wc -l | awk '{ print 3 - \$1 }'; }; own_shed 2; ls \"\$NAMED\"; ls \"\$TEMP\"",
+        )
+            .trim()
+        then "lets go of the longest unused alone, and leaves nothing of it" { same(left, "beside-a") }
+    }
+    given "a run that ends under a store of its own, on a disk that is short" {
+        let at = laid_bench("shed-ended")
+        used_ago(at, "beside-old", 40)
+        let line = base64("touch -d '9 hours ago' '${at}/own/held'".bytes())
+        let _ = there(at, "go t 8 . share ${line} - own:held", SHORT)
+        let gone = awaited(() -> !exists("${at}/own/beside-old"))
+        let ended = by_sh("find '${at}/own/held' -maxdepth 0 -mmin -5 | wc -l").trim()
+        then "makes room as it ends" { same("${gone}", "true") }
+        then "leaves its own used as of its end" { same(ended, "1") }
+    }
+}

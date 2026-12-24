@@ -1020,7 +1020,7 @@ tmp_looked() {
 # A lane was seen: what a runner may let go of once its disk is short.
 seen() { mkdir -p "$W/seen"; touch "$W/seen/$1"; }
 # The named stores that no live run names and nobody touched for OWN_MINUTES gone, a landing's line's after LINE_MINUTES: each run
-# touches its own.
+# touches its own as it begins and ends. A folder some run made there by hand is named by none, so it stands while a run older than it lives.
 stale_stores() {
   local live d name old
   live=$(awk '$4 ~ /^own:/ { sub(/^own:/, "", $4); print $4 }' "$W"/live/* 2>/dev/null)
@@ -1029,7 +1029,7 @@ stale_stores() {
     name=${d##*/}
     printf '%s\n' "$live" | grep -qxF "$name" && continue
     case $name in line-*) old=$LINE_MINUTES ;; *) old=$OWN_MINUTES ;; esac
-    [ -n "$(find "$d" -maxdepth 0 -mmin +"$old" 2>/dev/null)" ] && emptied "$d"
+    { case $name in line-*|beside-*) false ;; esac && [ -n "$(find "$W/live" -type f ! -newer "$d" -print -quit 2>/dev/null)" ]; } || [ -z "$(find "$d" -maxdepth 0 -mmin +"$old" 2>/dev/null)" ] || shed "$d"
   done
 }
 # The per-compiler roots under the machine stores gone, oldest-used first, where the disk is short: one root a
@@ -1104,7 +1104,7 @@ roomy() { # [asked]
   [ "$(free_mb)" -lt "$ROOMY" ] || return 0
   root=$(root_of "$(given)"); [ -z "$root" ] || [ ! -d "$STORE/engine3/$root" ] || touch "$STORE/engine3/$root/used"
   swept; reclaimed
-  [ "${1:-}" != asked ] || [ "$(free_mb)" -ge "$ROOMY" ] || LANE_MINUTES=30 ROOT_MINUTES=60 OWN_MINUTES=60 reclaimed
+  [ "${1:-}" != asked ] || [ "$(free_mb)" -ge "$ROOMY" ] || { LANE_MINUTES=30 ROOT_MINUTES=60 OWN_MINUTES=60 reclaimed; own_shed "$ROOMY"; }
   # where nobody holds this runner, no store of a run's own is worth its room, since each begins as links to what the shared one holds,
   # nor is a folder some run made for itself beside the lanes' trees, its name a dotted one
   [ "$(free_mb)" -ge "$ROOMY" ] || [ -n "$(held)" ] || { OWN_MINUTES=0 stale_stores; left_in "${LANES%/*}" '[.]'; }
@@ -1266,7 +1266,7 @@ placed() { # <lane> <token> <room>
   [ -n "$left" ] || { echo "runner still starting: its life is not yet written" >&2; said Full; return 1; }
   need=$([ "$3" = whole ] && echo "${WHOLE_LEFT:-1800}" || echo "${SHARE_LEFT:-300}")
   [ "$left" -ge "$need" ] || { echo "runner life short: ${left} s left, needs ${need} s" >&2; said Full; return 1; }
-  [ "$(free_mb)" -ge "$FLOOR" ] || { swept; reclaimed "$1"; [ "$(free_mb)" -ge "$FLOOR" ]; } || { echo "runner disk full: $(free_mb) MB free, needs ${FLOOR} MB" >&2; said Full; return 1; }
+  [ "$(free_mb)" -ge "$FLOOR" ] || { swept; reclaimed "$1"; own_shed "$FLOOR"; [ "$(free_mb)" -ge "$FLOOR" ]; } || { echo "runner disk full: $(free_mb) MB free, needs ${FLOOR} MB" >&2; said Full; return 1; }
   [ "$(promised)" != "$1" ] || promise "$1" 0 > /dev/null
   held | awk -v l="$1" -v t="$2" '$1 == l && $4 == t { f = 1 } END { exit !f }' || placed_so given "$1" "$2" "$3"
   kept "$1" "$3" "$2"
@@ -1477,9 +1477,9 @@ B
     free_mb > "$r/free"; while sleep 5 && [ -e "$W/live/$2" ]; do free_mb >> "$r/free"; jobs_ended; done & looks=$!
     OWN_TMP=$TEMP/$2; mkdir -p "$OWN_TMP/$SHARED_TMP"; chmod 1777 "$OWN_TMP"; mkdir -p -m 700 "/tmp/$SHARED_TMP"
     if lays_tree; then at_tree "$LANES/$4" systemd-run --quiet --scope --collect --unit="$(unit_of "$2")" --uid="$(id -u)" --gid="$(id -g)" -p "$m" -p "$s" -p OOMPolicy=continue bash "$r/begin" > "$r/out" 2>> "$r/err" < "$r/in"; else bash "$r/begin" > "$r/out" 2>> "$r/err" < "$r/in"; fi
-    echo $? > "$r/status.next"; kill "$looks"; free_mb >> "$r/free"; disowned "$2"; emptied "$TEMP/$2"; lane_held "$4" "$SELF" changed_own "$4" "$2"; c=$?
+    echo $? > "$r/status.next"; kill "$looks"; free_mb >> "$r/free"; own_used "$2"; disowned "$2"; emptied "$TEMP/$2"; lane_held "$4" "$SELF" changed_own "$4" "$2"; c=$?
     [ $c = 0 ] || echo fault > "$r/fault"; [ $c != 3 ] || { unsent_told "it went as the run stood" >> "$r/err"; echo 2 > "$r/status.next"; }; mv "$r/status.next" "$r/status"
-    [ "$5" = - ] || kept "$4" "$3" "$5"; placed_so ended "$4" "$5" "$2"; mv "$W/live/$2" "$W/last"; touch "$W/used"; stores_seen ;;
+    [ "$5" = - ] || kept "$4" "$3" "$5"; placed_so ended "$4" "$5" "$2"; mv "$W/live/$2" "$W/last"; touch "$W/used"; own_shed "$ROOMY"; stores_seen ;;
   follow) r=$W/runs/$2; begun "$2"
     # looked at often while it speaks or is young, less often as it falls quiet; whether it ended is asked before what it said
     n=$4; w=2; while :; do

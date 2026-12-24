@@ -238,3 +238,18 @@ LATE_S=${WARM_LATE_S:-10800}
 given_late() { # <commit>
   local g; g=$(given); [ -x "$g" ] && [ ! -x "$TRUNKS/$1/avra3" ] && [ $(($(date +%s) - $(stat -c %Y "$g"))) -gt "$LATE_S" ] && pool_has "$1"
 }
+# The store <dir> gone in one step for whoever looks for it, and then what it held: a run that begins as it goes finds it whole or not at all.
+shed() { # <dir>
+  local to=$TEMP/shed-${1##*/}.$$; mkdir -p "$TEMP"; mv "$1" "$to" 2>/dev/null && emptied "$to"
+}
+# The named store of the live run <run> marked used, so its wait is counted from the end of the last run there.
+own_used() { # <run>
+  local o; o=$(own_dir "$1" "$(cut -d' ' -f4 "$W/live/$1")"); [ -z "$o" ] || [ ! -d "$o" ] || touch "$o"
+}
+# Where fewer than <mb> MB stand free: the named stores no live run names gone by shorter and shorter waits, until as many do.
+# Each begins as links to what the shared store holds, so one that comes back costs its next run a colder start alone, and a
+# lane that was here in the last half hour finds its own, as it does its home.
+OWN_WAITS="180 60 30"
+own_shed() { # <mb>
+  local OWN_MINUTES; for OWN_MINUTES in $OWN_WAITS; do [ "$(free_mb)" -ge "$1" ] || stale_stores; done
+}
