@@ -1,4 +1,4 @@
-// The wisp2 shim builds one binary per source identity in the machine's store: two worktrees with the same sources
+// The wisp2 shim builds one binary for one set of sources and one compiler in the machine's store: two worktrees with the same
 // build once and reuse that build, changed sources build anew, and the dylibs the build stands on go with it.
 use @std.io.{env, exists, make_dirs, read_text, removed_tree, write_text}
 use @std.path.{joined_path}
@@ -104,6 +104,61 @@ spec "wisp2 shim" {
             )
             let committed = runs(two, "${root}/store", builds)
             shared && dirty == committed && builds_in(builds) == 2
+        }
+    }
+    given "two trees of the same source, and another compiler made in the second" {
+        for git in [true, false] {
+            let root = joined_path(env("PWD") ?? ".", "${BENCH}/compiler-${git}")
+            let _ = removed_tree(root)
+            let _ = make_dirs("${root}/store")
+            let builds = "${root}/builds"
+            let _ = write_text(builds, "")
+            let one = "${root}/one"
+            let two = "${root}/two"
+            tool_tree(one, "fn main() {}\n", git, false)
+            tool_tree(two, "fn main() {}\n", git, false)
+            then "the second builds its own, once, and the first goes on with the one it had, ${if git { "in git" } else { "with no git" }}" {
+                let first = runs(one, "${root}/store", builds)
+                let same = runs(two, "${root}/store", builds)
+                let _ = sh("echo '# mended' >> ${two}/packages/avra3/build/avra3")
+                let mended = runs(two, "${root}/store", builds)
+                let again = runs(two, "${root}/store", builds)
+                same == first &&
+                    mended != first &&
+                    again == mended &&
+                    runs(one, "${root}/store", builds) == first &&
+                    builds_in(builds) == 2
+            }
+        }
+    }
+    given "a compiler whose digest is kept, and another of its size and its written time laid over it" {
+        let root = joined_path(env("PWD") ?? ".", "${BENCH}/digest")
+        let _ = removed_tree(root)
+        let _ = make_dirs("${root}/store")
+        let builds = "${root}/builds"
+        let _ = write_text(builds, "")
+        let at = "${root}/one"
+        let by = "${at}/packages/avra3/build"
+        tool_tree(at, "fn main() {}\n", true, false)
+        let _ = sh("printf '# a\\n' >> ${by}/avra3")
+        let first = runs(at, "${root}/store", builds)
+        // what is kept is what is read: a digest nobody's octets have makes another key
+        let kept = sh("cat ${by}/.avra3.digest")
+        let _ = sh(
+            "awk '{ print $1, \"0\" $2 }' ${by}/.avra3.digest > ${by}/x && mv ${by}/x ${by}/.avra3.digest",
+        )
+        let read = runs(at, "${root}/store", builds)
+        let _ = sh(
+            "sed 's/^# a$/# b/' ${by}/avra3 > ${by}/next && chmod +x ${by}/next && touch -r ${by}/avra3 ${by}/next && mv ${by}/next ${by}/avra3",
+        )
+        let laid = runs(at, "${root}/store", builds)
+        then "the kept digest is taken while the stamp is the same, and the octets are read again once it is not" {
+            kept.trim().split(" ").length == 2 &&
+                read != first &&
+                laid != first &&
+                laid != read &&
+                builds_in(builds) == 3 &&
+                sh("cat ${by}/.avra3.digest") != kept
         }
     }
     given "a launch that reuses a cached build" {

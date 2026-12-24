@@ -3,10 +3,10 @@
 # another: a tree is git's or a runner's. Built by the avra3 that stands here, by the main checkout's where none does, or by the
 # one a runner holds. The compiler a command judges is its `--compiler`.
 #
-# ONE BUILD PER SOURCE IDENTITY, SHARED BY EVERY WORKTREE: the build's sources (wisp2, the compiler and the std packages
-# it is built from, the runtime and backend) are keyed by their content, and the built binary with its dylibs is kept
-# in the machine's one store under `wisp2-build/<key>`. A lane builds it once; every worktree on the same sources reuses
-# it instead of building its own copy. A build is made under a lock and placed by one rename, so no other lane sees a
+# ONE BUILD FOR ONE SET OF SOURCES AND ONE COMPILER, SHARED BY EVERY WORKTREE: the build's sources (wisp2, the compiler and
+# the std packages it is built from, the runtime and backend) and the avra3 that builds it are keyed by their content, and
+# the built binary with its dylibs is kept in the machine's one store under `wisp2-build/<key>`. A lane builds it once;
+# every worktree on the same sources, whose compiler is the same, reuses it instead of building its own copy. A build is made under a lock and placed by one rename, so no other lane sees a
 # half-made one. A tree with no wisp2 source or no store builds beside itself, as it always did.
 #
 # A WORKTREE THAT DOES NOT CHANGE THIS TOOL TAKES THE MAIN CHECKOUT'S: its std packages, compiler and runtime are what the lane
@@ -88,14 +88,36 @@ disk_source_key() {
     {
         printf '%s\n' "$files"
         printf '%s\n' "$files" | tr '\n' '\0' | xargs -0 cat 2>/dev/null
-    } | if command -v shasum >/dev/null 2>&1; then shasum -a 256; else sha256sum; fi | awk '{ print $1 }'
+    } | digest_of
 }
 
+digest_of() { if command -v shasum >/dev/null 2>&1; then shasum -a 256; else sha256sum; fi | awk '{ print $1 }'; }
+
+# The digest of the compiler that builds this, kept beside it with its stamp (octets, inode, when it was written and laid),
+# so its octets are read again only where that differs, or where nothing can be kept there.
+compiler_digest() {
+    kept_at="${by%/*}/.${by##*/}.digest"
+    stamp=$(stat -Lc '%s_%i_%.Y_%.Z' "$by" 2>/dev/null || stat -Lf '%z_%i_%Fm_%Fc' "$by" 2>/dev/null)
+    if [ -n "$stamp" ] && read -r told digest 2>/dev/null < "$kept_at" && [ "$told" = "$stamp" ] && [ -n "$digest" ]; then
+        printf '%s\n' "$digest"
+        return
+    fi
+    digest=$(digest_of < "$by") && [ -n "$digest" ] || return 1
+    if [ -n "$stamp" ]; then
+        { printf '%s %s\n' "$stamp" "$digest" > "$kept_at.$$" && mv "$kept_at.$$" "$kept_at"; } 2>/dev/null
+    fi
+    printf '%s\n' "$digest"
+}
+
+# What a build is kept under: its sources and the compiler that makes it. None where no compiler stands to make one.
 source_key() {
+    [ -n "$by" ] || return 1
     if [ -e .git ] && git rev-parse --verify -q HEAD >/dev/null 2>&1; then
-        git_source_key
+        sources=$(git_source_key) && made_by=$(compiler_digest) || return 1
+        printf '%s\n%s\n' "$sources" "$made_by" | git hash-object --stdin
     else
-        disk_source_key
+        sources=$(disk_source_key) && made_by=$(compiler_digest) || return 1
+        printf '%s\n%s\n' "$sources" "$made_by" | digest_of
     fi
 }
 
@@ -118,6 +140,10 @@ if [ -n "$main" ] && [ "$main" != "$(pwd -P)" ] && [ "$main" != "$own" ] && [ -x
     mine=$(tool_print "$own") && [ "$mine" = "$(tool_print "$main")" ] && cd "$here" && exec "$main/wisp2" "$@"
     cd "$own" || exit 2
 fi
+
+[ -x "$by" ] || by=$main/packages/avra3/build/avra3
+[ -x "$by" ] || by=$(command -v avra3)
+[ -n "$by" ] && [ -x "$by" ] || by=
 
 key=
 store=${AVRA_MACHINE_STORE_DIR:-}
@@ -153,9 +179,6 @@ laid() {
 if kept; then
     cd "${from:-$own}" && exec "$cache/wisp2" "$@"
 fi
-[ -x "$by" ] || by=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)/../packages/avra3/build/avra3
-[ -x "$by" ] || by=$(command -v avra3)
-[ -n "$by" ] && [ -x "$by" ] || by=
 
 # A build with no compiler to make it says so once, at the point one is needed.
 no_compiler() {
