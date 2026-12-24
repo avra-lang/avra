@@ -15,7 +15,7 @@ use commands.land_kept.{LandKept, LandStore, kept_as}
 use commands.steps.{git_told, git_told_over}
 use remote.asked.{RemoteAsked}
 use remote.github.{RemoteName, RemoteStanding}
-use remote.own_pool.{OwnMade, OwnPut, pool_holds}
+use remote.own_pool.{OwnMade, OwnPut, own_proven, pool_holds}
 use remote.placing.{PUT_DISK_MB}
 use remote.room.{RemoteRoom, RemoteStore}
 use remote.known.{main_checkout}
@@ -168,6 +168,7 @@ impl LandKept {
 /// it did. A runner that is gone took it along, and is not waited for.
 fn run_there(on: RemoteName, line: string, room: RemoteRoom, waits_ms: int = 0) -> string {
     let standing = RemoteStanding.now() catch why -> { return why }
+    if on.of.is_empty() { return "nobody here wrote down which runner keeps it" }
     if !standing.has(on) { return "${on.of}, which kept it, is gone" }
     line_run(on, line, room, waits_ms: waits_ms)
 }
@@ -208,7 +209,7 @@ export fn answers_proven(held: LandStore, key: string) -> bool {
 export fn proven_put(held: LandStore, key: string) -> OwnPut {
     let by = (on: string) -> {
         let runner = Runner.named(RemoteName(on)) catch why -> { return OwnPut { sum: "", wrong: "!! the compiler proven was not put: ${why}" } }
-        runner.own_put(key, OwnMade.Settled, put_name(held.tip.of))
+        runner.own_put(key, OwnMade.Settled(held.llvm, held.tip.of), put_name(held.tip.of))
     }
     let stands = () -> !held.sum.is_empty() &&
         line_run(null, proven_line(key, held.sum), .Share).is_empty()
@@ -243,8 +244,8 @@ export fn proven_line(key: string, sum: string) -> string { "${THERE} own-is ${k
 
 /// What a proof made before over the sources of a landing's compiler is to it.
 export enum LandProof {
-    /// None was made.
-    None
+    /// None is known of; `unheard` is why the pool did not say whether it knows of one, empty where it did.
+    None(unheard: string)
     /// It stands where it was made, claimed for this landing.
     Kept(held: LandStore)
     /// The runner that made it is gone, and the pool answers the very compiler it came to.
@@ -258,30 +259,41 @@ export enum LandProof {
 impl LandProof {
     /// Whether no proof is to be made.
     fn stands() -> bool {
-        match self { .Kept(_) or .Pooled(_) -> true, .None or .Lost(_) or .Older(_, _) -> false }
+        match self { .Kept(_) or .Pooled(_) -> true, .None(_) or .Lost(_) or .Older(_, _) -> false }
     }
 
     /// What a landing says of it; nothing where none was made.
     fn said() -> string {
         match self {
-            .None -> "",
+            .None(unheard) -> if unheard.is_empty() { "" } else { "!! MADE, though it may have held before: nothing is kept of it here, and the pool was not heard: ${unheard}" },
             .Kept(held) -> "held before over these very sources, as ${held.tip.short()}, so it is not made again",
-            .Pooled(held) -> "held before over these very sources, as ${held.tip.short()}, and the pool answers the very compiler it came to, by its sha256, so it is not made again; ${held.on.of}, which kept its answers, is gone, so the first runner that wants the trunk's compiler builds it",
-            .Lost(held) -> "!! MADE AGAIN though it held over these very sources as ${held.tip.short()}: ${held.on.of} does not answer for what it kept, and the pool does not answer that compiler",
+            .Pooled(held) -> "held before over these very sources, as ${held.tip.short()}, and the pool answers the very compiler it came to, by its sha256, so it is not made again; ${held.keeper()}, which kept its answers, is gone, so the first runner that wants the trunk's compiler builds it",
+            .Lost(held) -> "!! MADE AGAIN though it held over these very sources as ${held.tip.short()}: ${held.keeper()} does not answer for what it kept, and the pool does not answer that compiler",
             .Older(held, now) -> "made again though it held over these very sources as ${held.tip.short()}: that was by the LLVM ${if held.llvm.is_empty() { "nobody wrote down" } else { held.llvm }}, and the runners build by ${if now.is_empty() { "one nobody said" } else { now }}",
         }
     }
 }
 
 /// What the proof `held` is to a landing over the same sources, whose runners build by the LLVM `now`: `claims` asks the runner that
-/// made it, and `answers` the pool where that is gone.
+/// made it, and `answers` the pool where that is gone. Where nothing is kept of it here, or not the LLVM it was made by, it is the one the pool
+/// names by `pooled`.
 export fn proof_before(
     held: LandStore?,
     now: string,
+    pooled: fn() -> Result<LandStore?, string>,
     claims: fn(LandStore) -> bool,
     answers: fn(LandStore) -> bool,
 ) -> LandProof {
-    let made? = held else { return .None }
+    mut unheard = ""
+    mut told = held
+    if (held?.llvm ?? "").is_empty() {
+        match pooled() {
+            // a runner written down here still keeps it, whatever was not
+            .Ok(named) -> { told = if held != null && held!.sum == named?.sum { held! with { llvm: named!.llvm } } else { named ?? held } },
+            .Err(why) -> { unheard = why },
+        }
+    }
+    let made? = told else { return .None(unheard) }
     when {
         made.llvm.is_empty() || made.llvm != now -> .Older(made, now)
         claims(made) -> .Kept(made)
@@ -290,9 +302,41 @@ export fn proof_before(
     }
 }
 
+/// That of the compiler `key` as `kept` and the pool say it, to the landing at `tip`. What the pool told of it is written down here, for whoever
+/// puts that landing's compiler.
+export fn proof_known(kept: LandKept, key: string, tip: WispCommit, dry: bool) -> LandProof {
+    let own = kept.stored()
+    let known = proof_before(
+        own,
+        kept.llvm,
+        () -> named_proof(key),
+        (held) -> claimed(held, tip, dry),
+        (held) -> answers_proven(held, key),
+    )
+    match known {
+        .Kept(held) or .Pooled(held) -> if own?.llvm != held.llvm { kept.stores(held) },
+        .None(_) or .Lost(_) or .Older(_, _) -> {},
+    }
+    known
+}
+
+/// The proof the pool says `key`'s compiler came from, whose runner it does not name.
+fn named_proof(key: string) -> Result<LandStore?, string> {
+    let named? = own_proven(key)? else { return .Ok(null) }
+    .Ok(
+        LandStore {
+            tip: WispCommit(named.tip),
+            on: RemoteName(""),
+            sum: named.sum,
+            llvm: named.llvm,
+        },
+    )
+}
+
 /// Whether what was proven as `held` still stands on the runner that keeps it, where it is claimed as `tip`'s, or only looked for
 /// where nothing is to land. The runner is asked itself and gives no place for it, so a landing never waits for whoever holds it.
 export fn claimed(held: LandStore, tip: WispCommit, dry: bool) -> bool {
+    if held.on.of.is_empty() { return false }
     let runner = Runner.named(held.on) catch _why -> { return false }
     let kept = put_name(held.tip.of)
     claimed_of(() -> runner.store_told(kept), () -> dry || runner.claims(kept, tip))
@@ -414,7 +458,7 @@ fn put_by(kept: LandKept, held: LandStore, tree: string, tip: WispCommit) -> Res
     lock_let_go(kept.put_lock())
     let left = trunk_left(tree, tip)
     if !why.is_empty() && !left.is_empty() { return .Ok("the compiler of ${tip.short()} is put no more: ${left}") }
-    if !why.is_empty() { fail "THE COMPILER OF ${tip.short()} IS NOT PUT, though ${held.on.of} and then another runner were asked: ${why}" }
+    if !why.is_empty() { fail "THE COMPILER OF ${tip.short()} IS NOT PUT, though ${held.keeper()} and then another runner were asked: ${why}" }
     .Ok("the compiler of ${tip.short()} is put, in ${duration_text(now_ms() - began)}")
 }
 

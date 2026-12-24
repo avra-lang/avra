@@ -125,19 +125,24 @@ const DIRECT_AFTER = 6000
 /// A place: the runner, and what it said of the tree it holds of the lane's.
 export type RemoteSeat = { runner: Runner, place: RemotePlace }
 
-/// Whether a runner's host protocol is one this driver can drive; an old host answers none, 0.
-export fn protocol_ok(answered: int, needed: int) -> bool {
-    answered >= needed
-}
+/// Whether the host protocol heard of a runner is one this driver can drive; one not heard is not.
+export fn protocol_ok(answered: int?, needed: int) -> bool { answered != null && answered! >= needed }
 
 /// A host stamp short enough to say; `none` where the runner does not say one.
 export fn shown_host(host: string) -> string {
     if host.is_empty() { "none" } else { host.substring(0, [10, host.length].min() ?? host.length) }
 }
 
-/// Whether a runner speaking host protocol `answered` is let go: it is older than `needed`, and no lane is on it.
-export fn stale_release(answered: int, needed: int, lanes: List<RemoteHolds>) -> bool {
-    !protocol_ok(answered, needed) && lanes.is_empty()
+/// Whether a runner heard to speak host protocol `answered` and to hold `lanes` is let go: it is older than `needed`, and no lane is on
+/// it. One not heard to say both is let be: silence is no word of its age, nor of who works there.
+export fn stale_release(answered: int?, needed: int, lanes: List<RemoteHolds>?) -> bool {
+    answered != null && !protocol_ok(answered, needed) && (lanes?.is_empty() ?? false)
+}
+
+/// What is told of a runner that takes no place for its host protocol `answered`, `host` what it booted with.
+export fn stale_told(answered: int?, host: string) -> string {
+    if answered == null { return "was not heard" }
+    "speaks host protocol ${answered!}, older than ${HOST_PROTOCOL_MIN} (host ${shown_host(host)})"
 }
 
 /// Where this machine keeps why it ended the runner `name`, for the lanes that had it last.
@@ -822,7 +827,7 @@ impl RemoteSeeker {
             let host = runner.host()
             self.stale(runner, answered, host)
             if self.only != null && self.only! == runner.name {
-                fail "${runner.name.of} speaks host protocol ${answered}, older than ${HOST_PROTOCOL_MIN} (host ${shown_host(host)}): it takes no run until started again"
+                fail "${runner.name.of} ${stale_told(answered, host)}, so it takes no run now"
             }
             return .Ok(null)
         }
@@ -896,21 +901,13 @@ impl RemoteSeeker {
         .Ok(null)
     }
 
-    /// A runner speaking an older host protocol takes no place: it is let go where no lane is on it.
-    fn stale(runner: Runner, answered: int, host: string) {
-        let lanes = runner.status()?.lanes ?? []
-        if stale_release(answered, HOST_PROTOCOL_MIN, lanes) {
-            self
-                .tell(
-                    "${runner.name.of} speaks host protocol ${answered}, older than ${HOST_PROTOCOL_MIN} (host ${shown_host(host)}); it is ending",
-                )
-            runner.stop()
-        } else {
-            self
-                .tell(
-                    "${runner.name.of} speaks host protocol ${answered}, older than ${HOST_PROTOCOL_MIN} (host ${shown_host(host)}), and has a lane on it",
-                )
-        }
+    /// A runner not heard to speak a host protocol that can be driven takes no place: `stale_release` says whether it is let go.
+    fn stale(runner: Runner, answered: int?, host: string) {
+        let ends = stale_release(answered, HOST_PROTOCOL_MIN, runner.status()?.lanes)
+        self.tell(
+            "${runner.name.of} ${stale_told(answered, host)}; it is ${if ends { "ending" } else { "let be" }}",
+        )
+        if ends { runner.stop() }
     }
 
     /// A place on the runner `name`, started for it. Another may have asked for that first, and then they share it.

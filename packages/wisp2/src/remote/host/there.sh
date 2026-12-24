@@ -623,7 +623,7 @@ trunk_left() { # <kept>
 headed() { pool_names | cut -d' ' -f2 | grep -qx "trunk-$1.landed" || pool_up <(echo "$1") "trunk-$1.landed"; } # <commit>
 # A TREE'S OWN COMPILER, put by the runner that has it and laid by every other. It goes up under a name of its own, and only once
 # it stands there whole is it named: `own-<key>.whole`, by the key of what it is built from and how, says `<name> <sha256> <which>
-# <by>`: the octets under that name, which compiler of the tree it is (first, second or settled), and the one that built it. So one
+# <by>`: the octets under that name, which compiler of the tree it is (first, second, or settled:<LLVM>:<commit>, a proof's), and the one that built it. So one
 # whose put was cut short is never found. As many as OWN_KEPT stay, the newest, and an unnamed one an hour.
 OWN_KEPT=${WARM_OWN_KEPT:-60}; OWN_UNNAMED_S=3600; ANSWERS_S=${WARM_ANSWERS_S:-10}
 # What the pool says of <key>'s compiler; nothing where it has none.
@@ -637,7 +637,7 @@ own_up() { # <key> <which> [<kept>]
   pool_there || { echo "own-up $key: this runner's boot holds no pool" >&2; return 1; }
   sum=$(sha256sum "$d/avra3" | cut -d' ' -f1)
   # one that makes itself was built by its own like
-  by=$(cat "$d/by" 2>/dev/null); [ "$which" != settled ] || by=${sum:0:12}
+  by=$(cat "$d/by" 2>/dev/null); [ "${which%%:*}" != settled ] || by=${sum:0:12}
   if [ -z "$(own_told "$key")" ]; then
     n=own-$key.$(date +%s)-$$; mkdir -p "$TEMP"; w=$(mktemp "$TEMP/own.XXXXXX")
     ( set -o pipefail; zstd -T0 -3 -q < "$d/avra3" | penc > "$w" ) && pool_up "$w" "$n" && echo "$n $sum $which ${by:-unknown}" > "$w" && { pool_up "$w" "own-$key.whole" || pool_off "$n"; }
