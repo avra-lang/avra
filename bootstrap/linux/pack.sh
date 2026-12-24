@@ -26,8 +26,9 @@ barred() {
 held=$(grep -rlaF -f <(barred) "$STORE/$ROOT" "$AVRA" || true)
 [ -z "$held" ] || refused "a home folder's path, the lead's notes or a secret's value stands in $(echo "$held" | wc -l) of its files, the first $(echo "$held" | head -n 1)"
 
+# A store says the same thing far apart, so what is packed is looked for a GiB back, and packed.sh reads it by the same.
 tar -C "$STORE" -cf - "$ROOT" -C "$(dirname "$AVRA")" --transform "s|^$(basename "$AVRA")\$|avra3|" "$(basename "$AVRA")" |
-  zstd -q -3 -T0 | split -b "${AVRA_PACK_PART:-256M}" -d -a 3 - "$P."
+  zstd -q -3 -T0 --long=30 | split -b "${AVRA_PACK_PART:-256M}" -d -a 3 - "$P."
 {
   echo "avra-pack 1"; echo "commit $C"; echo "machine $(uname -m)"; echo "llvm $("$LLVM_PREFIX/bin/llvm-config" --version)"
   echo "made $(date +%s)"

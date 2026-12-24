@@ -46,7 +46,7 @@ packed() {
     fetched "$d" $(told_of "$d/$c.manifest" part | cut -d' ' -f1)
     why=$(torn "$d" "$d/$c.manifest"); [ -z "$why" ] || { say "the pack of ${c:0:10} is passed by: $why"; continue; }
     mkdir "$d/laid"
-    if told_of "$d/$c.manifest" part | cut -d' ' -f1 | sed "s|^|$d/|" | xargs cat | zstd -dqc | tar -xf - -C "$d/laid" --no-same-owner; then
+    if told_of "$d/$c.manifest" part | cut -d' ' -f1 | sed "s|^|$d/|" | xargs cat | zstd -dqc --long=30 | tar -xf - -C "$d/laid" --no-same-owner; then
       mkdir -p "$(dirname "$at")"; mv "$d/laid/avra3" "$at" && mv "$d/laid/engine3" "$AVRA_MACHINE_STORE_DIR/engine3" || return 1
       say "THE PACK OF ${c:0:10}, $(git rev-list --count "$c..HEAD") commits behind, made $((($(date +%s) - $(told_of "$d/$c.manifest" made)) / 60)) min ago, laid in $(($(date +%s) - began)) s"
       rm -rf "$d"; return 0
