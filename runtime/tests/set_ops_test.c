@@ -29,7 +29,7 @@ void* avra_map_keys(void* map);
 void* avra_map_walk_keys(void* map);
 int64_t avra_array_len(void* arr);
 int64_t avra_array_get(void* arr, int64_t i);
-void* avra_array_new_words(void);
+void* avra_array_sized_words(int64_t n);
 void avra_array_push(void* arr, int64_t v);
 
 static int g_checks = 0, g_fails = 0;
@@ -128,7 +128,7 @@ static void walked(void) {
 }
 
 static void* pair_box(int k) {
-    void* p = avra_array_new_words();
+    void* p = avra_array_sized_words(0);
     avra_array_push(p, k % 7);
     avra_array_push(p, k);
     return p;
@@ -144,7 +144,7 @@ int main(void) {
         g_boxes[i] = pair_box(i);
         g_twins[i] = pair_box(i);
     }
-    g_ops = avra_array_new_words();
+    g_ops = avra_array_sized_words(0);
     avra_array_push(g_ops, (int64_t)(uintptr_t)(AvraKeyHash)pair_hash);
     avra_array_push(g_ops, (int64_t)(uintptr_t)(AvraKeySame)pair_same);
     for (g_class = 0; g_class < CLASSES; g_class++) walked();

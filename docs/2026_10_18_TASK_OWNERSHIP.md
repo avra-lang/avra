@@ -41,7 +41,7 @@ WHERE EACH IS JOINED:
 
 | the `spawn` stands in | joined |
 |---|---|
-| an argument, a receiver, an operand, a hole, a counted list | after the nearest value around it that bears no task |
+| an argument, a receiver, an operand, a hole, a counted list | after the nearest value around it that bears no task, a call's step among them |
 | what a loop walks, or a loop's condition | when the loop ends |
 | the value an `is` binds from | when its `if` ends |
 | `let _ =`, a line of its own, a value a pattern takes apart | with its block |
@@ -49,6 +49,15 @@ WHERE EACH IS JOINED:
 
 An exit or an unwind through such a value joins every task of it, cancelled
 first where the task leaving is itself cancelled.
+
+A PRODUCER IS HELD BY THE SAME LIST, and ended where a named one is: cancelled,
+then joined. Its handle is the `work` of the source a call or a `produce`
+answers. Every producer of one value is cancelled before any is joined, so two
+that wait for each other end; one the value handed on or stored is let be. A
+`let` of more than the source (a list, a record) ends its producers after the
+block's names are let go. An exit through the value cancels them where each was
+made there and handed to nobody (a `produce`, or a fn called with nothing);
+else it ends those the list alone holds.
 
 A DROPPED TASK THAT ENDS IN `Err` IS JOINED AND NO MORE. The place to tell its
 failure, if the language comes to, is the `dropped` arm of `tended_at`.
@@ -78,7 +87,7 @@ bound task keeps its frame-close join (its Release is there), and a merge
 cannot lose it. Both engines get it, because the lowering and the memory
 pass are the one semantics. It needs the last-handle test: the running
 fiber holds its own reference to the task, so "last external handle" is
-`rc == 2` at release, a runtime row (`avra_task_release`), which is a row to
+`rc == 2` at release, a runtime row (`avra_tasks_release`), which is a row to
 approve and a three-rung ladder (row, arm, declaration).
 
 **(b) A join at each non-storing consumer.** Sound, because the consumer
@@ -138,8 +147,8 @@ and can be deleted once the new path is witnessed.
 ## The ladder (rows first)
 
 1. ROWS ALONE, hosted `Unhosted`, with their C bodies and the keeper table:
-   `avra_task_release(task)` and `avra_tasks_release(list)`. Both borrow
-   their seat (the engine's own release follows them), answer void, may
+   `avra_tasks_release(list, cancelled)`. It borrows
+   its seat (the engine's own release follows them), answer void, may
    park (`waits: true`), and are `wasm: true` once the hosted scheduler is
    in. Gates on the standing seed because nothing declares or calls them.
 2. THE ARMS: the backend emit and the evaluator dispatch a Task- or

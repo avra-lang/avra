@@ -1,0 +1,170 @@
+// A producer no name holds is ended by the time the value it was made under is there: each fn below makes its producers in
+// a place with no name, each waits a minute once it is asked for one value, and every one has ended, its `defer` run, when
+// the fn has. One a cell outside took is that cell's: it runs on, and answers when it is asked.
+use @std.meta.{contained}
+use @std.task.{Source}
+use @std.time.{secs, sleep}
+
+const ENDED: Cell<int> = Cell.new(0)
+const HELD: Cell<List<Source<int>>> = Cell.new([])
+
+type Box<T> = { v: T }
+enum Of<T> {
+    some(T)
+    nil
+}
+
+fn numbers() -> Source<int> {
+    produce<int>(0) {
+        defer ENDED.set(ENDED.get() + 1)
+        yield 1
+        yield 2
+        sleep(secs(60))
+    }
+}
+fn doubled(s: Source<int>) -> Source<int> {
+    produce<int>(0) {
+        defer ENDED.set(ENDED.get() + 1)
+        for v in s { yield v * 2 }
+        sleep(secs(60))
+    }
+}
+fn peek(s: Source<int>) -> int { 1 }
+fn first(s: Source<int>) -> int { (s.next)() ?? 0 }
+fn maybe(s: Source<int>?) -> int { 1 }
+fn count(ss: List<Source<int>>) -> int { ss.length }
+fn any<T>(t: T) -> int { 1 }
+fn same<T>(t: T) -> T { t }
+fn after(s: Source<int>, n: int) -> int { n }
+fn slept() -> int {
+    sleep(secs(60))
+    1
+}
+fn no() -> Result<int, string> { fail "no" }
+fn refused(s: Source<int>) -> Result<int, string> { fail "no" }
+fn trapped(s: Source<int>) -> int {
+    let none: List<int> = []
+    none[3]
+}
+fn kept(s: Source<int>) -> int {
+    HELD.push(s)
+    1
+}
+fn kept_refused(s: Source<int>) -> Result<int, string> {
+    HELD.push(s)
+    fail "no"
+}
+
+fn kept_maybe(s: Source<int>) -> int? {
+    HELD.push(s)
+    1
+}
+
+fn dropped() {
+    let _ = numbers()
+    let _ = first(numbers())
+}
+fn argument() {
+    let _ = first(numbers())
+    let _ = any(numbers())
+    let _ = maybe(numbers())
+    let _ = peek(same(numbers()))
+    let _ = first(
+        produce<int>(0) {
+            defer ENDED.set(ENDED.get() + 1)
+            yield 1
+            sleep(secs(60))
+        },
+    )
+}
+fn listed() {
+    let _ = count([numbers(), numbers()])
+    let ss = [numbers(), numbers()]
+    let _ = count(ss)
+}
+fn bound() { let _ = [numbers(), numbers()] }
+fn taken_apart() {
+    let [x, y] = [numbers(), numbers()] else { return }
+    let _ = first(x)
+}
+fn receiver() { let _ = (numbers().next)() }
+fn wrapped() {
+    let _ = any(Box { v: numbers() })
+    let _ = any(Of.some(numbers()))
+    let _ = any({"a": numbers()})
+    let d = Cell.new(numbers())
+    let _ = first(d.get())
+}
+fn either(none: Source<int>?) { let _ = peek(none ?? numbers()) }
+fn walked() {
+    for v in numbers() { break }
+    for i in 0..3 { let _ = first(numbers()) }
+}
+fn matched() {
+    let _ = match first(numbers()) {
+        1 -> 2
+        _ -> 3
+    }
+}
+fn waiting() {
+    let _ = first(doubled(numbers()))
+    let s = doubled(numbers())
+    let _ = first(s)
+}
+fn written_over() {
+    mut s = numbers()
+    s = numbers()
+    let _ = first(s)
+}
+fn left_early() {
+    while true { let _ = after(numbers(), if true { break } else { 1 }) }
+    let _ = after(numbers(), if true { return } else { 1 })
+}
+fn asked() -> Result<int, string> { after(numbers(), no()?) }
+fn failed() -> Result<int, string> { refused(numbers())? }
+fn leaving() {
+    let _ = asked() catch _e -> 0
+    let _ = failed() catch _e -> 0
+    let _ = contained(() -> trapped(numbers()) > 0)
+}
+fn cancelled() {
+    let t = spawn { after(numbers(), first(numbers()) + slept()) }
+    sleep(secs(0))
+    t.cancel()
+}
+fn in_task() {
+    let t = spawn { first(numbers()) }
+    let _ = t.await
+}
+fn kept_on() -> Result<int, string> { kept_refused(numbers())? }
+fn taken() {
+    let _ = kept(numbers())
+    let _ = kept_refused(numbers()) catch _e -> 0
+    let _ = kept_on() catch _e -> 0
+    let _ = kept_maybe(numbers())!
+}
+
+fn said(what: string, act: fn()) {
+    let before = ENDED.get()
+    act()
+    println("${what}: ${ENDED.get() - before}")
+}
+
+said("dropped", dropped)
+said("argument", argument)
+said("listed", listed)
+said("bound", bound)
+said("taken_apart", taken_apart)
+said("receiver", receiver)
+said("wrapped", wrapped)
+said("either", () -> either(null))
+said("walked", walked)
+said("matched", matched)
+said("waiting", waiting)
+said("written_over", written_over)
+said("left_early", left_early)
+said("leaving", leaving)
+said("cancelled", cancelled)
+said("in_task", in_task)
+said("taken", taken)
+println("${["${first(s)}" for s in HELD.get()].join(" ")}")

@@ -6,12 +6,17 @@
 //!
 //! WHAT A PACKAGE REACHES is what it names: a package by `@std.x`, or any directory by the way to it, `../x` or `packages/x`, in its own
 //! files, and then what the sources of each package named so `use`. A name too many wakes it for nothing; one too few is found red.
+//!
+//! THE RUNNERS ARE OF MORE THAN ONE IMAGE while the host that gives them moves to its next. A green counts under any image a runner was
+//! of in the last hours, because the file could have been given to either; a red counts under all. Where two images give one file two
+//! verdicts none is picked: that is said by their names, and the file runs.
 use @std.hash.{blake3, blake3_hex}
-use @std.io.{text_at}
+use @std.io.{list_dir, text_at}
 use @std.path.{dir_of, joined_path}
 use @std.text.{parse_int}
+use @std.time.{wall_secs}
 use remote.tree.{RemoteFile}
-use runs.unkept.{kept_or_told}
+use runs.unkept.{added_or_told, kept_or_told}
 
 /// What stands under the main checkout of the verdicts kept so, a folder a key.
 export const VERDICTS: string = "build/remote/verdicts"
@@ -110,11 +115,61 @@ impl KeptBy {
 
     /// Where the verdicts of a runner of `image` lie.
     fn at(image: string) -> string { "${self.dir}/${verdicts_key(self.found, self.files, self.by.concat([image]))}" }
+
+    /// `image` written down as one a runner is of `now`, in seconds of the wall: again only where that was last done a while ago.
+    fn says_image(image: string, now: int = wall_secs()) {
+        if now - self.told_of(image) >= IMAGE_TOLD_S { let _ = kept_or_told(joined_path(self.images_dir(), image), "${now}") }
+    }
+
+    /// Where the images lie, a file each that tells when a runner of it last said so.
+    fn images_dir() -> string { joined_path(dir_of(self.dir), IMAGES) }
+
+    /// When a runner of `image` last said so; long ago where none did.
+    fn told_of(image: string) -> int { parse_int(text_at(joined_path(self.images_dir(), image)) ?? "") ?? 0 }
+
+    /// The images a runner may be of `now`.
+    fn images(now: int = wall_secs()) -> List<string> { (list_dir(self.images_dir()) catch []).filter((i) -> now - self.told_of(i) < IMAGE_STANDS_S) }
+
+    /// What was said last of each file by each of them.
+    fn answers() -> KeptAnswers {
+        mut all = KeptAnswers { greens: {}, by: {}, reds: {} }
+        for image in self.images() {
+            for file, passed in last_said(text_at(self.at(image)) ?? "") {
+                if passed == RED {
+                    all.reds.set(file, image)
+                } else {
+                    all.greens.set(file, passed)
+                    all.by.set(file, image)
+                }
+            }
+        }
+        all
+    }
+
+    /// `file` red by a runner of `image`: every verdict let go of that stands beside a green of it, and which images those were by.
+    fn hears_red(file: string, image: string) -> List<string> {
+        let green = self.images().filter((i) -> greens_of(text_at(self.at(i)) ?? "").has(file))
+        for i in green { let _ = added_or_told(self.at(i), dropped_line(file)) }
+        let _ = added_or_told(self.at(image), reddened_line(file))
+        green
+    }
+
     /// Whether `file`, green before, is run all the same over this tree, as one in `every` is.
     fn looks_again(file: string, every: int) -> bool {
         let said = blake3([file].concat(self.files.map(it.of)).join("\n").bytes())
         (said.at(0) * 65536 + said.at(1) * 256 + said.at(2)) % every == 0
     }
+}
+
+/// What the images said last of the files: how many cases passed in each that is green by one and by which, and each that is red by one.
+export type KeptAnswers = { greens: Map<string, int>, by: Map<string, string>, reds: Map<string, string> }
+
+impl KeptAnswers {
+    /// The files that are green, and red by none.
+    fn agreed() -> Map<string, int> { self.greens.filter((e) -> !self.reds.has(e.key)) }
+
+    /// Each file that is green by one image and red by another, and which.
+    fn split() -> List<string> { ["${file} is green by a runner of image ${self.by.get(file) ?? ""} and red by one of ${red}" for file, red in self.reds if self.greens.has(file)] }
 }
 
 /// Of how many files that were green one is run all the same once the trunk has moved, so that a verdict which turns on what no key
@@ -136,8 +191,14 @@ export fn look_told(told: string) -> SpecLook? {
     SpecLook { package: told.substring(0, at), file: told.substring(at + 1, told.length) }
 }
 
-/// What stands beside the packages' folders of the image a runner said last.
-export const IMAGE_SAID: string = "image"
+/// What stands beside the packages' folders of the images the runners are of.
+const IMAGES: string = "images"
+
+/// How long after a runner of an image last said so another may be of it, in seconds: as long as a runner lives.
+const IMAGE_STANDS_S: int = 6 * 3600
+
+/// How long it is until that is written down again.
+const IMAGE_TOLD_S: int = 600
 
 /// What stands there of the LLVM a runner said last.
 export const LLVM_SAID: string = "llvm"
@@ -146,21 +207,32 @@ export const LLVM_SAID: string = "llvm"
 export fn green_line(file: string, passed: int) -> string { "${passed} ${file}\n" }
 
 /// The line that lets go of every green before it, since `file` was one and is red.
-export fn dropped_line(file: string) -> string { "${DROPPED} ${file}\n" }
+fn dropped_line(file: string) -> string { "${DROPPED} ${file}\n" }
 
-/// How that line begins.
+/// The line that keeps `file` as red.
+fn reddened_line(file: string) -> string { "${REDDENED} ${file}\n" }
+
+/// How those lines begin.
 const DROPPED: string = "dropped"
+const REDDENED: string = "red"
+
+/// What stands for how many cases passed in a file that is red.
+const RED: int = -1
 
 /// How many cases passed in each file `kept` says is green, since a green came out red last.
-export fn greens_of(kept: string) -> Map<string, int> {
-    mut greens: Map<string, int> = {}
+export fn greens_of(kept: string) -> Map<string, int> { last_said(kept).filter(it.value != RED) }
+
+/// What `kept` says last of each file, since a green came out red last: how many cases passed, or that it is red.
+fn last_said(kept: string) -> Map<string, int> {
+    mut said: Map<string, int> = {}
     // a line cut short as its writer ended tells nothing
     let lines = kept.split("\n")
     for line in lines.take(if kept.ends_with("\n") { lines.length } else { lines.length - 1 }) {
-        if line.starts_with("${DROPPED} ") { greens = {} }
         let at = line.index_of(" ")
-        let passed? = parse_int(line.substring(0, [at, 0].max()!)) else { continue }
-        greens.set(line.substring(at + 1, line.length), passed)
+        let word = line.substring(0, [at, 0].max()!)
+        if word == DROPPED { said = {} }
+        let passed? = if word == REDDENED { RED } else { parse_int(word) } else { continue }
+        said.set(line.substring(at + 1, line.length), passed)
     }
-    greens
+    said
 }

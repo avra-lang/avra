@@ -1,7 +1,7 @@
 //! THE ONE CLANG: found once a run, and run from here alone. Sealed, so nothing outside this file can
 //! name a C compiler to run.
 use @std.meta.{sealed}
-use @std.path.{dir_of, joined_path}
+use @std.path.{dir_of, file_name, joined_path}
 use @std.process.{
     minimal,
     Command,
@@ -40,10 +40,10 @@ impl Clang {
     /// stamps of the binary it is and of the one it runs: macOS's is a shim that never moves.
     static fn found(way: CWay = CWay {}) -> Result<Clang, CRefusal> {
         let path? = way.clang ?? clang_path() else { fail CRefusal.NoClang }
-        let shim? = clang_said(path, path) else { fail CRefusal.Stopped(path, VERSION_UNSAID) }
+        let shim? = version_said(path, path) else { fail CRefusal.Stopped(path, VERSION_UNSAID) }
         let installed = said_after(shim, INSTALLED)
         let by = if installed == null { path } else { joined_path(installed!, "clang") }
-        let version? = clang_said(path, by) else { fail CRefusal.Stopped(path, VERSION_UNSAID) }
+        let version? = version_said(path, by) else { fail CRefusal.Stopped(path, VERSION_UNSAID) }
         Clang {
             tool: tool_at("clang", path),
             version: version,
@@ -79,15 +79,22 @@ impl Clang {
     /// beside it, else the PATH's — and no hour in what it writes: why they were not.
     fn archived(paths: List<string>, to: string) -> CRefusal? {
         let beside = joined_path(dir_of(self.tool.path), "llvm-ar")
-        let ar = match tool(if beside_stands(beside) { beside } else { "ar" }) {
-            .Ok(t) -> t,
-            .Err(e) -> { return CRefusal.Stopped(to, unfinished(e)) },
-        }
+        let ar? = self.reader(if stands(beside) { beside } else { "ar" }) else { return CRefusal.Stopped(to, NO_ARCHIVER) }
         match (cmd(ar, ["rcs", to].concat(paths)) with { env: minimal().with_var("ZERO_AR_DATE", "1") })
             .outcome() {
             .Ok(o) -> if o.exit is .Clean { null } else { refused(to, o.out.stderr) },
             .Err(e) -> CRefusal.Stopped(to, unfinished(e)),
         }
+    }
+
+    /// The tool `name` that reads the objects this clang makes, a path or a name of the PATH's; absent where none stands. An
+    /// answer it helps make is held by what it says it is, as by clang's own words.
+    fn reader(name: string) -> Tool? {
+        let path? = tool_path(name) else { return null }
+        let installed = said_after(self.version, INSTALLED)
+        let own = if installed == null { path } else { joined_path(installed!, name) }
+        let _ = version_said(path, if stands(own) { own } else { path })
+        tool_at(name, path)
     }
 
     /// The command an ask is.
@@ -135,6 +142,16 @@ const TARGET = "Target: "
 /// Why a clang that stands answers nothing: it did not say what it is.
 const VERSION_UNSAID = "`clang --version` did not run"
 
+/// Why objects are not archived: nothing here archives them.
+const NO_ARCHIVER = "neither `llvm-ar` beside clang nor `ar` on the PATH stands"
+
+/// Where the tool `name` stands, a path or a name of the PATH's; absent where none does.
+@input
+fn tool_path(name: string) -> string? {
+    // LICENSED input.tool_run: where a tool stands, found as a run finds its own
+    match tool(name) { .Ok(t) -> t.path, .Err(_) -> null }
+}
+
 /// Where the C compiler stands; absent where none does.
 @input
 fn clang_path() -> string? {
@@ -142,15 +159,16 @@ fn clang_path() -> string? {
     match tool_from_env("CC", "clang") { .Ok(t) -> t.path, .Err(_) -> null }
 }
 
-/// What the clang at `path` says it is, run once a binary: kept by the stamp of the binary `by`, so a process that
+/// What the tool at `path` says it is, run once a binary: kept by the stamp of the binary `by`, so a process that
 /// finds it unmoved runs none, and one with no stamp to tell by runs again each run; absent where it did not run, asked
-/// again next run.
+/// again next run. One that says nothing is told by its stamp.
 @question
-fn clang_said(path: string, by: string) -> string? {
-    if binary_stamp(by) == null { not_kept() }
-    // LICENSED input.tool_run: clang's own version, kept by the stamp of the binary it reads
-    match cmd(tool_at("clang", path), ["--version"]).outcome() {
-        .Ok(o) -> o.out.stdout,
+fn version_said(path: string, by: string) -> string? {
+    let stamped = binary_stamp(by)
+    if stamped == null { not_kept() }
+    // LICENSED input.tool_run: a tool's own version, kept by the stamp of the binary it reads
+    match cmd(tool_at(file_name(path), path), ["--version"]).outcome() {
+        .Ok(o) -> if o.out.stdout.is_empty() { "${stamped ?? 0}" } else { o.out.stdout },
         .Err(_) -> {
             not_kept()
             null
@@ -163,8 +181,6 @@ fn clang_said(path: string, by: string) -> string? {
 fn binary_stamp(path: string) -> int? { stamp(path) }
 
 /// Whether a file stands at `path`.
-fn beside_stands(path: string) -> bool {
-    // LICENSED input.tool_run: the archiver beside a clang, run where it stands
-    exists(path)
-}
+@input
+fn stands(path: string) -> bool { exists(path) }
 

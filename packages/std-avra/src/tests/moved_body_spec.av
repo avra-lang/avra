@@ -22,20 +22,22 @@ const CALLED: string = "fn d(_xs: List<int>) -> int { 1 }\n\nctx g: fn(List<int>
 /// What `ask` says of `app`, whose `src/t.av` holds `written` after `CALLED` and whose entry is `main`, each mark's generator
 /// making `made`.
 fn over_moved<T>(written: string, main: string, made: string, ask: fn(AvraPackage) -> T) -> T {
+    over_files({ "src/t.av": "${CALLED}\n${written}" }, main, made, ask)
+}
+
+/// What `ask` says of `app`, whose `files` each hold their text after the mark's import, and whose entry is `main`, each
+/// mark's generator making `made`.
+fn over_files<T>(files: Map<string, string>, main: string, made: string, ask: fn(AvraPackage) -> T) -> T {
     ctx engine = Engine.opened(memory_store(), definitions())
     ctx generating = per_ask((_a) -> AvraGenerated.Made([AvraMade { text: made }]))
     for name, text in MARKS {
         ctx.engine.buffered(EnginePlace.Package(name).at("src/lib.av"), text)
         AvraPackage { name: name }.list(AvraSources { root: "src", paths: ["src/lib.av"] })
     }
-    ctx.engine
-        .buffered(
-            EnginePlace.Package("app").at("src/t.av"),
-            "use @q.gen.{question}\n\n${CALLED}\n${written}",
-        )
+    for path, text in files { ctx.engine.buffered(EnginePlace.Package("app").at(path), "use @q.gen.{question}\n\n${text}") }
     ctx.engine.buffered(EnginePlace.Package("app").at("src/main.av"), main)
     let app = AvraPackage { name: "app" }
-    app.list(AvraSources { root: "src", paths: ["src/main.av", "src/t.av"] })
+    app.list(AvraSources { root: "src", paths: ["src/main.av"].concat(files.keys()) })
     ask(app)
 }
 
@@ -46,6 +48,27 @@ fn over_question<T>(body: string, ask: fn(AvraPackage) -> T) -> T {
         "use t.{q}\n\nlet _ = q()\n",
         "@wraps\nfn q() -> int { q\$body() }\n",
         ask,
+    )
+}
+
+/// A private question `over` in each of two files of one module, each called by its own file's `a` or `b`: how many bodies
+/// moved aside the program holds, and each law it breaks.
+fn over_twice() -> string {
+    over_files(
+        {
+            "src/m/a.av": "@question\nfn over() -> int { 1 }\n\nexport fn a() -> int { over() }\n",
+            "src/m/b.av": "@question\nfn over() -> int { 2 }\n\nexport fn b() -> int { over() }\n",
+        },
+        "use m.{a, b}\n\nlet _ = a() + b()\n",
+        "@wraps\nfn over() -> int { over\$body() }\n",
+        (app) -> {
+            let bodies = app
+                .program("src/main.av")
+                .units
+                .map(it.symbol.spelled())
+                .filter(it.starts_with("over\$body@"))
+            "${bodies.length} ${bodies.distinct().length} ${refused_in_app(app)}"
+        },
     )
 }
 
@@ -99,5 +122,6 @@ spec "a body moved aside" {
             "ctxs.context_untold",
         )
     }
+    then "of one name in two files of a module is two bodies, each its own file's" { same(over_twice(), "2 2 ") }
     then "of a question that reaches none is refused nothing" { same(over_question("leaf(1)", refused_in_app), "") }
 }

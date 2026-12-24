@@ -12,17 +12,19 @@ use @std.engine.marks.{question}
 use @std.engine.sums.{summed}
 use @std.graph.{components}
 use @std.text.{text_before}
-use items.{AvraPackageFile, AvraSymbol}
+use items.{AvraPackageFile, AvraSourceFile, AvraSymbol}
 use @std.ir.{
     Digest,
     Ins,
     Static,
+    Reach,
     blake_key,
     digest_bytes,
     digest_ins,
     digest_int,
     digest_key,
     digest_text,
+    hosted_symbol,
     new_digest,
     resymbolled,
     rt_sig_of,
@@ -35,14 +37,15 @@ use features.manifest.shape.{AvraManifestRead, MANIFEST}
 use features.externs.hosts.{AvraPackage as HostsPackage}
 use package.{AvraDefiner, AvraPackage, AvraPart, parts_at}
 use reached.{AvraHomeUnits, AvraUnitAt, AvraUnitId, AvraUnitSpot, unit_id}
+use walks.{way_to}
 
 /// A unit's own code, every symbol taken out, and the units it names, in the order it names them.
 @Encoded
 export type AvraOwnCode = { key: string, refs: List<AvraUnitId> }
 
-/// A unit's own code, which unit it is, and each fn whose code hash it asks.
+/// A unit's own code, which unit it is, each fn whose code hash it asks, and the first of the world it calls.
 @Encoded
-export type AvraNamedCode = { unit: AvraUnitId, code: AvraOwnCode, targets: List<AvraUnitId> }
+export type AvraNamedCode = { unit: AvraUnitId, code: AvraOwnCode, targets: List<AvraUnitId>, world: string? }
 
 impl AvraUnit {
     /// Its own code and which unit it is, standing in the package `package`, `hosts` the packages leaving each
@@ -52,7 +55,23 @@ impl AvraUnit {
             unit: unit_id(self.symbol.spelled()),
             code: self.own_code(package, hosts),
             targets: self.relocations.map(it.hashed()).distinct_by(it.of.spelled()),
+            world: self.world_rows().first(),
         }
+    }
+
+    /// The rows of the world it calls, each once: told by the mark of each (`Reach`), and a fn a package's own C answers says
+    /// nothing of itself, so it is the world's.
+    fn world_rows() -> List<string> {
+        self
+            .ins
+            .filter_map((i) -> hosted_symbol(i))
+            .distinct()
+            .filter(
+                (n) -> match rt_sig_of(n)?.reach ?? Reach.World {
+                    .Pure or .Lookup -> false,
+                    .Embed or .World -> true,
+                },
+            )
     }
 
     /// Its own code: its layouts, its instructions with every unit it names taken out, and the C answering what it
@@ -160,14 +179,14 @@ fn static_key(st: Static) -> string {
     )
 }
 
-/// A unit, the units its own code names in the order it names them, and each fn whose code hash it asks: what its code
-/// does is no part of it.
+/// A unit, the units its own code names in the order it names them, each fn whose code hash it asks, and the first of the
+/// world it calls: what else its code does is no part of it.
 @Encoded
-export type AvraUnitNames = { unit: AvraUnitId, refs: List<AvraUnitId>, targets: List<AvraUnitId> }
+export type AvraUnitNames = { unit: AvraUnitId, refs: List<AvraUnitId>, targets: List<AvraUnitId>, world: string? = null }
 
 impl AvraNamedCode {
     /// What it names.
-    fn names() -> AvraUnitNames { AvraUnitNames { unit: self.unit, refs: self.code.refs, targets: self.targets } }
+    fn names() -> AvraUnitNames { AvraUnitNames { unit: self.unit, refs: self.code.refs, targets: self.targets, world: self.world } }
 
     /// Its own code's key, as a hash folds it.
     fn digest() -> Digest { digest_text(new_digest(), self.code.key) }
@@ -225,6 +244,11 @@ fn code_order_of(units: List<AvraUnitNames>) -> AvraCodeOrder {
         asked: targets.map((t) -> number[at.get(t)!]),
     }
 }
+
+/// A fn a program asks the code hash of whose code comes to the world, by its name, and the fns `way` it comes there by, each
+/// by its name and the world's own row last.
+@Encoded
+export type AvraWorldly = { of: string, way: List<string> }
 
 /// The units of the file `home` a program's code hashes are made of, by their places among those it reaches.
 @Encoded
@@ -489,6 +513,39 @@ impl AvraPackage {
         let named = self.names_over(path, homes)
         code_order_of(named.flatten().concat([self.entry_names(path)]))
             .read_alone(homes, named.map(it.length))
+    }
+
+    /// Each fn of the entry of the program at `path` that it asks the code hash of and that calls code of another file which comes
+    /// to the world; what the entry's own fns read is the program's, and none of theirs. What is called through a value is reached
+    /// as what is called by name, since a fn's address and a `dyn` box's table name the units they hold.
+    fn worldly(path: string) -> List<AvraWorldly> {
+        let homes = self.homes_reached(path)
+        let told = self.names_over(path, homes)
+        let entry = self.in_package(AvraSourceFile.Written(path))
+        let asked = self.entry_read(path).unit.relocations.map(it.target).distinct_by(it.spelled())
+        let calls = asked.map((s) -> unit_id(s.spelled()))
+        mut called: Map<AvraUnitId, AvraUnitNames> = {}
+        mut named: Map<AvraUnitId, AvraUnitNames> = {}
+        for j, units in told {
+            for u in units {
+                if homes[j] != entry { named.set(u.unit, u) } else if calls.contains(u.unit) { called.set(u.unit, u) }
+            }
+        }
+        let shown = (id: AvraUnitId) -> {
+            let h = [j for j, units in told if units.any(it.unit == id)].first()!
+            let at = self.reached_in(path, homes[h])[told[h].index_of(named.get(id)!)]
+            let s = self.unit_read(path, at).unit.symbol
+            s.member ?? s.head?.name() ?? ""
+        }
+        let met = (call: AvraUnitId) -> way_to(
+            call,
+            (n) -> (named.get(n) ?? called.get(n))?.refs ?? [],
+            (n) -> named.get(n)?.world != null,
+        )
+        [AvraWorldly {
+            of: s.head?.name() ?? "",
+            way: way.drop(1).map(shown).distinct().concat([named.get(way.last()!)!.world!]),
+        } for i, s in asked for way in [met(calls[i])] if !way.is_empty()]
     }
 
     /// The code hash of each fn the program at `path` asks the hash of: worked out over the own code of each unit one

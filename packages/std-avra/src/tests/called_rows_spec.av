@@ -1,0 +1,99 @@
+// A row of the runtime stands because something calls it: a lowering, a package's `extern fn`, or a program that tests one.
+// A row no source names is C nothing reaches, or a call somebody forgot; it goes, or `UNCALLED` names the task that is
+// open for it.
+use @std.io.{list_dir}
+use @std.ir.{keyed_rows, rt_moving_twin, rt_owned_twin, rt_reusing_twin, rt_sigs}
+use @std.test.{all_of, same}
+use lowers.{row_marks, waits_in}
+
+/// What begins the name of every row but the few C itself spells bare.
+const ROW: string = "avra_"
+
+/// The file the rows are written in, which names each.
+const TABLE: string = "std-ir/src/rows.av"
+
+/// The rows no source names, each with its open task.
+const UNCALLED: Map<string, string> = {}
+
+/// Each source file under the directory `dir`, but what a build left, a vendored tree and the row table itself.
+fn sources_under(dir: string) -> List<string> {
+    (list_dir(dir) catch [])
+        .flat_map(
+            (n) -> {
+                let at = "${dir}/${n}"
+                if n.ends_with(".av") { return if at.ends_with(TABLE) { [] } else { [at] } }
+                if n.contains(".") || n == "build" || n == "vendor" { [] } else { sources_under(at) }
+            },
+        )
+}
+
+/// The text of each source of the packages beside this one, and of this one.
+once fn texts() -> List<string> { sources_under("..").map(package_text) }
+
+/// What a row's name is written with.
+const LETTERS: string = "abcdefghijklmnopqrstuvwxyz0123456789_"
+
+/// Whether a row's name goes on at `i` of `text`.
+fn named_on(text: string, i: int) -> bool { LETTERS.contains(text.substring(i, i + 1)) }
+
+/// The rows `text` names, each as it is written: one written up to a hole ends in `$`.
+fn rows_named(text: string) -> List<string> {
+    text
+        .split(ROW)
+        .drop(1)
+        .map(
+            (rest) -> {
+                let end = (0..rest.length).find((i) -> !named_on(rest, i)) ?? rest.length
+                "${ROW}${rest.substring(0, end)}${if rest.substring(end, end + 2) == "\${" { "$" } else { "" }}"
+            },
+        )
+}
+
+/// The rows spelled bare that one of `texts` declares, or names in quotes.
+fn bare_named(texts: List<string>) -> List<string> {
+    [s.name for s in rt_sigs() if !s.name.starts_with(ROW) && texts.any((t) -> t.contains("extern fn ${s.name}(") || t.contains("\"${s.name}\""))]
+}
+
+/// The row `row`, the rows a map keyed otherwise is answered by, and the twins the memory pass takes in the place of each.
+fn stood_for(row: string) -> List<string> {
+    keyed_rows(row)
+        .flat_map((r) -> [r, rt_owned_twin(r) ?? r, rt_moving_twin(r) ?? r, rt_reusing_twin(r) ?? r])
+}
+
+/// The rows of the table `named` does not reach.
+fn unnamed(named: List<string>) -> List<string> {
+    let begun = [n.substring(0, n.length - 1) for n in named if n.ends_with("$")]
+    mut reached: Map<string, bool> = {}
+    for n in named { for r in stood_for(n) { reached.set(r, true) } }
+    [s.name for s in rt_sigs() if !reached.has(s.name) && !begun.any((b) -> s.name.starts_with(b))]
+}
+
+spec "the rows of the runtime" {
+    then "each is named by a source, or names the task open for it" {
+        all_of(
+            [
+                same("${texts().length > 1000}", "true"),
+                same(unnamed(texts().flat_map(rows_named).concat(bare_named(texts()))).join(", "), UNCALLED.keys().join(", ")),
+            ],
+        )
+    }
+    then "one that waits is a rule's, by its mark, or a library's, which declares it" {
+        let unmarked = [s.name for s in rt_sigs() if waits_in(s.name) && !row_marks.any(it.mark.args.contains(s.name))]
+        same(
+            unmarked.filter((r) -> !texts().any((t) -> t.contains("extern fn ${r}("))).join(", "),
+            "",
+        )
+    }
+    then "a name is read whole, and one written up to a hole reaches each row that begins so" {
+        all_of(
+            [
+                same(rows_named("f(\"avra_a_b\", avra_c2)").join(" "), "avra_a_b avra_c2"),
+                same(rows_named("\"avra_rc_release\${n}\"").join(" "), "avra_rc_release$"),
+                same(bare_named(["extern fn println(s: string)", "eprintln(s)"]).join(" "), "println"),
+                same("${unnamed(["avra_rc_release$"]).contains("avra_rc_release3")}", "false"),
+                same("${unnamed(["avra_map_get"]).contains("avra_map_w_get_owned")}", "false"),
+                same("${unnamed([]).contains("avra_map_w_get_owned")}", "true"),
+            ],
+        )
+    }
+}

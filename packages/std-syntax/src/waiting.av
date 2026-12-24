@@ -81,6 +81,26 @@ impl SyntaxPending {
     fn sleeps() -> bool { self.wakes() && !self.waiter.woken.get() }
 }
 
+impl SyntaxSide {
+    /// The sides this side reads a member of through a type function.
+    fn read_through() -> List<SyntaxSide> {
+        self.receivers().flat_map((r) -> match r { .Applied(_function, arg) -> [arg], _ -> [] })
+    }
+
+    /// The sides whose members this side reads, nearest first: what a type function gives of a side is read of that side too.
+    fn receivers() -> List<SyntaxSide> {
+        match self {
+            .Member(receiver, _name, _called) -> match receiver {
+                .Applied(_function, arg) -> [receiver, arg].concat(arg.receivers()),
+                rest -> [receiver].concat(receiver.receivers()),
+            },
+            .Applied(_function, arg) -> arg.receivers(),
+            .Seat(value, _name) -> value.receivers(),
+            .Part(_) or .Itself or .Written or .Term(_) or .Operands or .Left or .Right or .Preceding or .Formed(_, _, _) or .Inner(_, _) or .WrittenPart(_, _) or .Outer(_) or .Binder -> [],
+        }
+    }
+}
+
 impl SyntaxSolving {
     /// Whether constraint `c` at `e` can be held now: every member it reads names a receiver whose type is known, what a
     /// read reads is known — a read sees a named type's shape, so it waits for the name; a member read, once its receiver
@@ -257,12 +277,29 @@ impl SyntaxSolving {
         self.sided(e, c.left).any((s) -> unsure.contains(self.terms.root(s)))
     }
 
-    /// Whether a constraint still waiting reads a member of `t`: a value whose type only its seat can tell.
-    mut fn asked_of(t: int) -> bool {
+    /// Each unknown a waiting constraint reads a member of given the type of the seat it fills, before any other unknown is
+    /// made one with its own: what is read may say theirs. A seat that may be absent has no member, so it is the type only
+    /// of what is read past its absence. Whether any was given one.
+    mut fn read_seated() -> bool {
+        let unknown = self.expected.filter((x) -> self.terms.head(x.have) == null)
+        let read = [x for x in unknown if self.asked_of(x.have, self.terms.head(x.want) == NULLABLE)]
+        self.seated_as(read)
+        !read.is_empty()
+    }
+
+    /// Each value of the waiting fits `seated` made one with the seat it fills.
+    mut fn seated_as(seated: List<SyntaxLater>) {
+        self.expected = self.expected.filter((x) -> !seated.contains(x))
+        for x in seated { self.missed(x.at, self.terms.unified(x.have, x.want)) }
+    }
+
+    /// Whether a constraint still waiting reads a member of `t` — of what a type function gives of it alone, where
+    /// `through` —: a value whose type only its seat can tell.
+    mut fn asked_of(t: int, through: bool = false) -> bool {
         let at = self.terms.root(t)
         for p in self.pending {
             for side in [p.constraint.left, p.constraint.right] {
-                for r in side.receivers() {
+                for r in if through { side.read_through() } else { side.receivers() } {
                     if self.sided(p.at, r).any((s) -> self.terms.root(s) == at) { return true }
                 }
             }

@@ -50,7 +50,7 @@ void avra_map_g_remove(void* map, void* key);
 int64_t avra_map_g_slot(void* map, void* key);
 void avra_map_g_set_at(void* map, void* key, int64_t token, int64_t v);
 void avra_map_g_remove_at(void* map, void* key, int64_t token);
-void* avra_array_new_words(void);
+void* avra_array_sized_words(int64_t n);
 void avra_array_push(void* arr, int64_t v);
 void* avra_map_c_new(int64_t k);
 int64_t avra_map_c_stage(void* map);
@@ -105,7 +105,7 @@ static uint64_t pair_collides(int64_t key, uint64_t s0, uint64_t s1) { (void)key
 static int64_t pair_same(int64_t a, int64_t b) { return box_word(a, 0) == box_word(b, 0) && box_word(a, 1) == box_word(b, 1); }
 // A descriptor, as the compiler lays one out: a list of the hash's code, then the equality's.
 static void* descriptor(AvraKeyHash hash, AvraKeySame same) {
-    void* d = avra_array_new_words();
+    void* d = avra_array_sized_words(0);
     avra_array_push(d, (int64_t)(uintptr_t)hash);
     avra_array_push(d, (int64_t)(uintptr_t)same);
     return d;
@@ -226,7 +226,7 @@ static void removed_at(void* m, int k, int64_t token) {
 
 // A composite key's box: its two words, `k % 7` and `k`.
 static void* pair_box(int k) {
-    void* p = avra_array_new_words();
+    void* p = avra_array_sized_words(0);
     avra_array_push(p, k % 7);
     avra_array_push(p, k);
     return p;

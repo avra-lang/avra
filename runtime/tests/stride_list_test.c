@@ -14,12 +14,11 @@
 #include "../avra_runtime.h"
 #include "../avra_box.h"
 
-void* avra_array_new_words(void);
+void* avra_array_sized_words(int64_t n);
 int64_t avra_array_get(void* arr, int64_t i);
 int64_t avra_array_len(void* arr);
 int64_t avra_stride_len(void* arr, int64_t k);
 int64_t avra_stride_at(void* arr, int64_t i, int64_t k);
-int64_t avra_stride_last(void* arr, int64_t k);
 int64_t avra_array_pop(void* arr);
 void* avra_stride_slice(void* arr, int64_t lo, int64_t hi, int64_t k);
 void* avra_stride_slice_reusing(void* arr, int64_t lo, int64_t hi, int64_t k);
@@ -34,7 +33,7 @@ static int64_t word(int64_t e, int64_t j) { return e * 100 + j; }
 
 // A strided list of `n` elements of `k` words, pushed word by word as the lowering pushes them.
 static void* elements(int64_t n, int64_t k) {
-    void* xs = avra_array_new_words();
+    void* xs = avra_array_sized_words(0);
     for (int64_t e = 0; e < n; e++) for (int64_t j = 0; j < k; j++) avra_array_push(xs, word(e, j));
     return xs;
 }
@@ -70,10 +69,6 @@ static void strided(int64_t k, int64_t n) {
     void* cut = avra_stride_slice_reusing(xs, 1, n, k);
     CHECK(cut != xs && holds(cut, k, 1, n - 1) && holds(xs, k, 0, n), "a shared list sliced is copied, the original standing", k, n);
     avra_rc_release(cut);
-    int64_t w = avra_stride_last(xs, k);
-    int ok = w == (n - 1) * k && avra_stride_len(xs, k) == n;
-    for (int64_t j = 0; j < k; j++) ok = ok && avra_array_get(xs, w + j) == word(n - 1, j);
-    CHECK(ok, "the last element's words begin where the row says, the list as it was", k, n);
     for (int64_t j = 0; j < k; j++) avra_array_pop(xs);
     CHECK(avra_stride_len(xs, k) == n - 1 && holds(xs, k, 0, n - 1), "a pop is its words taken off, the rest standing", k, n);
     void* alone = avra_stride_slice_reusing(xs, 1, n, k);
@@ -106,7 +101,6 @@ static int refused(void (*act)(void), const char* law) {
 
 static void past_end(void) { avra_stride_at(elements(4, 3), 4, 3); }
 static void below_zero(void) { avra_stride_at(elements(4, 3), -1, 3); }
-static void popped_empty(void) { avra_stride_last(avra_array_new_words(), 2); }
 static void two_strides(void) { void* xs = elements(6, 2); avra_stride_checked(xs, 2); avra_stride_checked(xs, 3); }
 static void part_of_one(void) { void* xs = elements(2, 3); avra_array_push(xs, 7); avra_stride_checked(xs, 3); }
 static void one_stride(void) { void* xs = elements(6, 2); avra_stride_checked(xs, 2); avra_stride_checked(xs, 2); }
@@ -120,7 +114,6 @@ int main(void) {
     CHECK(avra_mem_live() == live, "every strided list freed leaves the live count where it began", 0, 0);
     CHECK(refused(past_end, "index 4 is out of bounds (length 4)"), "an index past the end traps in elements", 3, 4);
     CHECK(refused(below_zero, "index -1 is out of bounds (length 4)"), "an index below zero traps in elements", 3, 4);
-    CHECK(refused(popped_empty, "pop on an empty list"), "a pop of an empty strided list traps", 2, 0);
     CHECK(refused(two_strides, "read at two strides"), "the guard's check refuses a box read at two strides", 2, 6);
     CHECK(refused(part_of_one, "part of an element"), "the guard's check refuses a box holding part of an element", 3, 2);
     CHECK(!refused(one_stride, "defect"), "one box read again at its own stride stands", 2, 6);

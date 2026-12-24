@@ -14,7 +14,6 @@
 #include "../avra_box.h"
 
 void* avra_array_new(void);
-void* avra_array_new_words(void);
 void* avra_array_sized_words(int64_t n);
 void* avra_array_filled_words(int64_t n, int64_t w);
 void* avra_array_empty_words(void);
@@ -54,7 +53,7 @@ static int holds(void* p, const int64_t* want, int64_t n) {
 
 // A packed list of `n` cells, cell `i` being `base + i`, pushed onto an empty one.
 static void* counted(int64_t n, int64_t base) {
-    void* xs = avra_array_new_words();
+    void* xs = avra_array_sized_words(0);
     for (int64_t i = 0; i < n; i++) avra_array_push(xs, base + i);
     return xs;
 }
@@ -67,7 +66,7 @@ static void* counted_marked(int64_t n, int64_t base) {
 }
 
 static void made(void) {
-    void* e = avra_array_new_words();
+    void* e = avra_array_sized_words(0);
     CHECK(avra_packed(arr(e)) && avra_array_len(e) == 0, "an empty packed list holds nothing and no marks");
     avra_rc_release(e);
     void* s = avra_array_sized_words(5);
@@ -173,7 +172,7 @@ static void joined(void) {
             avra_rc_release(b);
         }
     }
-    void* e = avra_array_new_words();
+    void* e = avra_array_sized_words(0);
     void* p = counted(3, 7);
     void* c = avra_array_concat(e, p);
     int64_t want[3] = { 7, 8, 9 };

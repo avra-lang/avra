@@ -2376,7 +2376,6 @@ int64_t avra_int_div(int64_t a, int64_t b) {
 int64_t avra_int_and(int64_t a, int64_t b) { return a & b; }
 int64_t avra_int_or(int64_t a, int64_t b)  { return a | b; }
 int64_t avra_int_xor(int64_t a, int64_t b) { return a ^ b; }
-int64_t avra_int_not(int64_t a)            { return ~a; }
 
 
 
@@ -2710,7 +2709,6 @@ void avra_frame_left(void* mem) {
     if (__builtin_expect(rc_guarded(), 0)) framed_outlived((Header*)mem, "its frame ended", AVRA_CALLER());
 }
 
-void* avra_array_new_words(void) { return array_made(0, AVRA_CALLER(), 1); }
 
 // `n` cells, each the word `w`: a packed list laid out full, its cells
 // written by one fill. A count below zero makes the empty list.
@@ -5245,13 +5243,6 @@ static inline void keyed_set_maybe(void* map, MapKey key, int64_t present, int64
     m->vals->marks[s] = present ? 0 : MARK_ABSENT;
 }
 
-// Whether the value under a key is there — 0 for a key that is not.
-static inline int64_t keyed_value_present(void* map, MapKey key, KeyPath kp) {
-    AvraMap* m = (AvraMap*)map;
-    int64_t s = map_find(m, key, kp);
-    return s >= 0 && !(m->vals->marks[s] & MARK_ABSENT);
-}
-
 static inline void keyed_set_owned(void* map, MapKey key, void* v, KeyPath kp) {
     AvraMap* m = (AvraMap*)map;
     int fresh;
@@ -5309,8 +5300,6 @@ void avra_map_set_maybe(void* map, const char* key, int64_t present, int64_t v) 
 void avra_map_w_set_maybe(void* map, int64_t key, int64_t present, int64_t v) { keyed_set_maybe(map, key, present, v, KEYS_PLAIN); }
 void avra_map_set_maybe_owned(void* map, const char* key, int64_t present, void* v) { keyed_set_maybe_owned(map, (MapKey)(uintptr_t)key, present, v, KEYS_PLAIN); }
 void avra_map_w_set_maybe_owned(void* map, int64_t key, int64_t present, void* v) { keyed_set_maybe_owned(map, key, present, v, KEYS_PLAIN); }
-int64_t avra_map_value_present(void* map, const char* key) { return keyed_value_present(map, (MapKey)(uintptr_t)key, KEYS_PLAIN); }
-int64_t avra_map_w_value_present(void* map, int64_t key) { return keyed_value_present(map, key, KEYS_PLAIN); }
 void avra_map_remove(void* map, const char* key) { keyed_remove(map, (MapKey)(uintptr_t)key, 1, KEYS_PLAIN); }
 void avra_map_w_remove(void* map, int64_t key) { keyed_remove(map, key, 1, KEYS_PLAIN); }
 void avra_map_remove_at(void* map, const char* key, int64_t token) { keyed_remove_at(map, (MapKey)(uintptr_t)key, token, 1, KEYS_PLAIN); }
@@ -5332,7 +5321,6 @@ void avra_map_g_set(void* map, void* key, int64_t v) { keyed_set(map, (MapKey)(u
 void avra_map_g_set_owned(void* map, void* key, void* v) { keyed_set_owned(map, (MapKey)(uintptr_t)key, v, KEYS_DESCRIBED); }
 void avra_map_g_set_maybe(void* map, void* key, int64_t present, int64_t v) { keyed_set_maybe(map, (MapKey)(uintptr_t)key, present, v, KEYS_DESCRIBED); }
 void avra_map_g_set_maybe_owned(void* map, void* key, int64_t present, void* v) { keyed_set_maybe_owned(map, (MapKey)(uintptr_t)key, present, v, KEYS_DESCRIBED); }
-int64_t avra_map_g_value_present(void* map, void* key) { return keyed_value_present(map, (MapKey)(uintptr_t)key, KEYS_DESCRIBED); }
 void avra_map_g_remove(void* map, void* key) { keyed_remove(map, (MapKey)(uintptr_t)key, 1, KEYS_DESCRIBED); }
 void avra_map_g_remove_at(void* map, void* key, int64_t token) { keyed_remove_at(map, (MapKey)(uintptr_t)key, token, 1, KEYS_DESCRIBED); }
 void avra_map_g_set_at(void* map, void* key, int64_t token, int64_t v) { keyed_set_at(map, (MapKey)(uintptr_t)key, token, v, KEYS_DESCRIBED); }
@@ -5417,11 +5405,6 @@ int64_t avra_map_c_slot(void* map, int64_t key) {
     staged_out(map, key);
     return r;
 }
-int64_t avra_map_c_value_present(void* map, int64_t key) {
-    int64_t r = keyed_value_present(staged_in(map, key), key, KEYS_CELLS);
-    staged_out(map, key);
-    return r;
-}
 void avra_map_c_set(void* map, int64_t key, int64_t v) {
     keyed_set(staged_in(map, key), key, v, KEYS_CELLS);
     staged_out(map, key);
@@ -5479,7 +5462,6 @@ int64_t avra_map_p_has(void* map, int64_t key) { return keyed_has(map, key, KEYS
 int64_t avra_map_p_get(void* map, int64_t key) { return keyed_get(map, key, KEYS_AT); }
 void* avra_map_p_get_owned(void* map, int64_t key) { return keyed_get_owned(map, key, KEYS_AT); }
 int64_t avra_map_p_slot(void* map, int64_t key) { return keyed_slot(map, key, KEYS_AT); }
-int64_t avra_map_p_value_present(void* map, int64_t key) { return keyed_value_present(map, key, KEYS_AT); }
 void avra_map_p_set(void* map, int64_t key, int64_t v) { keyed_set(map, key, v, KEYS_AT); }
 void avra_map_p_set_owned(void* map, int64_t key, void* v) { keyed_set_owned(map, key, v, KEYS_AT); }
 void avra_map_p_set_maybe(void* map, int64_t key, int64_t present, int64_t v) { keyed_set_maybe(map, key, present, v, KEYS_AT); }
@@ -5828,15 +5810,6 @@ void avra_stride_checked(void* arr, int64_t k) {
             return;
         }
     }
-}
-
-// Where the last element's words begin, the list as it was: a pop reads them, then takes the words
-// off. An empty list traps as a pop of it would.
-int64_t avra_stride_last(void* arr, int64_t k) {
-    AvraArray* a = (AvraArray*)arr;
-    if (__builtin_expect(avra_rc_guard_on, 0)) avra_stride_checked(arr, k);
-    if (a->len < k) avra_trap(WORDS("pop on an empty list"));
-    return a->len - k;
 }
 
 // The elements from lo up to hi, clamped in ELEMENTS before they are words, so no bound a program
@@ -8819,230 +8792,6 @@ void (*avra_shield_left)(void) = 0;
 void avra_fiber_shield_enter(void) { if (avra_shield_entered) avra_shield_entered(); } // LICENSED calls.no_unwind: the hook is the runtime's own C
 
 void avra_fiber_shield_leave(void) { if (avra_shield_left) avra_shield_left(); } // LICENSED calls.no_unwind: the hook is the runtime's own C
-
-// COMPACT REGIONS: a value graph carried between processes. Every box says its kind and every
-// array cell whether it holds a box, so the graph a value reaches describes itself, and nothing
-// per type is needed to copy it. `avra_compacted` writes the boxes in the order they are reached,
-// a box's reference to another as that box's number; `avra_adopted` lays them out again as the
-// binary's own data — immortal, with the static flags — so the reader owes them nothing and an
-// open copies one before a write. A shared box stays shared. A handle, a fn value and a map
-// keyed by a descriptor stand for something in one process alone, and are refused.
-
-// "AVRAREGN": the word a region begins with.
-#define REGION_MAGIC 0x4E47455241525641ll
-
-// Each box reached, by its address, numbered in the order it was reached.
-typedef struct { uintptr_t* keys; int64_t* vals; size_t cap; size_t used; } Numbered;
-
-static int64_t numbered_get(const Numbered* n, uintptr_t p) {
-    if (n->cap == 0) return -1;
-    size_t i = (size_t)((p >> 4) * 11400714819323198485ull) & (n->cap - 1);
-    while (n->keys[i]) {
-        if (n->keys[i] == p) return n->vals[i];
-        i = (i + 1) & (n->cap - 1);
-    }
-    return -1;
-}
-
-static void numbered_put(Numbered* n, uintptr_t p, int64_t v) {
-    if ((n->used + 1) * 2 > n->cap) {
-        Numbered grown = { zeroed(n->cap ? n->cap * 2 : 256, sizeof(uintptr_t)), zeroed(n->cap ? n->cap * 2 : 256, sizeof(int64_t)), n->cap ? n->cap * 2 : 256, 0 };
-        for (size_t i = 0; i < n->cap; i++) if (n->keys[i]) numbered_put(&grown, n->keys[i], n->vals[i]);
-        free(n->keys);
-        free(n->vals);
-        *n = grown;
-    }
-    size_t i = (size_t)((p >> 4) * 11400714819323198485ull) & (n->cap - 1);
-    while (n->keys[i]) i = (i + 1) & (n->cap - 1);
-    n->keys[i] = p;
-    n->vals[i] = v;
-    n->used++;
-}
-
-// A growing run of words: what a region is written into.
-typedef struct { int64_t* at; size_t len; size_t cap; } WordRun;
-
-static void run_push(WordRun* r, int64_t w) {
-    if (r->len == r->cap) {
-        r->cap = r->cap ? r->cap * 2 : 256;
-        r->at = realloc(r->at, r->cap * sizeof(int64_t));
-        if (r->at == NULL) avra_trap(WORDS("out of memory compacting a value"));
-    }
-    r->at[r->len++] = w;
-}
-
-// `n` bytes at `p`, padded to whole words.
-static void run_octets(WordRun* r, const void* p, size_t n) {
-    for (size_t i = 0; i < n; i += 8) {
-        int64_t w = 0;
-        memcpy(&w, (const char*)p + i, n - i < 8 ? n - i : 8);
-        run_push(r, w);
-    }
-}
-
-// The kind a box crosses as: text, octets, a list or a map; anything else is refused.
-static int32_t crossing_kind(const Header* h) {
-    int32_t k = avra_kind(h);
-    if (k == KIND_STATIC) return KIND_STR;
-    switch (KIND_SHAPE(k)) {
-        case KIND_STR: return KIND_STR;
-        case KIND_BYTES: return KIND_BYTES;
-        case KIND_ARRAY: return KIND_ARRAY;
-        case KIND_MAP: return KIND_MAP;
-        case KIND_PLAIN: avra_trap(WORDS("a fn value stands for code in one process, so it cannot cross to another"));
-        case KIND_HANDLE: avra_trap(WORDS("a handle stands for a resource one process holds, so it cannot cross to another"));
-        default: avra_trap(WORDS("a box of no kind a region carries reached a compacted value"));
-    }
-}
-
-// The number of the box at `p`, numbering it and queueing it where it is new.
-static int64_t box_numbered(Numbered* n, Pending* q, uintptr_t p) {
-    int64_t at = numbered_get(n, p);
-    if (at >= 0) return at;
-    at = (int64_t)q->len;
-    numbered_put(n, p, at);
-    pending_push(q, p);
-    return at;
-}
-
-// The box at `p` written to `r`, each box it holds by its number.
-static void box_written(WordRun* r, Numbered* n, Pending* q, uintptr_t p) {
-    Header* h = (Header*)p - 1;
-    int32_t kind = crossing_kind(h);
-    run_push(r, kind);
-    switch (kind) {
-        case KIND_STR:
-        case KIND_BYTES:
-            run_push(r, (int64_t)h->len);
-            run_octets(r, (const void*)p, h->len);
-            break;
-        case KIND_ARRAY: {
-            AvraArray* a = (AvraArray*)p;
-            run_push(r, a->len);
-            run_push(r, avra_packed(a));
-            for (int64_t i = 0; i < a->len; i++) {
-                int owned = (avra_mark_at(a, i) & MARK_OWNED) != 0;
-                run_push(r, owned ? box_numbered(n, q, (uintptr_t)a->data[i]) : a->data[i]);
-            }
-            if (!avra_packed(a)) run_octets(r, a->marks, (size_t)a->len);
-            break;
-        }
-        case KIND_MAP: {
-            AvraMap* m = (AvraMap*)p;
-            if (map_described(m))
-                avra_trap(WORDS("a map keyed by a record, an enum or a list hashes by code in one process, so it cannot cross to another"));
-            run_push(r, m->key_class);
-            run_push(r, box_numbered(n, q, (uintptr_t)m->keys));
-            run_push(r, m->vals ? box_numbered(n, q, (uintptr_t)m->vals) : -1);
-            break;
-        }
-    }
-}
-
-// The region the value at `v` reaches, as octets: its boxes in the order they were reached, `v` first.
-void* avra_compacted(void* v) {
-    if (hdr(v) == NULL) avra_trap(WORDS("only a value a program holds as a box can be compacted"));
-    Numbered n = { 0 };
-    Pending q = { 0 };
-    WordRun r = { 0 };
-    run_push(&r, REGION_MAGIC);
-    run_push(&r, 0);
-    box_numbered(&n, &q, (uintptr_t)v);
-    for (size_t i = 0; i < q.len; i++) box_written(&r, &n, &q, q.items[i]);
-    r.at[1] = (int64_t)q.len;
-    void* out = (void*)bytes_owned(r.at, r.len * sizeof(int64_t));
-    free(r.at);
-    free(q.items);
-    free(n.keys);
-    free(n.vals);
-    return out;
-}
-
-// A fresh static box of `payload` bytes and kind `kind`: the binary's own data, as the backend lays it out.
-static void* static_laid(size_t payload, int32_t kind) {
-    Header* h = calloc(1, sizeof(Header) + payload + 1);
-    if (h == NULL) avra_trap(WORDS("out of memory adopting a value"));
-    h->tag = AVRA_TAG;
-    h->kind_word = (int32_t)(((uint32_t)kind & 0xFFu) | 0xFF00u);
-    h->rc = 1;
-    h->len = (uint32_t)payload;
-    return h + 1;
-}
-
-// Where a region's word `at` stands past its end, refused.
-static void region_bounded(int64_t at, int64_t words) {
-    if (at > words) avra_trap(WORDS("a region ends before what it says it holds"));
-}
-
-// The region `bytes` as values of this process: its first box, laid out as the binary's own data.
-void* avra_adopted(void* bytes) {
-    const int64_t* w = (const int64_t*)bytes;
-    int64_t words = (int64_t)(bytes_len(bytes) / sizeof(int64_t));
-    if (words < 2 || w[0] != REGION_MAGIC) avra_trap(WORDS("octets that are no region cannot be adopted"));
-    int64_t count = w[1];
-    if (count < 1 || count > words) avra_trap(WORDS("a region says it holds more boxes than its octets can"));
-    void** boxes = calloc((size_t)count, sizeof(void*));
-    int64_t* starts = calloc((size_t)count, sizeof(int64_t));
-    int64_t at = 2;
-    for (int64_t b = 0; b < count; b++) {
-        region_bounded(at + 2, words);
-        starts[b] = at;
-        int64_t kind = w[at];
-        if (kind == KIND_STR || kind == KIND_BYTES) {
-            int64_t n = w[at + 1];
-            int64_t span = (n + 7) / 8;
-            region_bounded(at + 2 + span, words);
-            char* box = static_laid((size_t)n, kind == KIND_STR ? KIND_STATIC : KIND_IMMORTAL(KIND_BYTES));
-            memcpy(box, &w[at + 2], (size_t)n);
-            boxes[b] = box;
-            at += 2 + span;
-        } else if (kind == KIND_ARRAY) {
-            int64_t len = w[at + 1];
-            int packed = w[at + 2] != 0;
-            int64_t span = len + (packed ? 0 : (len + 7) / 8);
-            region_bounded(at + 3 + span, words);
-            size_t payload = sizeof(AvraArray) + (size_t)len * sizeof(int64_t) + (packed ? 0 : (size_t)len);
-            AvraArray* a = static_laid(payload, KIND_IMMORTAL(KIND_ARRAY));
-            a->cap = len;
-            a->len = len;
-            a->data = (int64_t*)(a + 1);
-            a->marks = packed ? NULL : (uint8_t*)(a->data + len);
-            if (!packed) memcpy(a->marks, &w[at + 3 + len], (size_t)len);
-            boxes[b] = a;
-            at += 3 + span;
-        } else if (kind == KIND_MAP) {
-            region_bounded(at + 4, words);
-            AvraMap* m = static_laid(sizeof(AvraMap), KIND_IMMORTAL(KIND_MAP));
-            m->key_class = w[at + 1];
-            boxes[b] = m;
-            at += 4;
-        } else {
-            avra_trap(WORDS("a region holds a box of no kind it carries"));
-        }
-    }
-    for (int64_t b = 0; b < count; b++) {
-        int64_t s = starts[b];
-        if (w[s] == KIND_ARRAY) {
-            AvraArray* a = boxes[b];
-            for (int64_t i = 0; i < a->len; i++) {
-                int64_t cell = w[s + 3 + i];
-                int owned = a->marks != NULL && (a->marks[i] & MARK_OWNED);
-                if (owned && (cell < 0 || cell >= count)) avra_trap(WORDS("a region's cell names a box it does not hold"));
-                a->data[i] = owned ? (int64_t)(uintptr_t)boxes[cell] : cell;
-            }
-        } else if (w[s] == KIND_MAP) {
-            AvraMap* m = boxes[b];
-            int64_t keys = w[s + 2], vals = w[s + 3];
-            if (keys < 0 || keys >= count || vals >= count) avra_trap(WORDS("a region's map names a box it does not hold"));
-            m->keys = boxes[keys];
-            m->vals = vals < 0 ? NULL : boxes[vals];
-        }
-    }
-    void* root = boxes[0];
-    free(boxes);
-    free(starts);
-    return root;
-}
 
 // THE ROWS CLAIM THE RUNTIME. `runtime/avra_rt.h` is generated from
 // `rt_sigs()` and asserts, in the C compiler, that every body answers

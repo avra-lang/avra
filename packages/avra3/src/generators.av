@@ -29,6 +29,7 @@ use @std.avra.features.annotations.generated.{
     unbuilt,
 }
 use @std.avra.features.manifest.names.{spelled_by_manifest}
+use @std.avra.code_hash.{AvraWorldly}
 use @std.avra.features.annotations.tool_reach.{
     AvraToolReached,
     REACHED_FILE,
@@ -36,7 +37,7 @@ use @std.avra.features.annotations.tool_reach.{
     reached_cleared,
 }
 use @std.avra.features.manifest.shape.{MANIFEST}
-use @std.avra.package.{tool_rows, tool_site_name}
+use @std.avra.package.{AvraPackage, tool_rows, tool_site_name}
 use @std.avra.settle.{SETTLING}
 use @std.meta.{code_hash}
 use @std.native.{emitter}
@@ -52,6 +53,7 @@ use @std.io.{
     write_text,
 }
 use @std.path.{joined_path}
+use @std.engine.files.{file_text}
 use @std.engine.engine.{TRACE_OFF, TRACE_SWITCH, in_force}
 use @std.engine.work.{WORK_AS}
 use @std.engine.wall.{EngineWaited}
@@ -193,7 +195,7 @@ impl ToolMaker {
             .in_turn(
                 owed,
                 (builds) -> [match build {
-                    .Standing(binary) -> self.ran(binary, groups[i]),
+                    .Standing(binary) -> self.ran(binary, groups[i], worldly_of(owed[i])),
                     .Stopped(why) -> if !groups[i].settling() || groups[i].least() { unmade(groups[i], owed[i], AvraGenerated.Stopped(why)) } else { null },
                     .Refused(why) -> if groups[i].least() { unmade(groups[i], owed[i], AvraGenerated.Failed(why)) } else { null },
                 } for i, build in builds],
@@ -347,18 +349,36 @@ impl ToolMaker {
     }
 
     /// What the tool `binary` makes of each ask of `g`, in order: its asks and its answers in a directory of this process's
-    /// own.
-    fn ran(binary: string, g: ToolAsks) -> List<AvraAnswered> {
+    /// own. AN ANSWER IS KEPT, so one whose call comes to the world, as `worldly` says, is refused and never run: nothing
+    /// would tell it from the answer of another day.
+    fn ran(binary: string, g: ToolAsks, worldly: List<AvraWorldly>) -> List<AvraAnswered> {
         let dir = "${self.root}/.avra-cache/tool/run-${this_process()}"
-        asks_answered(
+        let tool = ToolRun {
+            binary: binary,
+            dir: dir,
+            spent: self.spent,
+            worded: (left) -> asks_text(left, g.known, dir),
+            waited: (run) -> in_force().waited(EngineWaited.Tools, run),
+        }
+        let met = (a: AvraGeneratorAsk) -> {
+            let call = a.tool_call()?.local()
+            worldly.find(it.of == call)?.way
+        }
+        grouped(
             g.asks,
-            ToolRun {
-                binary: binary,
-                dir: dir,
-                spent: self.spent,
-                worded: (left) -> asks_text(left, g.known, dir),
-                waited: (run) -> in_force().waited(EngineWaited.Tools, run),
-            },
+            (a) -> if met(a) == null { "" } else { call_shown(a) },
+            (groups) -> groups
+                .map(
+                    (own) -> {
+                        let way? = met(own[0]) else { return asks_answered(own, tool) }
+                        own
+                            .map(
+                                (a) -> unasking(
+                                    AvraGenerated.Worldly(a.name, way.filter(it != a.name)),
+                                ),
+                            )
+                    },
+                ),
         )
     }
 
@@ -366,7 +386,7 @@ impl ToolMaker {
     /// as those sites do; and the package here where it is one that generates, and each it names by a path.
     fn manifest(generating: List<string>, runs: List<string>) -> string {
         let row = tool_rows(
-            read_text(joined_path(self.root, MANIFEST)) catch "",
+            if self.own.is_empty() { "" } else { file_text(AvraPackage { name: self.own }.file(MANIFEST)) ?? "" },
             self.root,
             self.own,
             generating,
@@ -562,11 +582,21 @@ const WAIT_SECS: int = 600
 
 /// The tool `binary` as it is run, the file at `path` named to it by the variable `named`, stopped at the end of its wait.
 fn tool_run(binary: string, named: string, path: string) -> Command {
-    cmd(tool_at("tool", binary), []) with { env: untraced().with_var(named, path), own_group: false, timeout: secs(WAIT_SECS) }
+    cmd(tool_at("tool", binary), []) with { env: tool_alone(named, path), own_group: false, timeout: secs(WAIT_SECS) }
 }
 
-/// The environment a tool is built and run in: the invoker's, the engine's trace held off — what a tool answers is kept,
-/// and it never depends on whether its maker was traced.
+/// Each call of the tool `owed` that comes to the world, as its build said.
+fn worldly_of(owed: Result<ToolOwed, ToolBuild>) -> List<AvraWorldly> { match owed { .Ok(o) -> o.reached()?.worldly ?? [], .Err(_) -> [] } }
+
+/// The environment a tool is run in: the file named to it, its memory's ceiling and nothing else of its maker's — an answer
+/// is kept, and no variable is among what it rests on.
+fn tool_alone(named: string, path: string) -> Env { Env.Only([]).passing([MEMORY_CEILING]).with_var(TRACE_SWITCH, TRACE_OFF).with_var(named, path) }
+
+/// The variable that says how much memory a process may hold: it stops a tool, and moves nothing one answers.
+const MEMORY_CEILING: string = "AVRA_MEM_CEILING_MB"
+
+/// The environment a tool is built in: the invoker's, the engine's trace held off — what a tool answers is kept, and it never
+/// depends on whether its maker was traced.
 fn untraced() -> Env { inherited().with_var(TRACE_SWITCH, TRACE_OFF) }
 
 /// The environment the tool at `dir` is built in: its maker's own std root handed over, so a tool never guesses one from

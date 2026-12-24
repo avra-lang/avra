@@ -10,6 +10,12 @@
 //! where the table edits it, and its first edits would find done there what the after's must do. Where the pool lacks one of the
 //! two, both begin with nothing: a side ahead of the other would be measured by what it was given.
 //!
+//! AND BOTH GRAPHS ARE LAID. A store plays back what its last builds learned over the graph it laid last, and lays that anew once the
+//! playing has cost as much: until then every build pays, and one the pool packed has paid already. So before any build is read both
+//! are edited alike in a folder of their own until nothing changed is as little work in each as over a graph just laid.
+//!
+//! ONE COMPILER ON BOTH SIDES IS NO TABLE. Whatever its rows said would be the machine's, so nothing is built and nothing refused.
+//!
 //! A TEST NEVER BUILT IS READ ONCE, since the store then knows it, so nothing of its clock may be chance. It reads the most of a
 //! store, and what of that still lay in memory was a third of its time: just before it all that the machine holds of its disk
 //! is let go, and the side's store is read whole. Read over what the other side left, the second was the slower in either order.
@@ -57,6 +63,16 @@ export const LANDING_EDITS: List<WispEdit> = [
 /// How many times each compiler builds after nothing changed, the best taken: the first after an edit undone is warm only
 /// for the one that built it.
 const NOTHING_TURNS: int = 3
+
+/// The most a build where nothing changed runs over a graph just laid, in instructions: 230 to 320 million there, and 1400 and more
+/// where a proof's whole builds are played back over an older one.
+const LAID_MOST: int = 500000000
+
+/// How many edits at the most are made to have the graphs laid: a side that is not by then is judged as it is, and told.
+const LAID_TURNS: int = 8
+
+/// How many times its text is put in by the edit before the first of those, so none is one that is read.
+const LAID_FROM: int = 2
 
 /// Where a landing's copies stand: for each side its compiler, the tree and the store.
 const LANDING: WispPath = "build/runs/landing"
@@ -166,6 +182,39 @@ export type WispProven = { before: WispCommit, after: WispCommit, left: WispPath
 /// What the builds after one edit, or after all, came to: each build that stands, and every row judged of them.
 export type WispRowsMade = { built: List<WispLanded>, rows: List<MeasureJudged> }
 
+/// What nothing changed came to on each side that built it, in instructions, none where the machine counts none: as the stores were
+/// `found`, and `now`, `turns` edits later.
+export type WispGraphs = { found: List<int?>, now: List<int?>, turns: int }
+
+impl WispGraphs {
+    /// Whether every side plays back a graph just laid.
+    fn are_laid() -> bool { self.now.all((n) -> n != null && n! <= LAID_MOST) }
+
+    /// It as a line of the screen.
+    fn told() -> string {
+        let of = (all: List<int?>) -> all
+            .map((n) -> if n == null { "uncounted" } else { "${n! / 1000000} M" })
+            .join(" and ")
+        let came = "nothing changed ran ${of(self.found)} instructions, and ${of(self.now)} after ${self.turns} edits of both that no row reads"
+        if self.are_laid() { "both stores play back a graph just laid: ${came}" } else { "!! NOT SEEN THAT BOTH STORES PLAY BACK A GRAPH JUST LAID, so a clock below may be the store's: ${came}" }
+    }
+}
+
+/// The graphs of two stores laid: `edits` made and built by both, each another, until nothing changed, as `plays` it, is as little work
+/// in each as over one just laid, `LAID_TURNS` times at the most.
+export fn graphs_laid(
+    plays: fn() -> Result<List<int?>, string>,
+    edits: fn(int) -> Result<bool, string>,
+) -> Result<WispGraphs, string> {
+    let found = plays()?
+    mut graphs = WispGraphs { found: found, now: found, turns: 0 }
+    while !graphs.are_laid() && graphs.turns < LAID_TURNS {
+        edits(graphs.turns + 1)?
+        graphs = graphs with { now: plays()?, turns: graphs.turns + 1 }
+    }
+    .Ok(graphs)
+}
+
 /// What a landing made: the two compilers set beside each other, the table, and whether both began with the answers the pool
 /// holds.
 export type WispLandingMade = {
@@ -215,12 +264,14 @@ impl WispLanding {
                 )?
             }
             if before != null && after != null {
+                let both = WispLandingRun { before: before!, after: after!, pooled: true }
+                if both.is_one()? { return .Ok(both) }
                 let alike = step(
                     "the tree here built by the before as a put builds it",
                     () -> before!.put_alike(tree, env),
                 )
                 if alike is .Err(why) { println("  the before begins without the tree here: ${first_refusal(why)}") }
-                return .Ok(WispLandingRun { before: before!, after: after!, pooled: true })
+                return .Ok(both)
             }
             println("  the pool does not hold both, so both begin with nothing")
             gone(at)?
@@ -257,22 +308,26 @@ impl WispLanding {
     /// The builds, with the compilers and the tree copied under `at`.
     fn landed_in(tree: WispPath, at: WispPath) -> Result<WispLandingMade, string> {
         let run = (self.both_laid(tree, at)?) with { afresh: true, counts: counts_here() }
+        let made_by = WispLandingMade {
+            before: program_at(run.before.compiler)?,
+            after: program_at(run.after.compiler)?,
+            built: [],
+        }
+        if made_by.is_one() { return .Ok(made_by) }
         if !run.counts {
             println(
                 "  this machine counts no instructions, so a processor time is judged by the clock alone",
             )
         }
+        if run.pooled {
+            let graphs = run.laid_alike()?
+            println("  ${graphs.told()}")
+        }
         let costs = costs_in(self.because)?
         let first = refusals_said(profile_rows(run.both(.First)?), costs)
         let made = [run.edited(e, costs)? for e in LANDING_EDITS]
         .Ok(
-            WispLandingMade {
-                before: program_at(run.before.compiler)?,
-                after: program_at(run.after.compiler)?,
-                built: made.flat_map(it.built),
-                rows: first.concat(made.flat_map(it.rows)),
-                pooled: run.pooled,
-            },
+            made_by with { built: made.flat_map(it.built), rows: first.concat(made.flat_map(it.rows)), pooled: run.pooled },
         )
     }
 
@@ -388,6 +443,9 @@ impl WispLandingSide {
     /// It in the folder beside its own, where nothing was built, over its own store: the `next` such one, or the first.
     fn near(next: bool = false) -> WispLandingSide { self with { at: "${self.at}.near${if next { "2" } else { "" }}" } }
 
+    /// It in a folder no build that is read stands in, over its own store.
+    fn aside() -> WispLandingSide { self with { at: "${self.at}.aside" } }
+
     /// Its store given all that a put holds of `tree`, built from a copy that stands beside the store and is never edited, and
     /// left at rest. The copy stays: a store lets go of a build whose program stands nowhere.
     fn put_alike(tree: WispPath, env: Env) -> Result<bool, string> {
@@ -431,6 +489,36 @@ impl WispLandingSide {
 }
 
 impl WispLandingRun {
+    /// Whether one compiler stands on both sides.
+    fn is_one() -> Result<bool, string> { .Ok(program_at(self.before.compiler)? == program_at(self.after.compiler)?) }
+
+    /// `place`'s file made `text` in both sides' trees, and each built.
+    fn built_as(place: WispLandingPlace, text: WispSource, undone: bool = false) -> Result<
+        bool,
+        string,
+    > {
+        self.written(place.file, text)?
+        let _ = self.both(place.edit, undone: undone)?
+        .Ok(true)
+    }
+
+    /// Both stores' graphs laid by builds that no row reads, in a folder beside each side's own, which stands as it was once that is done.
+    fn laid_alike() -> Result<WispGraphs, string> {
+        let apart = self with { before: self.before.aside(), after: self.after.aside() }
+        sources_copied(self.before.at, apart.before.at)?
+        sources_copied(self.after.at, apart.after.at)?
+        println("  no row reads what is built until both stores play back a graph just laid")
+        let _ = apart.both(.First)?
+        let place = LANDING_PLACES[0]
+        let stood = apart.before.text(place.file)?
+        let graphs = graphs_laid(
+            () -> .Ok([b.counted?.ran for b in apart.both(.Nothing)? if b.refused == null]),
+            (turn) -> apart.built_as(place, place.edited(stood, LAID_FROM + turn)),
+        )?
+        if graphs.turns > 0 { apart.built_as(place, stood, undone: true)? }
+        .Ok(graphs)
+    }
+
     /// The builds after `edit` by both sides, and their rows judged at once: after nothing, the quickest of a few; after a
     /// change, one of each. A count past its limit is refused as it is. A clock past its own is no verdict of one sample, so
     /// where no line of `costs` lets it past, both build once more and the quicker of the two is judged by the clock.
@@ -722,10 +810,13 @@ fn counted_both(before: WispLanded, after: WispLanded) -> LandingCounted? {
 }
 
 impl WispLandingMade {
-    /// Which two compilers it set beside each other: one on both sides is told, for every row is then noise.
+    /// Whether one compiler stood on both sides.
+    fn is_one() -> bool { self.before == self.after }
+
+    /// Which two compilers it set beside each other: one on both sides is told, for every row would be noise.
     fn told() -> string {
         let sides = "      before ${self.before.told()}; after ${self.after.told()}"
-        let apart = if self.before == self.after { "${sides}: one compiler, so every row is noise" } else { sides }
+        let apart = if self.is_one() { "${sides}: one compiler, so every row would be noise: nothing is built, and nothing refused" } else { sides }
         if self.pooled { "${apart}\n${UNJUDGED}" } else { apart }
     }
 }

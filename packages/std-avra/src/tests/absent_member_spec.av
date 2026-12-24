@@ -1,10 +1,13 @@
 // An absent member is a typing law: a read of a member the record lacks is said where it is written, naming the
 // members the record has — whether the receiver's type is written or learned from the seat it fills.
-use @std.test.{same}
+use @std.test.{all_of, same}
 use tests.prelude_support.{prelude_built}
 
 /// A record, and a fn handing one to the fn it is given.
 const PAIRED: string = "type P = { a: int, b: string }\n\nfn run(f: fn(P) -> int) -> int { f(P { a: 1, b: \"xy\" }) }\n\n"
+
+/// What a read of `a` off a `P` that may be absent hears.
+const MAYBE_A: string = "`P?` may be absent, and a value that may be absent has no member `a` | reach through the absence with `?.a`, or answer it first with `??`"
 
 /// What the program `PAIRED` then `main` refuses, each with its help.
 fn refused_in(main: string) -> string {
@@ -35,5 +38,44 @@ spec "absent member — a fn in scope is a member only where it takes a seat and
     }
     then "a type's own member of a name is read before a fn in scope of that name taking the type" {
         same(refused_in("type E = { v: int }\n\nimpl E {\n    fn n(k: int) -> int { self.v + k }\n}\n\nfn n(e: E, k: int) -> string { \"\${e.n(k)}\" }\n\nlet _ = n(E { v: 1 }, 2)\n"), "")
+    }
+}
+
+spec "absent member — a value that may be absent has none of its own" {
+    then "said in a body nothing calls, off a field, a call and a chain past its `?.`" {
+        all_of(
+            [
+                same(refused_in("fn f(p: P?) -> int { p.a }\n"), MAYBE_A),
+                same(
+                    refused_in("fn g(k: int) -> P? { null }\n\nfn f() -> int { g(1).a }\n"),
+                    MAYBE_A,
+                ),
+                same(refused_in("type Q = { p: P? }\n\nfn f(q: Q?) -> int? { q?.p.a }\n"), MAYBE_A),
+            ],
+        )
+    }
+    then "and a method of one is said by its name, where its value only fills a `let`" {
+        same(
+            refused_in(
+                "impl P {\n    fn two() -> int { 2 }\n}\n\nfn f(p: P?) -> int? {\n    let x? = p.two() else { return null }\n    x\n}\n",
+            ),
+            "`P?` may be absent, and a value that may be absent has no member `two` | reach through the absence with `?.two`, or answer it first with `??`",
+        )
+    }
+    then "a pattern and a variant written alone name one past the absence" {
+        same(
+            refused_in(
+                "enum U { on, at(int) }\n\nfn f(u: U?) -> int { match u { null -> 0, .on -> 1, .at(n) -> n } }\n\nlet u: U? = .on\nlet _ = f(.at(2)) + f(u)\n",
+            ),
+            "",
+        )
+    }
+    then "a read past the absence is no fault" {
+        same(
+            refused_in(
+                "fn f(p: P?, q: P?) -> int { (p?.a ?? 1) + (q ?? P { a: 1, b: \"x\" }).a + (if p != null { p!.a } else { 0 }) }\n",
+            ),
+            "",
+        )
     }
 }

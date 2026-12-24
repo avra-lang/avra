@@ -2679,22 +2679,22 @@ void avra_task_settle_all(void* list) {
     for (int64_t i = 0; i < a->len; i++) avra_task_settle((void*)(uintptr_t)a->data[i]);
 }
 
-// A handle to a running task is released. The scheduler holds one reference
-// of its own for as long as the task runs, so the last handle outside it is
-// the second: its release is where the task is joined (the owner's frame is
-// ending its life), and a copy's earlier release joins nothing.
-void avra_task_release(void* task) {
-    if (!task || task_cells(task)[GATE_OPEN]) return;
-    if (((const Header*)task - 1)->rc != 2) return;
-    avra_task_settle(task);
-}
-
-// The same for a list of tasks released by its last handle: each member it
-// alone holds is joined; one a name still holds is that name's to join.
-void avra_tasks_release(void* list) {
+// A list's last handle empties it, the later task first, which may hold an earlier:
+// each running one it alone holds (rc 2: the scheduler's, its own) is joined, all
+// `cancelled` first where they are; one a name also holds is that name's to join.
+void avra_tasks_release(void* list, int64_t cancelled) {
     if (!list || ((const Header*)list - 1)->rc != 1) return;
-    const AvraArray* a = (const AvraArray*)list;
-    for (int64_t i = 0; i < a->len; i++) avra_task_release((void*)(uintptr_t)a->data[i]);
+    AvraArray* a = (AvraArray*)list;
+    for (int join = !cancelled; join < 2; join++)
+        for (int64_t i = a->len; i-- > 0;) {
+            void* task = (void*)(uintptr_t)a->data[i];
+            int alone = !task_cells(task)[GATE_OPEN] && ((const Header*)task - 1)->rc == 2;
+            if (alone && cancelled) avra_task_cancel(task);
+            if (!join) continue;
+            if (alone) avra_task_settle(task);
+            a->len = i;
+            avra_rc_release(task);
+        }
 }
 
 int64_t avra_task_done(void* task) {

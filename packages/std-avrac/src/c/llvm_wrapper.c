@@ -544,16 +544,26 @@ static uint64_t folded(uint64_t h, const unsigned char* p, size_t len) {
     return h;
 }
 
-// WHAT EMITS AN OBJECT HERE, as one number: the C above, the hot leaves it inlines, the LLVM linked, and the
-// ways the environment chooses. Never the whole compiler, whose other code no object reads.
-int64_t avra_llvm_emitter(void) {
+// WHAT EMITS AN OBJECT FOR `triple`, as one number: the C above, the hot leaves it inlines, the LLVM linked, the
+// machine it is written for, and the ways the environment chooses. Never the whole compiler, whose other code no
+// object reads.
+int64_t avra_llvm_emitter_for(const char* triple) {
     unsigned version[3];
     LLVMGetVersion(&version[0], &version[1], &version[2]);
     int64_t modes = avra_llvm_emit_modes();
     uint64_t h = folded(0, emitting_c, sizeof emitting_c);
     h = folded(h, avra_hot_bc, avra_hot_bc_len);
     h = folded(h, (const unsigned char*)version, sizeof version);
+    h = folded(h, (const unsigned char*)triple, strlen(triple));
     return (int64_t)folded(h, (const unsigned char*)&modes, sizeof modes);
+}
+
+// What emits an object here, for the machine a module that names none is written for.
+int64_t avra_llvm_emitter(void) {
+    char* triple = LLVMGetDefaultTargetTriple();
+    int64_t emitter = avra_llvm_emitter_for(triple);
+    LLVMDisposeMessage(triple);
+    return emitter;
 }
 
 // THE CENSUS'S PER-SITE RECORDS (AvraCensusRow, avra_box.h). A counted site owns a record — what it

@@ -24,7 +24,7 @@ int64_t avra_array_len(void* arr);
 int64_t avra_array_get(void* arr, int64_t i);
 void avra_slot_put(void* arr, int64_t i, int64_t v);
 void avra_slot_put_owned(void* arr, int64_t i, void* v);
-void* avra_array_new_words(void);
+void* avra_array_sized_words(int64_t n);
 void avra_array_push(void* arr, int64_t v);
 
 static int g_checks = 0, g_fails = 0;
@@ -39,7 +39,7 @@ static uint64_t next(void) { g_seed ^= g_seed << 13; g_seed ^= g_seed >> 7; g_se
 
 // A box holding the word `v`, the value's owned cell.
 static void* boxed(int64_t v) {
-    void* b = avra_array_new_words();
+    void* b = avra_array_sized_words(0);
     avra_array_push(b, v);
     return b;
 }

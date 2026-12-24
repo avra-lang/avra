@@ -2,6 +2,7 @@
 //! written in it, and what its other statements leave, gathered into the record's one list where it has one, so a
 //! child a loop makes lands there as one written alone does.
 use @std.engine.marks.{question}
+use @std.ir.{Layout, Reg}
 use @std.syntax.{FN, SyntaxFill, SyntaxHead, SyntaxLowered, SyntaxMeant, SyntaxTree, SyntaxType, void_type}
 use avra.{
     AVRA,
@@ -35,7 +36,7 @@ use avra.{
     parse_avra_rule_id_stmt,
     parse_avra_rule_id_wanted,
 }
-use layouts.{DYN_HEAD, LIST, avra_element, avra_element_type, avra_field_type, avra_layout}
+use layouts.{AvraWalk, DYN_HEAD, LIST, avra_element, avra_element_type, avra_field_type, avra_layout}
 use items.{DEFAULT}
 use holes.{AvraHoleWanted, holes_parsed, inside_quote, placeholder}
 use leaves.{gathered_values, gives_value}
@@ -83,8 +84,7 @@ impl AvraLowering {
                 giving.refused.set(true)
                 continue
             }
-            let child = AvraChild { at: at, value: v, slot: self.run_in(at, fields) }
-            let prepared? = self.child_prepared(child, fields) else {
+            let prepared? = self.child_given(at, v, fields) else {
                 giving.refused.set(true)
                 continue
             }
@@ -92,6 +92,13 @@ impl AvraLowering {
         }
         if giving.refused.get() { return null }
         AvraGiven { values: giving.values.get(), children: children }
+    }
+
+    /// The value `v` of the node `at` as the child or the run of children it is: filled as the field that takes it holds it.
+    fn child_given(at: int, v: Reg, fields: AvraFields) -> AvraChild? {
+        let slot? = self.run_in(at, fields) else { return self.child_prepared(AvraChild { at: at, value: v }, fields) }
+        let run? = self.run_filled(at, v, fields.type_at(slot)!) else { return null }
+        AvraChild { at: at, value: run, slot: slot }
     }
 
     /// The child `c` filled to the element type of the field list it lands in, so its `dyn` box is made where it
@@ -114,15 +121,45 @@ impl AvraLowering {
         if s.set() != null { return null }
         let at = s.expr()?.at ?? -1
         if at < 0 { return null }
-        if self.child_lists(fields).any((i) -> self.lists(fields.type_at(i), at)) ||
+        if self.child_lists(fields).any((i) -> self.lists(fields.type_at(i), self.type_of(at))) ||
             self.run_in(at, fields) != null { at } else { null }
     }
 
-    /// The list field of `fields` the node `at` is a run of children of: the one of the field's own type; none for any other.
+    /// The list field of `fields` the node `at` is a run of children of: the one of the field's own type, else one that takes
+    /// each of its elements and not the list as one child; none for any other.
     fn run_in(at: int, fields: AvraFields) -> int? {
         let t = self.type_of(at)
         let own = self.child_lists(fields).filter((i) -> fields.type_at(i) == t)
-        if own.length <= 1 { own.first() } else { self.landing(at, fields, (_i) -> true) }
+        if own.length > 1 { return self.landing(at, fields, (_i) -> true) }
+        if own.length == 1 { return own[0] }
+        let each? = avra_element_type(t, self.laying) else { return null }
+        self.child_lists(fields).find((i) -> self.lists(fields.type_at(i), each) && !self.lists(fields.type_at(i), t))
+    }
+
+    /// The run of children `v`, node `at`'s list, as the list type `t` holds them: itself where it is one, else a list of
+    /// each of its elements filled as `t`'s.
+    fn run_filled(at: int, v: Reg, t: SyntaxType) -> Reg? {
+        let own = self.type_of(at)
+        if own == t { return v }
+        let l? = avra_layout(t, self.laying) else { return self.unlaid_at(at, t) }
+        let element? = avra_element_type(t, self.laying) else { return self.unlaid_at(at, t) }
+        let elem? = avra_layout(element, self.laying) else { return self.unlaid_at(at, element) }
+        let each? = avra_element_type(own, self.laying) else { return self.unlaid_at(at, own) }
+        let from? = avra_layout(each, self.laying) else { return self.unlaid_at(at, each) }
+        let made = self.list_made(l, elem, self.word(0))
+        let walk = self.walk_source(AvraWalk.Listed, v, Layout.Word, from)
+        self
+            .looped(
+                walk.from,
+                walk.to,
+                (inner, here) -> {
+                    let item? = inner.element_walked(at, v, here, from) else { return }
+                    let filled? = inner.fill(at, item, element, each) else { return }
+                    let laid? = inner.laid_as(at, filled, elem) else { return }
+                    inner.laid_in(at, made, laid)
+                },
+            )
+        made
     }
 
     /// Whether the field type `t` is a list whose elements a child may be: any list a record writes, never a

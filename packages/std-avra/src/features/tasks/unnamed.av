@@ -1,18 +1,27 @@
-//! A TASK NO NAME HOLDS: a `spawn` in an argument, a receiver, a list that is only counted, a match's subject. The frame
-//! keeps a list of the tasks made under one value and, that value made and all it made on the way let go, joins each task
-//! the list alone still holds: one the value handed on is joined by who took it. Where the value itself is dropped, its
-//! tasks are the block's, as a `spawn` standing alone is.
+//! WHAT NO NAME HOLDS: a `spawn` in an argument, a receiver, a list that is only counted, a match's subject; and a
+//! producer a fn answers there (`first(numbers())`). The frame keeps a list of the tasks made under one value and, that
+//! value made and all it made on the way let go, ends each the list alone still holds: a task is joined, a producer's is
+//! cancelled and joined, for nobody can ask it anything more. One the value handed on is ended by who took it. Where the
+//! value itself is dropped, its tasks are the block's, as a `spawn` standing alone is.
 //!
-//! COST: a definition holding no `spawn`, or only named ones, pays the sweep that found none. A value tended pays one list,
-//! a push a task, and one call as it ends.
-use @std.ir.{BoxKind, Ins, Layout, Level, Reg}
+//! A producer may be bound in what is no owner (`let ss = [numbers(), numbers()]`): the block ends it once its names are
+//! let go, where nothing else holds it.
+//!
+//! COST: a definition making none, or only named ones, pays the sweep that found none. A value tended pays one list, a
+//! push a task, and one call as it ends.
+use @std.ir.{BoxKind, Ins, Layout, Level, Operation, Reg}
+use @std.syntax.{FN, SyntaxHead, SyntaxType}
 use avra.{
     AvraAssign,
+    AvraFn_,
     AvraLet_,
+    AvraPostfix,
+    AvraStep,
     AvraTest,
     parse_avra_rule_id_arm,
     parse_avra_rule_id_assign,
     parse_avra_rule_id_binary,
+    parse_avra_rule_id_block,
     parse_avra_rule_id_coalesced,
     parse_avra_rule_id_element,
     parse_avra_rule_id_expr,
@@ -22,18 +31,23 @@ use avra.{
     parse_avra_rule_id_list,
     parse_avra_rule_id_param,
     parse_avra_rule_id_postfix,
+    parse_avra_rule_id_produce_,
+    parse_avra_rule_id_program,
     parse_avra_rule_id_spawn_,
+    parse_avra_rule_id_step,
     parse_avra_rule_id_stmt,
     parse_avra_rule_id_test,
+    parse_avra_rule_id_trail,
     parse_avra_rule_id_when_arm,
 }
 use feature.{CLOSES_ROLE}
 use features.tasks.lowers.{AvraLowering as TasksLowering, TASKS_ROOM}
 use grammar.stated.{LOOP_ROLE}
 use handed.{makers_of}
-use task_rows.{TASKS_RELEASED}
-use lowers.{AvraEnding, AvraJoined, AvraLowering, enclosing, played}
-use tasks_held.{AvraLaying as TasksLaying}
+use layouts.{DYN_HEAD}
+use lowers.{AvraEnding, AvraLowering, enclosing, played}
+use tasks_held.{AvraJoined, AvraLaying as TasksLaying}
+use types.{OWNS}
 
 /// The rules whose node answers one value, lowered whole: where a value's tasks can be tended.
 const VALUED: List<int> = [
@@ -51,29 +65,70 @@ const TESTING: List<int> = [
     parse_avra_rule_id_when_arm,
 ]
 
-/// Where the task of a `spawn` is joined: after the value of `node`, or, where `dropped`, with the block it stands in.
-type AvraTaskHome = { node: int, dropped: bool }
+/// Where the task one node makes is ended: after the value of `node`, or, where `dropped`, with the block it stands in;
+/// after a block's own names where it is `kept`.
+type AvraTaskHome = { node: int, dropped: bool, kept: bool = false }
 
-/// The value being made: its node, and the list its unnamed tasks stand in.
-type AvraTending = { node: int, kids: Reg }
+/// How the tasks made under a node end. `dropped`: with the block. `owned`: they are producers', cancelled first. `cut`:
+/// an exit through the value ends each, for nobody else can hold one yet; else it ends those the list alone holds.
+/// `unread`: nothing reads what the node answers.
+type AvraTaskEnd = { dropped: bool, owned: bool = false, cut: bool = true, unread: bool = false }
 
-/// Each `spawn` of a definition no name holds, by its node, with the node its task is joined after; each such node, with
-/// whether its value is dropped; and the value being made.
-export type AvraTended = { homes: Map<int, int>, ends: Map<int, bool>, by: AvraTending? = null }
+/// The nodes that make a task, each with the node it is ended after; how each such node ends its own; and the list of each
+/// being made.
+type AvraTending = { homes: Map<int, int>, ends: Map<int, AvraTaskEnd>, lists: Map<int, Reg> = {} }
+
+impl AvraTending {
+    /// How the tasks made under `e` end; none where `e` ends none, or their list stands already.
+    fn owed(e: int) -> AvraTaskEnd? { if self.lists.has(e) { null } else { self.ends.get(e) } }
+
+    /// These, the tasks made under `e` kept in `list`.
+    fn listed(e: int, list: Reg) -> AvraTending {
+        mut lists = self.lists
+        lists.set(e, list)
+        self with { lists: lists }
+    }
+
+    /// The list the task the node `n` makes is kept in; none where a name holds it, or its list does not stand.
+    fn list_of(n: int) -> Reg? { self.lists.get(self.homes.get(n)?) }
+}
+
+/// What a definition makes that no name holds: its tasks, and its producers.
+export type AvraTended = { tasks: AvraTending, owners: AvraTending }
 
 export impl AvraLowering {
-    /// This lowering, each `spawn` of its definition no name holds given the value its task is joined after.
+    /// This lowering, each `spawn` and each producer of its definition no name holds given the value it is ended after.
     fn tending() -> AvraLowering {
         let t = self.file.meant.tree
-        mut homes: Map<int, int> = {}
-        mut ends: Map<int, bool> = {}
+        mut tasks = AvraTending { homes: {}, ends: {} }
+        mut owners = AvraTending { homes: {}, ends: {} }
+        mut owning: Map<SyntaxType, bool> = {}
         for n in 0..t.count() {
-            if t.rule_of(n) != parse_avra_rule_id_spawn_ { continue }
-            let home? = self.task_home(n) else { continue }
-            homes.set(n, home.node)
-            ends.set(home.node, home.dropped)
+            let r = t.rule_of(n) ?? -1
+            if r == parse_avra_rule_id_spawn_ {
+                let home? = self.task_home(n) else { continue }
+                tasks.homes.set(n, home.node)
+                tasks.ends.set(home.node, AvraTaskEnd { dropped: home.dropped })
+                continue
+            }
+            if r != parse_avra_rule_id_produce_ && !(r == parse_avra_rule_id_step && self.calls(n)) { continue }
+            let made = self.type_of(n)
+            let owns = owning.get(made) ?? (self.owner_of(made) != null)
+            owning.set(made, owns)
+            if !owns { continue }
+            let home? = self.owner_home(n) else { continue }
+            let cut = !home.kept && self.makes_anew(n) && (owners.ends.get(home.node)?.cut ?? true)
+            owners.homes.set(n, home.node)
+            let unread = home.kept && !self.block_read(home.node)
+            owners
+                .ends
+                .set(
+                    home.node,
+                    AvraTaskEnd { dropped: home.dropped, owned: true, cut: cut, unread: unread },
+                )
         }
-        if homes.is_empty() { self } else { self with { tended: AvraTended { homes: homes, ends: ends } } }
+        if tasks.homes.is_empty() && owners.homes.is_empty() { return self }
+        self with { tended: AvraTended { tasks: tasks, owners: owners } }
     }
 
     /// Where the task the `spawn` `n` makes is joined: after the nearest value around it that bears no task; none where a
@@ -84,10 +139,7 @@ export impl AvraLowering {
         mut under = n
         for p in enclosing(t, n) {
             let r = t.rule_of(p) ?? -1
-            if r == parse_avra_rule_id_fn_ ||
-                r == parse_avra_rule_id_param ||
-                self.pronouns.has(p) ||
-                played(t, self.lowering, p, CLOSES_ROLE) { return null }
+            if self.parted(p, r) { return null }
             if r == parse_avra_rule_id_let_ && AvraLet_ { tree: t, at: p }.bound() == null {
                 return AvraTaskHome { node: p, dropped: true }
             }
@@ -102,13 +154,96 @@ export impl AvraLowering {
                         self.laying.holds_tasks(self.type_of(p)) && self.whole_in(p, n)) { return null }
                 return AvraTaskHome { node: p, dropped: bears }
             }
-            // what an `is` binds is read past it, so the value it asks is let go where its `if` ends
-            if r == parse_avra_rule_id_test && AvraTest { tree: t, at: p }.pattern() != null { asks = true }
-            if TESTING.contains(r) || played(t, self.lowering, p, LOOP_ROLE) { asks = false }
-            if !asks && !bears && VALUED.contains(r) { return AvraTaskHome { node: p, dropped: false } }
+            asks = self.asked_at(p, r, asks)
+            if !asks && !bears && self.tends(p, r) { return AvraTaskHome { node: p, dropped: false } }
             under = p
         }
         null
+    }
+
+    /// Where the producer the node `n` answers is ended: after the nearest value around it that can bear no producer; with
+    /// the block where that value is dropped; after the names of a block one of which is bound to more than the producer,
+    /// or is written over. None where a name is bound to the producer itself, which the frame joins, or it is handed out.
+    fn owner_home(n: int) -> AvraTaskHome? {
+        let t = self.file.meant.tree
+        mut asks = false
+        mut under = n
+        for p in enclosing(t, n) {
+            let r = t.rule_of(p) ?? -1
+            if self.parted(p, r) { return null }
+            if r == parse_avra_rule_id_let_ {
+                let l = AvraLet_ { tree: t, at: p }
+                if l.bound() == null && l.record_pattern() == null && l.list_pattern() == null {
+                    return AvraTaskHome { node: p, dropped: true }
+                }
+                let named = l.mutable() == null &&
+                    self.owner_of(self.type_of(under)) != null &&
+                    self.answers_whole(under, n)
+                return if named { null } else { self.block_home(p, false) }
+            }
+            if r == parse_avra_rule_id_assign && AvraAssign { tree: t, at: p }.set() != null { return self.block_home(p, true) }
+            let bears = self.bears_owner(self.type_of(p), Cell.new([]))
+            if r == parse_avra_rule_id_stmt && !(bears && self.stmt_read(p)) {
+                return AvraTaskHome { node: p, dropped: bears }
+            }
+            asks = self.asked_at(p, r, asks)
+            if !asks && !bears && self.tends(p, r) { return AvraTaskHome { node: p, dropped: false } }
+            under = p
+        }
+        null
+    }
+
+    /// Whether a value's tasks can be tended at the node `p` of the rule `r`: it answers one value, or is a step that calls,
+    /// whose value a step after it may leave by.
+    fn tends(p: int, r: int) -> bool { VALUED.contains(r) || r == parse_avra_rule_id_step && self.calls(p) }
+
+    /// Whether what stands under the node `p` of the rule `r` runs apart from the frame around it: a fn's or a closure's
+    /// body, a seat's default.
+    fn parted(p: int, r: int) -> bool {
+        r == parse_avra_rule_id_fn_ ||
+            r == parse_avra_rule_id_param ||
+            self.pronouns.has(p) ||
+            played(self.file.meant.tree, self.lowering, p, CLOSES_ROLE)
+    }
+
+    /// Whether a value asked under the node `p` of the rule `r` is read past it, as it is where `asks` under what is within:
+    /// what an `is` binds is, so the value it asks is let go where its `if` ends.
+    fn asked_at(p: int, r: int, asks: bool) -> bool {
+        let t = self.file.meant.tree
+        if TESTING.contains(r) || played(t, self.lowering, p, LOOP_ROLE) { return false }
+        asks || r == parse_avra_rule_id_test && AvraTest { tree: t, at: p }.pattern() != null
+    }
+
+    /// The nearest block around the node `n` in its own body, or the `outermost`: what a name there holds may be asked for
+    /// until it ends. None in a trailing block, whose statements are lowered as their closure's.
+    fn block_home(n: int, outermost: bool) -> AvraTaskHome? {
+        let t = self.file.meant.tree
+        mut found: int? = null
+        for p in enclosing(t, n) {
+            let r = t.rule_of(p) ?? -1
+            if r == parse_avra_rule_id_trail || self.parted(p, r) { break }
+            if r != parse_avra_rule_id_block && r != parse_avra_rule_id_program { continue }
+            found = p
+            if !outermost { break }
+        }
+        AvraTaskHome { node: found?, dropped: false, kept: true }
+    }
+
+    /// Whether something reads what the statement `s` answers: it ends a block that hands it on, or its fn's body, or a
+    /// `collect` gathers it.
+    fn stmt_read(s: int) -> bool {
+        let t = self.file.meant.tree
+        if self.gathers(s) { return true }
+        let block? = t.around(s) else { return false }
+        t.nodes_in(block).last() == s && self.block_read(block)
+    }
+
+    /// Whether something reads what the block `block` answers: it is the body of a fn that answers, or is handed on.
+    fn block_read(block: int) -> bool {
+        let t = self.file.meant.tree
+        if t.rule_of(block) != parse_avra_rule_id_block { return false }
+        let around? = t.around(block) else { return false }
+        if t.rule_of(around) == parse_avra_rule_id_fn_ { AvraFn_ { tree: t, at: around }.ty() != null } else { self.handed_on(block) }
     }
 
     /// Whether the task the `spawn` `n` makes is the value of the node `e`, or stands in the list literal that is: none of
@@ -128,50 +263,151 @@ export impl AvraLowering {
             )
     }
 
-    /// The node `e`'s value, the tasks made under it that no name holds joined after it.
-    fn tended_at(e: int) -> Reg? {
-        let tended? = self.tended else { return self.made_at(e) }
-        if tended.by?.node == e { return self.made_at(e) }
-        let dropped? = tended.ends.get(e) else { return self.made_at(e) }
-        let kids? = self
-            .row_called("avra_array_sized", [self.word(TASKS_ROOM)], Layout.Boxed(BoxKind.List)) else { return null }
-        let cx = self with { tended: tended with { by: AvraTending { node: e, kids: kids } } }
-        let joined = AvraJoined { task: kids, many: true }
-        if dropped {
-            self.joined_where_ended(joined)
-            return cx.made_at(e)
-        }
-        cx.let_go(joined, () -> cx.made_at(e))
+    /// Whether the node `n`, a step or a `produce`, answers the value of the node `e`.
+    fn answers_whole(e: int, n: int) -> bool {
+        let t = self.file.meant.tree
+        makers_of(t, self.lowering, e)
+            .any(
+                (m) -> m == n ||
+                    t.rule_of(m) == parse_avra_rule_id_postfix &&
+                        AvraPostfix { tree: t, at: m }.step().last()?.at == n,
+            )
     }
 
-    /// What `made` answers, all it made on the way let go, and the tasks `kids` alone holds then joined; an exit or an
-    /// unwind through it joins every one of them.
-    fn let_go(kids: AvraJoined, made: fn() -> Reg?) -> Reg? {
+    /// Whether the step `n` calls what stands before it.
+    fn calls(n: int) -> bool {
+        let s = AvraStep { tree: self.file.meant.tree, at: n }
+        s.called() != null || !s.trail().is_empty()
+    }
+
+    /// Whether the producer the node `n` answers is made by it: a `produce`, or a declared fn that is handed nothing. What
+    /// is handed something may answer a producer another frame holds.
+    fn makes_anew(n: int) -> bool {
+        let t = self.file.meant.tree
+        if t.rule_of(n) == parse_avra_rule_id_produce_ { return true }
+        let s = AvraStep { tree: t, at: n }
+        let path? = t.around(n) else { return false }
+        let run = t.nodes_in(path)
+        s.argument().is_empty() &&
+            s.trail().is_empty() &&
+            run.get(1) == n &&
+            self.signature(self.text_of(run[0])) != null
+    }
+
+    /// Whether a value of `t` can bear a producer: it is one, or a type over one, or a closure or a `dyn`, which may have
+    /// caught one. `met` holds each name asked on the way: what stands under it is asked once.
+    fn bears_owner(t: SyntaxType, met: Cell<List<SyntaxHead>>) -> bool {
+        let head? = t.head() else { return false }
+        if head == FN || head == DYN_HEAD || self.type_marked(t, OWNS) { return true }
+        if t.args().any((a) -> self.bears_owner(a, met)) { return true }
+        if met.get().contains(head) { return false }
+        met.push(head)
+        let opened = self.laying.opened(t)
+        if opened != null { return self.bears_owner(opened!, met) }
+        (self.laying.fields_of(head) ?? [])
+            .any(
+                (f) -> {
+                    let held? = f.type_in(t) else { return false }
+                    self.bears_owner(held, met)
+                },
+            )
+    }
+
+    /// The node `e`'s value, the tasks made under it that no name holds ended after it.
+    fn tended_at(e: int) -> Reg? {
+        let t? = self.tended else { return self.made_at(e) }
+        let owned = t.owners.owed(e)
+        if owned != null { return self.held_under(e, owned!, (kids) -> t with { owners: t.owners.listed(e, kids) }) }
+        let spawned = t.tasks.owed(e)
+        if spawned != null { return self.held_under(e, spawned!, (kids) -> t with { tasks: t.tasks.listed(e, kids) }) }
+        let v = self.made_at(e)
+        if v != null && t.owners.homes.has(e) { self.owner_tended(e, v!) }
+        v
+    }
+
+    /// The node `e`'s value, the tasks a list of their own keeps ended as `end` says; `under` is what is tended with it.
+    fn held_under(e: int, end: AvraTaskEnd, under: fn(Reg) -> AvraTended) -> Reg? {
+        let kids? = self
+            .row_called("avra_array_sized", [self.word(TASKS_ROOM)], Layout.Boxed(BoxKind.List)) else { return null }
+        let cx = self with { tended: under(kids) }
+        if end.dropped && !end.owned {
+            self.joined_where_ended(AvraJoined { task: kids, many: true })
+            return cx.tended_at(e)
+        }
+        cx.let_go(kids, end, () -> cx.tended_at(e))
+    }
+
+    /// What `made` answers — nothing where `end` drops it — all it made on the way let go, and the tasks `kids` alone
+    /// holds then ended; an exit or an unwind through it ends them as `end` says.
+    fn let_go(kids: Reg, end: AvraTaskEnd, made: fn() -> Reg?) -> Reg? {
+        let left = AvraJoined { task: kids, many: true, cut: end.owned, alone: !end.cut }
         self.ins.push(Ins.ScopeEnter(Level.Application))
-        let cleanup = self.trap_cleanup((cx) -> cx.settled(kids))
+        let cleanup = self.trap_cleanup((cx) -> cx.settled(left))
         let v = self
             .framed(
                 false,
                 () -> {
-                    self.ending(AvraEnding.Joined(kids, cleanup))
+                    self.ending(AvraEnding.Joined(left, cleanup))
                     let given = made()
                     self.first_unended()
                     given
                 },
             )
         self.retired(cleanup)
-        self
-            .ins
-            .push(Ins.ScopeExit(if v == null || self.held_layout(v!) is .Void { null } else { v }))
-        self.ins.push(Ins.CallRtVoid(TASKS_RELEASED, [kids.task]))
-        v
+        let given = if end.dropped || end.unread || v == null || self.held_layout(v!) is .Void { null } else { v }
+        self.ins.push(Ins.ScopeExit(given))
+        let after = left with { alone: true }
+        if end.dropped {
+            self.joined_where_ended(after)
+            return null
+        }
+        self.settled(after)
+        if end.unread { null } else { v }
     }
 
     /// `task`, made by the `spawn` `e`, kept by the value being made where no name holds it.
     fn tended_by(e: int, task: Reg) {
-        let tended? = self.tended else { return }
-        let by? = tended.by else { return }
-        if tended.homes.get(e) == by.node { self.ins.push(Ins.CallRtVoid("avra_tasks_push", [by.kids, task])) }
+        let kids? = self.tended?.tasks?.list_of(e) else { return }
+        self.ins.push(Ins.CallRtVoid("avra_tasks_push", [kids, task]))
+    }
+
+    /// The task of the producer `v`, which the node `e` answers, kept by the value being made: none where it carries none,
+    /// or carries the one kept last, which a call handed a producer and answering it does.
+    fn owner_tended(e: int, v: Reg) {
+        let kids? = self.tended?.owners?.list_of(e) else { return }
+        let owner? = self.owner_of(self.type_of(e)) else { return }
+        let l? = self.work_layout(owner) else { return }
+        let work? = self.field_read(e, v, owner, "work", l) else { return }
+        self
+            .void_when(
+                self.present(work, true),
+                (cx) -> {
+                    let count = cx.length_of(kids)
+                    let none = cx.word(0)
+                    let some = cx.minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Gt, count, none))
+                    let again = cx
+                        .chosen(
+                            Layout.Truth,
+                            some,
+                            (inner) -> {
+                                let one = inner.word(1)
+                                let at = inner
+                                    .minted(Layout.Word, (r) -> Ins.Bin(r, Operation.Sub, count, one))
+                                let last? = inner.slot_at(e, kids, at, l) else { return null }
+                                inner
+                                    .minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Eq, last, work))
+                            },
+                            (inner) -> inner.truth(false),
+                        )
+                    cx
+                        .void_unless(
+                            again,
+                            (inner) -> inner
+                                .ins
+                                .push(Ins.CallRtVoid("avra_tasks_push", [kids, work])),
+                        )
+                },
+            )
     }
 
     /// The first ending asked of the innermost frame taken back: who asked for it ends it.

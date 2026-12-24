@@ -838,7 +838,8 @@ impl SyntaxTree {
                 let call = solving.call_of(read_at, typing)
                 let read = if call != null { whole } else { solving.held_whole(whole) }
                 solving.giving(params.get(), facts.given_params(r.reference.name))
-                let named = facts.placed(r.reference.name) ?? head_named(r.reference.name)
+                let written = facts.placed(r.reference.name) ?? head_named(r.reference.name)
+                let named = if facts.aliases(written) == null { written } else { declared.head() ?? written }
                 // a type's name read bare is the type over arguments still open: those are what is written past it
                 let places = if params.get().is_empty() && solving.terms.head(read) == named { solving.terms.arguments(read) } else { params.get() }
                 if pinned { solving.pinned(at, holder, places, typing) }
@@ -1426,7 +1427,7 @@ impl SyntaxSolving {
         if h == w &&
             self.terms.arguments(have).is_empty() &&
             (self.terms.is_assumed(want) || self.terms.is_assumed(have)) { return null }
-        if h != w || self.terms.arguments(have).is_empty() { return self.terms.unified(have, want) }
+        if h != w || self.terms.arguments(have).is_empty() || self.terms.arguments(want).is_empty() { return self.terms.unified(have, want) }
         let inner = self.terms.arguments(want)[0]
         if h == NULLABLE && self.terms.head(inner) == null { return self.fitted(e, self.terms.arguments(have)[0], inner, declared) }
         let into = self.lift_into(w!)
@@ -1453,7 +1454,7 @@ impl SyntaxSolving {
     }
 
     /// `have` filling `want`, a value whose declared seat is the one `x` waits on: checked against the seat, never its
-    /// siblings, and `want` then, where the seat is known, what fills it while that is unknown or is what the seat holds —
+    /// siblings, and `want` then, where the seat is known, filled by it once its type is known, or is what the seat holds —
     /// assumed, so a later arm may widen it, and widened at once where `want` is a fn's answer, as `answer_fitted` widens
     /// one — else the seat's type.
     mut fn checked(e: int, have: int, want: int, x: SyntaxLater) -> SyntaxMismatch? {
@@ -1462,7 +1463,7 @@ impl SyntaxSolving {
         let m = self.fitted(e, have, seat)
         let h = self.terms.head(have)
         if m == null && held != null && h == null {
-            let _ = self.terms.unified(want, have)
+            self.flows = self.flows.concat([waiting(e, have, want)])
             return null
         }
         if m == null && held != null && h == held {
@@ -2207,7 +2208,7 @@ impl SyntaxSolving {
             if !self.forcing { return }
             let able = [i for i, p in waiting if self.forceable(p)]
             let valued = [i for i in able if self.value_known(waiting[i].at, waiting[i].constraint)]
-            if valued.is_empty() && self.narrowed_by((_n) -> true) { continue }
+            if valued.is_empty() && (self.read_seated() || self.narrowed_by((_n) -> true)) { continue }
             let patient = [i for i in able if !self.awaits_arm(waiting[i].at, waiting[i].constraint)]
             let forced = when {
                 !valued.is_empty() -> valued
@@ -2224,8 +2225,7 @@ impl SyntaxSolving {
                 }
                 let seated = self.expected.filter((x) -> self.terms.head(x.have) == null)
                 if !seated.is_empty() {
-                    self.expected = self.expected.filter((x) -> !seated.contains(x))
-                    for x in seated { self.missed(x.at, self.terms.unified(x.have, x.want)) }
+                    self.seated_as(seated)
                     continue
                 }
                 let open = self.lifting.filter((l) -> self.told(l.have))
@@ -2342,17 +2342,18 @@ impl SyntaxSolving {
     }
 
     /// Where a read of the type slot `s` at `e` finds no member named by the node `n`: an absence said where the facts
-    /// know the type whole and it has no member of that name; the read open either way.
+    /// know the type whole and it has no member of that name, or the value may be absent; the read open either way.
     mut fn absence(e: int, s: int, name: string) -> int {
         if self.saying && self.lacked(s, name) { self.absent.push(SyntaxLacked { at: e, slot: s, name: name }) }
         self.terms.open()
     }
 
-    /// Whether the type slot `s` is of a type the facts know whole, with no member named `name` — never a refused value's.
+    /// Whether the type slot `s` is of a type the facts know whole, or of a nullable — whose shape is the terms' own — with
+    /// no member named `name`; never a refused value's.
     fn lacked(s: int, name: string) -> bool {
         let head? = self.terms.head(s) else { return false }
         !self.terms.is_refused(s) &&
-            self.terms.facts.complete(head) &&
+            (self.terms.facts.complete(head) || head == NULLABLE) &&
             self.terms.facts.members(head, name).is_empty()
     }
 
@@ -2364,7 +2365,7 @@ impl SyntaxSolving {
         let declared? = self.terms.facts.members(head, name).first() else { return self.absence(e, s, name) }
         let seats = self.terms.arguments(self.terms.instance_of(declared.ty))
         if seats.is_empty() || self.terms.facts.open(head) { return self.absence(e, s, name) }
-        if self.saying && !self.terms.is_refused(s) { self.missed(e, self.terms.met(s, seats[0])) }
+        if self.saying && !self.terms.is_refused(s) && !self.terms.unseen(s) { self.missed(e, self.terms.met(s, seats[0])) }
         if declared.property { seats.last()! } else { self.called_as(e, seats, declared) }
     }
 
@@ -2645,16 +2646,6 @@ impl SyntaxSide {
             .Member(receiver, _name, _called) -> [self].concat(receiver.member_reads()),
             .Applied(_function, arg) -> arg.member_reads(),
             .Seat(value, _name) -> value.member_reads(),
-            .Part(_) or .Itself or .Written or .Term(_) or .Operands or .Left or .Right or .Preceding or .Formed(_, _, _) or .Inner(_, _) or .WrittenPart(_, _) or .Outer(_) or .Binder -> [],
-        }
-    }
-
-    /// The sides whose members this side reads, nearest first.
-    fn receivers() -> List<SyntaxSide> {
-        match self {
-            .Member(receiver, _name, _called) -> [receiver].concat(receiver.receivers()),
-            .Applied(_function, arg) -> arg.receivers(),
-            .Seat(value, _name) -> value.receivers(),
             .Part(_) or .Itself or .Written or .Term(_) or .Operands or .Left or .Right or .Preceding or .Formed(_, _, _) or .Inner(_, _) or .WrittenPart(_, _) or .Outer(_) or .Binder -> [],
         }
     }

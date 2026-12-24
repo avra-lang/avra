@@ -4,18 +4,17 @@ use @std.syntax.{SyntaxHead, SyntaxLowered, SyntaxType, made_type, void_type}
 use avra.{AvraAwait_catch, AvraStmt}
 use calls.{AvraCallSite}
 use exits.{AvraLastAct, AvraLowering as ExitsLowering}
-use task_rows.{CANCEL, SETTLE, SETTLE_ALL}
+use task_rows.{CANCEL, SETTLE, SETTLE_ALL, TASKS_RELEASED}
 use features.tasks.unnamed.{AvraLowering as UnnamedLowering}
 use features.tasks.voices.{TASKS_SUPPLY_PAIR, TASKS_YIELD_UNENCLOSED}
 use field_reads.{AvraLowering as FieldsLowering}
 use handed.{reader_of}
-use layouts.{avra_answer, avra_layout}
+use layouts.{avra_answer, avra_layout, language_layout}
 use lowers.{
     AWAITED,
     AvraCarried,
     AvraEnding,
     AvraInstanced,
-    AvraJoined,
     AvraLowering,
     AvraMemberCall,
     AvraScrutinee,
@@ -29,7 +28,7 @@ use lowers.{
     verb,
 }
 use items.{AvraSymbol}
-use tasks_held.{AvraLaying as TasksLaying, TASK}
+use tasks_held.{AvraJoined, AvraLaying as TasksLaying, TASK}
 use traps.{AvraUnmatched}
 use types.{OWNS}
 
@@ -191,8 +190,36 @@ export impl AvraLowering {
                 )
             return
         }
+        if j.alone {
+            self.ins.push(Ins.CallRtVoid(TASKS_RELEASED, [held, self.word(if j.cut { 1 } else { 0 })]))
+            return
+        }
+        if j.cut { self.cancelled_all(held) }
         self.ins.push(Ins.CallRtVoid(if j.many { SETTLE_ALL } else { SETTLE }, [held]))
     }
+
+    /// Each task of the list `tasks` cancelled, none joined.
+    fn cancelled_all(tasks: Reg) {
+        self
+            .looped(
+                self.word(0),
+                self.length_of(tasks),
+                (cx, here) -> {
+                    let l? = language_layout(TASK) else { return }
+                    let task? = cx.slot_at(0, tasks, here, l) else { return }
+                    cx.ins.push(Ins.CallRtVoid(CANCEL, [task]))
+                },
+            )
+    }
+
+    /// The owner a value of `t` is, seen through each name it wears: the type marked `@owns`; none where it is none.
+    fn owner_of(t: SyntaxType) -> SyntaxType? {
+        let owner = self.laying.seen(t, (s) -> self.type_marked(s, OWNS))
+        if self.type_marked(owner, OWNS) { owner } else { null }
+    }
+
+    /// How the field `work` of the owner `owner` is laid out.
+    fn work_layout(owner: SyntaxType) -> Layout? { avra_layout(self.field_type(owner, "work")?, self.laying) }
 
     /// The tasks `j` names joined where the innermost frame ends — and where a trap unwinds past, cancelled and joined
     /// there first: a block that fails cancels its children and joins them (docs/2026_09_22_FIBERS_DESIGN.md §0).
@@ -205,10 +232,8 @@ export impl AvraLowering {
     /// holds tasks.
     fn joining(r: Reg, t: SyntaxType, celled: bool = false) {
         let many? = self.laying.tasks_held(t) else {
-            let owner = self.laying.seen(t, (s) -> self.type_marked(s, OWNS))
-            if !self.type_marked(owner, OWNS) { return }
-            let wt? = self.field_type(owner, "work") else { return }
-            let wl? = avra_layout(wt, self.laying) else { return }
+            let owner? = self.owner_of(t) else { return }
+            let wl? = self.work_layout(owner) else { return }
             self.joined_where_ended(AvraJoined { task: r, many: false, celled: celled, owner: owner, work: wl })
             return
         }

@@ -1,6 +1,7 @@
 //! WHICH TRACES OF A QUESTION ARE KEPT: the `KEPT_TRACES` last used, kept or found. A world gone back to between one try
 //! and the next is found by the same traces each time, so they stay whatever was tried since. One found in the first half
 //! of its list stays where it lies, so a question pays a write at most once in half a list of answers it did not keep.
+use @std.engine.encoding.{viewed}
 use @std.engine.hash.{EngineHash}
 
 /// How many traces a question keeps.
@@ -31,16 +32,22 @@ impl Engine {
 
     /// The blobs of the traces kept for the question known as `key`, newest first, those kept here and not named yet among them.
     fn traces_named(key: EngineHash) -> List<EngineHash> {
-        let named = self.kept_traces(key)?.newest ?? []
+        let named = self.kept_traces(key) ?? []
         let here? = self.untold.get().get(key) else { return named }
         beside_first(here, named)
     }
 
-    fn kept_traces(key: EngineHash) -> EngineTraces? { EngineTraces.from_saved(self.store.blob(self.store.named(traces_key(key))?)?) }
+    /// Those the store names, newest first: the one its name tells, or each of the list it tells; none where neither lies here.
+    fn kept_traces(key: EngineHash) -> List<EngineHash>? {
+        let told = self.store.named(traces_key(key))?
+        let laid = viewed(self.store.blob(told)?).ok()?
+        if EngineTraces.only_node(laid).ok() == null { EngineTraces.newest_in(laid).ok() } else { [told] }
+    }
 
     /// `trace` kept first of the traces of the question known as `key`, and whether the one last used answered the same.
     fn trace_kept(key: EngineHash, trace: EngineTrace) -> bool {
-        let before = self.trace_first(key, self.store.kept(trace.saved()), trace.micros)
+        let before = self
+            .trace_first(key, self.store.kept(EngineTraces { only: trace }.saved()), trace.micros)
         before != null && self.answered_in(before!) == trace.answer
     }
 
@@ -71,8 +78,19 @@ impl Engine {
                 () -> {
                     for key, here in untold {
                         let others = self.traces_named(key).filter((h) -> self.store.contains(h))
-                        let all = EngineTraces { newest: beside_first(here, others) }
-                        self.store.name(traces_key(key), self.store.kept(all.saved()))
+                        let all = beside_first(here, others)
+                        self
+                            .store
+                            .name(
+                                traces_key(key),
+                                if all.length == 1 {
+                                    all[0]
+                                } else {
+                                    self
+                                        .store
+                                        .kept(EngineTraces { only: null, newest: all }.saved())
+                                },
+                            )
                     }
                 },
             )

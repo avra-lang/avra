@@ -8,6 +8,7 @@ use avra.{AvraGeneric, AvraTarg}
 use grammar.literal.{PINNED_ROLE}
 use lowers.{AvraLowering, AvraReceived, AvraStepAt, played, seats_written}
 use placing.{AvraLowering as PlacingLowering, AvraReach}
+use aliases.{AvraLayers as AliasLayers, unaliased}
 use voices.{static_unfilled}
 use package.{AvraPackage}
 use features.generics.reads.{AvraPackage as ReadsPackage, local_body_reads}
@@ -196,11 +197,10 @@ export impl AvraLowering {
     /// `matched`, each place it leaves unfilled filled by the type argument written at that place on the reference to a
     /// generic at `n`: what a pinned call fills where its seats and answer never name the parameter (`shape_of<Mail>()`).
     fn pinned_matched(n: int, matched: Map<int, SyntaxType>) -> Map<int, SyntaxType> {
-        let held? = self.pinning(n) else { return matched }
-        let written = AvraGeneric { tree: self.file.meant.tree, at: held }.targs()?.targ() ?? []
+        let open = [a.blank() != null for a in self.pins(n)]
         mut out = matched
-        for i, a in written {
-            if a.blank() == null && !out.has(i) { out.set(i, self.pinned_type(a)) }
+        for i, t in self.pinned_args(n) {
+            if !(open.get(i) ?? false) && !out.has(i) { out.set(i, t) }
         }
         out
     }
@@ -231,8 +231,7 @@ export impl AvraLowering {
     /// the head `head` over the arguments written with it — none where none are.
     fn static_type(n: int, head: SyntaxHead) -> SyntaxType {
         if self.names_parameter(n) { return self.type_of(n) }
-        let held? = self.pinning(n) else { return made_type(head) }
-        made_type(head, (AvraGeneric { tree: self.file.meant.tree, at: held }.targs()?.targ() ?? []).map(self.pinned_type))
+        made_type(head, self.pinned_args(n))
     }
 
     /// The type a static `m` is read on through the owner name at `subject` headed `head`: the type `m` receiver names,
@@ -241,9 +240,7 @@ export impl AvraLowering {
         let named = self.static_type(subject, head)
         if self.names_parameter(subject) { return named }
         let base = m.scheme.ty.args().first() ?? named
-        let held = self.pinning(subject)
-        let targs = if held == null { [] } else { AvraGeneric { tree: self.file.meant.tree, at: held! }.targs()?.targ() ?? [] }
-        base.filled([self.pinned_type(a) for a in targs])
+        base.filled(self.pinned_args(subject))
     }
 
     /// Whether the static `m` that `head`, a type or a trait, declares is one fn per instance: its seats or its answer name a
@@ -263,9 +260,23 @@ export impl AvraLowering {
     }
 
     /// How many type arguments the reference naming the static at `n` writes: none where nothing pins it.
-    fn pinned_count(n: int) -> int {
-        let held? = self.pinning(n) else { return 0 }
-        (AvraGeneric { tree: self.file.meant.tree, at: held }.targs()?.targ() ?? []).length
+    fn pinned_count(n: int) -> int { self.pinned_args(n).length }
+
+    /// The type arguments the reference pinning the name at `n` writes, by place: none where nothing pins it.
+    fn pins(n: int) -> List<AvraTarg> {
+        let held? = self.pinning(n) else { return [] }
+        AvraGeneric { tree: self.file.meant.tree, at: held }.targs()?.targ() ?? []
+    }
+
+    /// The head of the type the name `word` this file writes is, through each alias.
+    fn type_named(word: string) -> SyntaxHead { self.declared.stands_for(self.head(word)) }
+
+    /// The types the reference pinning the name at `n` writes, by place — or, where the name is an alias, those the type it
+    /// is takes with them.
+    fn pinned_args(n: int) -> List<SyntaxType> {
+        let written = self.pins(n).map(self.pinned_type)
+        let own? = self.declared.alias_of(self.head(self.text_of(n))) else { return written }
+        if written.is_empty() { [] } else { unaliased(own.ty.filled(written), self.declared).args() }
     }
 
     /// The reference that pins the name at `n` with written type arguments: `n` or the nearest node over it starting where
@@ -305,7 +316,7 @@ export impl AvraLowering {
     /// The head a subject `at` names a static of: a type parameter read as what its instance fills it with, any other
     /// name as this file places it.
     fn static_head(at: AvraStepAt) -> SyntaxHead {
-        let written = self.head_at(at.node, self.text_of(at.node))
+        let written = self.declared.stands_for(self.head_at(at.node, self.text_of(at.node)))
         if self.names_parameter(at.node) { self.type_of(at.node).head() ?? written } else { written }
     }
 }

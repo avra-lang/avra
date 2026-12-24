@@ -42,6 +42,7 @@ use features.trailing_block.checks.{typed_bare_trails}
 use features.closures.checks.{called_said}
 use features.closures.voices.{unwritable_seat}
 use features.externs.resources.{AvraResource, resource_of}
+use features.absence.checks.{maybe_absent_said}
 use features.loops.checks.{unfit_said}
 use features.loops.voices.{unwalked}
 use features.members.checks.{absences_said}
@@ -88,8 +89,10 @@ use items.{
     avra_typing,
     avra_standing,
 }
+use homes.{homes_declared}
 use contracts.{AvraContract, contracted, contracts_of, spelled_member}
 use imports.{module_sources}
+use aliases.{AvraLayers as AliasLayers}
 use layer_index.{
     AvraFaceOutline,
     AvraFacesFrom,
@@ -109,7 +112,7 @@ use features.collected.expand.{
     gathered_types,
     gathered_variants,
 }
-use names.{AVRA_SCOPING, avra_resolved}
+use names.{AVRA_SCOPING, avra_resolved, language_params}
 use own_names.{named_as_values, owner_read, signed_in, unwritten_in}
 use features.select.voices.{SELECT_UNWAITED}
 use layouts.{
@@ -159,6 +162,8 @@ export once fn avra_functions() -> Map<string, AvraFunction> {
             rows: [row("'t?", "'t"), row("Result<'t, 'e>", "'t")],
             refused: untried_type,
         },
+        // what a pattern names a variant of: the value past its absence, else the value
+        "past_absence": AvraFunction { rows: [row("'t?", "'t"), row("'t", "'t")], refused: untried_type },
         "caught": AvraFunction { rows: [row("Result<'t, 'e>", "fn<'e, 't>")], refused: uncaught_type },
         ..gathered_functions(unwalked),
         "handed": AvraFunction {
@@ -536,9 +541,10 @@ impl AvraLayers {
     /// These layers beneath `top`, which answers first.
     fn under(top: AvraDeclaredTypes) -> AvraLayers { layered([top]).over(self) }
 
-    /// These layers as a definition reading only the heads `reads` holds of sees them: no other head is signed.
+    /// These layers as a definition reading only the heads `reads` holds of sees them: no other head is signed, and an alias
+    /// is signed as the type it is.
     fn signing(reads: fn(SyntaxHead) -> bool) -> AvraLayers {
-        self with { walked: Cell.new({}), written: (i, h) -> if reads(h) { self.entry(i, h) } else { self.entry(i, h) with { signature: null, own: null, unwritten: false } } }
+        self with { walked: Cell.new({}), written: (i, h) -> self.signed_entry(i, h, reads(h)) }
     }
 
     /// These layers, then `rest`.
@@ -652,7 +658,7 @@ impl AvraLayers {
             bears: (t) -> t == DYN_HEAD,
             said: avra_said,
             refused: (n) -> self.hides(head(n)),
-            unseen: (h) -> !self.names_type(h),
+            unseen: (h, given) -> !self.names_type(h) || (language_params(h)?.length ?? given) != given,
         }
     }
 
@@ -791,9 +797,10 @@ impl AvraLayers {
         m with { scheme: m.scheme with { ty: m.scheme.ty.mapped_params((at) -> if at < args.length { args[at] } else { null }) } }
     }
 
-    /// The signature the first layer to answer `h` gives the value of that name, else the type of it read as a value: none
-    /// where neither is, nor where a value of the name leaves its type unwritten.
-    fn signature(h: SyntaxHead) -> AvraScheme? { self.answered(h, (e) -> e.signature) ?? if self.any(h, it.unwritten) { null } else { self.answered(h, (e) -> e.own) } }
+    /// The signature the first layer to answer `h` gives the value of that name, else the type of it read as a value — an
+    /// alias's, that of the type it is, over its own parameters: none where neither is, nor where a value of the name leaves
+    /// its type unwritten.
+    fn signature(h: SyntaxHead) -> AvraScheme? { self.answered(h, (e) -> e.signature) ?? if self.any(h, it.unwritten) { null } else { self.answered(h, (e) -> e.own) ?? self.alias_own(h) } }
 
     /// Whether the first layer to answer `name` answers it as unknown.
     fn hides(name: SyntaxHead) -> bool { self.first(name, (e) -> e.hidden || e.signature != null || e.own != null)?.hidden ?? false }
@@ -1165,16 +1172,6 @@ export fn type_marks_of(s: AvraSurface, face: AvraFace) -> AvraTypeMarks {
         must_use: worn(MUST_USE),
         resource: resource_of(s, face),
     }
-}
-
-/// Where each name the file read as `s` declares stands — a type, a fn, a const: its home, the file named where it keeps the
-/// name apart from its module's other files.
-export fn homes_declared(s: AvraSurface) -> List<AvraDeclaredAt> {
-    let home? = s.home else { return [] }
-    [AvraDeclaredAt {
-        name: n!,
-        home: if s.apart.contains(n!) { home } else { home with { file: null } },
-    } for f in s.faces for n in [f.declared.name] if n != null && f.declared.kind.homed()]
 }
 
 /// The homes of each name of `at`.
@@ -1702,7 +1699,8 @@ impl AvraTypedFile {
     fn unsolved() -> List<AvraFault> {
         let typed = self.typed
         [either_said(m) ?? called_said(self, m) ?? AvraFault { at: m.at, voice: clash(m.mismatch) } for m in typed.misses]
-            .concat(absences_said(self, typed.absent.filter(it.name != HEAD_SEAT)))
+            .concat(absences_said(self, typed.absent.filter(it.name != HEAD_SEAT && !it.of.nullable())))
+            .concat(maybe_absent_said(self, typed.absent))
             .concat(headless_said(typed.absent))
             .concat([AvraFault { at: u.at, voice: unfit_said(self, u) } for u in typed.unfit])
             .concat([AvraFault { at: self.argument_at(u.at, u.given) ?? u.at, voice: (avra_relations().get(u.relation)!.voice)(u.type, u.of) } for u in typed.unrelated.distinct_by((u) -> "${u.at} ${u.given ?? -1} ${u.relation}")])

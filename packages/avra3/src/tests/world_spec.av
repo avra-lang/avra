@@ -1,0 +1,83 @@
+// A generator runs while its program is built, and what it answers is kept: one whose code comes to the world is refused,
+// however it comes there, and one that does not is run.
+use generators.{STD_ROOT, tool_run}
+use tested.{standing}
+use @std.avra.features.annotations.generated.{TOOL_ASKS}
+use @std.io.{make_dirs, removed_tree, this_process, write_text}
+use @std.process.{cmd, inherited, tool_at}
+use @std.test.{same}
+use @std.time.{now_ms}
+
+let _ = standing()
+
+/// The module of a generator that lays down what `reads` says, one line of its code.
+fn generator(reads: string) -> string {
+    [
+        "use @std.io.{env, read_text}",
+        "use @std.meta.{Declared, Type, declares, literal}",
+        "use @std.time.{now_ms}",
+        "trait Reads { fn read() -> string }",
+        "type ByEnv = { name: string }",
+        "impl Reads for ByEnv { fn read() -> string { env(self.name) ?? \"none\" } }",
+        "fn held(read: fn(string) -> string?) -> string { read(\"HOLE\") ?? \"none\" }",
+        "fn boxed(r: dyn Reads) -> string { r.read() }",
+        "export fn seen(t: Type) -> Declared {",
+        "    let said = ${reads}",
+        "    let told = \"\${t.name}_seen\"",
+        "    let telling = quote { fn \${told}() -> string { \${literal(said)} } }",
+        "    Declared { made: [declares(told, t.at, telling)] }",
+        "}",
+        "",
+    ]
+        .join("\n")
+}
+
+/// What a check says a program's generator comes to, where it lays down what `reads` says; "0 refused" where it is run.
+fn checked(reads: string) -> string {
+    let root = "/tmp/avra3-world-${this_process()}-${now_ms()}"
+    let _ = make_dirs("${root}/src") catch ""
+    let _ = write_text(
+        "${root}/avra.toml",
+        "[package]\nname = \"p\"\nversion = \"0.0.1\"\n\n[bin]\nname = \"p\"\npath = \"src/main.av\"\n",
+    ) catch ""
+    let _ = write_text("${root}/src/seen.av", generator(reads)) catch ""
+    let _ = write_text(
+        "${root}/src/main.av",
+        "use seen.{seen}\n\n@seen\ntype T = { n: int }\n\nprintln(T_seen())\n",
+    ) catch ""
+    let c = cmd(tool_at("avra3", standing().compiler), ["check", root]) with { env: inherited().with_var(STD_ROOT, standing().std) }
+    let said = match c.outcome() {
+        .Ok(o) -> "${o.out.stdout}${o.out.stderr}",
+        .Err(e) -> e.describe().message,
+    }
+    let _ = removed_tree(root)
+    let at = said.index_of("comes to `")
+    if at < 0 { return if said.contains(" 0 refused") { "0 refused" } else { said } }
+    said.substring(at, said.length).split("\n").first() ?? ""
+}
+
+spec "generators — one that comes to the world" {
+    then "a generator that reads nothing of the world is run" { same(checked("t.name"), "0 refused") }
+    then "one that reads a variable is refused" { same(checked("env(\"HOLE\") ?? \"none\""), "comes to `avra_io_env_set`, by `env`") }
+    then "one that reads it through a fn it holds is refused" { same(checked("held(env)"), "comes to `avra_io_env_set`, by `env`") }
+    then "one that reads it through a trait is refused" {
+        same(
+            checked("boxed(ByEnv { name: \"HOLE\" })"),
+            "comes to `avra_io_env_set`, by `read`, then `env`",
+        )
+    }
+    then "one that reads a file is refused" {
+        same(
+            checked("read_text(\"/none\") catch \"none\""),
+            "comes to `avra_io_open`, by `read_text`, then `read_bytes`",
+        )
+    }
+    then "one that reads the clock is refused" { same(checked("\"\${now_ms()}\""), "comes to `avra_now_ns`, by `now_ms`") }
+}
+
+spec "generators — the environment a tool is run in" {
+    then "holds the file named to it and nothing of its maker's but its memory's ceiling" {
+        let names = tool_run("/t", TOOL_ASKS, "/a").env.names().filter(it != "AVRA_MEM_CEILING_MB")
+        same(names.join(" "), "AVRA_ENGINE_TRACE ${TOOL_ASKS}")
+    }
+}

@@ -67,8 +67,6 @@ extern const char avra_rt_held_avra_fns_given __asm__(AVRA_RT_LABEL(avra_fns_giv
 extern const char avra_rt_held_avra_shape_same __asm__(AVRA_RT_LABEL(avra_shape_same));
 extern const char avra_rt_held_avra_f64_bits __asm__(AVRA_RT_LABEL(avra_f64_bits));
 extern const char avra_rt_held_avra_shape_key __asm__(AVRA_RT_LABEL(avra_shape_key));
-extern const char avra_rt_held_avra_compacted __asm__(AVRA_RT_LABEL(avra_compacted));
-extern const char avra_rt_held_avra_adopted __asm__(AVRA_RT_LABEL(avra_adopted));
 extern const char avra_rt_held_avra_qtrace __asm__(AVRA_RT_LABEL(avra_qtrace));
 extern const char avra_rt_held_avra_census_quiet __asm__(AVRA_RT_LABEL(avra_census_quiet));
 extern const char avra_rt_held_avra_puts __asm__(AVRA_RT_LABEL(avra_puts));
@@ -89,7 +87,6 @@ extern const char avra_rt_held_avra_rc_release4 __asm__(AVRA_RT_LABEL(avra_rc_re
 extern const char avra_rt_held_avra_rc_retain __asm__(AVRA_RT_LABEL(avra_rc_retain));
 extern const char avra_rt_held_avra_array_new __asm__(AVRA_RT_LABEL(avra_array_new));
 extern const char avra_rt_held_avra_array_sized __asm__(AVRA_RT_LABEL(avra_array_sized));
-extern const char avra_rt_held_avra_array_new_words __asm__(AVRA_RT_LABEL(avra_array_new_words));
 extern const char avra_rt_held_avra_array_sized_words __asm__(AVRA_RT_LABEL(avra_array_sized_words));
 extern const char avra_rt_held_avra_array_reserved __asm__(AVRA_RT_LABEL(avra_array_reserved));
 extern const char avra_rt_held_avra_array_reserved_words __asm__(AVRA_RT_LABEL(avra_array_reserved_words));
@@ -179,7 +176,6 @@ extern const char avra_rt_held_avra_map_g_set __asm__(AVRA_RT_LABEL(avra_map_g_s
 extern const char avra_rt_held_avra_map_g_set_owned __asm__(AVRA_RT_LABEL(avra_map_g_set_owned));
 extern const char avra_rt_held_avra_map_g_set_maybe __asm__(AVRA_RT_LABEL(avra_map_g_set_maybe));
 extern const char avra_rt_held_avra_map_g_set_maybe_owned __asm__(AVRA_RT_LABEL(avra_map_g_set_maybe_owned));
-extern const char avra_rt_held_avra_map_g_value_present __asm__(AVRA_RT_LABEL(avra_map_g_value_present));
 extern const char avra_rt_held_avra_map_g_remove __asm__(AVRA_RT_LABEL(avra_map_g_remove));
 extern const char avra_rt_held_avra_map_g_remove_at __asm__(AVRA_RT_LABEL(avra_map_g_remove_at));
 extern const char avra_rt_held_avra_map_g_set_at __asm__(AVRA_RT_LABEL(avra_map_g_set_at));
@@ -189,10 +185,6 @@ extern const char avra_rt_held_avra_map_g_set_at_maybe_owned __asm__(AVRA_RT_LAB
 extern const char avra_rt_held_avra_key_mix __asm__(AVRA_RT_LABEL(avra_key_mix));
 extern const char avra_rt_held_avra_text_key_hash __asm__(AVRA_RT_LABEL(avra_text_key_hash));
 extern const char avra_rt_held_avra_bytes_key_hash __asm__(AVRA_RT_LABEL(avra_bytes_key_hash));
-extern const char avra_rt_held_avra_map_value_present __asm__(AVRA_RT_LABEL(avra_map_value_present));
-extern const char avra_rt_held_avra_map_w_value_present __asm__(AVRA_RT_LABEL(avra_map_w_value_present));
-extern const char avra_rt_held_avra_map_c_value_present __asm__(AVRA_RT_LABEL(avra_map_c_value_present));
-extern const char avra_rt_held_avra_map_p_value_present __asm__(AVRA_RT_LABEL(avra_map_p_value_present));
 extern const char avra_rt_held_avra_map_slot __asm__(AVRA_RT_LABEL(avra_map_slot));
 extern const char avra_rt_held_avra_map_w_slot __asm__(AVRA_RT_LABEL(avra_map_w_slot));
 extern const char avra_rt_held_avra_map_c_slot __asm__(AVRA_RT_LABEL(avra_map_c_slot));
@@ -273,7 +265,6 @@ extern const char avra_rt_held_avra_text_end __asm__(AVRA_RT_LABEL(avra_text_end
 extern const char avra_rt_held_avra_int_and __asm__(AVRA_RT_LABEL(avra_int_and));
 extern const char avra_rt_held_avra_int_or __asm__(AVRA_RT_LABEL(avra_int_or));
 extern const char avra_rt_held_avra_int_xor __asm__(AVRA_RT_LABEL(avra_int_xor));
-extern const char avra_rt_held_avra_int_not __asm__(AVRA_RT_LABEL(avra_int_not));
 extern const char avra_rt_held_avra_int_shl __asm__(AVRA_RT_LABEL(avra_int_shl));
 extern const char avra_rt_held_avra_int_shr __asm__(AVRA_RT_LABEL(avra_int_shr));
 extern const char avra_rt_held_avra_int_add_overflows __asm__(AVRA_RT_LABEL(avra_int_add_overflows));
@@ -297,7 +288,6 @@ extern const char avra_rt_held_avra_array_slice __asm__(AVRA_RT_LABEL(avra_array
 extern const char avra_rt_held_avra_array_slice_reusing __asm__(AVRA_RT_LABEL(avra_array_slice_reusing));
 extern const char avra_rt_held_avra_stride_len __asm__(AVRA_RT_LABEL(avra_stride_len));
 extern const char avra_rt_held_avra_stride_at __asm__(AVRA_RT_LABEL(avra_stride_at));
-extern const char avra_rt_held_avra_stride_last __asm__(AVRA_RT_LABEL(avra_stride_last));
 extern const char avra_rt_held_avra_stride_slice __asm__(AVRA_RT_LABEL(avra_stride_slice));
 extern const char avra_rt_held_avra_stride_slice_reusing __asm__(AVRA_RT_LABEL(avra_stride_slice_reusing));
 extern const char avra_rt_held_avra_str_contains __asm__(AVRA_RT_LABEL(avra_str_contains));
@@ -376,9 +366,7 @@ extern const char avra_rt_held_avra_tasks_release __asm__(AVRA_RT_LABEL(avra_tas
 extern const char avra_rt_held_avra_task_join __asm__(AVRA_RT_LABEL(avra_task_join));
 extern const char avra_rt_held_avra_task_join_caught __asm__(AVRA_RT_LABEL(avra_task_join_caught));
 extern const char avra_rt_held_avra_task_done __asm__(AVRA_RT_LABEL(avra_task_done));
-extern const char avra_rt_held_avra_task_ended __asm__(AVRA_RT_LABEL(avra_task_ended));
 extern const char avra_rt_held_avra_parked_on __asm__(AVRA_RT_LABEL(avra_parked_on));
-extern const char avra_rt_held_avra_fd_parked __asm__(AVRA_RT_LABEL(avra_fd_parked));
 extern const char avra_rt_held_avra_fiber_yield __asm__(AVRA_RT_LABEL(avra_fiber_yield));
 extern const char avra_rt_held_avra_tick_cold __asm__(AVRA_RT_LABEL(avra_tick_cold));
 extern const char avra_rt_held_avra_fiber_sleep __asm__(AVRA_RT_LABEL(avra_fiber_sleep));
@@ -572,8 +560,6 @@ __attribute__((used)) static const void* const avra_rt_held[] = {
     &avra_rt_held_avra_shape_same,
     &avra_rt_held_avra_f64_bits,
     &avra_rt_held_avra_shape_key,
-    &avra_rt_held_avra_compacted,
-    &avra_rt_held_avra_adopted,
     &avra_rt_held_avra_qtrace,
     &avra_rt_held_avra_census_quiet,
     &avra_rt_held_avra_puts,
@@ -594,7 +580,6 @@ __attribute__((used)) static const void* const avra_rt_held[] = {
     &avra_rt_held_avra_rc_retain,
     &avra_rt_held_avra_array_new,
     &avra_rt_held_avra_array_sized,
-    &avra_rt_held_avra_array_new_words,
     &avra_rt_held_avra_array_sized_words,
     &avra_rt_held_avra_array_reserved,
     &avra_rt_held_avra_array_reserved_words,
@@ -684,7 +669,6 @@ __attribute__((used)) static const void* const avra_rt_held[] = {
     &avra_rt_held_avra_map_g_set_owned,
     &avra_rt_held_avra_map_g_set_maybe,
     &avra_rt_held_avra_map_g_set_maybe_owned,
-    &avra_rt_held_avra_map_g_value_present,
     &avra_rt_held_avra_map_g_remove,
     &avra_rt_held_avra_map_g_remove_at,
     &avra_rt_held_avra_map_g_set_at,
@@ -694,10 +678,6 @@ __attribute__((used)) static const void* const avra_rt_held[] = {
     &avra_rt_held_avra_key_mix,
     &avra_rt_held_avra_text_key_hash,
     &avra_rt_held_avra_bytes_key_hash,
-    &avra_rt_held_avra_map_value_present,
-    &avra_rt_held_avra_map_w_value_present,
-    &avra_rt_held_avra_map_c_value_present,
-    &avra_rt_held_avra_map_p_value_present,
     &avra_rt_held_avra_map_slot,
     &avra_rt_held_avra_map_w_slot,
     &avra_rt_held_avra_map_c_slot,
@@ -778,7 +758,6 @@ __attribute__((used)) static const void* const avra_rt_held[] = {
     &avra_rt_held_avra_int_and,
     &avra_rt_held_avra_int_or,
     &avra_rt_held_avra_int_xor,
-    &avra_rt_held_avra_int_not,
     &avra_rt_held_avra_int_shl,
     &avra_rt_held_avra_int_shr,
     &avra_rt_held_avra_int_add_overflows,
@@ -802,7 +781,6 @@ __attribute__((used)) static const void* const avra_rt_held[] = {
     &avra_rt_held_avra_array_slice_reusing,
     &avra_rt_held_avra_stride_len,
     &avra_rt_held_avra_stride_at,
-    &avra_rt_held_avra_stride_last,
     &avra_rt_held_avra_stride_slice,
     &avra_rt_held_avra_stride_slice_reusing,
     &avra_rt_held_avra_str_contains,
@@ -881,9 +859,7 @@ __attribute__((used)) static const void* const avra_rt_held[] = {
     &avra_rt_held_avra_task_join,
     &avra_rt_held_avra_task_join_caught,
     &avra_rt_held_avra_task_done,
-    &avra_rt_held_avra_task_ended,
     &avra_rt_held_avra_parked_on,
-    &avra_rt_held_avra_fd_parked,
     &avra_rt_held_avra_fiber_yield,
     &avra_rt_held_avra_tick_cold,
     &avra_rt_held_avra_fiber_sleep,
@@ -1083,10 +1059,6 @@ _Static_assert(__builtin_types_compatible_p(__typeof__(avra_f64_bits(AVRA_RT_F64
     "avra_f64_bits: its row answers i64, so its C body answers int64_t");
 _Static_assert(__builtin_types_compatible_p(__typeof__(avra_shape_key(AVRA_RT_PTR)), int64_t),
     "avra_shape_key: its row answers i64, so its C body answers int64_t");
-_Static_assert(__builtin_classify_type(avra_compacted(AVRA_RT_PTR)) == AVRA_RT_POINTER,
-    "avra_compacted: its row answers ptr, so its C body answers a pointer");
-_Static_assert(__builtin_classify_type(avra_adopted(AVRA_RT_PTR)) == AVRA_RT_POINTER,
-    "avra_adopted: its row answers ptr, so its C body answers a pointer");
 _Static_assert(__builtin_types_compatible_p(__typeof__(avra_qtrace(AVRA_RT_PTR)), void),
     "avra_qtrace: its row answers void, so its C body answers void");
 _Static_assert(__builtin_types_compatible_p(__typeof__(avra_census_quiet(AVRA_RT_I64)), void),
@@ -1127,8 +1099,6 @@ _Static_assert(__builtin_classify_type(avra_array_new()) == AVRA_RT_POINTER,
     "avra_array_new: its row answers ptr, so its C body answers a pointer");
 _Static_assert(__builtin_classify_type(avra_array_sized(AVRA_RT_I64)) == AVRA_RT_POINTER,
     "avra_array_sized: its row answers ptr, so its C body answers a pointer");
-_Static_assert(__builtin_classify_type(avra_array_new_words()) == AVRA_RT_POINTER,
-    "avra_array_new_words: its row answers ptr, so its C body answers a pointer");
 _Static_assert(__builtin_classify_type(avra_array_sized_words(AVRA_RT_I64)) == AVRA_RT_POINTER,
     "avra_array_sized_words: its row answers ptr, so its C body answers a pointer");
 _Static_assert(__builtin_classify_type(avra_array_reserved(AVRA_RT_I64)) == AVRA_RT_POINTER,
@@ -1307,8 +1277,6 @@ _Static_assert(__builtin_types_compatible_p(__typeof__(avra_map_g_set_maybe(AVRA
     "avra_map_g_set_maybe: its row answers void, so its C body answers void");
 _Static_assert(__builtin_types_compatible_p(__typeof__(avra_map_g_set_maybe_owned(AVRA_RT_PTR, AVRA_RT_PTR, AVRA_RT_I64, AVRA_RT_PTR)), void),
     "avra_map_g_set_maybe_owned: its row answers void, so its C body answers void");
-_Static_assert(__builtin_types_compatible_p(__typeof__(avra_map_g_value_present(AVRA_RT_PTR, AVRA_RT_PTR)), int64_t),
-    "avra_map_g_value_present: its row answers i64, so its C body answers int64_t");
 _Static_assert(__builtin_types_compatible_p(__typeof__(avra_map_g_remove(AVRA_RT_PTR, AVRA_RT_PTR)), void),
     "avra_map_g_remove: its row answers void, so its C body answers void");
 _Static_assert(__builtin_types_compatible_p(__typeof__(avra_map_g_remove_at(AVRA_RT_PTR, AVRA_RT_PTR, AVRA_RT_I64)), void),
@@ -1327,14 +1295,6 @@ _Static_assert(__builtin_types_compatible_p(__typeof__(avra_text_key_hash(AVRA_R
     "avra_text_key_hash: its row answers i64, so its C body answers int64_t");
 _Static_assert(__builtin_types_compatible_p(__typeof__(avra_bytes_key_hash(AVRA_RT_PTR)), int64_t),
     "avra_bytes_key_hash: its row answers i64, so its C body answers int64_t");
-_Static_assert(__builtin_types_compatible_p(__typeof__(avra_map_value_present(AVRA_RT_PTR, AVRA_RT_PTR)), int64_t),
-    "avra_map_value_present: its row answers i64, so its C body answers int64_t");
-_Static_assert(__builtin_types_compatible_p(__typeof__(avra_map_w_value_present(AVRA_RT_PTR, AVRA_RT_I64)), int64_t),
-    "avra_map_w_value_present: its row answers i64, so its C body answers int64_t");
-_Static_assert(__builtin_types_compatible_p(__typeof__(avra_map_c_value_present(AVRA_RT_PTR, AVRA_RT_I64)), int64_t),
-    "avra_map_c_value_present: its row answers i64, so its C body answers int64_t");
-_Static_assert(__builtin_types_compatible_p(__typeof__(avra_map_p_value_present(AVRA_RT_PTR, AVRA_RT_I64)), int64_t),
-    "avra_map_p_value_present: its row answers i64, so its C body answers int64_t");
 _Static_assert(__builtin_types_compatible_p(__typeof__(avra_map_slot(AVRA_RT_PTR, AVRA_RT_PTR)), int64_t),
     "avra_map_slot: its row answers i64, so its C body answers int64_t");
 _Static_assert(__builtin_types_compatible_p(__typeof__(avra_map_w_slot(AVRA_RT_PTR, AVRA_RT_I64)), int64_t),
@@ -1495,8 +1455,6 @@ _Static_assert(__builtin_types_compatible_p(__typeof__(avra_int_or(AVRA_RT_I64, 
     "avra_int_or: its row answers i64, so its C body answers int64_t");
 _Static_assert(__builtin_types_compatible_p(__typeof__(avra_int_xor(AVRA_RT_I64, AVRA_RT_I64)), int64_t),
     "avra_int_xor: its row answers i64, so its C body answers int64_t");
-_Static_assert(__builtin_types_compatible_p(__typeof__(avra_int_not(AVRA_RT_I64)), int64_t),
-    "avra_int_not: its row answers i64, so its C body answers int64_t");
 _Static_assert(__builtin_types_compatible_p(__typeof__(avra_int_shl(AVRA_RT_I64, AVRA_RT_I64)), int64_t),
     "avra_int_shl: its row answers i64, so its C body answers int64_t");
 _Static_assert(__builtin_types_compatible_p(__typeof__(avra_int_shr(AVRA_RT_I64, AVRA_RT_I64)), int64_t),
@@ -1543,8 +1501,6 @@ _Static_assert(__builtin_types_compatible_p(__typeof__(avra_stride_len(AVRA_RT_P
     "avra_stride_len: its row answers i64, so its C body answers int64_t");
 _Static_assert(__builtin_types_compatible_p(__typeof__(avra_stride_at(AVRA_RT_PTR, AVRA_RT_I64, AVRA_RT_I64)), int64_t),
     "avra_stride_at: its row answers i64, so its C body answers int64_t");
-_Static_assert(__builtin_types_compatible_p(__typeof__(avra_stride_last(AVRA_RT_PTR, AVRA_RT_I64)), int64_t),
-    "avra_stride_last: its row answers i64, so its C body answers int64_t");
 _Static_assert(__builtin_classify_type(avra_stride_slice(AVRA_RT_PTR, AVRA_RT_I64, AVRA_RT_I64, AVRA_RT_I64)) == AVRA_RT_POINTER,
     "avra_stride_slice: its row answers ptr, so its C body answers a pointer");
 _Static_assert(__builtin_classify_type(avra_stride_slice_reusing(AVRA_RT_PTR, AVRA_RT_I64, AVRA_RT_I64, AVRA_RT_I64)) == AVRA_RT_POINTER,
@@ -1693,7 +1649,7 @@ _Static_assert(__builtin_types_compatible_p(__typeof__(avra_tasks_push(AVRA_RT_P
     "avra_tasks_push: its row answers void, so its C body answers void");
 _Static_assert(__builtin_types_compatible_p(__typeof__(avra_task_settle_all(AVRA_RT_PTR)), void),
     "avra_task_settle_all: its row answers void, so its C body answers void");
-_Static_assert(__builtin_types_compatible_p(__typeof__(avra_tasks_release(AVRA_RT_PTR)), void),
+_Static_assert(__builtin_types_compatible_p(__typeof__(avra_tasks_release(AVRA_RT_PTR, AVRA_RT_I64)), void),
     "avra_tasks_release: its row answers void, so its C body answers void");
 _Static_assert(__builtin_classify_type(avra_task_join(AVRA_RT_PTR)) == AVRA_RT_POINTER,
     "avra_task_join: its row answers ptr, so its C body answers a pointer");
@@ -1701,12 +1657,8 @@ _Static_assert(__builtin_classify_type(avra_task_join_caught(AVRA_RT_PTR)) == AV
     "avra_task_join_caught: its row answers ptr, so its C body answers a pointer");
 _Static_assert(__builtin_types_compatible_p(__typeof__(avra_task_done(AVRA_RT_PTR)), int64_t),
     "avra_task_done: its row answers i64, so its C body answers int64_t");
-_Static_assert(__builtin_types_compatible_p(__typeof__(avra_task_ended(AVRA_RT_PTR)), int64_t),
-    "avra_task_ended: its row answers i64, so its C body answers int64_t");
 _Static_assert(__builtin_types_compatible_p(__typeof__(avra_parked_on(AVRA_RT_PTR)), int64_t),
     "avra_parked_on: its row answers i64, so its C body answers int64_t");
-_Static_assert(__builtin_types_compatible_p(__typeof__(avra_fd_parked(AVRA_RT_I64, AVRA_RT_I64)), int64_t),
-    "avra_fd_parked: its row answers i64, so its C body answers int64_t");
 _Static_assert(__builtin_types_compatible_p(__typeof__(avra_fiber_yield()), void),
     "avra_fiber_yield: its row answers void, so its C body answers void");
 _Static_assert(__builtin_types_compatible_p(__typeof__(avra_tick_cold()), void),
