@@ -1,29 +1,17 @@
 //! A RUNNER, REACHED: ssh over a peer-to-peer pipe whose address both sides work out from one key, kept open between
 //! commands. `host/there.sh` is what answers at the other end.
-use @std.io.{
-    env,
-    exists,
-    list_dir,
-    make_dirs,
-    open_beneath,
-    read_text,
-    remove,
-    removed_tree,
-    renamed,
-    text_at,
-    touch,
-    write_text,
-}
-use @std.path.{dir_of, joined_path}
+use @std.io.{cleared, env, exists, list_dir, open_beneath, read_text, text_at, touch, write_text}
+use @std.path.{joined_path}
 use @std.process.{Command, Exit}
 use @std.text.{parse_int}
-use @std.time.{Duration, ms, now_ms, now_ns, secs, sleep, wall_secs}
-use commands.children.{bounded, bounded_pipeline_run}
+use @std.time.{Duration, ms, now_ms, secs, sleep, wall_secs}
+use commands.children.{bounded, bounded_pipeline_run, ended_well}
 use commands.steps.{printed, run_of, stage_cause}
 use remote.github.{RemoteName}
 use remote.net.{config, ready, shared, socket}
 use remote.room.{RemoteRoom}
 use runs.commit.{WispCommit}
+use runs.unkept.{gone, kept_or_told, not_kept}
 use remote.quiet.{hushed}
 use remote.wire.{RemoteExit, RemoteLaneId, RemotePlace, RemoteStatus, RemoteToken, RemoteTreeId}
 
@@ -273,20 +261,21 @@ impl Runner {
     /// `sent` kept as what it holds of `lane`.
     fn keeps(lane: RemoteLaneId, sent: RemoteSent) -> Result<string, string> {
         let at = self.sent_at(lane)
-        let _ = make_dirs(dir_of(at))
         let _ = kept(at, [sent.tree.of].concat(sent.files).join("\n"))?
-        let _ = touch(at)
+        // one whose time stays the old is let go of early, and all is sent
+        let _ = touch(at) catch _ -> ""
         .Ok(at)
     }
 
     /// What was last sent to it for `lane` is no longer trusted, so the runner itself is asked what it holds.
-    fn unsent(lane: RemoteLaneId) { let _ = removed_tree(self.sent_at(lane)) }
+    fn unsent(lane: RemoteLaneId) -> Result<bool, string> { gone(self.sent_at(lane)) }
 
     /// What was last sent to it for `lane`, if anything was.
     fn sent(lane: RemoteLaneId) -> RemoteSent? {
         let at = self.sent_at(lane)
         let was? = text_at(at) else { return null }
-        let _ = touch(at)
+        // one whose time stays the old is let go of early, and all is sent
+        let _ = touch(at) catch _ -> ""
         let lines = was.split("\n")
         let id? = lines.first() else { return null }
         RemoteSent { tree: RemoteTreeId(id), files: lines.drop(1) }
@@ -306,7 +295,7 @@ impl Runner {
         let dir = joined_path(home, "sent")
         for name in list_dir(dir) catch [] {
             if name == lane.of || name.starts_with("${lane.of}.") {
-                let _ = removed_tree(joined_path(dir, name))
+                cleared(joined_path(dir, name))
             }
         }
     }
@@ -334,8 +323,8 @@ impl Runner {
                 if s != null && s! > newest { newest = s! }
             }
             if newest >= 0 && now - newest > SENT_STALE_SECS {
-                let _ = removed_tree(record)
-                let _ = removed_tree(change)
+                cleared(record)
+                cleared(change)
             }
         }
     }
@@ -422,7 +411,9 @@ impl Runner {
 
     /// Its address made again at the next ask, since nothing answered at it.
     fn address_doubted() {
-        let _ = remove(self.file("ticket"))
+        let _ = gone(self.file("ticket")) catch why -> not_kept(
+            "a new address of ${self.name.of}: ${why}",
+        )
         addresses().set({})
     }
 
@@ -434,14 +425,11 @@ impl Runner {
         let cache = self.file("ticket")
         let hit = cached_ticket(secret, text(cache) catch "")
         if hit != null { return .Ok(hit!) }
-        let _ = remove(cache)
         let pipe = run_of("dumbpipe", ["generate-ticket"]) catch {
             fail "no `dumbpipe` here, which reaches a runner: brew install dumbpipe"
         }
         let ticket = (printed(pipe.hidden_var("IROH_SECRET", secret))?).trim()
-        let draft = "${cache}.${now_ns()}"
-        let _ = kept(draft, "${secret}\n${ticket}")
-        let _ = renamed(draft, cache)
+        let _ = kept_or_told(cache, "${secret}\n${ticket}")
         .Ok(ticket)
     }
 
@@ -452,8 +440,7 @@ impl Runner {
 /// Whether a command ran and ended well. The connection ssh leaves open behind it holds its streams, and is not waited for.
 fn passed(c: Result<Command, string>) -> bool {
     let c = c catch { return false }
-    let o = bounded(c with { drain_grace: ms(0), timeout: secs(5) }) catch { return false }
-    o.exit is .Clean
+    ended_well(.Ok(c with { drain_grace: ms(0), timeout: secs(5) }))
 }
 
 /// Each runner's address as this driver worked it out, by its name.
@@ -493,7 +480,10 @@ fn text(path: string) -> Result<string, string> { match read_text(path) { .Ok(t)
 /// `text` kept at `path`, left as it is where it says that already.
 export fn kept(path: string, said: string) -> Result<string, string> {
     if text_at(path) == said { return .Ok(path) }
-    match write_text(path, said) { .Ok(_) -> .Ok(path), .Err(e) -> .Err(e.describe().message) }
+    match write_text(path, said, makes_dirs: true) {
+        .Ok(_) -> .Ok(path),
+        .Err(e) -> .Err(e.describe().message),
+    }
 }
 
 /// What a runner says of a lane it holds no tree of.

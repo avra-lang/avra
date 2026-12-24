@@ -4,14 +4,13 @@
 use @std.hash.{blake3_hex}
 use @std.io.{
     append_bytes,
+    cleared,
     exists,
     is_file,
     list_dir,
     make_dirs,
     read_bytes,
     remove,
-    removed_tree,
-    renamed,
     text_at,
     write_text,
 }
@@ -22,7 +21,7 @@ use @std.text.{from_base64, pad_right, parse_int}
 use @std.task.{Signals, signals}
 use @std.time.{duration_text, ms, now_ms, now_ns, secs, sleep}
 use @std.toml.{parse_toml, toml_text}
-use commands.children.{bounded, room_for}
+use commands.children.{bounded, ended_well, room_for}
 use commands.steps.{git_said, git_said_over, printed, run_of, tenths}
 use remote.avra2.{fresh_prefix_for, published_identity}
 use remote.copies.{copies_cleared, copies_root}
@@ -82,7 +81,7 @@ use remote.trunk.{TRUNK, TrunkFollow, engine_edits}
 use runs.commit.{WispCommit, WispTree, compiler_kept_path}
 use runs.peak.{PEAKED, holder_told, is_peak, peaks_in, peaks_told}
 use runs.store.{machine_store_dir}
-use runs.unkept.{added_or_told, kept_or_told, worded}
+use runs.unkept.{added_or_told, kept_or_told, not_kept, worded}
 use runs.verdict.{
     SpecLog,
     SpecRun,
@@ -784,8 +783,7 @@ impl RemoteRound {
         if !self.compile_only && !silent.is_empty() {
             fail "the trunk's own run of ${silent[0].file} said nothing, so it judges nothing: ${silent[0].log}"
         }
-        let _ = make_dirs(dir_of(path))
-        let _ = write_text(path, together(kept, over.log()).of) catch { fail "${path} could not be written" }
+        let _ = write_text(path, together(kept, over.log()).of, makes_dirs: true) catch { fail "${path} could not be written" }
         if self.verbose { println("  the trunk's own, kept: ${path}") }
         .Ok(before.concat(over.done.get()))
     }
@@ -1139,7 +1137,7 @@ impl RemoteRound {
         if self.builds_in_place() {
             let build = cmd(tool_at("sh", "/bin/sh"), ["-c", tree_build(self.run_token())]) with { env: env, cwd: self.lane.root, timeout: secs(OWN_SECS) }
             let _ = printed(build) catch why -> {
-                let _ = removed_tree(store)
+                cleared(store)
                 fail "this tree's own avra3 did not build here:\n${why}"
             }
         }
@@ -1185,7 +1183,7 @@ impl RemoteRound {
                     "here",
                 )
         }
-        let _ = removed_tree(store)
+        cleared(store)
         self.judged()
     }
 
@@ -1195,7 +1193,7 @@ impl RemoteRound {
         if exists(own) { return .Ok(own) }
         let mains = joined_path(main_checkout()?, "build/avra2")
         if !exists(mains) { fail "no build/avra2 stands here or in the main checkout" }
-        let _ = make_dirs(dir_of(own))
+        let _ = make_dirs(dir_of(own)) catch _ -> ""
         let _ = printed(run_of("cp", [mains, own])?)?
         .Ok(own)
     }
@@ -1213,7 +1211,6 @@ impl RemoteRound {
     /// it should take.
     fn record_timings() {
         let path = timing_path()
-        let _ = make_dirs(dir_of(path))
         mut measured = parsed_timings(text_at(path) ?? "")
         // one that took far longer than it did waited for something of its runner's, and is not what it takes
         for file, told in self.told_of.get() {
@@ -1234,9 +1231,7 @@ impl RemoteRound {
         let first = first_learnt(measured.get(begun), self.firsts.get().values())
         if first != null { measured.set(begun, first!) }
         for file in self.crowded.get() { measured.set(alone_key(self.package.of, file, self.judge.word()), 1) }
-        let next = "${path}.next.${now_ns()}"
-        let _ = write_text(next, ["${k}\t${v}" for k, v in measured].join("\n") + "\n")
-        let _ = renamed(next, path)
+        let _ = kept_or_told(path, ["${k}\t${v}" for k, v in measured].join("\n") + "\n")
     }
 
     /// One run's line, whether it is the first or a whole one, said where verbose.
@@ -1278,8 +1273,7 @@ impl RemoteRound {
         let path = self.log_path()
         let at = joined_path(self.lane.root, path)
         let log = self.log()
-        let _ = make_dirs(dir_of(at))
-        let _ = write_text(at, log.of) catch { fail "${at} could not be written" }
+        let _ = write_text(at, log.of, makes_dirs: true) catch { fail "${at} could not be written" }
         if self.verbose { println("\n  all of it: ${path}") }
         if self.compile_only { return .Ok(counted(done)) }
         if self.beside.is_empty() { return summed(done) }
@@ -1366,7 +1360,7 @@ impl RemoteRound {
     /// The key's lock in the official store, taken or not; one whose recorded process is gone or older than a build is dropped.
     fn take_build_lock(key: string) -> bool {
         let lock = "${self.store_dir(key)}.lock"
-        let _ = make_dirs(dir_of(lock))
+        let _ = make_dirs(dir_of(lock)) catch _ -> ""
         match run_of("sh", ["-c", lock_take_script(lock, OWN_SECS + 120)]) {
             .Ok(c) -> match bounded(c) { .Ok(o) -> o.out.stdout.trim() == "yes", .Err(_) -> false },
             .Err(_) -> false,
@@ -1377,7 +1371,7 @@ impl RemoteRound {
     fn drop_build_lock(key: string) {
         self.elected.set(false)
         let lock = "${self.store_dir(key)}.lock"
-        if run_of("sh", ["-c", lock_drop_script(lock)]) is .Ok(c) { let _ = bounded(c) }
+        let _ = ended_well(run_of("sh", ["-c", lock_drop_script(lock)]))
     }
 
     /// Where on `runner` the round's compiler stands once installed.
@@ -1413,8 +1407,7 @@ impl RemoteRound {
     fn names_holder(runner: Runner, key: string) -> Result<bool, string> {
         let at = self.holder_path(key)
         if holders_at(at).contains(runner.name) { return .Ok(true) }
-        let _ = make_dirs(dir_of(at))
-        let _ = append_bytes(at, "${runner.name.of}\n".bytes()) catch { fail "the runner that holds the built avra3 of ${key} could not be named here" }
+        let _ = append_bytes(at, "${runner.name.of}\n".bytes(), makes_dirs: true) catch { fail "the runner that holds the built avra3 of ${key} could not be named here" }
         .Ok(true)
     }
 
@@ -1573,7 +1566,7 @@ impl RemoteRound {
 
     /// The elected builder stopped without a build: keep its reason for the next waiter, drop the lock, and say it.
     fn builder_stopped(key: string, why: string) -> Result<bool, string> {
-        match write_text(self.stopped_path(key), "${why.trim()}\n") { .Ok(_) -> {}, .Err(_) -> {} }
+        let _ = kept_or_told(self.stopped_path(key), "${why.trim()}\n")
         self.drop_build_lock(key)
         fail why
     }
@@ -1592,7 +1585,7 @@ impl RemoteRound {
             .worked_line(job with { token: self.token, store: self.store }, line, ended)
         while !ended.get() {
             if exists(self.holder_path(key)) {
-                let _ = self.handed(runner, key)
+                let _ = self.handed(runner, key) catch _ -> false
                 break
             }
             sleep(ms(300))
@@ -1602,7 +1595,7 @@ impl RemoteRound {
 
     /// `line` run by `job` to its end, and that marked.
     fn worked_line(job: RemoteJob, line: string, ended: Cell<bool>) {
-        let _ = job.ran(".", line, self.room, RemoteEars.Log)
+        let _ = job.ran(".", line, self.room, RemoteEars.Log) catch _ -> null
         ended.set(true)
     }
 
@@ -1692,7 +1685,10 @@ impl RemoteRound {
             if !again.is_empty() { runner.said(again) }
             let in_place = self.builds_in_place()
             // the others look for a place from now on: none of them has the one runner the build could have
-            let _ = write_text(self.seated_path(key), runner.name.of)
+            let _ = write_text(self.seated_path(key), runner.name.of) catch e -> {
+                let _ = not_kept(e.describe().message)
+                ""
+            }
             self.clear_stopped(key)
             let job = match RemoteJob.on(runner, self.lane) {
                 .Ok(j) -> j with { token: self.token, store: self.store },
@@ -2164,7 +2160,8 @@ export fn line_judged(
             let shared = first with { files: [], line: line, taken: taken, most: runners, retries: retries, own: own, progress: false, trunk: null, follow: TrunkFollow { behind: true } }
             let round = shared with { store: line_store(shared) }
             let handing = spawn answers_handed(round)
-            let _ = (round with { plan: round.planned(runners) }).manned(runners)
+            // how it ended stands in the line
+            let _ = (round with { plan: round.planned(runners) }).manned(runners) catch why -> why
             handing.cancel()
             let _ = handing.await catch _c -> 0
         },

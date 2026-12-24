@@ -7,12 +7,13 @@
 //! A record names a process by its pid, its start time and its command; the reaper signals one only while all three still
 //! match, so a pid reused after the proxy ended is never killed. Each proxy removes its own records when it ends.
 use @std.hash.{blake3_hex}
-use @std.io.{env, is_dir, is_file, make_dirs, renamed, text_at, this_process, write_text}
+use @std.io.{env, is_dir, is_file, text_at, this_process}
 use @std.path.{joined_path}
 use @std.process.{Child, Ready, Stdin, Streams, cmd, inherited, tool_at}
 use @std.text.{parse_int}
 use @std.time.{ms, now_ns}
 use remote.wait.{detached, wake_log}
+use runs.unkept.{kept_or_told}
 
 /// The shell functions that record a process by its pid, start time and command, and say whether a recorded process
 /// still has all three: the one identity rule the reaper, the proxy and the build lock read.
@@ -137,16 +138,14 @@ export fn reaper_script(dir: string, driver: int) -> string {
 
 /// This driver's own directory's scripts, written there (the directory made again where it was removed).
 fn scripts(dir: string, driver: int) {
-    let _ = make_dirs(dir)
-    let _ = write_text(joined_path(dir, "pipe.sh"), pipe_script(dir))
-    let _ = write_text(joined_path(dir, "reaper.sh"), reaper_script(dir, driver))
+    let _ = kept_or_told(joined_path(dir, "pipe.sh"), pipe_script(dir))
+    let _ = kept_or_told(joined_path(dir, "reaper.sh"), reaper_script(dir, driver))
 }
 
 /// This driver's own directory, made once with its pipe and reaper scripts.
 once fn where() -> Cell<string> {
     let home = env("HOME") ?? "/tmp"
     let root = joined_path(home, ".avra/warm/drivers")
-    let _ = make_dirs(root)
     let dir = joined_path(root, "${now_ns()}-${this_process()}")
     scripts(dir, this_process())
     Cell.new(dir)
@@ -184,7 +183,7 @@ export fn ensure() { let _ = ready() }
 
 /// This driver's word that it asks for `lane`, by which a cancel of the lane finds it, and the log it is waited on by.
 export fn asks_for(lane: string) {
-    let _ = write_text(joined_path(ready(), "lane"), lane)
+    let _ = kept_or_told(joined_path(ready(), "lane"), lane)
     if detached() { called(run_called(wake_log())) }
 }
 
@@ -192,7 +191,7 @@ export fn asks_for(lane: string) {
 export fn called(name: string) {
     let names = joined_path(ready(), "names")
     let known = text_at(names) ?? ""
-    if !known.split("\n").contains(name) { let _ = write_text(names, "${known}${name}\n") }
+    if !known.split("\n").contains(name) { let _ = kept_or_told(names, "${known}${name}\n") }
 }
 
 /// The name of the run `target` tells of: itself, or where its log or its directory stands.
@@ -244,14 +243,9 @@ const IDLE_SECS = 120
 /// changes nothing.
 once fn masters() -> string {
     let dir = joined_path(env("HOME") ?? "/tmp", ".avra/warm/masters")
-    let _ = make_dirs(dir)
     let pipe = joined_path(dir, "pipe.sh")
     let script = pipe_script(dir)
-    if text_at(pipe) != script {
-        let next = "${pipe}.${now_ns()}"
-        let _ = write_text(next, script)
-        let _ = renamed(next, pipe)
-    }
+    if text_at(pipe) != script { let _ = kept_or_told(pipe, script) }
     dir
 }
 

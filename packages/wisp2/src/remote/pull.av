@@ -1,12 +1,13 @@
 //! THE QUEUE A HELD RUNNER PULLS FROM: a lane writes a request under `warmq/` on origin with git's own protocol, the
 //! runner's boot loop reads it, reserves a place and writes its name under `warmc/`. No GitHub API call is made here.
-use @std.io.{env, exists, make_dirs, removed_tree, renamed}
+use @std.io.{cleared, env, exists, make_dirs, renamed}
 use @std.path.{dir_of, joined_path}
 use @std.time.{ms, now_ms, now_ns, sleep}
-use commands.children.{bounded}
+use commands.children.{bounded, ended_well}
 use commands.steps.{git_said_over, git_told_over, printed, run_of, tree_root}
 use remote.room.{RemoteRoom}
 use remote.wire.{RemoteLaneId, RemoteToken}
+use runs.unkept.{gone}
 
 /// Where a lane asks for a place, and where a runner says it took it.
 const REQUEST = "warmq"
@@ -25,8 +26,11 @@ export fn queue_at(at: string, root: string) -> Result<string, string> {
     let _ = git_told_over(made, ["config", "remote.origin.url", url])?
     if !helper.is_empty() { let _ = git_told_over(made, ["config", "credential.helper", helper])? }
     // the one before is of another origin; one that another made meanwhile is as good
-    if exists(at) && (git_said_over(at, ["config", "remote.origin.url"]) ?? "") != url { let _ = removed_tree(at) }
-    if renamed(made, at) is .Err { let _ = removed_tree(made) }
+    if exists(at) && (git_said_over(at, ["config", "remote.origin.url"]) ?? "") != url { gone(at)? }
+    if renamed(made, at) is .Err {
+        cleared(made)
+        if !exists(joined_path(at, "HEAD")) { fail "${at} could not be put in its place" }
+    }
     .Ok(at)
 }
 
@@ -43,12 +47,7 @@ export fn queue_root() -> Result<string, string> {
 once fn queue_known() -> Cell<string> { Cell.new("") }
 
 /// `words` of git at `root` run and their outcome dropped.
-fn quietly(root: string, words: List<string>) {
-    match run_of("git", ["-C", root].concat(words)) {
-        .Ok(c) -> { let _ = bounded(c) },
-        .Err(_) -> { let _ = 0 },
-    }
-}
+export fn quietly(root: string, words: List<string>) { let _ = ended_well(run_of("git", ["-C", root].concat(words))) }
 
 /// The ref a lane's request `ask` stands at.
 export fn request_ref(lane: RemoteLaneId, room: RemoteRoom, token: RemoteToken, ask: string) -> string {

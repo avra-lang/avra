@@ -223,6 +223,24 @@ fn tool_face_names(face: AvraFace) -> List<string> {
     out.distinct()
 }
 
+/// Every step `start` leads to, each once. What a module's items lead to is the module's to say, for all of them a round
+/// comes to at once: a walk reads an answer a module, never one an item.
+fn tool_walked(start: List<AvraToolStep>) -> List<AvraToolStep> {
+    mut seen: Map<AvraToolStep, bool> = {}
+    mut fresh = start
+    while !fresh.is_empty() {
+        let found: Cell<List<AvraToolStep>> = Cell.new([])
+        for steps in fresh.grouped_by(it.asked_of()?.key() ?? "").values() {
+            let module = steps[0].asked_of()
+            let led = if module == null { steps.flat_map(it.next()) } else { module!.tool_led(steps) }
+            for s in steps { seen.set(s, true) }
+            for s in led { if module != null && s.asked_of() == module { seen.set(s, true) } else { found.push(s) } }
+        }
+        fresh = found.get().distinct().filter((s) -> !seen.has(s))
+    }
+    seen.keys()
+}
+
 impl AvraImport {
     /// What it wants, written in the package `package`: each name it takes, or the whole module where it names none.
     fn tool_steps(package: string) -> List<AvraToolStep> {
@@ -233,8 +251,8 @@ impl AvraImport {
 }
 
 impl AvraToolStep {
-    /// The steps it leads to: an item, to what its words name in its own module and the prelude, and to the whole
-    /// directory its file stands in.
+    /// The steps it leads to: a module taken whole, to its imports, the directories its files stand in and what they name of
+    /// the prelude; an item, to all it leads to within its module.
     fn next() -> List<AvraToolStep> {
         match self {
             .Read(m) -> m.tool_imports(),
@@ -244,11 +262,13 @@ impl AvraToolStep {
                         .files()
                         .flat_map((f) -> m.tool_directory(f).concat(tool_prelude_reads(m.package, f))),
                 ),
-            .Named(m, n) -> [AvraToolStep.Read(m)].concat(m.tool_named_at(n) ?? []),
-            .Item(m, at) -> {
-                m.tool_directory(at.file).concat(m.tool_item_reads_at(at.file, at.item)!)
-            },
+            .Named(m, _) or .Item(m, _) -> m.tool_led([self]),
         }
+    }
+
+    /// The module it asks an item of; none where it reads the module or takes it whole.
+    fn asked_of() -> AvraModulePath? {
+        match self { .Named(m, _) -> m, .Item(m, _) -> m, .Read(_) or .Whole(_) -> null }
     }
 
     /// What it takes of each file it reads.
@@ -382,13 +402,39 @@ impl AvraModulePath {
         let companions = [AvraToolStep.Whole(c) for m in self.tool_modules() for c in m.owner().companion_reach()]
         let own = [s for i in read_tree(parsed(calls_program([]))).items for u in [i.face.import] if u != null for s in u!.tool_steps("")]
         let start = [AvraToolStep.Whole(self), AvraToolStep.Read(root_module(PRELUDE))]
-        walked(start.concat(companions).concat(own), (s) -> s.next())
-            .keys()
+        tool_walked(start.concat(companions).concat(own).distinct())
             .flat_map((s) -> s.takes())
             .grouped_by(it.file.shown())
             .values()
             .map(taken_together)
             .sorted_by((a, b) -> text_before(a.file.shown(), b.file.shown()))
+    }
+
+    /// What the steps `from` lead to, each of an item of it: every item of it they reach, by what each names in it and in the
+    /// prelude, the whole directory its file stands in, and each step that leaves it, which is not followed. A thing put
+    /// beside others in it has this worked out again, and moves the answer only where one of these reaches it.
+    @question
+    @whole("the items of a module lead to one another, so what several of them lead to is one walk")
+    fn tool_led(from: List<AvraToolStep>) -> List<AvraToolStep> {
+        let names = self.tool_names()
+        walked(
+            from,
+            (s) -> match s {
+                .Named(m, n) -> if m == self {
+                    [AvraToolStep.Read(self)]
+                        .concat([AvraToolStep.Item(self, at) for at in names.get(n) ?? []])
+                } else {
+                    []
+                },
+                .Item(m, at) -> if m == self {
+                    self.tool_directory(at.file).concat(self.tool_item_reads(at.file).get(at.item)!)
+                } else {
+                    []
+                },
+                .Read(_) or .Whole(_) -> [],
+            },
+        )
+            .keys()
     }
 
     /// What its files' imports want.
@@ -409,21 +455,15 @@ impl AvraModulePath {
         out
     }
 
-    /// Its items answering to each name, read by one name: a name come beside it moves nothing that reads another.
-    @question
-    @by_key
-    fn tool_named() -> Map<string, List<AvraToolStep>> { self.tool_names().map_values((places) -> places.map((at) -> AvraToolStep.Item(self, at))) }
-
     /// Its items answering to any of `words`.
     fn items_named(words: List<string>) -> List<AvraToolStep> {
         let named = self.tool_names()
         [AvraToolStep.Item(self, at) for w in words for at in named.get(w) ?? []]
     }
 
-    /// The items each item of its file `file` names, in this module and in the prelude, but itself, read by one item: an
-    /// item come beside it moves nothing that reads it.
+    /// The items each item of its file `file` names, in this module and in the prelude, but itself.
     @question
-    @by_key
+    @whole("a walk of the module goes from item to item of a file, and says anew what it reaches whichever of them moved")
     fn tool_item_reads(file: AvraSourceFile) -> Map<AvraItemName, List<AvraToolStep>> {
         let prelude = root_module(PRELUDE)
         let faces = tool_file_faces(self.package, file)

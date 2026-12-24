@@ -1,7 +1,7 @@
 //! THE RUNNERS ARE GITHUB'S: a ref `warm/<name>` starts one, and stands for as long as it does, so only one client can start it.
 //! Starting, ending and listing runners uses git's own protocol; GitHub's API is asked only for a name's runs in flight
 //! before a start, when a name is let go, and for the published release's identity on a save.
-use @std.io.{env, exists, renamed, text_at, write_text}
+use @std.io.{env, exists, text_at}
 use @std.json.codec.{json}
 use @std.path.{joined_path}
 use @std.process.{Command}
@@ -9,7 +9,8 @@ use @std.text.{parse_int}
 use @std.time.{ms, now_ns, secs, sleep, wall_secs}
 use commands.children.{bounded}
 use commands.steps.{git_told, printed, run_of}
-use remote.pull.{queue_root}
+use remote.pull.{queue_root, quietly}
+use runs.unkept.{gone, kept_or_told, not_kept}
 use runs.workload.{WispPath}
 
 /// The repository whose runners are held, and the branch whose files one starts with.
@@ -131,9 +132,7 @@ impl RemoteStanding {
                 return .Err(why)
             },
         }
-        let next = "${at}.${now_ns()}"
-        let _ = write_text(next, "${wall_secs()}\n${said}")
-        let _ = renamed(next, at)
+        let _ = kept_or_told(at, "${wall_secs()}\n${said}")
         busy.set(false)
         RemoteStanding.read(said)
     }
@@ -174,7 +173,7 @@ impl RemoteStanding {
     /// What is kept of it let go, since a runner was started or ended here.
     static fn moved() {
         let at = standing_file() catch { return }
-        let _ = write_text(at, "0\n")
+        let _ = kept_or_told(at, "0\n")
     }
 }
 
@@ -230,9 +229,7 @@ fn warm_runs_within(age: int) -> Result<List<WarmRun>, string> {
             return .Err(why)
         },
     }
-    let next = "${at}.${now_ns()}"
-    let _ = write_text(next, "${wall_secs()}\n${said}")
-    let _ = renamed(next, at)
+    let _ = kept_or_told(at, "${wall_secs()}\n${said}")
     busy.set(false)
     return .Ok(warm_runs_from(said))
 }
@@ -313,7 +310,7 @@ impl RemoteName {
         match printed(writer_push(root, [lease], "${fetched}:refs/heads/warm/${self.of}")?) {
             .Ok(_) -> {
                 let at = runs_file() catch { "" }
-                if !at.is_empty() { let _ = write_text(at, "0\n") }
+                if !at.is_empty() { let _ = kept_or_told(at, "0\n") }
                 return .Ok(.Pushed)
             },
             .Err(why) -> if start_taken(why) { .Ok(.Taken) } else { .Err(why) },
@@ -346,27 +343,56 @@ impl RemoteName {
         .Ok("refs/warm/start")
     }
 
-    /// Its ref taken away: every warm run GitHub has for this name is cancelled first, so no job boots or holds a slot
-    /// behind a ref nobody stands by; where GitHub could not be asked, its ref stands.
-    fn forgotten() {
-        if !self.cancelled() { return }
+    /// Its ref taken away, and whether it was asked to be: every warm run GitHub has for this name is cancelled first, so no job
+    /// boots or holds a slot behind a ref nobody stands by. Where GitHub could not be asked or refused, its ref stands, for the
+    /// next sweep to ask again.
+    fn forgotten() -> bool {
+        let _ = self.cancelled() catch why -> {
+            self.refused_again(why)
+            return false
+        }
+        self.refused_no_more()
         RemoteStanding.moved()
-        let root = queue_root() catch { return }
-        match run_of("git", ["-C", root, "push", "-q", "origin", ":refs/heads/warm/${self.of}"]) {
-            .Ok(c) -> { let _ = bounded(c) },
-            .Err(_) -> { let _ = 0 },
+        let root = queue_root() catch { return false }
+        quietly(root, ["push", "-q", "origin", ":refs/heads/warm/${self.of}"])
+        true
+    }
+
+    /// Cancels every queued and in-progress warm run of this name; why not, where GitHub was not asked or refused one.
+    fn cancelled() -> Result<bool, string> {
+        for id in self.run_ids()? {
+            let asked = gh(
+                ["api", "-X", "POST", "repos/${OWNER}/${REPOSITORY}/actions/runs/${id}/cancel"],
+            )?
+            let o = bounded(asked) catch e -> { fail e.describe().message }
+            if !cancel_taken(o.exit is .Clean, o.out.stderr) { fail "run ${id}: ${o.out.stderr.trim()}" }
+        }
+        .Ok(true)
+    }
+
+    /// One more time that its run could not be cancelled, counted for every driver of this machine: said from the
+    /// `REFUSED_SAID`th on, since a runner nobody can end holds its slot.
+    fn refused_again(why: string) {
+        let at = self.refused_at() catch { return }
+        let times = (parse_int((text_at(at) ?? "").trim()) ?? 0) + 1
+        let _ = kept_or_told(at, "${times}")
+        if times >= REFUSED_SAID {
+            eprintln(
+                "remote: !! ${self.of} still stands: its run could not be cancelled, ${times} times: ${why}",
+            )
         }
     }
 
-    /// Cancels every queued and in-progress warm run of this name; true when GitHub was asked and every cancel taken.
-    fn cancelled() -> bool {
-        let ids = match self.run_ids() { .Ok(xs) -> xs, .Err(_) -> { return false } }
-        for id in ids {
-            match gh(
-                ["api", "-X", "POST", "repos/${OWNER}/${REPOSITORY}/actions/runs/${id}/cancel"],
-            ) { .Ok(c) -> { let _ = bounded(c) }, .Err(_) -> { return false } }
-        }
-        true
+    /// Its run is cancelled, so what is counted of refusals ends.
+    fn refused_no_more() {
+        let at = self.refused_at() catch { return }
+        let _ = gone(at) catch why -> not_kept(why)
+    }
+
+    /// Where it is counted how often its run could not be cancelled.
+    fn refused_at() -> Result<string, string> {
+        let home? = env("HOME") else { fail "no HOME is set" }
+        .Ok(joined_path(home, ".avra/warm/refused/${self.of}"))
     }
 
     /// The ids of the warm runs GitHub has queued or in progress for this name, asked now.
@@ -390,6 +416,15 @@ impl RemoteName {
 }
 
 fn gh(words: List<string>) -> Result<Command, string> { run_of("gh", words) }
+
+/// How many times GitHub refuses to cancel one runner's run before it is said.
+const REFUSED_SAID = 3
+
+/// Whether a cancel GitHub answered `said` to is taken: one that `ended_well`, or whose run is over already. A run not queued yet
+/// answers by the same status and is not over.
+export fn cancel_taken(ended_well: bool, said: string) -> bool {
+    ended_well || said.contains("HTTP 409") && said.contains("is completed")
+}
 
 /// Whether git refused a start push because another caller took the runner's ref first: the lease saw it moved, or
 /// GitHub's ref lock says it already exists.

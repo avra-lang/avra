@@ -21,7 +21,7 @@ use @std.io.{
     drafts_left,
     env,
     read_text,
-    remove,
+    removed_tree,
     this_process,
     write_bytes,
     write_text,
@@ -159,13 +159,14 @@ const NO_GROUP: int = -1
 /// THE PACKS MANY PROCESSES PUBLISHED, MERGED BY AS MANY: each of `process_count` forked processes
 /// publishes one share of the keys of every pack `store` reads as a pack of its own, while the
 /// asking process goes on reading the packs where they lie. Answers the group merging, or
-/// `NO_GROUP` where the packs were merged here: too few to be worth a fork, or none forked.
+/// `NO_GROUP` where the packs were merged here: too few to be worth a fork, or none forked. Packs that could not be merged
+/// are read apart, here and in `merge_ended`.
 fn merge_begun(store: LayeredStore, process_count: int) -> int {
     if process_count < 2 ||
         store.own.packs.get().length < 2 ||
         store.entries_published() < worth_merging_apart() ||
         program_settings().debug.merged_here {
-        let _ = store.merged()
+        let _ = store.merged() catch _ -> 0
         return NO_GROUP
     }
     // LICENSED input.work_ahead: forked workers answer what this process would, never another answer
@@ -173,7 +174,7 @@ fn merge_begun(store: LayeredStore, process_count: int) -> int {
     // LICENSED input.work_ahead: forked workers answer what this process would, never another answer
     let core = if group < 0 { -1 } else { avra_cores_fork(group, NO_DESCRIPTOR) }
     if core < 0 {
-        let _ = store.merged()
+        let _ = store.merged() catch _ -> 0
         return NO_GROUP
     }
     if core < process_count {
@@ -192,7 +193,7 @@ fn merge_ended(store: LayeredStore, group: int, process_count: int) {
     if group == NO_GROUP { return }
     if waited_for(group, process_count) == process_count { return store.shares_taken() }
     store.packs_read_again()
-    let _ = store.merged()
+    let _ = store.merged() catch _ -> 0
 }
 
 /// How many answers and questions are worth merging apart: `AVRA_MERGED_APART_FROM`, a witness's way
@@ -213,7 +214,8 @@ fn forked_for<T, R>(
     let items = work.dealt(engine)
     if work.process_count < 2 || !at_least(items, WORTH_FORKING, (item) -> !known_by(engine, item)) { return false }
     engine.kept_times()?.opened("the cores", TimedSide.Outside, Pass.Lower)
-    let _ = store.saved()
+    // What could not be saved is news still, and asked for below.
+    let _ = store.saved() catch _ -> 0
     if store.has_news() {
         eprintln(unpublished_before_fork())
         return false
@@ -284,7 +286,8 @@ fn cores_within<T, R>(
     let items = work.dealt(engine)
     if work.process_count < 2 || !at_least(items, WORTH_FORKING, (item) -> !known_by(engine, item)) { return false }
     engine.kept_times()?.opened("the cores", TimedSide.Outside, Pass.Lower)
-    let _ = store.saved()
+    // What could not be saved is news still, and asked for below.
+    let _ = store.saved() catch _ -> 0
     let wave = waves_forked().get()
     // LICENSED input.work_ahead: forked workers answer what this process would, never another answer
     let group = if store.has_news() { -1 } else { avra_cores_group(work.process_count) }
@@ -322,7 +325,8 @@ export fn asked_beside<T, R>(
     let items = (work.items)(engine)
     if !items.any((item) -> !known_by(engine, item)) { return false }
     engine.kept_times()?.opened("the cores", TimedSide.Outside, Pass.Lower)
-    let _ = store.saved()
+    // What could not be saved is news still, and asked for below.
+    let _ = store.saved() catch _ -> 0
     let wave = waves_forked().get()
     // LICENSED input.work_ahead: forked workers answer what this process would, never another answer
     let group = if store.has_news() { -1 } else { avra_cores_group(1) }
@@ -381,7 +385,8 @@ fn within_and_gone<T, R>(
     }
     engine.vouched_reads_settled()
     engine.sets_published()
-    let _ = store.saved_alone()
+    // What could not be saved is worked out again by who asks for it.
+    let _ = store.saved_alone() catch _ -> 0
     if work.timed { eprintln("core ${core}: ${answered} answered within the build") }
     let _ = avra_cores_leave(group, core, answered, 0)
 }
@@ -461,7 +466,8 @@ fn answered_and_gone<T, R>(
     }
     engine.vouched_reads_settled()
     engine.sets_published()
-    let _ = store.saved_alone()
+    // What could not be saved is worked out again by who asks for it.
+    let _ = store.saved_alone() catch _ -> 0
     let times = engine.kept_times()
     if times != null { eprintln(core_times(core, answered, times!)) }
     let _ = avra_cores_leave(group, core, answered, 0)
@@ -472,7 +478,8 @@ fn answered_and_gone<T, R>(
 /// `kept`'s path for it; whether any process ran. Each goes on from what `store` held when they
 /// forked, and what each learned is published to it before the process leaves; with no store, the
 /// items learn nothing a store keeps. No more processes are forked than there are items. An item whose
-/// process didn't finish leaves no file, and is the caller's to work.
+/// process didn't finish leaves no file, and is the caller's to work: what an earlier run left at a path of `kept` would be
+/// read as this one's, so it goes first, and where it stays no process runs.
 export fn each_apart(
     store: LayeredStore?,
     count: int,
@@ -486,8 +493,15 @@ export fn each_apart(
         eprintln(worked_alone(count))
         return false
     }
+    for i in 0..count {
+        let _ = removed_tree(kept(i)) catch e -> {
+            eprintln(kept_from_before(count, e.describe().message))
+            return false
+        }
+    }
     if store != null {
-        let _ = store!.saved()
+        // What could not be saved is news still, and asked for next.
+        let _ = store!.saved() catch _ -> 0
         if store!.has_news() {
             eprintln(unpublished_before_fork())
             return false
@@ -531,11 +545,12 @@ fn worked_and_gone(
     while turn < count {
         let answer = run(turn)
         // LICENSED input.work_ahead: forked workers answer what this process would, never another answer
-        if this_process() == mine { let _ = write_bytes(kept(turn), answer) }
+        if this_process() == mine { let _ = write_bytes(kept(turn), answer) catch _ -> "" }
         worked = worked + 1
         turn = avra_cores_claimed(group)
     }
-    let _ = store?.saved_alone()
+    // What could not be saved is worked out again by who asks for it.
+    if store != null { let _ = store!.saved_alone() catch _ -> 0 }
     if program_settings().user.qtrace { eprintln(worked_apart(core, worked)) }
     let _ = avra_cores_leave(group, core, worked, 0)
 }
@@ -551,9 +566,10 @@ export enum Apart {
 /// What `run` answers, worked out in a forked process of its own and left at `kept`, so what ends it
 /// — a signal, a trap — ends only that process, and one still running after `within_ms` is killed.
 /// A process `run` forks in turn that returns out of it is never that one: it leaves at once,
-/// answering nothing and running nothing more of its caller's.
+/// answering nothing and running nothing more of its caller's. What an earlier run left at `kept` would be read as this one's
+/// answer, so where that stays nothing is run.
 export fn answered_apart(run: fn() -> string, kept: string, within_ms: int) -> Apart {
-    let _ = remove(kept)
+    let _ = removed_tree(kept) catch _ -> { return Apart.Ended }
     // LICENSED input.work_ahead: forked workers answer what this process would, never another answer
     let group = avra_cores_group(1)
     if group < 0 { return Apart.Ended }
@@ -565,7 +581,7 @@ export fn answered_apart(run: fn() -> string, kept: string, within_ms: int) -> A
         let mine = this_process()
         let answer = run()
         // LICENSED input.work_ahead: forked workers answer what this process would, never another answer
-        if this_process() == mine { let _ = write_text(kept, answer) }
+        if this_process() == mine { let _ = write_text(kept, answer) catch _ -> "" }
         let _ = avra_cores_leave(group, core, 0, 0)
     }
     // LICENSED input.clock: a timing reads the clock, never an input of what is built
@@ -659,6 +675,11 @@ fn worked_alone(count: int) -> string {
     "avra: ${count} items are worked here, one after another — one process works them (AVRA_WORK_AHEAD_CORES, AVRA_WORK_AHEAD_OFF or the memory free decide)"
 }
 
+/// Items worked in one process because what an earlier run left where their answers go stays there: `why`.
+fn kept_from_before(count: int, why: string) -> string {
+    "avra: ${count} items are worked here, one after another — an answer kept before could not be cleared: ${why}"
+}
+
 /// Items worked in one process because no group of processes could be made.
 fn no_group_apart(count: int) -> string {
     "avra: ${count} items are worked here, one after another — no group of processes could be made to work them apart"
@@ -692,9 +713,12 @@ fn edited_mid_build(wave: int) {
     let colon = spelled.index_of(":")
     let equals = spelled.index_of("=")
     if colon < 0 || equals < colon || spelled.substring(0, colon) != "${wave}" { return }
-    let _ = write_text(
+    match write_text(
         spelled.substring(colon + 1, equals),
         spelled.substring(equals + 1, spelled.length),
-    )
+    ) {
+        .Ok(_) -> {},
+        .Err(e) -> defect("the witness's edit was not written: ${e.describe().message}"),
+    }
 }
 

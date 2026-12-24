@@ -1,17 +1,6 @@
 //! WHICH RUNNER: the lane's own where it stands and has room, else another that has, else one more started, else waited
 //! for. A place is taken on the runner, which alone knows who it holds, so no table is kept of who is where.
-use @std.io.{
-    env,
-    exists,
-    is_dir,
-    list_dir,
-    make_dirs,
-    read_text,
-    remove,
-    text_at,
-    this_process,
-    write_text,
-}
+use @std.io.{cleared, env, exists, is_dir, list_dir, make_dirs, read_text, text_at, this_process}
 use @std.path.{joined_path}
 use @std.text.{parse_int}
 use @std.time.{ms, now_ms, now_ns, secs, sleep, wall_secs}
@@ -28,6 +17,7 @@ use remote.runner.{DIAL_SECS, Runner, kept}
 use remote.trunk.{TRUNK, TrunkFollow, TrunkGiven, TrunkLack}
 use remote.wire.{RemoteHolds, RemoteLaneId, RemotePlace, RemoteStatus, RemoteToken}
 use runs.commit.{WispCommit}
+use runs.unkept.{gone, kept_or_told, not_kept}
 
 /// Every runner there may be, in the order they are started: the first is the one that puts by what it learned. All
 /// sixty jobs the account's plan runs at once; landing no longer spends them on GitHub gates.
@@ -102,8 +92,8 @@ fn silence_dir() -> string? {
 /// The silence directory, replacing a file an earlier driver left at that path.
 fn silence_ready() -> string? {
     let dir? = silence_dir() else { return null }
-    if exists(dir) && !is_dir(dir) { let _ = remove(dir) }
-    let _ = make_dirs(dir)
+    if exists(dir) && !is_dir(dir) { cleared(dir) }
+    let _ = make_dirs(dir) catch _ -> ""
     dir
 }
 
@@ -126,11 +116,13 @@ fn silence_kept() -> List<RemoteSilence> {
 fn silence_said(was: List<RemoteSilence>, rows: List<RemoteSilence>) {
     let dir? = silence_ready() else { return }
     if dir.is_empty() { return }
-    for s in rows { let _ = kept(joined_path(dir, s.name.of), "${s.since_ms}") }
+    for s in rows { let _ = kept_or_told(joined_path(dir, s.name.of), "${s.since_ms}") }
     let held = [s.name.of for s in rows]
     for old in was {
         if !held.contains(old.name.of) {
-            let _ = remove(joined_path(dir, old.name.of))
+            let _ = gone(joined_path(dir, old.name.of)) catch why -> not_kept(
+                "that ${old.name.of} answers again: ${why}",
+            )
         }
     }
 }
@@ -203,19 +195,13 @@ fn want_alive(pid: string) -> bool {
 /// Records this driver's round ask for every live driver to sum; a dead pid's file is dropped on read.
 export fn want_enter(count: int) {
     let path? = want_path("${this_process()}") else { return }
-    let _ = make_dirs(dir_of_path(path))
-    let _ = write_text(path, "${count}")
-}
-
-fn dir_of_path(path: string) -> string {
-    let words = path.split("/")
-    words.take(words.length - 1).join("/")
+    let _ = kept_or_told(path, "${count}")
 }
 
 /// Removes this driver's ask when its round ends.
 export fn want_leave() {
     let path? = want_path("${this_process()}") else { return }
-    let _ = remove(path)
+    cleared(path)
 }
 
 fn live_wants() -> List<Want> {
@@ -225,7 +211,7 @@ fn live_wants() -> List<Want> {
     for entry in list_dir(dir) catch { [] } {
         let path = joined_path(dir, entry)
         if !want_alive(entry) {
-            let _ = remove(path)
+            cleared(path)
             continue
         }
         let count = parse_int((text_at(path) ?? "").trim()) ?? 0
@@ -282,9 +268,17 @@ fn grow_list(now: RemoteStanding, names: List<RemoteName>) {
     grown_at().set(at)
     for name in due {
         started_when().push(RemoteTried { name: name, at_ms: at })
-        let _ = name.started(now.starts)
+        start_asked(name, now.starts)
     }
     RemoteStanding.moved()
+}
+
+/// `name` asked to start from `starts`; why it was not is said, since none waits on this one.
+fn start_asked(name: RemoteName, starts: RemoteCommit) {
+    let _ = name.started(starts) catch why -> {
+        if !hushed() { eprintln("remote: ${name.of} was not started: ${why.trim().split("\n")[0]}") }
+        return
+    }
 }
 
 /// Starts one missing runner of the pool when the backoff passed. Demand that outgrows what stands fills the pool over
@@ -314,7 +308,7 @@ fn grow_missing(now: RemoteStanding) {
         return
     }
     if !start_claim(name, at) { return }
-    let _ = name.started(now.starts)
+    start_asked(name, now.starts)
     RemoteStanding.moved()
 }
 
@@ -413,7 +407,8 @@ once fn maker_took() -> Cell<int?> { Cell.new(parse_int((text_at(maker_took_path
 /// `mb` kept as that.
 export fn maker_took_said(mb: int) {
     maker_took().set(mb)
-    let _ = kept(maker_took_path() ?? "", "${mb}")
+    let path? = maker_took_path() else { return }
+    let _ = kept_or_told(path, "${mb}")
 }
 
 /// Whether the next place on the runner that says `status` is another lane's than `lane`'s.
@@ -648,8 +643,7 @@ fn dialed_within(name: RemoteName, room: RemoteRoom, lane: RemoteLaneId, limit_m
     if spent_disk(status, room) && end_taken(ended_last(), now_ms()) {
         let why = "${name.of} had ${status?.disk_mb ?? 0} MB of disk left, ${needed_disk_mb(room, status?.floor_mb)} wanted, and no lane on it for ${(status?.idle_s ?? 0) / 60} minutes, so it was ended for another"
         runner.said(why)
-        let _ = make_dirs(joined_path(runner.home, "ended"))
-        let _ = kept(ended_note(runner.home, name), why)
+        let _ = kept_or_told(ended_note(runner.home, name), why)
         runner.stop()
         return RemoteDial { name: name, free: false, at_ms: now_ms() }
     }
@@ -675,9 +669,7 @@ impl Runner {
             .Clears -> {
                 if !end_taken(ended_last(), now_ms()) { return true }
                 if !self.clears() { return false }
-                let at = joined_path(self.home, note)
-                let _ = make_dirs(joined_path(self.home, "cleared"))
-                let _ = write_text(at, "${mb}")
+                let _ = kept_or_told(joined_path(self.home, note), "${mb}")
                 self.said("asked to clear: ${mb} MB free")
                 true
             },
@@ -1467,7 +1459,7 @@ impl RemoteSeeker {
         let pushed = asked is .Pushed
         if !runner.reached(secs(STARTS_WITHIN))? {
             // Only the start this call made may be let go: another worker's booting runner is never ours to cancel.
-            if pushed { name.forgotten() }
+            if pushed { let _ = name.forgotten() }
             fail "CONNECTION: the runner ${name.of} was asked for and did not answer in ${STARTS_WITHIN} s"
         }
         runner.said("started, ${now_ms() - began} ms")
@@ -1491,13 +1483,24 @@ impl RemoteSeeker {
         for task in tasks { heard.push(task.await) }
         let was = silenced().get()
         let outcome = reaped(was, now.names, heard, now_ms())
-        silenced().set(outcome.kept)
-        silence_said(was, outcome.kept)
         let forgetting = [spawn n.forgotten() for n in outcome.forget]
-        for name in outcome.forget {
-            self.tell("${name.of} is silent past ${GONE_AFTER} s; its ref is let go")
+        mut kept = outcome.kept
+        for i, name in outcome.forget {
+            if forgetting[i].await {
+                self.tell("${name.of} is silent past ${GONE_AFTER} s; its ref is let go")
+            } else {
+                // silent still, so the next sweep asks again
+                kept
+                    .push(
+                        was.find(it.name == name) ?? RemoteSilence {
+                            name: name,
+                            since_ms: now_ms(),
+                        },
+                    )
+            }
         }
-        for task in forgetting { let _ = task.await }
+        silenced().set(kept)
+        silence_said(was, kept)
     }
 
     /// Every `WAIT_TOLD_S` of a wait that began at `began`, what is waited for, from what the standing runners say then: told

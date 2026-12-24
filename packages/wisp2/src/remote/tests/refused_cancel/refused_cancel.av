@@ -1,0 +1,66 @@
+//! proves: a runner whose run GitHub would not cancel keeps its ref, and that is said from the third time on; one whose run is
+//! over already is let go of. The child is this program again, over a repository and with a gh of the case's own.
+use @std.io.{cleared, env, make_dirs, write_text}
+use @std.process.{Outcome, cmd, inherited, this_program}
+use @std.time.{now_ns}
+use commands.children.{bounded}
+use commands.steps.{printed, run_of}
+use remote.github.{RemoteName}
+
+/// Names the runner a child is to let go of.
+const NAME = "REFUSED_CANCEL_NAME"
+
+/// An origin where three runners stand, a tree of it, and a gh that says one run is queued and answers a cancel as it is told.
+const LAID = "set -e; mkdir -p home bin; git init -q --bare origin.git; git init -q repo; git -C repo remote add origin \"\$PWD/origin.git\"; c=\$(git -C origin.git -c user.name=a -c user.email=a commit-tree \$(git -C origin.git hash-object -t tree -w /dev/null) -m x); for p in p7 p8 p9; do git -C origin.git update-ref refs/heads/warm/\$p \$c; done; printf '%s\\n' '#!/bin/sh' 'case \"\$*\" in *cancel*) cat \"\$HOME/said\" >&2; exit \"\$(cat \"\$HOME/status\")\";; *status=queued*) echo 77;; esac' > bin/gh; chmod +x bin/gh"
+
+/// This program again over the bench `at`, to let go of the runner `name`.
+fn child(at: string, name: string) -> Result<Outcome, string> {
+    let over = inherited()
+        .with_var(NAME, name)
+        .with_var("HOME", "${at}/home")
+        .with_var("PWD", "${at}/repo")
+        .with_var("PATH", "${at}/bin:${env("PATH") ?? ""}")
+    let c = cmd(this_program(), []) with { env: over, cwd: "${at}/repo" }
+    match bounded(c) { .Ok(o) -> .Ok(o), .Err(e) -> .Err(e.describe().message) }
+}
+
+/// What became of the runner `name`, whose cancel gh answers by `status` and `said`: whether its ref stands, and whether that is said.
+fn let_go(at: string, name: string, status: int, said: string) -> Result<string, string> {
+    let _ = write_text("${at}/home/status", "${status}") catch e -> { fail e.describe().message }
+    let _ = write_text("${at}/home/said", said) catch e -> { fail e.describe().message }
+    let o = child(at, name)?
+    let stands = printed(
+        run_of("git", ["-C", "${at}/origin.git", "for-each-ref", "refs/heads/warm/${name}"])?,
+    )?
+    .Ok(
+        "${if stands.trim().is_empty() { "gone" } else { "stands" }}${if o.out.stderr.contains("still stands") { ", said" } else { "" }}",
+    )
+}
+
+fn told() -> Result<string, string> {
+    let at = "${env("PWD") ?? "."}/build/refused_cancel_bench/${now_ns()}"
+    defer cleared(at)
+    let _ = make_dirs(at) catch e -> { fail e.describe().message }
+    let _ = printed(
+        run_of("sh", ["-c", LAID])? with { env: inherited().with_var("PWD", at), cwd: at },
+    )?
+    let limited = "gh: API rate limit exceeded (HTTP 403)"
+    .Ok(
+        [
+            "refused: ${let_go(at, "p7", 1, limited)?}",
+            "again: ${let_go(at, "p7", 1, limited)?}",
+            "a third time: ${let_go(at, "p7", 1, limited)?}",
+            "over already: ${let_go(at, "p7", 1, "gh: Cannot cancel a workflow run that is completed. (HTTP 409)")?}",
+            "not queued yet: ${let_go(at, "p8", 1, "gh: Cannot cancel a workflow re-run that has not yet queued. (HTTP 409)")?}",
+            "taken: ${let_go(at, "p9", 0, "")?}",
+        ]
+            .join("\n"),
+    )
+}
+
+let name = env(NAME) ?? ""
+if name != "" {
+    let _ = RemoteName(name).forgotten()
+} else {
+    println(told() catch why -> why)
+}

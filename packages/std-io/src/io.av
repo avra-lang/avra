@@ -12,6 +12,7 @@
 //! `remove(write_text(p, t)?)`. That answer is a `Result`, so reading
 //! it parenthesises the propagation: `(write_text(p, t)?).length`.
 use @std.errors.{Error, ErrorInfo, info}
+use @std.path.{dir_of}
 use @std.text.{from_codepoints, nul_at, parse_int}
 
 // THIS PACKAGE'S OWN C (src/c/std_io.c) — every one answers an int: a
@@ -401,15 +402,28 @@ fn text_of(path: string, raw: Bytes) -> Result<string, IoError> {
 fn chunk() -> int { 1048576 }
 
 /// The text written whole — a reader sees the old file or the new,
-/// never half. Answers the path.
-export fn write_text(path: string, text: string) -> Result<string, IoError> {
-    write_bytes(path, text.bytes())
+/// never half. Answers the path. `makes_dirs` is `write_bytes`'s.
+export fn write_text(path: string, text: string, makes_dirs: bool = false) -> Result<
+    string,
+    IoError,
+> {
+    write_bytes(path, text.bytes(), makes_dirs)
 }
 
 /// OCTETS written whole, the same publish-or-remove as `write_text`
 /// and its lossless twin: bytes that are not text still reach a file.
 /// Answers the path.
-export fn write_bytes(path: string, bytes: Bytes) -> Result<string, IoError> {
+///
+/// `makes_dirs` makes the directory it stands in first, and each above
+/// it, where none stands; a directory that could not be made is the
+/// write's failure. NOT the default: a mark left in a directory another
+/// process may remove would make that directory again, empty but for the
+/// mark.
+export fn write_bytes(path: string, bytes: Bytes, makes_dirs: bool = false) -> Result<
+    string,
+    IoError,
+> {
+    if makes_dirs { dir_made(one_path(path)?)? }
     let h = done(path, avra_io_temp(one_path(path)?))?
     // DROPPING IS THE DEFAULT AND COMMITTING THE DELIBERATE ACT: a
     // `?` below runs this before it leaves, and an uncommitted temp
@@ -420,6 +434,13 @@ export fn write_bytes(path: string, bytes: Bytes) -> Result<string, IoError> {
     poured(path, fd, bytes)?
     done(path, avra_io_commit(h))?
     path
+}
+
+/// The directory the file at `path` stands in, made with each above it
+/// where none stands. Answers it, "" where the path names none.
+fn dir_made(path: string) -> Result<string, IoError> {
+    let dir = dir_of(path)
+    if dir.is_empty() { dir } else { make_dirs(dir)? }
 }
 
 /// The bytes handed to the descriptor from the front, however many
@@ -438,8 +459,13 @@ fn poured(path: string, fd: int, bytes: Bytes) -> Result<int, IoError> {
 /// durable on its own: the write reaches the OS's page cache, not
 /// necessarily the device, until a caller asks `synced` for it —
 /// call that once for a whole batch of appends, never once per
-/// append. Answers the path, the same convention as `write_bytes`.
-export fn append_bytes(path: string, bytes: Bytes) -> Result<string, IoError> {
+/// append. Answers the path, the same convention as `write_bytes`, and
+/// `makes_dirs` is its own.
+export fn append_bytes(path: string, bytes: Bytes, makes_dirs: bool = false) -> Result<
+    string,
+    IoError,
+> {
+    if makes_dirs { dir_made(one_path(path)?)? }
     let fd = done(path, avra_io_open_append(one_path(path)?))?
     defer avra_io_close(fd)
     poured(path, fd, bytes)?
@@ -679,6 +705,19 @@ export fn removed_tree(path: string) -> Result<string, IoError> {
         .Dir -> remove(emptied(path)?),
         .File or .Other -> remove(path),
     }
+}
+
+/// What stands at `path`, a directory with all it holds, cleared away
+/// where a leftover harms nobody: a draft already taken, a scratch
+/// directory of this run's own name. Nothing standing there is fine, and
+/// what could not be removed is left standing, UNTOLD.
+///
+/// NOT where a later step takes the thing for gone: a directory made anew,
+/// a lock, a socket's path, a file an earlier run left that this one will
+/// read. There a leftover is a wrong answer, so ask `removed_tree` or
+/// `remove` and answer its failure.
+export fn cleared(path: string) {
+    let _ = removed_tree(path) catch _ -> path
 }
 
 /// The directory at `dir` with everything it holds removed.

@@ -3,12 +3,13 @@
 //! let go of, by this alone and in that folder alone. A copy is used when it is started or read, which writes its mark. A
 //! `wisp2` is as old as the newest touch of any file in it, its mark among them, since starting one touches it; reading an `avra3` or
 //! starting it touches nothing on a Mac, so one with no mark has no age: it is marked as it is first seen, and is a day old a day later.
-use @std.io.{is_dir, renamed, removed_tree, write_text}
+use @std.io.{is_dir, removed_tree, renamed, write_text}
 use @std.path.{joined_path}
 use @std.text.{ascii_lower, parse_int}
 use @std.time.{now_ns, wall_secs}
 use commands.steps.{printed, run_of}
 use runs.store.{machine_store_dir}
+use runs.unkept.{not_kept}
 
 /// The mark a copy wears of when it was last used.
 export const USED = "used"
@@ -167,7 +168,11 @@ export fn unmarked_copies(entries: List<CopyEntry>) -> List<string> {
 /// The copy `digest` of `root` used now, where it stands.
 export fn copy_used(root: string, digest: string) {
     let at = joined_path(root, digest)
-    if is_dir(at) { let _ = write_text(joined_path(at, USED), "used\n") }
+    if !is_dir(at) { return }
+    match write_text(joined_path(at, USED), "used\n") {
+        .Ok(_) -> {},
+        .Err(e) -> { let _ = not_kept("that ${digest} was used now: ${e.describe().message}") },
+    }
 }
 
 /// Whether the copy `digest`, standing at `at` out of every start's way, is still one nothing uses: asked of its files and
@@ -201,7 +206,11 @@ export fn copies_removed(root: string, stale: List<StaleCopy>) -> CopiesGone {
         if renamed(at, going) is .Err(_) { continue }
         let unused = still_unused(going, s.digest) catch _ -> false
         if !unused {
-            let _ = renamed(going, at)
+            if renamed(going, at) is .Err(e) {
+                let _ = not_kept(
+                    "${at}, which is used and stands at ${going}: ${e.describe().message}",
+                )
+            }
             continue
         }
         if removed_tree(going) is .Err(_) { continue }
