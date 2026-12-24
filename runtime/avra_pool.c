@@ -5,19 +5,23 @@
 // own ceiling, the processes on a machine never hold more than the pool between them: too many at
 // once wait for each other instead of taking the machine.
 //
-// A process holding nothing waits for its first slot as long as it takes. One that holds slots and
-// can't get another waits a bounded time and then refuses, since two growing processes waiting on
-// each other would otherwise wait forever: one run is lost, never the machine.
+// A PROCESS WITH A HOLDER AMONG ITS ANCESTORS NEVER WAITS: the holder may be waiting for it, and to
+// hold and wait is what makes a deadlock. It takes the slots that are free, so they are counted, and
+// goes on without the rest. A holder tells whatever it starts or forks while it holds; one started
+// before that, or with an environment of its own, is told nothing and waits as any other.
+//
+// Any other process waits for a slot as long as a run that holds one works, however long that is.
 //
 // A WAITER NEVER HOLDS A PARTIAL CLAIM: a growth that needs several slots takes all of them or none,
 // and gives back what it took before it waits, so two runs each needing most of the pool never sit
 // on half of it each. A slot file holds its holder's process id, so a wait can say who holds what.
 //
-// A POOL HELD WHOLLY BY WAITERS IS DEADLOCKED, and the waiter holding the fewest slots ends it. Two
-// runs that each hold slots and each want more wait on each other; a wait marks the waiter's slots,
-// so when no slot is free and every held one is marked, the smallest holder (the higher process id
-// among equals) refuses at once instead of at the end of its wait. The same judgement twice, a nap
-// apart, is what it acts on, so a holder leaving between two reads is never taken for a deadlock.
+// A POOL WHOSE EVERY HOLDER WAITS IS STALLED, and one run goes past it: a wait marks the waiter's slots,
+// so where no slot held is without the mark, the run holding the most takes what slot is left, then the
+// slot after the pool's last, and no other goes past while it holds that. It takes one at a time, each
+// past the pool while the machine has it to spare; where it has not, the run holding the least refuses.
+// What is acted on is seen again a nap later, and longer than any nap before a run is ended for it, so
+// one that has a slot to wake to is never taken for stalled.
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -49,11 +53,10 @@ enum { SLOT_BYTES = AVRA_POOL_SLOT_BYTES, MOST_SLOTS = AVRA_POOL_MOST_SLOTS, PAT
 // What a process may use before it holds any slot.
 static const int64_t FREE_BYTES = (int64_t)SLOT_BYTES;
 
-// How long a process holding slots waits for one more before it refuses.
-static const int64_t GROWTH_WAIT_MS = 120000;
+// How long a wait goes on before it is said, wherever it is said to.
+static const int64_t UNSAID_MS = 5000;
 
 static int g_slot_count = -1;
-static int64_t g_wait_ms = GROWTH_WAIT_MS;
 static int g_held[MOST_SLOTS];
 static int g_held_count = 0;
 static char g_dir[PATH_BYTES];
@@ -86,6 +89,10 @@ static int64_t g_groups_peak = 0;
 // Whether this process is inside an admitted compile — forked from it, or started by a compile
 // holding its slot: its memory is among that compile's, held by it, so it asks the pool nothing.
 static int g_inside = 0;
+// Whether a process above this one held slots, or a lock, as it started or forked the one below it.
+static int g_beneath = 0;
+// What `AVRA_COMPILE_SLOT` says to a process beneath a holder; any other word says it is inside an admitted compile.
+static const char HELD_ABOVE[] = "held";
 
 // A forked child holds none of its parent's slots: its memory is its own, and the parent's copy
 // of each descriptor keeps the parent's lock. The child asks this itself, first, while the
@@ -125,6 +132,7 @@ static int64_t owned_sampled(void) {
 }
 
 static void pool_forked(void) {
+    if (g_held_count > 0 || avra_locks_held() > 0) g_beneath = 1;
     for (int i = 0; i < g_held_count; i++) close(g_held[i]);
     g_held_count = 0;
     if (g_floor > 0) g_inside = 1;
@@ -143,8 +151,6 @@ static void pool_settled(void) {
     if (g_slot_count >= 0) return;
     g_slot_count = 0;
     int64_t slots = avra_pool_slots_sized();
-    const char* waits = getenv(AVRA_SET_MEM_POOL_WAIT_MS);
-    if (waits && *waits) g_wait_ms = atoll(waits);
     if (slots <= 0) return;
     const char* placed = getenv(AVRA_SET_MEM_POOL_DIR);
     if (placed && *placed) {
@@ -164,9 +170,9 @@ static void pool_settled(void) {
 // A held slot's file, marked as used now: macOS sweeps from /tmp what nothing used for three days.
 static void slot_kept(int fd) { futimens(fd, NULL); }
 
-// One free slot taken, its file naming this process, or -1 when every slot is held.
-static int slot_taken(void) {
-    for (int i = 0; i < g_slot_count; i++) {
+// One free slot of those from `from` up to `to` taken, its file naming this process, or -1 when every one is held.
+static int slot_taken(int from, int to) {
+    for (int i = from; i < to; i++) {
         char path[PATH_BYTES];
         snprintf(path, sizeof path, "%s/slot-%d", g_dir, i);
         int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
@@ -206,38 +212,51 @@ static void held_marked(int waiting) {
     }
 }
 
-// Whether the pool is held wholly by waiters and this process holds the fewest of its slots, the
-// higher process id among equals: the one that ends the deadlock.
-static int deadlock_ends_here(void) {
-    int pids[MOST_SLOTS], counts[MOST_SLOTS], distinct = 0;
+// The process holding slot `i`, 0 while it is free; one held by a run that does not wait is counted into `works`.
+static int slot_holder(int i, int* works) {
+    char path[PATH_BYTES], text[32] = {0};
+    snprintf(path, sizeof path, "%s/slot-%d", g_dir, i);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    // the clock: LOCK_NB answers at once, taken or not
+    if (flock(fd, LOCK_SH | LOCK_NB) != 0 && pread(fd, text, sizeof text - 1, 0) >= 0) *works += strchr(text, 'w') == NULL;
+    close(fd);
+    return atoi(text);
+}
+
+// Each process holding slots of the pool and its count of them: how many processes.
+static int holders_read(int* pids, int* counts, int* works) {
+    int distinct = 0;
     for (int i = 0; i < g_slot_count; i++) {
-        char path[PATH_BYTES];
-        snprintf(path, sizeof path, "%s/slot-%d", g_dir, i);
-        int fd = open(path, O_RDONLY | O_CLOEXEC);
-        if (fd < 0) return 0;
-        // the clock: LOCK_NB answers at once, taken or not
-        int free_now = flock(fd, LOCK_SH | LOCK_NB) == 0;
-        char text[32] = {0};
-        ssize_t got = free_now ? 0 : pread(fd, text, sizeof text - 1, 0);
-        close(fd);
-        if (free_now || got <= 0 || !strchr(text, 'w')) return 0;
-        int pid = atoi(text), at = 0;
+        int pid = slot_holder(i, works), at = 0;
+        if (pid == 0) continue;
         while (at < distinct && pids[at] != pid) at++;
         if (at == distinct) { pids[distinct] = pid; counts[distinct++] = 0; }
         counts[at]++;
     }
-    for (int at = 0; at < distinct; at++) {
-        if (pids[at] == (int)getpid()) continue;
-        if (counts[at] < g_held_count || (counts[at] == g_held_count && pids[at] > (int)getpid())) return 0;
-    }
-    return 1;
+    return distinct;
 }
 
-// `need` slots taken together, or none: what was taken goes back when not all of them could be.
-static int whole_claim_taken(int need) {
+// What this run does about a stall: 0 where there is none or it is another's to end; how many slots past the pool it may
+// look for one in, as the run past it already or the one holding the most; -3 where it ends, as the one holding the
+// least, no slot left and one more leaving the machine less than a growing step is ended under (AVRA_WATCH_FREE_MB).
+static int stall_ended_by(void) {
+    int pids[MOST_SLOTS], counts[MOST_SLOTS], works = 0, one = 0, left = g_slot_count;
+    int distinct = holders_read(pids, counts, &works), past = slot_holder(g_slot_count, &works);
+    if (works || distinct == 0) return 0;
+    for (int at = 0; at < distinct; at++) left -= counts[at];
+    const char* kept = getenv(AVRA_SET_WATCH_FREE_MB);
+    int room = left > 0 || avra_memory_available_mb() - (SLOT_BYTES >> 20) >= (kept && *kept ? atoll(kept) : 1500);
+    for (int at = 1; at < distinct; at++)
+        if ((counts[at] != counts[one] ? counts[at] > counts[one] : pids[at] < pids[one]) == room) one = at;
+    return (room && past ? past : pids[one]) != (int)getpid() ? 0 : !room ? -3 : past ? g_slot_count : 1;
+}
+
+// `need` slots of the first `of` taken together, or none: what was taken goes back when not all of them could be.
+static int whole_claim_taken(int need, int of) {
     int taken = 0;
     while (taken < need) {
-        int fd = slot_taken();
+        int fd = slot_taken(0, of);
         if (fd < 0) {
             while (taken > 0) close(g_held[g_held_count + --taken]);
             return 0;
@@ -248,33 +267,25 @@ static int whole_claim_taken(int need) {
     return 1;
 }
 
-// Who holds the pool's slots besides this process: each holder's process id and its count,
-// written into `out`.
+// Who holds the pool's slots besides this process, each by its process id and its count, written into `out`.
 static void holders_said(char* out, size_t room) {
-    int pids[MOST_SLOTS], counts[MOST_SLOTS], distinct = 0;
-    for (int i = 0; i < g_slot_count; i++) {
-        char path[PATH_BYTES];
-        snprintf(path, sizeof path, "%s/slot-%d", g_dir, i);
-        int fd = open(path, O_RDONLY | O_CLOEXEC);
-        if (fd < 0) continue;
-        // the clock: LOCK_NB answers at once, taken or not
-        int free_now = flock(fd, LOCK_SH | LOCK_NB) == 0;
-        char text[24] = {0};
-        ssize_t got = free_now ? 0 : pread(fd, text, sizeof text - 1, 0);
-        close(fd);
-        int pid = got > 0 ? atoi(text) : 0;
-        if (free_now || pid == (int)getpid()) continue;
-        int at = 0;
-        while (at < distinct && pids[at] != pid) at++;
-        if (at == distinct) { pids[distinct] = pid; counts[distinct++] = 0; }
-        counts[at]++;
-    }
+    int pids[MOST_SLOTS], counts[MOST_SLOTS], works = 0, distinct = holders_read(pids, counts, &works);
     size_t used = 0;
-    out[0] = 0;
     for (int at = 0; at < distinct && used + 32 < room; at++) {
-        used += (size_t)snprintf(out + used, room - used, "%s%d slot(s) by pid %d", at ? ", " : "", counts[at], pids[at]);
+        if (pids[at] == (int)getpid()) continue;
+        used += (size_t)snprintf(out + used, room - used, "%s%d slot(s) by pid %d", used ? ", " : "", counts[at], pids[at]);
     }
-    if (distinct == 0) snprintf(out, room, "no holder named");
+    if (used == 0) snprintf(out, room, "no holder named");
+}
+
+// Tells what this process starts from here on whether it stands beneath a holder, as its first slot comes and its last goes.
+static void held_told(void) {
+    static int told = 0;
+    int holds = g_held_count > 0 || avra_locks_held() > 0;
+    if (g_beneath || g_key[0] || told == holds) return;
+    told = holds;
+    if (holds) setenv(AVRA_SET_COMPILE_SLOT, HELD_ABOVE, 1);
+    else unsetenv(AVRA_SET_COMPILE_SLOT);
 }
 
 static void napped(int64_t ms) {
@@ -286,8 +297,7 @@ static void napped(int64_t ms) {
 }
 
 // What this process may use before it asks again, having reserved slots to cover `in_use`: -1 when
-// it needs more than the whole pool, -2 when others held what it needed past its wait, -3 when it
-// ends a deadlock. With no pool, everything.
+// it needs more than the whole pool, -3 when it ends a stall. With no pool, everything.
 int64_t avra_pool_allowed(int64_t in_use) {
     pool_settled();
     owned_sampled();
@@ -299,29 +309,39 @@ int64_t avra_pool_allowed(int64_t in_use) {
     if (short_by <= 0) return covered;
     int need = (int)((short_by + SLOT_BYTES - 1) / SLOT_BYTES);
     if (g_held_count + need > g_slot_count) return -1;
+    int waits = !g_beneath && avra_locks_held() == 0;
     int64_t waited = 0, nap = 200;
-    int said = 0, deadlocked = 0;
-    while (!whole_claim_taken(need)) {
-        if (g_held_count > 0 && waited >= g_wait_ms) return -2;
+    int marked = 0, said = 0, stalled = 0;
+    while (!whole_claim_taken(need, waits ? g_slot_count : MOST_SLOTS)) {
+        if (!waits) return in_use + SLOT_BYTES;
         if (g_held_count > 0) {
-            if (!said) held_marked(1);
-            deadlocked = deadlock_ends_here() ? deadlocked + 1 : 0;
-            if (deadlocked == 2) return -3;
+            if (!marked) held_marked(1);
+            marked = 1;
+            int by = stall_ended_by();
+            stalled = by ? stalled + 1 : 0;
+            // six looks are longer apart than the longest nap
+            if (by < 0 && stalled >= 6) return by;
+            if (by > 0 && stalled >= 2) {
+                held_marked(0);
+                marked = 0;
+                if ((g_held[g_held_count] = slot_taken(0, g_slot_count + by)) >= 0) { g_held_count++; need--; continue; }
+            }
         }
-        // a wait is the compiler's own chatter, never a build's words: said only to a terminal
-        if (!said && isatty(STDERR_FILENO)) {
+        // a wait is the compiler's own chatter: said at once to a terminal, and elsewhere where it lasts
+        if (!said && (waited >= UNSAID_MS || isatty(STDERR_FILENO))) {
+            said = 1;
             char who[512];
             holders_said(who, sizeof who);
             fprintf(stderr, "avra: waiting for memory: this run holds %d slot(s) and needs %d more of the pool's %d; held: %s\n",
                     g_held_count, need, g_slot_count, who);
         }
-        said = 1;
         // a nap that grows, and differs by process, so two waiters do not retry in step
         napped(nap + (int64_t)(getpid() % 97));
         waited += nap;
         if (nap < 2000) nap *= 2;
     }
-    if (said) held_marked(0);
+    if (marked) held_marked(0);
+    held_told();
     return FREE_BYTES + (int64_t)g_held_count * SLOT_BYTES;
 }
 
@@ -344,6 +364,7 @@ int64_t avra_pool_let_go(int64_t in_use) {
     held_kept();
     if (in_use < g_floor) in_use = g_floor;
     while (in_use <= avra_pool_spare_at()) close(g_held[--g_held_count]);
+    held_told();
     return FREE_BYTES + (int64_t)g_held_count * SLOT_BYTES;
 }
 
@@ -474,8 +495,7 @@ static int64_t pool_admitted(const char* where) {
     if (peak <= 0) peak = pool_bytes / 2;
     g_floor = peak < pool_bytes ? peak : pool_bytes - SLOT_BYTES;
     int64_t held = avra_pool_allowed(0);
-    const char* slot = getenv(AVRA_SET_COMPILE_SLOT);
-    if (!slot || !*slot) setenv(AVRA_SET_COMPILE_SLOT, "admitted", 1);
+    setenv(AVRA_SET_COMPILE_SLOT, "admitted", 1);
     return held < 0 ? 0 : held;
 }
 
@@ -491,8 +511,7 @@ static void pool_cores(int64_t n) {
 
 static const char* pool_refused(int64_t code) {
     if (code == -1) return "this run needs more than the machine's whole memory pool: %lld MB in use (AVRA_MEM_POOL_MB)";
-    if (code == -2) return "other runs held the machine's memory pool past this run's wait: %lld MB in use (AVRA_MEM_POOL_WAIT_MS)";
-    return "the machine's memory pool is held wholly by runs waiting for more, and this run holds the least of it: %lld MB in use";
+    return "the machine's memory pool is held wholly by runs waiting for more, it has no memory to spare past it, and this run holds the least: %lld MB in use";
 }
 
 static const AvraPool pool = {
@@ -504,13 +523,15 @@ static const AvraPool pool = {
     .forked = pool_forked,
     .admitted = pool_admitted,
     .cores = pool_cores,
+    .locks = held_told,
     .refused = pool_refused,
 };
 
 __attribute__((constructor))
 static void pool_installed(void) {
     const char* slot = getenv(AVRA_SET_COMPILE_SLOT);
-    g_inside = slot && *slot;
+    g_beneath = slot && strcmp(slot, HELD_ABOVE) == 0;
+    g_inside = slot && *slot && !g_beneath;
     avra_pool_install(&pool);
 }
 

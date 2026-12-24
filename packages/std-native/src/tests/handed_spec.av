@@ -1,0 +1,85 @@
+// What a cell holds is handed to the row that updates it where a store fills the cell again, whatever read the cell
+// meanwhile, and only where nothing reads what the cell held after; where the cell holds another by then, what was read
+// is counted once for the reader, and is its own to hand.
+use @std.ir.{BoxKind, Ins, Layout, Level, Reg}
+use @std.test.{same}
+use memory.{memory}
+use native.{Body, Lowered}
+
+fn r(i: int) -> Reg { Reg { index: i } }
+
+const RECORD: Layout = Layout.Boxed(BoxKind.Record)
+const TEXT: Layout = Layout.Boxed(BoxKind.Bytes)
+const WORD: Layout = Layout.Word
+
+/// The cell a record is in; the record read to be updated; the record opened for the update; the first register past them.
+const CELL: int = 1
+const HELD: int = 2
+const OPEN: int = 3
+const FIRST: int = 4
+
+/// A fn that reads the record in a cell, does `between`, opens the record, does `after` and fills the cell with it: whether
+/// it counts what it read once more, and the row that opens it.
+fn opened(between: List<Ins>, after: List<Ins>, made: List<Layout>) -> string {
+    let ins = [
+        Ins.ScopeEnter(Level.Application),
+        Ins.CallRt(r(0), "avra_array_sized", []),
+        Ins.Alloca(r(CELL)),
+        Ins.Store(r(CELL), r(0)),
+        Ins.Load(r(HELD), r(CELL)),
+    ]
+        .concat(between)
+        .concat([Ins.CallRt(r(OPEN), "avra_array_opened", [r(HELD), r(FIRST)])])
+        .concat(after)
+        .concat([Ins.Store(r(CELL), r(OPEN)), Ins.ScopeExit(null)])
+    let b = Body {
+        name: "f",
+        gives: null,
+        ins: ins,
+        layouts: [RECORD, RECORD, RECORD, RECORD, WORD].concat(made),
+        seats: [],
+    }
+    let entry = b with { name: "main", ins: [], layouts: [] }
+    let l = memory(Lowered { fns: [b], entry: entry, externs: [], statics: [] })
+    l.fns[0].ins.flat_map(row(it)).join(", ")
+}
+
+fn row(i: Ins) -> List<string> {
+    match i {
+        .CallRt(_, callee, _) -> if callee.starts_with("avra_array_opened") { [callee] } else { [] },
+        .Retain(x) -> if x == r(HELD) { ["counted"] } else { [] },
+        rest -> [],
+    }
+}
+
+const WORD_READ: List<Ins> = [
+    Ins.ConstInt(r(FIRST), 0),
+    Ins.Load(r(FIRST + 1), r(CELL)),
+    Ins.CallRt(r(FIRST + 2), "avra_array_get", [r(FIRST + 1), r(FIRST)]),
+]
+
+spec "a record in a cell, updated and written back" {
+    then "is handed over" {
+        same(opened([Ins.ConstInt(r(FIRST), 0)], [], []), "avra_array_opened_reusing")
+    }
+    then "is handed over where a word was read out of the cell for the update" {
+        same(opened(WORD_READ, [], [RECORD, WORD]), "avra_array_opened_reusing")
+    }
+    then "is kept where what was read out of it is written after" {
+        let put = Ins.CallRtVoid("avra_slot_put", [r(OPEN), r(FIRST), r(FIRST + 2)])
+        same(opened(WORD_READ, [put], [RECORD, TEXT]), "avra_array_opened")
+    }
+    then "is kept where the record itself is written into the update" {
+        let read = [Ins.ConstInt(r(FIRST), 0), Ins.Load(r(FIRST + 1), r(CELL))]
+        let put = Ins.CallRtVoid("avra_slot_put", [r(OPEN), r(FIRST), r(FIRST + 1)])
+        same(opened(read, [put], [RECORD]), "avra_array_opened")
+    }
+    then "is handed over as the reader's own where the cell was filled with another meanwhile" {
+        let fill = [
+            Ins.ConstInt(r(FIRST), 0),
+            Ins.CallRt(r(FIRST + 1), "avra_array_sized", []),
+            Ins.Store(r(CELL), r(FIRST + 1)),
+        ]
+        same(opened(fill, [], [RECORD]), "counted, avra_array_opened_reusing")
+    }
+}

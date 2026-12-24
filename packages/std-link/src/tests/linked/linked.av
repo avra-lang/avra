@@ -8,6 +8,7 @@ use @std.io.{
     env,
     list_dir,
     make_dirs,
+    opened_for_append,
     read_bytes,
     remove,
     removed_tree,
@@ -21,6 +22,7 @@ use @std.link.units.{LinkUnit}
 use @std.test.{HostKind}
 use @std.path.{joined_path}
 use @std.process.{Env, Exit, cmd, parallel, this_program, tool_at}
+use @std.time.{secs}
 
 /// A unit's C: its name, its text, its language, how hard it is compiled, and the fns it defines where they are not the one
 /// of its name.
@@ -288,17 +290,52 @@ fn at_once(_out: string) {
     )
 }
 
+/// The image beside this one, whose name begins with this one's.
+const OTHER: string = "out-b"
+
+/// It linked by a process of its own.
+fn other_linked(_out: string) {
+    let _ = parallel([cmd(this_program(), [OTHER, base()]) with { env: Env.Inherit([]) }], 1)
+    println("  the other: ${ran(joined_path(base(), OTHER), [])}")
+}
+
+fn other_said(_ask: LinkAsk) -> string { "\n    and the other ${ran(joined_path(base(), OTHER), [])}" }
+
+/// While this process holds the turn of the image: another image is linked beside it, and the image itself by nobody
+/// until the turn is given back.
+fn in_turn(out: string) {
+    let turn = opened_for_append("${out}.linking") catch why -> {
+        println("  no turn: ${why.describe().message}")
+        return
+    }
+    let _ = turn.locked()
+    println("  while its turn is held: the other ${ended(OTHER, 60)}, itself ${ended("3", 4)}")
+    let _ = turn.closed()
+    println("  once it is given back: itself ${ended("3", 60)}")
+}
+
+/// Whether a process that links the image `word` names ends within `limit` seconds.
+fn ended(word: string, limit: int) -> string {
+    let said = parallel(
+        [cmd(this_program(), [word, base()]) with { env: Env.Inherit([]), timeout: secs(limit) }],
+        1,
+    ) catch []
+    if said.any(it.exit == Exit.Clean) { "is linked" } else { "waits" }
+}
+
 const LAYS: string = "lays"
 
 const WHOLE: string = "whole"
 
 /// The image linked by a process of its own: with the body `word` names, whole, or laid again.
 fn one_of_many(word: string) {
-    let _ = opened().answering(() -> done(word, asked(step_of(word))))
+    let at = EnginePlace.Package("program").at(if word == OTHER { OTHER } else { "out" })
+    let _ = opened().answering(() -> done(word, asked(step_of(word)) with { at: at }))
 }
 
 fn step_of(word: string) -> Step {
     if word == WHOLE { return Step { units: [answer("return 1;")], kind: LinkKind.Release } }
+    if word == OTHER { return step([answer("return 70;")]) }
     step([answer("return ${if word == LAYS { "2" } else { word }};")])
 }
 
@@ -516,6 +553,17 @@ fn cases() -> List<Case> {
         Case {
             said: "laid again for a program written since",
             steps: [step([answer("return 1;")]), Step { units: [answer("return 2;")], after: laid_late }],
+        },
+        Case {
+            said: "an image beside one whose name begins with its own",
+            steps: [
+                Step { units: [answer("return 1;")], before: other_linked, after: other_said },
+                Step { units: [answer("return 2;")], kind: LinkKind.Release, after: other_said },
+            ],
+        },
+        Case {
+            said: "two images of one directory at once, and two links of one image by turns",
+            steps: [step([answer("return 1;")]), Step { units: [answer("return 2;")], before: in_turn }],
         },
         Case {
             said: "many at one image",

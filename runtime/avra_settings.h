@@ -48,8 +48,6 @@ void avra_trap(const char* msg) __attribute__((noreturn));
 #define AVRA_SET_TIMER_TURNS "AVRA_TIMER_TURNS"
 // user.runtime.mem_pool_mb: a whole number, else unset
 #define AVRA_SET_MEM_POOL_MB "AVRA_MEM_POOL_MB"
-// user.runtime.mem_pool_wait_ms: a whole number, else unset
-#define AVRA_SET_MEM_POOL_WAIT_MS "AVRA_MEM_POOL_WAIT_MS"
 // user.runtime.mem_pool_dir: text, else unset
 #define AVRA_SET_MEM_POOL_DIR "AVRA_MEM_POOL_DIR"
 // user.runtime.mem_ceiling_mb: a whole number, else unset

@@ -8,7 +8,16 @@ use @std.json.codec.{json}
 use @std.path.{joined_path}
 use @std.time.{ms, now_ms, secs, sleep}
 use commands.children.{bounded}
-use remote.hand.{HAND_END, HandTest, HandTold, built_told, hand_entry, hand_told, whole_lines}
+use remote.hand.{
+    HAND_END,
+    HandTest,
+    HandTold,
+    built_told,
+    hand_entry,
+    hand_told,
+    runners_paid,
+    whole_lines,
+}
 use remote.job.{RemoteEars, RemoteJob}
 use remote.room.{RemoteRoom}
 use remote.runner.{Runner}
@@ -21,6 +30,9 @@ export const BEGUN = 3
 /// A file nobody has: its place among its package's own, what it is expected to take in milliseconds, how a runner runs it, and
 /// the one host it runs on, where it has one.
 export type LineFile = { at: int, ms: int, test: HandTest, host: HostKind? = null }
+
+/// A file taken and not told of: the runner that has it, and what it is expected to take in milliseconds.
+export type LineRunning = { on: string, ms: int }
 
 /// Where files are judged: a runner, its host, and where what the run there says is kept.
 export type LineSeat = { runner: Runner, host: HostKind, log: string }
@@ -44,8 +56,8 @@ export type LinePackage = {
     lost: fn(int, Runner) -> void,
     elsewhere: fn(int, HostKind) -> void,
     stands: Cell<Map<string, LineStand>> = Cell.new({}),
-    // the runner each file that is taken and not told of is on, by its place
-    running: Cell<Map<int, string>> = Cell.new({}),
+    // the files that are taken and not told of, by their place
+    running: Cell<Map<int, LineRunning>> = Cell.new({}),
     tries: Cell<Map<int, int>> = Cell.new({}),
     ended: Cell<int> = Cell.new(0),
     // when a first file of it was begun with its answers nowhere, when one was built, and when they were put where every runner can lay
@@ -102,6 +114,10 @@ export type RemoteLine = {
     // whether the answers of those are handed on, and the runners held for it, by name
     hands: bool = false,
     seats: Cell<Map<string, Runner>> = Cell.new({}),
+    // the most runners it is worked by, where no more of them are to be asked for than what is left pays for; and how many are
+    // asked for now
+    most: int? = null,
+    asked: Cell<int> = Cell.new(0),
 }
 
 /// A file a runner has, and whether it is its package's first there.
@@ -387,6 +403,16 @@ impl RemoteLine {
         [(self.waiting().map((p) -> p.left.get().map(it.ms).sum() ?? 0)).sum() ?? 0, 1].max()!
     }
 
+    /// Whether one more runner is to be asked for, `width` places on each: there are files nobody has, and
+    /// those held and asked for are fewer than all that are not told of yet pay for.
+    fn pays_for_more(width: int) -> bool {
+        let most? = self.most else { return true }
+        let left = [f.ms for p in self.waiting() for f in p.left.get()]
+        if left.is_empty() { return false }
+        let running = self.packages.get().map((p) -> p.running.get().values().map(it.ms)).flatten()
+        runners_paid(left.concat(running), width, most) > self.seats.get().length + self.asked.get()
+    }
+
     /// The next file for a place on `seat`, `width` places there; those of its package that run on another host told apart.
     fn taken(seat: LineSeat, width: int) -> LineTaken? {
         let on = seat.runner.name.of
@@ -411,7 +437,7 @@ impl RemoteLine {
                     .stands
                     .put(on, LineStand { stands: false, due_ms: now_ms() + package.first_ms + file.ms })
             }
-            package.running.put(file.at, on)
+            package.running.put(file.at, LineRunning { on: on, ms: file.ms })
             return LineTaken { package: package, file: file, first: first }
         }
         null

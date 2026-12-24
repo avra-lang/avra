@@ -1,31 +1,15 @@
-/* A FILE OR DIRECTORY HELD BY ONE PROCESS. Answers are descriptors, or -errno. No box is minted here. */
-#include <errno.h>
-#include <fcntl.h>
-#include <stdint.h>
-#include <sys/file.h>
-#include <unistd.h>
-
-/* The file or directory at `path` held by this process alone, waited for where `waits`: what lets it go, or -errno. */
-int64_t avra_link_locked(const char* path, int64_t waits) {
-    int fd = open(path, O_RDONLY | O_CLOEXEC), r;
-    if (fd < 0) return -(int64_t)errno;
-    do r = flock(fd, waits ? LOCK_EX : LOCK_EX | LOCK_NB); while (r != 0 && errno == EINTR);
-    if (r == 0) return fd;
-    int why = errno;
-    close(fd);
-    return -(int64_t)why;
-}
-
-int64_t avra_link_unlocked(int64_t fd) { return close((int)fd); }
-
 /* THE LINKER IN THIS PROCESS: lld, loaded beside the LLVM the compiler loads, so a link that takes a few objects spends
    no time starting a program. `words` is a file of one word a line, run as lld's Mach-O or ELF driver; what it says goes
    to the file `said`. 0 linked, 1 refused, 2 no lld stands here. */
 #include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 typedef struct { const char* const* data; size_t length; } LldWords;
 typedef bool (*LldDriver)(LldWords, void*, void*, bool, bool);

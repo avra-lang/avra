@@ -4,13 +4,82 @@
 //! its carrier never entered: called where a question's level was opened, or where a value the process keeps is worked out or
 //! read; or its address taken, so whoever is handed it calls it; or where it calls a package's C, since whose
 //! that is only its own package says. What a loud one calls is loud.
+//!
+//! A BODY THAT STEPS ASIDE NOTES NOTHING, copy or not: all it does stands between a pause of the noting and its end, on every
+//! path, but handing its answer on, so it is no code of the question that calls it. That is read from what it does: one that
+//! does anything before the pause, or once the noting is taken up again, notes itself. No print holds it, so none it calls is
+//! quiet by it. The pause is the engine's own private fn, so only the engine and the code its marks make step aside.
+use @std.avra.features.consts.folds.{framing}
+use @std.avra.items.{avra_home_of}
 use @std.avra.lowers.{AvraUnit}
 use @std.avra.walks.{walked}
-use @std.engine.ran.{LEVEL_OPENED}
+use @std.engine.encoding.{Encoded}
+use @std.engine.ran.{ENGINE, LEVEL_OPENED, LEVEL_PAUSED, LEVEL_RESUMED}
 use @std.ir.{Ins, static_code_syms}
 
-/// Whether `u` opens a question's level, which may stand open in what calls it.
-export fn opens_level(u: AvraUnit) -> bool { u.calls_c().contains(LEVEL_OPENED) }
+/// What a body leaves the noting as in what calls it: a question's level opened in it, which may stand open there; or paused,
+/// or taken up again.
+@Encoded
+export enum NotingChange {
+    Opened
+    Paused
+    Resumed
+}
+
+/// What `u` leaves the noting as, if it changes it: paused or taken up again only by a body of the engine's that does no more.
+export fn noting_changed(u: AvraUnit) -> NotingChange? {
+    if u.calls_c().contains(LEVEL_OPENED) { return NotingChange.Opened }
+    let head? = u.symbol.head else { return null }
+    if avra_home_of(head)?.package != ENGINE { return null }
+    let work = u.ins.filter(!framing(it))
+    if work.length != 1 { return null }
+    match work[0] {
+        .CallRt(_, row, _) or .CallRtVoid(row, _) -> when {
+            row == LEVEL_PAUSED -> NotingChange.Paused
+            row == LEVEL_RESUMED -> NotingChange.Resumed
+            _ -> null
+        },
+        rest -> null,
+    }
+}
+
+/// Where a body stands as it is walked: before it paused the noting, in the pause, or past it.
+enum Aside {
+    Before
+    Paused
+    Past
+}
+
+/// How many brackets stand open since the cleanup a trap runs was entered, `open` before `i`: none outside one.
+fn in_cleanup(i: Ins, open: int) -> int {
+    match i {
+        .Cleanup(_) -> open + 1,
+        .ScopeEnter(_) -> if open == 0 { 0 } else { open + 1 },
+        .ScopeExit(_) -> if open == 0 { 0 } else { open - 1 },
+        rest -> open,
+    }
+}
+
+/// Whether `u` steps aside: it does nothing outside a pause but hand its answer on, `changes` saying what a body it calls, or it,
+/// leaves the noting as. No path begins past the pause, so what is written after an exit, or after a cleanup, runs in it.
+export fn steps_aside(u: AvraUnit, changes: fn(string) -> NotingChange?) -> bool {
+    let own = changes(u.symbol.spelled())
+    if own == NotingChange.Paused || own == NotingChange.Resumed { return true }
+    mut at = Aside.Before
+    mut open = 0
+    for i in u.ins {
+        let change = match i { .Call(_, callee, _) -> changes(callee), rest -> null }
+        let left = in_cleanup(i, open)
+        let ends = match i { .FnExit(_) -> true, rest -> open == 1 && left == 0 }
+        match at {
+            .Before -> { if change == NotingChange.Paused { at = Aside.Paused } else if !framing(i) { return false } },
+            .Paused -> { if change == NotingChange.Resumed { at = Aside.Past } },
+            .Past -> { if ends { at = Aside.Paused } else if !framing(i) { return false } },
+        }
+        open = left
+    }
+    !(at is .Before)
+}
 
 /// The rows a value the process keeps is read and filed by.
 const KEPT_ROWS: List<string> = ["avra_once_get", "avra_once_set"]
@@ -45,22 +114,26 @@ export fn carried_from(names: List<string>, carried: Map<string, AvraUnit>) -> L
     walked(held(names), (n) -> held(called_in(carried.get(n)!))).keys()
 }
 
-/// Those of `carried` that note themselves in a module of the bodies `codes`, `carried` among them; `opens` says of a name
-/// whether it opens a level.
+/// Those of `carried` that are not quiet in a module of the bodies `codes`, `carried` among them; `opens` says of a name
+/// whether it opens a level, `aside` whether it steps aside.
 export fn loud_among(
     codes: List<AvraUnit>,
     carried: Map<string, AvraUnit>,
     opens: fn(string) -> bool,
+    aside: fn(string) -> bool,
 ) -> List<string> {
     let roots = codes
         .flat_map(
             (u) -> {
                 let calls = called_in(u)
                 let keeps = keeps_value(u)
-                let own = if keeps || !u.calls_c().is_empty() { [u.symbol.spelled()] } else { [] }
+                let apart = aside(u.symbol.spelled())
+                let own = if keeps || apart || !u.calls_c().is_empty() { [u.symbol.spelled()] } else { [] }
                 pointed_in(u)
                     .concat(own)
-                    .concat(if keeps || opens_level(u) || calls.any((n) -> opens(n)) { calls } else { [] })
+                    .concat(
+                        if keeps || apart || opens(u.symbol.spelled()) || calls.any((n) -> opens(n)) { calls } else { [] },
+                    )
             },
         )
     carried_from(roots, carried)

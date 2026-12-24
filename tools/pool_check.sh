@@ -34,10 +34,9 @@ case "$held:$second" in 0:*"done 400 MiB"*) said "a run finding the pool held wa
 grep -q "done 700 MiB" "$pools/first.out" || { said "FAIL: the run holding the pool: $(cat "$pools/first.out")"; failed=1; }
 
 # A run past its peak holds what it uses: a 700 MiB buffer made and dropped, in a pool of four slots.
-# At its peak it holds three, so a child needing three finds one free and is refused at its wait,
-# unless the dropped list's slots went back.
+# At its peak it holds three, so a child needing three finds one free, unless the dropped list's slots went back.
 mkdir "$pools/peak"
-out=$(AVRA_MEM_POOL_DIR="$pools/peak" AVRA_MEM_POOL_MB=1024 AVRA_MEM_POOL_WAIT_MS=2000 PEAK_MB=700 CHILD_MB=700 POOL_MB=1 POOL_SELF="$probe" "$probe" 2>&1)
+out=$(AVRA_MEM_POOL_DIR="$pools/peak" AVRA_MEM_POOL_MB=1024 PEAK_MB=700 CHILD_MB=700 POOL_MB=1 POOL_SELF="$probe" "$probe" 2>&1)
 case "$out" in *"child 0: allocated 700 MiB"*"done 700 MiB"*) said "a run past its peak lets the child it waits on take its slots";; *) said "FAIL: a run past its peak kept its slots from its child: $out"; failed=1;; esac
 
 # The same peak, then idle: another run needing three slots finishes while it still lives.
@@ -46,7 +45,7 @@ AVRA_MEM_POOL_DIR="$pools/idle" AVRA_MEM_POOL_MB=1024 PEAK_MB=700 POOL_MB=1 HOLD
 idle=$!
 n=0
 until grep -q "allocated" "$pools/idle.out" || [ "$n" -ge 50 ]; do sleep 0.1; n=$((n + 1)); done
-other=$(AVRA_MEM_POOL_DIR="$pools/idle" AVRA_MEM_POOL_MB=1024 AVRA_MEM_POOL_WAIT_MS=2000 POOL_MB=700 "$probe" 2>&1)
+other=$(AVRA_MEM_POOL_DIR="$pools/idle" AVRA_MEM_POOL_MB=1024 POOL_MB=700 "$probe" 2>&1)
 alive=0; kill -0 "$idle" 2>/dev/null && alive=1
 wait "$idle"
 case "$alive:$other" in 1:*"done 700 MiB"*) said "an idle run past its peak lets another run take its slots";; *) said "FAIL: an idle run past its peak kept its slots (idle alive: $alive): $other"; failed=1;; esac

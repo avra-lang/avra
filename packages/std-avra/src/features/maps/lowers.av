@@ -1,5 +1,5 @@
 //! WHAT A MAP LOWERS TO: a literal's entries, a spread, and its verbs, a read and the write after it sharing one probe where the map and the key are the same.
-use @std.ir.{BoxKind, Ins, Layout, MapKeys, Operation, Reg}
+use @std.ir.{BoxKind, Ins, Layout, MapKeys, Operation, Reg, rt_sig_of}
 use @std.meta.{source}
 use @std.relation.engine.{list_cell}
 use @std.syntax.{SyntaxLowered, SyntaxType, void_type}
@@ -87,15 +87,12 @@ fn map_spread(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
     null
 }
 
-/// `m.get(k)`: the value `m` holds under `k`, present where the map's one probe finds it.
+/// `m.get(k)`: the value `m` holds under `k`, present where the map's one probe finds it, or a read of `k` before it found it.
 @verb("Map", "get")
 fn map_get(cx: AvraLowering, c: AvraMemberCall) -> Reg? {
     let keys? = cx.keys_of_type(c.e, c.receiver) else { return null }
     let held? = cx.value_layout(c.e, c.receiver) else { return null }
-    let k? = cx.key_filed(c.e, keys, c.xs[0], c.xs[1]) else { return null }
-    let probe = cx
-        .minted(Layout.Word, (r) -> Ins.CallRt(r, keys.row("avra_map_slot"), [c.xs[0], k]))
-    cx.probed(c.e, probe)
+    let probe? = cx.probe_again(c.e) ?? cx.probe_made(c, keys) else { return null }
     let zero = cx.word(0)
     cx
         .chosen(
@@ -194,6 +191,38 @@ export impl AvraLowering {
         }
         let stride = self.word(l.cells())
         self.ins.push(Ins.CallRtVoid(keys.row("avra_map_remove_cells_at"), [map, k, probe, stride]))
+    }
+
+    /// The slot word the map read `c` of a map filing keys by `keys` probes for, kept for the next of the same key.
+    fn probe_made(c: AvraMemberCall, keys: MapKeys) -> Reg? {
+        let k? = self.key_filed(c.e, keys, c.xs[0], c.xs[1]) else { return null }
+        let word = self
+            .minted(Layout.Word, (r) -> Ins.CallRt(r, keys.row("avra_map_slot"), [c.xs[0], k]))
+        self.probed(c.e, word)
+        word
+    }
+
+    /// The slot word a read before the map read `e` found for the same key, where nothing since may have written the map:
+    /// a write confirms the word it is given, a read does not.
+    fn probe_again(e: int) -> Reg? {
+        let word? = self.probe_for(e) else { return null }
+        let named = self.probe_named(e)
+        let at = self.probes.get().find_last(it.probed == named)!.at
+        let ins = self.ins.get()
+        if ins.slice(at + 1, ins.length).all((i) -> self.leaves_maps(i)) { word } else { null }
+    }
+
+    /// Whether every map stands after `i` as it stood before.
+    fn leaves_maps(i: Ins) -> bool {
+        match i {
+            .Call(_, _, _) or .CallPtr(_, _, _) -> false,
+            .Store(_, v) -> !(self.held_layout(v) is .Boxed(.Map)),
+            .CallRt(_, row, _) or .CallRtVoid(row, _) -> {
+                let sig? = rt_sig_of(row) else { return false }
+                !sig.waits && !sig.writes.any(it)
+            },
+            rest -> true,
+        }
     }
 
     /// The probe `word` the map read `e` made, kept for a write of the same key into the same map.

@@ -67,9 +67,9 @@ static int own(const char* dir) {
 }
 
 int main(void) {
-    setenv("AVRA_MEM_POOL_MB", "1024", 1);
+    setenv("AVRA_MEM_POOL_MB", "262144", 1); // the widest there is, so a slot is free however many the runs beside this one hold
     unsetenv("AVRA_MEM_POOL_DIR");
-    CHECK(child_holds() == 0, "a forked child takes a slot of the user's own pool, and asks the system for no directory");
+    CHECK(child_holds() == 0, "a forked child takes a slot of the user's real pool, made wide enough that one is free, and asks the system for no directory");
 
     char home[] = "/tmp/avra-pool-dir-XXXXXX";
     if (!mkdtemp(home)) return 1;

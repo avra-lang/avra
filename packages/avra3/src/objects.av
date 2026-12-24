@@ -44,22 +44,39 @@ use @std.native.{
 }
 use @std.path.{joined_path}
 use @std.process.at_once.{cores_at_once}
-use quiet.{called_in, carried_from, loud_among, opens_level}
+use quiet.{NotingChange, called_in, carried_from, loud_among, noting_changed, steps_aside}
+
+/// WHAT AN OBJECT IS MADE FOR: the image it goes into, and what each body does beside its own code. An argument of every
+/// question that makes one, so no two kinds share an object.
+@Encoded
+export type ObjectKind = {
+    image: LinkKind,
+    /// Whether each body notes that it ran (std-native's ran.av).
+    noted: bool,
+}
+
+impl ObjectKind {
+    /// For an image run between edits: its bodies note always, so every program shares the objects of its units.
+    static fn developed() -> ObjectKind { ObjectKind { image: LinkKind.Development, noted: true } }
+
+    /// The program `l` with its bodies as such an image holds them.
+    fn told(l: Lowered) -> Lowered { if self.noted { ran_told(l) } else { l } }
+}
 
 /// The level a unit's object is optimized at for an image of `kind`: none where it is run between edits, so an edit waits
 /// for no optimizer; a file that stands alone is as fast as it can be made.
-export fn level(kind: LinkKind) -> int { match kind { .Release -> 2, .Development -> 0 } }
+export fn level(kind: ObjectKind) -> int { match kind.image { .Release -> 2, .Development -> 0 } }
 
 /// How many fns a module of an optimized image holds: each module optimizes anew the bodies it carries, so a compiler costs
 /// LLVM 407 s of processor time at one and 233 at fifty.
 const MODULE_FNS: int = 50
 
 /// How many units of a file are asked together for an image of `kind`: a module's, where the image is optimized.
-fn run_most(kind: LinkKind) -> int { if level(kind) == 0 { UNIT_RUN } else { MODULE_FNS } }
+fn run_most(kind: ObjectKind) -> int { if level(kind) == 0 { UNIT_RUN } else { MODULE_FNS } }
 
 /// The units `h` by the module each is compiled in for an image of `kind`: each alone where nothing is optimized, so an edit
 /// makes its own fn's object and no other; else all of them, a run being a module.
-fn modules_of(h: AvraHomeUnits, kind: LinkKind) -> List<List<ProgramUnit>> {
+fn modules_of(h: AvraHomeUnits, kind: ObjectKind) -> List<List<ProgramUnit>> {
     let units = h.units.map((at) -> unit_at_spot(h.spot, at))
     if level(kind) == 0 { units.map((u) -> [u]) } else { [units] }
 }
@@ -113,9 +130,9 @@ export fn unit_at(package: string, entry: string, at: AvraUnitAt) -> ProgramUnit
 fn unit_at_spot(spot: AvraUnitSpot, at: AvraUnitAt) -> ProgramUnit { ProgramUnit { entry: null, spot: spot, at: at } }
 
 /// A unit as its callers read it: its name, its layouts, whether it writes no cell, whether it is small enough to ride
-/// along where it is called, which none that lays data for others does, and whether it opens a question's level.
+/// along where it is called, which none that lays data for others does, and what it leaves the noting as.
 @Encoded
-type UnitFace = { name: string, seats: List<Layout>, answer: Layout?, still: bool, rides: bool, opens: bool }
+type UnitFace = { name: string, seats: List<Layout>, answer: Layout?, still: bool, rides: bool, changes: NotingChange? }
 
 /// A unit's code, each code hash it asks called by name; where each unit it names is; and the hashes it calls.
 type UnitCode = { unit: AvraUnit, named: Map<string, AvraUnitAt>, hashes: List<string> }
@@ -202,7 +219,7 @@ impl ProgramUnit {
     fn face_told() -> UnitFace { self.told(unit_face)! }
 
     /// It made for an image of `kind`, as its program links it, in a module of its own.
-    fn made_told(kind: LinkKind) -> Result<UnitMade, string> {
+    fn made_told(kind: ObjectKind) -> Result<UnitMade, string> {
         for u in self.turns() {
             let made? = u.made(kind)? else { continue }
             return .Ok(made)
@@ -211,13 +228,13 @@ impl ProgramUnit {
     }
 
     /// Its object for an image of `kind`, as its program links it.
-    fn object_told(kind: LinkKind) -> Result<UnitObject, string> { .Ok((self.made_told(kind)?).object) }
+    fn object_told(kind: ObjectKind) -> Result<UnitObject, string> { .Ok((self.made_told(kind)?).object) }
 
     /// It made for an image of `kind` in a module of its own; none where it hears what its spot does not name.
-    fn made(kind: LinkKind) -> Result<UnitMade?, string> { .Ok((unit_objects([self], kind)?)[0]) }
+    fn made(kind: ObjectKind) -> Result<UnitMade?, string> { .Ok((unit_objects([self], kind)?)[0]) }
 
     /// It as a module of an image of `kind` holds it; none where it, or one it carries, hears what its spot does not name.
-    fn whole(kind: LinkKind) -> UnitWhole? {
+    fn whole(kind: ObjectKind) -> UnitWhole? {
         let own? = self.heard() else { return null }
         let carried? = carried_by(self, own, kind) else { return null }
         self.holding(own, carried)
@@ -248,7 +265,7 @@ impl ProgramUnit {
     }
 
     /// How many instructions it brings its module: nothing where it hears what its spot does not name, and has none.
-    fn size(kind: LinkKind) -> int {
+    fn size(kind: ObjectKind) -> int {
         let own? = self.heard() else { return 0 }
         let carried? = carried_by(self, own, kind) else { return 0 }
         [own].concat(carried.map(it.code)).map(it.unit.ins.length).sum()
@@ -293,7 +310,7 @@ fn face_of(unit: AvraUnit) -> UnitFace {
         answer: unit.answer,
         still: unit_still(unit),
         rides: unit.ins.length <= CARRIED_SIZE && unit.lays().is_empty(),
-        opens: opens_level(unit),
+        changes: noting_changed(unit),
     }
 }
 
@@ -307,14 +324,14 @@ fn emission() -> int { emitter() }
 /// Each of the units `h` made for an image of `kind`: none where it hears what their spot does not name, so every program
 /// that reaches the same units of a file asks one question.
 @question
-export fn home_made(h: AvraHomeUnits, kind: LinkKind) -> Result<List<UnitMade?>, string> {
+export fn home_made(h: AvraHomeUnits, kind: ObjectKind) -> Result<List<UnitMade?>, string> {
     .Ok([u for units in modules_of(h, kind) for u in unit_objects(units, kind)?])
 }
 
 /// The units of the file `home` the program whose entry is the file `entry` of `package` links, each made for an image of
 /// `kind`: what the link and the table of units both read.
 @question
-export fn home_linked(package: string, entry: string, home: AvraPackageFile, kind: LinkKind) -> Result<
+export fn home_linked(package: string, entry: string, home: AvraPackageFile, kind: ObjectKind) -> Result<
     List<UnitMade>,
     string,
 > {
@@ -327,7 +344,7 @@ export fn home_linked(package: string, entry: string, home: AvraPackageFile, kin
 
 /// The units of the file `home` that program links as one part of it (std-link's `LinkedProgram`), which this holds.
 @question
-fn home_part(package: string, entry: string, home: AvraPackageFile, kind: LinkKind) -> Result<
+fn home_part(package: string, entry: string, home: AvraPackageFile, kind: ObjectKind) -> Result<
     EngineHash,
     string,
 > {
@@ -337,7 +354,7 @@ fn home_part(package: string, entry: string, home: AvraPackageFile, kind: LinkKi
 
 /// The part each of the files `homes` is of that program, in order.
 @question
-export fn homes_parts(package: string, entry: string, homes: List<AvraPackageFile>, kind: LinkKind) -> Result<
+export fn homes_parts(package: string, entry: string, homes: List<AvraPackageFile>, kind: ObjectKind) -> Result<
     List<EngineHash>,
     string,
 > {
@@ -352,7 +369,7 @@ export fn homes_parts(package: string, entry: string, homes: List<AvraPackageFil
 
 /// The names of the units the files `homes` of that program link, a line each, in order.
 @question
-export fn homes_listed(package: string, entry: string, homes: List<AvraPackageFile>, kind: LinkKind) -> Result<
+export fn homes_listed(package: string, entry: string, homes: List<AvraPackageFile>, kind: ObjectKind) -> Result<
     string,
     string,
 > {
@@ -367,13 +384,13 @@ export fn homes_listed(package: string, entry: string, homes: List<AvraPackageFi
 
 /// Those of the file `home` alone.
 @question
-fn home_listed(package: string, entry: string, home: AvraPackageFile, kind: LinkKind) -> Result<
+fn home_listed(package: string, entry: string, home: AvraPackageFile, kind: ObjectKind) -> Result<
     string,
     string,
 > { .Ok((home_linked(package, entry, home, kind)?).map(it.name + "\n").join("")) }
 
 /// The row of the table of units of each unit of the file `home` that program links.
-fn rows_linked(package: string, entry: string, home: AvraPackageFile, kind: LinkKind) -> Result<
+fn rows_linked(package: string, entry: string, home: AvraPackageFile, kind: ObjectKind) -> Result<
     List<UnitRow>,
     string,
 > {
@@ -407,7 +424,7 @@ export fn objects_ahead(
     package: string,
     entry: string,
     homes: List<AvraPackageFile>,
-    kind: LinkKind,
+    kind: ObjectKind,
 ) {
     let cores = cores_at_once()
     if cores < 2 { return }
@@ -429,7 +446,7 @@ export fn objects_ahead(
 
 /// The objects of `modules`, each its units, that do not stand worked out by up to `cores` processes, the largest first; one
 /// or two are left to who asks them, so an edit of one body forks nothing.
-fn owed_across(modules: List<List<ProgramUnit>>, kind: LinkKind, cores: int) {
+fn owed_across(modules: List<List<ProgramUnit>>, kind: ObjectKind, cores: int) {
     let owed = modules.filter((units) -> !in_force().stands(unit_objects_question(units, kind)))
     if owed.length <= LEFT_MOST { return }
     let weighed = owed.length <= WEIGHED_MOST
@@ -457,7 +474,7 @@ const WEIGHED_MOST: int = 32
 
 /// How many instructions beside the largest module pay for one process more: what it costs to start and to load LLVM,
 /// some 12 ms, against some 26 ms a thousand optimized, and some 10 of one that is not.
-fn core_worth(kind: LinkKind) -> int { if level(kind) == 0 { 1200 } else { 400 } }
+fn core_worth(kind: ObjectKind) -> int { if level(kind) == 0 { 1200 } else { 400 } }
 
 /// THE OBJECT EACH OF `units` IS IN for an image of `kind`, one for all: their module written as bitcode, then compiled once
 /// for every module that writes the same. None for one that hears, or carries one that hears, what its spot does not name:
@@ -467,18 +484,21 @@ fn core_worth(kind: LinkKind) -> int { if level(kind) == 0 { 1200 } else { 400 }
 @question
 @together
 @whole("one object is made of all of them, so one of them moved makes it again")
-export fn unit_objects(units: List<ProgramUnit>, kind: LinkKind) -> Result<List<UnitMade?>, string> {
+export fn unit_objects(units: List<ProgramUnit>, kind: ObjectKind) -> Result<
+    List<UnitMade?>,
+    string,
+> {
     let wholes = units.map((u) -> u.whole(kind))
     let places = [i for i, w in wholes if w != null]
     mut out: List<UnitMade?> = [null for _u in units]
     if places.is_empty() { return .Ok(out) }
     let held = places.map((i) -> wholes[i]!)
-    let quiet = quiet_prints(held)?
-    let small = if level(kind) == 0 { quiet } else { small_prints(held, quiet)? }
+    let quiet = quiet_prints(held, kind)?
+    let small = if level(kind) == 0 { quiet } else { small_prints(held, quiet, kind)? }
     let m = module_made(held, units[0].at == null, kind, quiet, small, if level(kind) == 0 { {} } else { cells_read(places.map((i) -> units[i]), held) })
     // a process drafts one module at a time, so each unit's own is gone before the module's is written
     let alone = places.length == 1 && m.carried.is_empty() && level(kind) == 0
-    let prints = if alone { null } else { [(body_print(units[i])?)! for i in places] }
+    let prints = if alone || !kind.noted { null } else { [(body_print(units[i])?)! for i in places] }
     let together = bitcode_of(m)?
     let object = compiled(together, level(kind))?
     for k, i in places {
@@ -490,7 +510,7 @@ export fn unit_objects(units: List<ProgramUnit>, kind: LinkKind) -> Result<List<
                 UnitMade {
                     name: if units[i].at == null { ENTRY } else { unit.symbol.spelled() },
                     object: object,
-                    print: laid_print((prints ?? [together.print.high])[k], laid),
+                    print: laid_print(prints?.get(k) ?? together.print.high, laid),
                     calls: unit.calls_c(),
                     reads: units[i]
                         .data_read(unit)
@@ -521,33 +541,68 @@ fn cells_read(units: List<ProgramUnit>, held: List<UnitWhole>) -> Map<string, in
 
 /// THE QUIET BODIES A MODULE OF `units` CARRIES, by name, each with the word of its code; one whose code no word is told of
 /// notes itself, and so does what it calls.
-fn quiet_prints(units: List<UnitWhole>) -> Result<Map<string, CarriedPrint>, string> { quiet_among(units, carried_beside(units)) }
-
-/// The bodies an optimized module of `units` may lay into a loop: those it carries that are `quiet`, and of its own units each
-/// that another carries, where a copy of it would be quiet; that one notes itself still where it is called.
-fn small_prints(units: List<UnitWhole>, quiet: Map<string, CarriedPrint>) -> Result<
+fn quiet_prints(units: List<UnitWhole>, kind: ObjectKind) -> Result<
     Map<string, CarriedPrint>,
     string,
 > {
-    mut out = quiet_among(units, carried_in(units))?
+    quiet_among(units, carried_beside(units), kind)
+}
+
+/// The bodies an optimized module of `units` may lay into a loop: those it carries that are `quiet`, and of its own units each
+/// that another carries, where a copy of it would be quiet; that one notes itself still where it is called.
+fn small_prints(units: List<UnitWhole>, quiet: Map<string, CarriedPrint>, kind: ObjectKind) -> Result<
+    Map<string, CarriedPrint>,
+    string,
+> {
+    mut out = quiet_among(units, carried_in(units), kind)?
     for name, c in quiet { out.set(name, c) }
     .Ok(out)
 }
 
-/// Those of `carried` whose copies in a module of `units` are quiet.
-fn quiet_among(units: List<UnitWhole>, carried: List<CarriedUnit>) -> Result<
+/// The bodies `units` hold, their own and those they carry.
+fn held_in(units: List<UnitWhole>) -> List<AvraUnit> { units.flat_map((w) -> [w.own.unit].concat(w.carried.map(it.code.unit))) }
+
+/// What each body `units` hold or call leaves the noting as, by name, where it changes it.
+fn changes_in(units: List<UnitWhole>) -> Map<string, NotingChange> {
+    mut out: Map<string, NotingChange> = {}
+    for w in units { for f in w.faces { if f.changes != null { out.set(f.name, f.changes!) } } }
+    for u in held_in(units) {
+        let change = noting_changed(u)
+        if change != null { out.set(u.symbol.spelled(), change!) }
+    }
+    out
+}
+
+/// The bodies `units` hold that step aside, by name, where bodies leave the noting as `changes` says.
+fn aside_in(units: List<UnitWhole>, changes: Map<string, NotingChange>) -> Map<string, bool> {
+    mut out: Map<string, bool> = {}
+    for u in held_in(units) { if steps_aside(u, (n) -> changes.get(n)) { out.set(u.symbol.spelled(), true) } }
+    out
+}
+
+/// Those of `carried` whose copies in a module of `units` are quiet: every one where nothing notes, and nobody asks its word.
+fn quiet_among(units: List<UnitWhole>, carried: List<CarriedUnit>, kind: ObjectKind) -> Result<
     Map<string, CarriedPrint>,
     string,
 > {
     if carried.is_empty() { return .Ok({}) }
+    mut told: Map<string, CarriedPrint> = {}
+    if !kind.noted {
+        for c in carried {
+            told
+                .set(
+                    c.code.unit.symbol.spelled(),
+                    CarriedPrint { unit: c.code.unit, print: 0, reads: [] },
+                )
+        }
+        return .Ok(told)
+    }
     let own = units.map(it.own.unit)
     mut held: Map<string, AvraUnit> = {}
-    mut opens: Map<string, bool> = {}
     for c in carried { held.set(c.code.unit.symbol.spelled(), c.code.unit) }
-    for u in own.concat(held.values()) { if opens_level(u) { opens.set(u.symbol.spelled(), true) } }
-    for u in units { for f in u.faces { if f.opens { opens.set(f.name, true) } } }
-    let loud = loud_among(own.concat(held.values()), held, (n) -> opens.has(n))
-    mut told: Map<string, CarriedPrint> = {}
+    let changes = changes_in(units)
+    let aside = aside_in(units, changes)
+    let loud = loud_among(own.concat(held.values()), held, (n) -> changes.get(n) == NotingChange.Opened, (n) -> aside.has(n))
     mut untold: List<string> = []
     for c in carried {
         let name = c.code.unit.symbol.spelled()
@@ -605,7 +660,7 @@ fn laid_print(own: int, laid: List<CarriedPrint>) -> int {
 fn body_print(u: ProgramUnit) -> Result<int?, string> {
     let own? = u.heard() else { return .Ok(null) }
     let w? = u.holding(own, []) else { return .Ok(null) }
-    .Ok((bitcode_of(module_of([w], u.at == null))?).print.high)
+    .Ok((bitcode_of(module_of([w], u.at == null, ObjectKind.developed()))?).print.high)
 }
 
 /// A module's bitcode, held in memory by the process that wrote it, and what it is known by.
@@ -652,11 +707,12 @@ fn unkept(why: string) -> string {
 type UnitModule = { lowered: Lowered, owned: Owned, carried: List<int> }
 
 /// The module of `units`, a body two of them carry in it once, and one that is another's own not carried; where `entry`, of
-/// a program's entry alone. Each body it carries that `quiet` names notes nothing, and the list each const of `cells` lays is
-/// told to hold as many.
+/// a program's entry alone. Each body it carries that `quiet` names notes nothing, nor does one that steps aside, and the list
+/// each const of `cells` lays is told to hold as many.
 fn module_of(
     units: List<UnitWhole>,
     entry: bool,
+    kind: ObjectKind,
     quiet: Map<string, CarriedPrint> = {},
     cells: Map<string, int> = {},
 ) -> UnitModule {
@@ -672,7 +728,7 @@ fn module_of(
     for u in units { for f in u.faces { if !stubs.has(f.name) { stubs.set(f.name, stub_of(f)) } } }
     let placed = memory(
         profiled(
-            ran_told(
+            kind.told(
                 Lowered {
                     fns: if entry { bodies.drop(1) } else { bodies }.concat(stubs.values().drop(known)),
                     entry: if entry { bodies[0] with { name: ENTRY } } else { no_entry() },
@@ -686,10 +742,11 @@ fn module_of(
         ),
     )
     let own = if entry { 0 } else { units.length }
+    let aside = aside_in(units, changes_in(units))
     UnitModule {
         lowered: placed with { fns: placed
             .fns
-            .map((b) -> if quiet.has(b.name) { b with { noted: false } } else { b })
+            .map((b) -> if quiet.has(b.name) || aside.has(b.name) { b with { noted: false } } else { b })
             .concat(stubs.values().drop(known)) },
         owned: Owned.At([i for i in 0..own], entry),
         carried: [own + i for i in 0..codes.length - units.length],
@@ -701,12 +758,12 @@ fn module_of(
 fn module_made(
     units: List<UnitWhole>,
     entry: bool,
-    kind: LinkKind,
+    kind: ObjectKind,
     quiet: Map<string, CarriedPrint> = {},
     small: Map<string, CarriedPrint> = {},
     cells: Map<string, int> = {},
 ) -> UnitModule {
-    let m = module_of(units, entry, quiet, cells)
+    let m = module_of(units, entry, kind, quiet, cells)
     if level(kind) == 0 { return m }
     let laid = loops_laid_in(m.lowered, m.lowered.fns.filter((b) -> small.has(b.name)))
     m with { lowered: loops_viewed(laid) with { in_line: true } }
@@ -730,11 +787,14 @@ const REDUNDANCY: string = "redundancy"
 /// EVERY CODE HASH THE PROGRAM ASKS, each a fn of its own answering it, in one object: an edit moves the hash of all that
 /// reaches it, and this object alone for them.
 @question
-export fn codes_object(package: string, entry: string, kind: LinkKind) -> Result<UnitObject, string> {
+export fn codes_object(package: string, entry: string, kind: ObjectKind) -> Result<
+    UnitObject,
+    string,
+> {
     let bodies = [hash_body(hash_fn(of), [Ins.ConstStr(Reg { index: 0 }, h), Ins.RetVal(Reg { index: 0 })]) for of, h in AvraPackage { name: package }.code_hashes(entry)]
     object_of(
         UnitModule {
-            lowered: memory(ran_told(Lowered { fns: bodies, entry: no_entry(), externs: [], statics: [] })),
+            lowered: memory(kind.told(Lowered { fns: bodies, entry: no_entry(), externs: [], statics: [] })),
             owned: Owned.At([i for i in 0..bodies.length], false),
             carried: [],
         },
@@ -749,7 +809,7 @@ export fn codes_object(package: string, entry: string, kind: LinkKind) -> Result
 /// entry is a unit of its own, and so is each code-hash fn, whose print is the hash it answers; and the runtime's C, with
 /// what writes the objects, is the unit `c` every question runs. This object moves only where a chunk comes or goes.
 @question
-export fn chunks_object(package: string, entry: string, kind: LinkKind) -> Result<
+export fn chunks_object(package: string, entry: string, kind: ObjectKind) -> Result<
     UnitObject,
     string,
 > {
@@ -779,13 +839,13 @@ export fn chunks_object(package: string, entry: string, kind: LinkKind) -> Resul
 
 /// The fns that answer the chunks of the program's units, in order.
 @question
-fn chunk_names(package: string, entry: string, kind: LinkKind) -> Result<List<string>, string> {
+fn chunk_names(package: string, entry: string, kind: ObjectKind) -> Result<List<string>, string> {
     .Ok((units_chunked(package, entry, kind)?).map((c) -> chunk_name(c.after)))
 }
 
 /// The part each chunk of the program's units is of it, in order.
 @question
-export fn chunks_parts(package: string, entry: string, kind: LinkKind) -> Result<
+export fn chunks_parts(package: string, entry: string, kind: ObjectKind) -> Result<
     List<EngineHash>,
     string,
 > {
@@ -794,7 +854,7 @@ export fn chunks_parts(package: string, entry: string, kind: LinkKind) -> Result
 
 /// The chunk `c` as a part of any program that holds it.
 @question
-fn chunk_part(c: EngineUnitChunk, kind: LinkKind) -> Result<EngineHash, string> {
+fn chunk_part(c: EngineUnitChunk, kind: ObjectKind) -> Result<EngineHash, string> {
     let units? = units_kept_as(c.units) else {
         in_force().lost_let_go()
         not_kept()
@@ -814,7 +874,12 @@ fn chunk_name(after: int?) -> string { if after == null { "${UNIT_CHUNK}~first" 
 /// is written, which the runtime reads as one traps. No unit's code holds a place, so a line written above it moves this
 /// object alone.
 @question
-export fn places_object(package: string, entry: string, homes: List<AvraPackageFile>, kind: LinkKind) -> Result<UnitObject, string> {
+export fn places_object(
+    package: string,
+    entry: string,
+    homes: List<AvraPackageFile>,
+    kind: ObjectKind,
+) -> Result<UnitObject, string> {
     let me = AvraPackage { name: package }
     let own = place_lines(me.in_package(AvraSourceFile.Written(entry)), me.units_forced(entry, [null]))
     text_object(PLACE_TABLE, "${homes_places(package, entry, homes)}${own[0] ?? ""}", kind)
@@ -851,12 +916,12 @@ fn home_places(package: string, entry: string, home: AvraPackageFile) -> string 
 fn home_forced(h: AvraHomeUnits) -> List<AvraForcedIn?> { h.units.map((at) -> h.spot.forced(at)) }
 
 /// The object of one fn named `name`, which answers the text `said`.
-fn text_object(name: string, said: string, kind: LinkKind) -> Result<UnitObject, string> {
+fn text_object(name: string, said: string, kind: ObjectKind) -> Result<UnitObject, string> {
     laid_object(name, Layout.Boxed(BoxKind.Text), Ins.ConstStr(Reg { index: 0 }, said), [], kind)
 }
 
 /// The object of one fn named `name`, which answers the octets `octets`, the image's own data.
-fn octets_object(name: string, octets: Bytes, kind: LinkKind) -> Result<UnitObject, string> {
+fn octets_object(name: string, octets: Bytes, kind: ObjectKind) -> Result<UnitObject, string> {
     let data = "${name}~octets"
     laid_object(
         name,
@@ -869,7 +934,7 @@ fn octets_object(name: string, octets: Bytes, kind: LinkKind) -> Result<UnitObje
 
 /// The object of one fn named `name`, which answers what `read` puts in its first register, laid out as `answer`, of the
 /// data `statics`.
-fn laid_object(name: string, answer: Layout, read: Ins, statics: List<Static>, kind: LinkKind) -> Result<
+fn laid_object(name: string, answer: Layout, read: Ins, statics: List<Static>, kind: ObjectKind) -> Result<
     UnitObject,
     string,
 > {
@@ -890,7 +955,7 @@ fn laid_object(name: string, answer: Layout, read: Ins, statics: List<Static>, k
 }
 
 /// The object of the one fn `answering`, by the C rows `externs` and the data `statics`.
-fn answering_object(answering: Body, externs: List<RtSig>, statics: List<Static>, kind: LinkKind) -> Result<
+fn answering_object(answering: Body, externs: List<RtSig>, statics: List<Static>, kind: ObjectKind) -> Result<
     UnitObject,
     string,
 > {
@@ -917,7 +982,7 @@ const UNITS_LOST: string = "the store lost what tells the units of the program"
 fn units_kept_as(h: EngineHash) -> EngineUnits? { EngineUnits.from_saved(in_force().blob(h)?) }
 
 /// The chunks of the program's units, in order.
-fn units_chunked(package: string, entry: string, kind: LinkKind) -> Result<
+fn units_chunked(package: string, entry: string, kind: ObjectKind) -> Result<
     List<EngineUnitChunk>,
     string,
 > {
@@ -935,7 +1000,7 @@ fn list_last() -> EngineUnitList? { in_force().answered_last((v) -> UnitListed.v
 
 /// The program's units in one order, made from the list last answered: of one made from nothing it is the same list.
 @question
-fn unit_list(package: string, entry: string, kind: LinkKind) -> UnitListed {
+fn unit_list(package: string, entry: string, kind: ObjectKind) -> UnitListed {
     let engine = in_force()
     let blobs = EngineUnitBlobs { read: units_kept_as, keep: (u) -> engine.kept(u.saved()) }
     let made = list_of(package, entry, kind, list_last() ?? NO_UNITS, blobs)
@@ -951,7 +1016,7 @@ fn unit_list(package: string, entry: string, kind: LinkKind) -> UnitListed {
 fn list_of(
     package: string,
     entry: string,
-    kind: LinkKind,
+    kind: ObjectKind,
     last: EngineUnitList,
     blobs: EngineUnitBlobs,
 ) -> EngineUnitList? {
@@ -961,7 +1026,7 @@ fn list_of(
 
 /// The blob of the units of each file the program links, and last that of its own.
 @question
-fn unit_files(package: string, entry: string, kind: LinkKind) -> Result<List<EngineHash>, string> {
+fn unit_files(package: string, entry: string, kind: ObjectKind) -> Result<List<EngineHash>, string> {
     let me = AvraPackage { name: package }
     .Ok(
         (homes_unit_files(package, entry, me.homes_reached(entry), kind)?)
@@ -971,7 +1036,7 @@ fn unit_files(package: string, entry: string, kind: LinkKind) -> Result<List<Eng
 
 /// That of the program's own: its entry, each code-hash fn, and the C.
 @question
-fn own_unit_file(package: string, entry: string, kind: LinkKind) -> Result<EngineHash, string> {
+fn own_unit_file(package: string, entry: string, kind: ObjectKind) -> Result<EngineHash, string> {
     let main = rows_of([entry_program(package, entry).made_told(kind)?], package, package, entry)
     let codes = [UnitRow { key: hash_fn(of), print: hash(h.bytes()).high } for of, h in AvraPackage { name: package }.code_hashes(entry)]
     let beneath = UnitRow {
@@ -984,7 +1049,7 @@ fn own_unit_file(package: string, entry: string, kind: LinkKind) -> Result<Engin
 /// Those of the files `homes` the program links, in order.
 @question
 @whole("a sum asked by runs of files: an edit asks the runs its own file stands in")
-fn homes_unit_files(package: string, entry: string, homes: List<AvraPackageFile>, kind: LinkKind) -> Result<
+fn homes_unit_files(package: string, entry: string, homes: List<AvraPackageFile>, kind: ObjectKind) -> Result<
     List<EngineHash>,
     string,
 > {
@@ -999,7 +1064,7 @@ fn homes_unit_files(package: string, entry: string, homes: List<AvraPackageFile>
 
 /// That of the file `home` alone, so an edit words again the units of its own file.
 @question
-fn home_unit_file(package: string, entry: string, home: AvraPackageFile, kind: LinkKind) -> Result<
+fn home_unit_file(package: string, entry: string, home: AvraPackageFile, kind: ObjectKind) -> Result<
     EngineHash,
     string,
 > {
@@ -1109,7 +1174,7 @@ fn stub_of(f: UnitFace) -> Body {
 /// its own module alone, so an edit of one emits anew what carries it, and the program runs as fast as one module. None
 /// where nothing is optimized: no call is inlined there, and an edit emits its own unit alone; and none where its own
 /// body runs once, which no inlining pays for. No list where one hears what the spot of `u` does not name.
-fn carried_by(u: ProgramUnit, own: UnitCode, kind: LinkKind) -> List<CarriedUnit>? {
+fn carried_by(u: ProgramUnit, own: UnitCode, kind: ObjectKind) -> List<CarriedUnit>? {
     if level(kind) == 0 || body_of(own.unit).once { return [] }
     mut taken: List<CarriedUnit> = []
     mut seen: Map<string, bool> = {}

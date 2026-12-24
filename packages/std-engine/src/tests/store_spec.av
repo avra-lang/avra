@@ -22,6 +22,7 @@ use @std.io.{
     append_bytes,
     env,
     exists,
+    link,
     list_dir,
     make_dirs,
     read_bytes,
@@ -1234,6 +1235,19 @@ fn swept_whole(dir: EnginePath, keep: List<EngineHash>) -> string {
 /// The paths of what lies in the directory `sub` of the store in `dir`.
 fn lies_in(dir: EnginePath, sub: string) -> List<string> { ["${dir.of}/${sub}/${n}" for n in list_dir("${dir.of}/${sub}") catch []] }
 
+/// Every file of the store in `from` known in `to` by a second name, as a runner lays a landing's store.
+fn linked_into(from: EnginePath, to: EnginePath) {
+    for sub in ["segments", "blobs"] {
+        let _ = make_dirs("${to.of}/${sub}")
+        for at in lies_in(from, sub) { let _ = link(at, at.replace(from.of, to.of)) }
+    }
+}
+
+/// The path of each file the store in `dir` holds, with the hash of its octets.
+fn files_told(dir: EnginePath) -> List<string> {
+    ["${at} ${hash(read_bytes(at) catch octets(0)).spelled()}" for sub in ["segments", "blobs"] for at in lies_in(dir, sub)]
+}
+
 /// How many octets the index of the store in `dir` takes.
 fn index_octets(dir: EnginePath) -> int { [(read_bytes(at) catch octets(0)).length for at in lies_in(dir, "tiers")].sum() }
 
@@ -1397,6 +1411,40 @@ spec "store — what a sweep writes again" {
                 let keep = recorded("kept", 3000)
                 let lost = found_in(dir, keep) < 3000
                 same("${lost} ${swept_whole(dir, keep)} ${found_in(dir, keep)}", "true done 0 3000")
+            },
+        )
+    }
+}
+
+spec "store — files two stores share" {
+    then "disk: one that shares another's files writes to none of them: not what it keeps, places, sweeps or indexes" {
+        in_dir(
+            "shared",
+            (dir) -> {
+                let pack = EnginePath("${dir.of}/pack")
+                let lane = EnginePath("${dir.of}/lane")
+                wrote_padded(pack, "whole", 100)
+                wrote_padded(pack, "dead", 100)
+                let s = disk_store(pack)
+                let _ = s.placed(s.kept(octets(300000)))
+                s.closed()
+                let before = files_told(pack)
+                linked_into(pack, lane)
+                wrote_padded(lane, "own", 100)
+                let l = disk_store(lane)
+                let _ = l.placed(hash(padded("whole", 1)))
+                let _ = l.placed(l.kept(octets(300000)))
+                l.closed()
+                let keep = padded_hashes("whole", 0, 50).concat(padded_hashes("own", 0, 50))
+                let swept = swept_whole(lane, keep)
+                facts(
+                    {
+                        "swept": swept.starts_with("done"),
+                        "the pack is what it was": files_told(pack) == before,
+                        "the lane holds what it kept": found_in(lane, keep) == 100,
+                        "and the pack its own": found_in(pack, padded_hashes("whole", 0, 100)) == 100,
+                    },
+                )
             },
         )
     }

@@ -26,6 +26,8 @@
 // The runtime's: a blocking call here holds the world, so a virtual
 // clock flows at wall rate across it.
 void avra_clock_hold(int64_t by);
+int avra_lock_taken(int fd, int how);
+void avra_lock_ended(int fd);
 
 /* What stands at the path: 0 nothing, 1 a file, 2 a directory, 3
    something else; -errno when the host will not say. */
@@ -131,6 +133,9 @@ int64_t avra_io_offset(int64_t fd) { return (int64_t)lseek((int)fd, 0, SEEK_CUR)
    Avra targets the descriptor is already gone, and a retry would
    close whatever took its number. */
 int64_t avra_io_close(int64_t fd) {
+#if !defined(__wasm32__)
+    avra_lock_ended((int)fd);
+#endif
     return close((int)fd) == 0 || errno == EINTR ? 0 : -errno;
 }
 
@@ -157,39 +162,15 @@ int64_t avra_fd_sync(int64_t fd) {
     return 0;
 }
 
-/* An exclusive advisory lock on the descriptor's open file, taken
-   without waiting: 0 held, 1 another open file holds it, -errno
-   otherwise. It ends when the descriptor closes or its process dies —
-   the kernel releases it, so a kill never leaves it standing. */
-int64_t avra_fd_try_lock(int64_t fd) {
+/* The descriptor's open file locked until it closes or its process dies, by itself or, `shared`, beside others, and waited
+   for where `waiting`: 0 held, 1 another open file holds it, -errno otherwise. */
+int64_t avra_fd_locked(int64_t fd, int64_t shared, int64_t waiting) {
 #if defined(__wasm32__)
-    (void)fd;
+    (void)fd; (void)shared; (void)waiting;
     return -ENOTSUP;
 #else
-    // the clock: LOCK_NB answers at once, never waits
-    while (flock((int)fd, LOCK_EX | LOCK_NB) != 0) {
-        if (errno == EWOULDBLOCK) return 1;
-        if (errno != EINTR) return -errno;
-    }
-    return 0;
-#endif
-}
-
-/* A shared advisory lock on the descriptor's open file, held until the descriptor closes: taken
-   while no other open file holds an exclusive one. With `waiting` it waits for that; without, it
-   answers at once: 0 held, 1 another open file holds the exclusive lock, -errno otherwise. */
-int64_t avra_fd_lock_shared(int64_t fd, int64_t waiting) {
-#if defined(__wasm32__)
-    (void)fd; (void)waiting;
-    return -ENOTSUP;
-#else
-    int held;
-    if (waiting) avra_clock_hold(1);
-    while ((held = flock((int)fd, waiting ? LOCK_SH : LOCK_SH | LOCK_NB)) != 0 && errno == EINTR) {}
-    int err = held != 0 ? errno : 0;
-    if (waiting) avra_clock_hold(-1);
-    if (err == EWOULDBLOCK && !waiting) return 1;
-    return err ? -err : 0;
+    int err = avra_lock_taken((int)fd, (shared ? LOCK_SH : LOCK_EX) | (waiting ? 0 : LOCK_NB));
+    return err == EWOULDBLOCK ? 1 : -err;
 #endif
 }
 

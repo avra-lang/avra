@@ -1,0 +1,43 @@
+//! A RECORD MADE AGAIN WITH SOME OF ITS FIELDS GIVEN. One held in registers is packed anew. One that stands in a box is that
+//! box opened, and the fields given are written over it: opening copies the box for as long as another holds it, and is the
+//! memory pass's to drop where the record it is made from ends there (`avra_array_opened`), so a record its last holder
+//! updates is written where it stands.
+use @std.ir.{Layout, Reg}
+use @std.syntax.{SyntaxLowered}
+use lowers.{AvraFields, AvraGiven, AvraLowering, updated_child}
+
+export impl AvraLowering {
+    /// The record `me` of the type `e` has, made again: each field `inits` gives its value and every other as `me` has it.
+    fn record_updated(e: int, me: Reg, inits: SyntaxLowered) -> Reg? {
+        let t = self.type_of(e)
+        let fields? = self.fields(t) else { return self.unlaid_at(e, t) }
+        let l? = self.laid(e) else { return null }
+        let given? = self.inits_given(inits, fields, false) else { return null }
+        let child = given.children.first()
+        if child != null { return self.refuse(child!.at, updated_child()) }
+        if l is .Boxed { return self.fields_written(e, me, l, fields, given) }
+        let values = [if given.values.has(f) { self.field_updated(e, fields, i, given) } else { self.field_kept(e, me, fields, i) } for i, f in fields.names]
+        if values.any(it == null) { return null }
+        self.made_record(e, l, values.map(it!), t)
+    }
+
+    /// What `given` gives the field `i` of `fields`, as the record holds it.
+    fn field_updated(e: int, fields: AvraFields, i: int, given: AvraGiven) -> Reg? {
+        let init = given.values.get(fields.names[i])!
+        let t = fields.type_at(i)
+        self.field_stood(e, fields, i, if t == null { init.value } else { self.filled_unseated(init.at, init.value, t!) })
+    }
+
+    /// The box `me`, of layout `l`, opened, each field `given` gives written over it.
+    fn fields_written(e: int, me: Reg, l: Layout, fields: AvraFields, given: AvraGiven) -> Reg? {
+        let set = [i for i, f in fields.names if given.values.has(f)]
+        let values = [self.field_updated(e, fields, i, given) for i in set]
+        if values.any(it == null) { return null }
+        let opened? = self.row_called("avra_array_opened", [me, self.word(0)], l) else { return null }
+        for k, i in set {
+            let from? = self.slot_of(fields, i) else { return self.unlaid_before(e, fields.owner, i) }
+            self.laid_at(e, opened, from, values[k]!)
+        }
+        opened
+    }
+}

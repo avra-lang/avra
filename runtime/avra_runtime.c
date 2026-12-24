@@ -915,9 +915,46 @@ void avra_pool_install(const AvraPool* pool) {
 #endif
 }
 
+#if !defined(__wasm32__)
+#include <sys/file.h>
+
+// The descriptors this process holds a lock by.
+static int* g_locks = NULL;
+static int g_lock_count = 0;
+
+int avra_locks_held(void) { return g_lock_count; }
+
+static int lock_at(int fd) {
+    int i = 0;
+    while (i < g_lock_count && g_locks[i] != fd) i++;
+    return i;
+}
+
+int avra_lock_taken(int fd, int how) {
+    int waits = !(how & LOCK_NB), why = 0;
+    avra_clock_hold(waits);
+    while (flock(fd, how) != 0 && (why = errno) == EINTR) why = 0;
+    avra_clock_hold(-waits);
+    if (why || lock_at(fd) < g_lock_count) return why;
+    g_locks = realloc(g_locks, (size_t)(g_lock_count + 1) * sizeof(int));
+    g_locks[g_lock_count++] = fd;
+    if (g_pool) g_pool->locks();
+    return 0;
+}
+
+void avra_lock_ended(int fd) {
+    int at = lock_at(fd);
+    if (at == g_lock_count) return;
+    flock(fd, LOCK_UN);
+    g_locks[at] = g_locks[--g_lock_count];
+    if (g_pool) g_pool->locks();
+}
+#endif
+
 void avra_pool_forked(void) {
 #if AVRA_MEASURES_MEMORY
     if (g_pool) g_pool->forked();
+    g_lock_count = 0;
 #endif
 }
 
@@ -2616,16 +2653,22 @@ static void sized_noted(AvraArray* a, void* ra) {
 // AvraArray, as static data is — so a record costs one allocation, and
 // so does an EMPTY list: it holds no cells until the first push grows
 // it out of the box.
-static AvraArray* array_made(int64_t cap, void* ra, int words) {
+// One of `cap` cells, their marks yet to be written.
+static inline AvraArray* array_laid(int64_t cap, void* ra, int words) {
     AvraArray* a = (AvraArray*)box_alloc(sizeof(AvraArray) + buf_bytes(cap, words), KIND_ARRAY);
     a->cap = cap;
     a->data = (int64_t*)(a + 1);
     a->len = 0;
     array_marks(a, words);
-    if (!words) memset(a->marks, 0, (size_t)a->cap);
     a->site = NULL;
     COUNTED(NULL, if (cap == 0) note_empty(g_empty_sites, &g_empty_slots, ra, &g_empty_made));
     if (__builtin_expect(g_acc_on > 0, 0) && !bytes_quiet(a)) sized_noted(a, ra);
+    return a;
+}
+
+static AvraArray* array_made(int64_t cap, void* ra, int words) {
+    AvraArray* a = array_laid(cap, ra, words);
+    if (!words) memset(a->marks, 0, (size_t)cap);
     return a;
 }
 
@@ -3474,28 +3517,39 @@ void avra_cell_release(void* slot) {
 
 // ── Places: copy-on-write ───────────────────────────────────────
 
-// A shallow clone that takes its own reference to every owned
-// slot — exactly what reclaim would release. A fresh box, rc 1. The
-// only write that changes an empty list is a push, so an empty one is
-// laid out with a first push's cells: the open and the push are one
-// allocation. A packed list's clone is packed, its cells one copy.
-static void* array_clone(AvraArray* a) {
-    if (avra_packed(a)) {
-        AvraArray* c = array_made(a->len > 0 ? a->len : ARRAY_FIRST, AVRA_CALLER(), 1);
-        memcpy(c->data, a->data, (size_t)a->len * sizeof(int64_t));
-        c->len = a->len;
-        return c;
+// `n` cells of `src` from `lo` on, added to `out` with their marks, each owned one counted once more.
+static void cells_added(AvraArray* out, AvraArray* src, int64_t lo, int64_t n) {
+    avra_array_reserve(out, n);
+    memcpy(out->data + out->len, src->data + lo, (size_t)n * sizeof(int64_t));
+    for (int64_t i = 0; i < n && !(avra_packed(src) && avra_packed(out)); i++) {
+        mark_put(out, out->len + i, avra_mark_at(src, lo + i));
+        if (avra_mark_at(src, lo + i) & MARK_OWNED) avra_rc_retain((void*)(uintptr_t)src->data[lo + i]);
     }
-    AvraArray* c = (AvraArray*)avra_array_sized(a->len > 0 ? a->len : ARRAY_FIRST);
-    for (int64_t i = 0; i < a->len; i++) {
-        avra_array_push(c, a->data[i]);
-        c->marks[i] = a->marks[i];
-        if (a->marks[i] & MARK_OWNED) {
-            avra_rc_retain((void*)(uintptr_t)a->data[i]);
-        }
+    out->len += n;
+}
+
+// A copy of `a`, packed where `a` is, with room for `spare` more: each cell read once, and an owned one counted once more.
+static inline void* array_copied(const AvraArray* a, int64_t spare, void* ra) {
+    int64_t n = a->len, room = n + (spare > 0 ? spare : 0);
+    const int64_t* from = a->data;
+    const uint8_t* marks = a->marks;
+    AvraArray* c = array_laid(room, ra, marks == NULL);
+    c->len = n;
+    if (marks == NULL) return memcpy(c->data, from, (size_t)n * sizeof(int64_t)), c;
+    int64_t* to = (int64_t*)(c + 1);
+    uint8_t* marked = (uint8_t*)(to + room);
+    for (int64_t i = 0; i < n; i++) {
+        to[i] = from[i];
+        marked[i] = marks[i];
+        if (marks[i] & MARK_OWNED) avra_retained((void*)(uintptr_t)from[i]);
     }
+    if (room > n) memset(marked + n, 0, (size_t)(room - n));
     return c;
 }
+
+// The only write that changes an empty list is a push, so an empty one is laid out with a first push's cells: the open
+// and the push are one allocation.
+static void* array_clone(AvraArray* a) { return array_copied(a, a->len > 0 ? 0 : ARRAY_FIRST, AVRA_CALLER()); }
 
 // Shared means a count above one — the holder's own reference is
 // the one. What is not a counted box is never one a place opens.
@@ -5665,23 +5719,10 @@ void* avra_array_pop_owned(void* arr) {
     return v;
 }
 
-// `src`'s slots from lo up to hi appended to `out`, owned ones
-// retained — a copy holds its own references. A packed source's cells
-// are words alone, copied as words.
+// `src`'s slots from lo up to hi appended to `out`.
 static void array_append(void* out, AvraArray* src, int64_t lo, int64_t hi) {
     COUNTED(out, note_appended(hi - lo));
-    if (avra_packed(src)) {
-        for (int64_t i = lo; i < hi; i++) avra_array_push(out, src->data[i]);
-        return;
-    }
-    for (int64_t i = lo; i < hi; i++) {
-        if (src->marks[i] & MARK_OWNED) {
-            avra_array_push_owned(out, (void*)(uintptr_t)src->data[i]);
-        } else {
-            avra_array_push(out, src->data[i]);
-            mark_put((AvraArray*)out, ((AvraArray*)out)->len - 1, src->marks[i]);
-        }
-    }
+    cells_added((AvraArray*)out, src, lo, hi - lo);
 }
 
 // Whether a list made from `a`'s and `b`'s cells is packed: a packed
@@ -5842,10 +5883,8 @@ void* avra_array_concat_reusing(void* a, void* b) {
 // `a`'s slots in a fresh list laid as `a` is, with room for `n` more. Owned.
 void* avra_array_opened(void* a, int64_t n) {
     CENSUS(g_append_site = g_clone_site ? g_clone_site : AVRA_CALLER());
-    AvraArray* src = (AvraArray*)a;
-    void* out = array_made(src->len + (n > 0 ? n : 0), g_clone_site ? g_clone_site : AVRA_CALLER(), avra_packed(src));
-    array_append(out, src, 0, src->len);
-    return out;
+    COUNTED(a, note_appended(((AvraArray*)a)->len));
+    return array_copied(a, n, AVRA_CALLER());
 }
 
 // `a` with room for `n` more, itself when it is held alone. Never the
@@ -7117,18 +7156,11 @@ void* avra_ctx_reframed(void* box, int64_t at, void* frame) {
     AvraArray* a = (AvraArray*)box;
     if (at < 0 || a->len <= at || avra_packed(a) || !(a->marks[at] & MARK_FRAME)) return slot_retained(box);
     if ((void*)(uintptr_t)a->data[at] == frame) return slot_retained(box);
-    void* copy = avra_array_sized(a->len);
-    for (int64_t i = 0; i < a->len; i++) {
-        if (i == at) {
-            if (frame) avra_array_push_owned(copy, frame);
-            else avra_array_push(copy, 0);
-            ((AvraArray*)copy)->marks[i] |= MARK_FRAME;
-            continue;
-        }
-        if (a->marks[i] & MARK_OWNED) avra_array_push_owned(copy, (void*)(uintptr_t)a->data[i]);
-        else avra_array_push(copy, a->data[i]);
-        ((AvraArray*)copy)->marks[i] = a->marks[i];
-    }
+    AvraArray* copy = (AvraArray*)array_clone(a);
+    if (copy->marks[at] & MARK_OWNED) avra_rc_release((void*)(uintptr_t)copy->data[at]);
+    avra_rc_retain(frame);
+    copy->data[at] = (int64_t)(uintptr_t)frame;
+    copy->marks[at] = MARK_FRAME | (frame ? MARK_OWNED : 0);
     return copy;
 }
 

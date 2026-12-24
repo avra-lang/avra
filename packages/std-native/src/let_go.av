@@ -41,8 +41,7 @@ fn slot_writes(ins: List<Ins>) -> List<SlotWrite> {
 /// `b`, the slot `w` writes letting its value go before the first row that changes it; as it is where none does, or
 /// where the slot may be seen empty.
 fn let_go(b: Body, w: SlotWrite) -> Body {
-    let read? = [at for at in 0..w.at if reads_slot(b.ins[at], w.slot)].last() else { return b }
-    let first? = first_change(b.ins, read, w.at) else { return b }
+    let first? = first_change(b.ins, w) else { return b }
     let from? = place_before(b.ins, first, w.at) else { return b }
     let made = made_places(b)
     let opened = made[w.map.index]
@@ -51,7 +50,7 @@ fn let_go(b: Body, w: SlotWrite) -> Body {
     let between = b.ins.slice(from, w.at).filter((i) -> dst_of(i)?.index != w.map.index)
     if !between.all((i) -> unseen_by(i, b.layouts, cell)) { return b }
     let opening = if opened >= from { [b.ins[opened]] } else { [] }
-    let value = b.layouts[dst_of(b.ins[read])!.index]
+    let value = [b.layouts[dst_of(i)!.index] for i in b.ins if reads_slot(i, w.slot)][0]
     let at = b.layouts.length
     b with { ins: b.ins.take(from).concat(opening).concat(taken(w, at)).concat(between).concat(b.ins.drop(w.at)), layouts: b.layouts.concat([Layout.Word, Layout.Truth, value, Layout.Word]) }
 }
@@ -83,13 +82,17 @@ fn reads_slot(i: Ins, slot: Reg) -> bool {
     }
 }
 
-/// Where the value read at `read` is first written in place before `to`: by a row handed it, whatever register, cell or
-/// arm it came through.
-fn first_change(ins: List<Ins>, read: int, to: int) -> int? {
+/// Where a value read at the slot `w` writes is first written in place before it: by a row handed it, whatever register,
+/// cell or arm it came through.
+fn first_change(ins: List<Ins>, w: SlotWrite) -> int? {
+    let read? = [at for at in 0..w.at if reads_slot(ins[at], w.slot)].first() else { return null }
     mut held: Map<int, bool> = {}
-    held.set(dst_of(ins[read])!.index, true)
     mut yielded = [false]
-    for at in read + 1..to {
+    for at in read..w.at {
+        if reads_slot(ins[at], w.slot) {
+            held.set(dst_of(ins[at])!.index, true)
+            continue
+        }
         match ins[at] {
             .IfStart(_) or .SwitchStart(_, _) -> yielded.push(false),
             .ArmEnd(gives) -> if held.has(gives.index) {

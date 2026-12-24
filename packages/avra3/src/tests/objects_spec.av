@@ -6,8 +6,8 @@ use @std.avra.code_hash.{c_linked}
 use @std.avra.features.unwraps.placed.{place_lines}
 use @std.avra.package.{AvraPackage}
 use @std.avra.reached.{AvraUnitAt, cut_runs}
-use @std.engine.engine.{Engine, engine}
-use @std.engine.hash.{hash}
+use @std.engine.engine.{Engine, engine, in_force}
+use @std.engine.hash.{EngineHash, hash}
 use @std.engine.marks.{definitions}
 use @std.engine.store.{EngineMemoryStore, memory_store}
 use @std.engine.unit_list.{EngineUnitList}
@@ -17,11 +17,14 @@ use @std.native.{Owned}
 use @std.path.{dir_of, joined_path}
 use @std.test.{same}
 use @std.time.{now_ms}
+use image.{image_parts}
 use objects.{
     MODULE_FNS,
+    ObjectKind,
     bitcode_of,
     body_of,
     body_print,
+    entry_program,
     home_linked,
     home_linked_question,
     module_made,
@@ -39,8 +42,12 @@ use objects.{
     UnitModule,
     UnitWhole,
 }
+use quiet.{NotingChange, steps_aside}
 
 let _ = standing()
+
+/// What the objects of a compiler that stands alone are made for.
+const FINISHED: ObjectKind = ObjectKind { image: LinkKind.Release, noted: true }
 
 const LIB: string = "export type Named = { name: string }\nexport fn step(_f: Named) {}\nexport type Stepping = { name: string, run: fn(int) -> int }\n@step\nfn two(n: int) -> int { n * 2 }\nexport collect steps: List<Stepping> = @step in closure as Stepping { name: it.name, run: it } by it.name\n"
 
@@ -74,7 +81,7 @@ fn object_of(root: string, entry: string, name: string) -> string {
             if ats.is_empty() {
                 "none"
             } else {
-                let made = [match unit_at("p", entry, at).object_told(LinkKind.Development) {
+                let made = [match unit_at("p", entry, at).object_told(ObjectKind.developed()) {
                     .Err(why) -> "stop: ${why}",
                     .Ok(o) -> "${p.unit_read(entry, at).unit.symbol.spelled()}:${o.high}:${o.low}",
                 } for at in ats]
@@ -140,7 +147,17 @@ spec "objects — a body whose every instruction runs once" {
 /// The units of `src/lib.av`, whose text is `lib`, that the program `main` reaches, each `shown`, over the files `beside`.
 fn of_lib(lib: string, main: string, shown: fn(List<AvraUnitAt>) -> string, beside: List<string> = []) -> string {
     ctx engine = Engine.opened(memory_store(), definitions())
-    let root = laid(["avra.toml", "[package]\nname = \"p\"\n", "src/lib.av", lib, "src/main.av", main].concat(beside))
+    let root = laid(
+        [
+            "avra.toml",
+            "[package]\nname = \"p\"\nversion = \"0.0.1\"\n",
+            "src/lib.av",
+            lib,
+            "src/main.av",
+            main,
+        ]
+            .concat(beside),
+    )
     let said = match placed(root, standing().std) {
         .Err(why) -> why,
         .Ok(_) -> {
@@ -166,7 +183,7 @@ fn modules_among(count: int) -> List<string> {
 }
 
 /// How many fns of a file of three an image of `kind` links, and how many objects they are in.
-fn objects_among(kind: LinkKind) -> string {
+fn objects_among(kind: ObjectKind) -> string {
     of_lib(
         "export fn half(n: int) -> int { n / 2 }\nexport fn twice(n: int) -> int { n * 2 }\nexport fn counted(n: int) -> int {\n    mut i = 0\n    while i < n { i = i + 1 }\n    i\n}\n",
         "use lib.{counted, half, twice}\nlet n = half(twice(counted(4)))\n",
@@ -191,8 +208,9 @@ fn bodies_held(bodies: Map<string, string>) -> List<string> {
         "use lib.{${bodies.keys().join(", ")}}\nlet n = ${bodies.keys().map((f) -> "${f}(1)").join(" + ")}\n",
         (_units) -> {
             let homes = AvraPackage { name: "p" }.reached("src/main.av").homes.filter((h) -> h.home.file.path() == "src/lib.av")
-            let rows = [r for h in homes for r in rows_linked("p", "src/main.av", h.home, LinkKind.Release) catch []]
-            let objects = [u.object for h in homes for u in home_linked("p", "src/main.av", h.home, LinkKind.Release) catch []].distinct()
+            let rows = [r for h in homes for r in rows_linked("p", "src/main.av", h.home, FINISHED) catch []]
+            let objects = [u.object for h in homes for u in home_linked("p", "src/main.av", h.home, FINISHED) catch []]
+                .distinct()
             ["${bodies.keys().find((f) -> r.key.contains(f)) ?? r.key} ${r.print}" for r in rows]
                 .concat(objects.map((o) -> "object ${o.high} ${o.low}"))
                 .join("\n")
@@ -229,7 +247,7 @@ fn unlike_alone(profile: string?) -> string {
         "use lib.{down, loud, over, quiet}\nlet n = over([\"a\", \"b\"], quiet(1)) + down(loud(2))\n",
         (at) -> {
             let units = at.map((a) -> unit_at("p", "src/main.av", a))
-            let m = module_of(units.map((u) -> u.whole(LinkKind.Release)!), false)
+            let m = module_of(units.map((u) -> u.whole(FINISHED)!), false, FINISHED)
             let unlike = [at[i].asked.spelled() for i, u in units if in_module(m, i) != (body_print(u) catch null)]
             "${units.length}: ${unlike.join(" ")}"
         },
@@ -245,7 +263,10 @@ fn in_module(m: UnitModule, i: int) -> int? {
 
 spec "objects — the fns one module holds" {
     then "are each alone between edits, and a file's together in an optimized image but one that hears its program" {
-        same("${objects_among(LinkKind.Development)}, ${objects_among(LinkKind.Release)}", "3 in 3, 3 in 2")
+        same(
+            "${objects_among(ObjectKind.developed())}, ${objects_among(FINISHED)}",
+            "3 in 3, 3 in 2",
+        )
     }
     then "are cut by their own names: of a file of 120, one more moves the module it joins and no other" {
         let before = modules_among(120)
@@ -325,8 +346,8 @@ fn worked_at(root: string, store: EngineMemoryStore) -> List<string> {
     ctx engine = Engine.opened(store, definitions())
     let _ = placed(root, standing().std)
     let homes = AvraPackage { name: "p" }.reached("src/main.av").homes.map(it.home)
-    for h in homes { let _ = rows_linked("p", "src/main.av", h, LinkKind.Development) catch [] }
-    let _ = places_object("p", "src/main.av", homes, LinkKind.Development)
+    for h in homes { let _ = rows_linked("p", "src/main.av", h, ObjectKind.developed()) catch [] }
+    let _ = places_object("p", "src/main.av", homes, ObjectKind.developed())
     ctx.engine.worked()
 }
 
@@ -341,7 +362,7 @@ fn shaping(name: string) -> string { "use shape.{Shape}\n\nexport fn ${name}(n: 
 
 /// How many files of a program, its entry's and three that build a type, stand no more once the type has one field more, in an
 /// image of `kind` made before, and how many objects asking that made.
-fn made_by_looking(kind: LinkKind) -> string {
+fn made_by_looking(kind: ObjectKind) -> string {
     let store = memory_store()
     let names = ["one", "three", "eleven"]
     let root = laid(
@@ -366,7 +387,7 @@ fn made_by_looking(kind: LinkKind) -> string {
 }
 
 /// How many files of the program at `root` do not stand over `store`, and how many objects asking that made; then each made.
-fn looked_at(root: string, store: EngineMemoryStore, kind: LinkKind) -> string {
+fn looked_at(root: string, store: EngineMemoryStore, kind: ObjectKind) -> string {
     ctx engine = Engine.opened(store, definitions())
     ctx.engine.resumed("p")
     let _ = placed(root, standing().std)
@@ -382,20 +403,20 @@ fn looked_at(root: string, store: EngineMemoryStore, kind: LinkKind) -> string {
 spec "objects — asking which files an edit moved" {
     then "makes none of what they owe, whatever an image is for" {
         same(
-            "${made_by_looking(LinkKind.Development)}; ${made_by_looking(LinkKind.Release)}",
+            "${made_by_looking(ObjectKind.developed())}; ${made_by_looking(FINISHED)}",
             "4 open, 0 made; 4 open, 0 made",
         )
     }
 }
 
 /// How many lists the fns of the module of `u` alone, built as `kind`, open once; the entry is none of them.
-fn opened_in(u: ProgramUnit, kind: LinkKind) -> string {
+fn opened_in(u: ProgramUnit, kind: ObjectKind) -> string {
     let w? = u.whole(kind) else { return "none" }
     "${module_made([w], false, kind).lowered.fns.map((b) -> b.ins.filter(it is .Viewed).length).sum()}"
 }
 
 /// `opened_in` of the fn `name` of the program at `root`.
-fn opened_by(root: string, name: string, kind: LinkKind) -> string {
+fn opened_by(root: string, name: string, kind: ObjectKind) -> string {
     if placed(root, standing().std) is .Err { return "not placed" }
     let p = AvraPackage { name: "p" }
     [opened_in(unit_at("p", "src/main.av", at), kind) for h in p.reached("src/main.av").homes for at in p.reached_in("src/main.av", h.home) if at.asked.head != null && p.unit_read("src/main.av", at).unit.symbol.spelled().contains(name)]
@@ -415,7 +436,7 @@ spec "objects — a fn's loops open once the lists they write" {
                 "use filled.{filled}\nmut xs = [1, 2, 3]\nfilled(xs, 7)\n",
             ],
         )
-        let said = "${opened_by(root, "filled", LinkKind.Release)} / ${opened_by(root, "filled", LinkKind.Development)}"
+        let said = "${opened_by(root, "filled", FINISHED)} / ${opened_by(root, "filled", ObjectKind.developed())}"
         let _ = removed_tree(root)
         same(said, "1 / 0")
     }
@@ -444,8 +465,8 @@ fn of_filled(put: string, shown: fn(List<ProgramUnit>) -> string) -> string {
 
 /// How many lists `filled` opens once in an optimized module of `units`.
 fn opened_among(units: List<UnitWhole>) -> Result<string, string> {
-    let quiet = quiet_prints(units)?
-    let m = module_made(units, false, LinkKind.Release, quiet, small_prints(units, quiet)?)
+    let quiet = quiet_prints(units, FINISHED)?
+    let m = module_made(units, false, FINISHED, quiet, small_prints(units, quiet, FINISHED)?)
     .Ok(
         [b for b in m.lowered.fns if b.name.contains("filled")]
             .map((b) -> "${b.ins.filter(it is .Viewed).length}")
@@ -457,7 +478,7 @@ fn opened_among(units: List<UnitWhole>) -> Result<string, string> {
 fn filled_prints(put: string) -> List<string> {
     of_filled(
         put,
-        (units) -> [if u == null { "none" } else { "${u!.name} ${u!.print}" } for u in unit_objects(units, LinkKind.Release) catch []]
+        (units) -> [if u == null { "none" } else { "${u!.name} ${u!.print}" } for u in unit_objects(units, FINISHED) catch []]
             .join("\n"),
     )
         .split("\n")
@@ -468,7 +489,7 @@ spec "objects — a small fn laid into a loop of its own file" {
         same(
             of_filled(
                 "v",
-                (units) -> opened_among(units.map((u) -> u.whole(LinkKind.Release)!)) catch why -> why,
+                (units) -> opened_among(units.map((u) -> u.whole(FINISHED)!)) catch why -> why,
             ),
             "1",
         )
@@ -532,13 +553,13 @@ spec "objects — a declaration's object is shared across entries of its directo
                     .find((at) -> p.unit_read(entry, at).unit.symbol.spelled().contains("steps"))!
                 let count = ats
                     .find((at) -> p.unit_read(entry, at).unit.symbol.spelled().contains("count"))!
-                let own = match unit_at("p", entry, steps).object_told(LinkKind.Development) {
+                let own = match unit_at("p", entry, steps).object_told(ObjectKind.developed()) {
                     .Err(why) -> "stop: ${why}",
                     .Ok(o) -> "${o.high}:${o.low}",
                 }
                 let once = ctx.engine.worked().filter(it.contains("unit_objects")).length
                 let beside = match unit_beside(unit_at("p", entry, count), steps)
-                    .object_told(LinkKind.Development) {
+                    .object_told(ObjectKind.developed()) {
                     .Err(why) -> "stop: ${why}",
                     .Ok(o) -> "${o.high}:${o.low}",
                 }
@@ -566,7 +587,7 @@ spec "objects — a declaration's object is shared across entries of its directo
             ],
         )
         let placing = placed(root, standing().std)
-        let linked = (entry: string, path: string) -> ["${u.name}:${u.object.high}" for h in AvraPackage { name: "p" }.reached(entry).homes if h.home.file.path() == path for u in home_linked("p", entry, h.home, LinkKind.Development) catch []]
+        let linked = (entry: string, path: string) -> ["${u.name}:${u.object.high}" for h in AvraPackage { name: "p" }.reached(entry).homes if h.home.file.path() == path for u in home_linked("p", entry, h.home, ObjectKind.developed()) catch []]
             .join(" ")
         let worked = (q: string) -> ctx.engine.worked().filter(it.ends_with(q)).length
         let lib = linked("src/tests/a/main.av", "src/lib.av")
@@ -581,7 +602,7 @@ spec "objects — a declaration's object is shared across entries of its directo
         let units = [unit_at("p", entry, at) for h in AvraPackage { name: "p" }.reached(entry).homes if h.home.file.path() == "src/lib.av" for at in AvraPackage { name: "p" }.reached_in(entry, h.home)]
         let hearing = units
             .filter(
-                (u) -> match unit_objects([u.turns()[3]], LinkKind.Development) {
+                (u) -> match unit_objects([u.turns()[3]], ObjectKind.developed()) {
                     .Ok(o) -> o[0] == null,
                     .Err(_) -> false,
                 },
@@ -614,7 +635,7 @@ spec "objects — a declaration's object is shared across entries of its directo
         let std = standing().std
         let placing = [match placed(joined_path(root, p), std) { .Ok(_) -> "placed", .Err(why) -> why } for p in ["p", "q"]]
             .join(" ")
-        let linked = (p: string) -> [u for h in AvraPackage { name: p }.reached("src/main.av").homes if h.home.package == "@o.lib" for u in home_linked(p, "src/main.av", h.home, LinkKind.Development) catch []]
+        let linked = (p: string) -> [u for h in AvraPackage { name: p }.reached("src/main.av").homes if h.home.package == "@o.lib" for u in home_linked(p, "src/main.av", h.home, ObjectKind.developed()) catch []]
         let of_p = linked("p")
         let of_q = linked("q")
         let _ = removed_tree(root)
@@ -670,7 +691,7 @@ fn rows_at(root: string, profile: string? = null) -> Map<string, int> {
     profile_set(profile)
     let _ = placed(joined_path(root, "p"), standing().std)
     mut out: Map<string, int> = {}
-    for h in AvraPackage { name: "p" }.reached("src/main.av").homes { for r in rows_linked("p", "src/main.av", h.home, LinkKind.Development) catch [] { out.set(r.key, r.print) } }
+    for h in AvraPackage { name: "p" }.reached("src/main.av").homes { for r in rows_linked("p", "src/main.av", h.home, ObjectKind.developed()) catch [] { out.set(r.key, r.print) } }
     out
 }
 
@@ -740,7 +761,7 @@ fn units_over(root: string, store: EngineMemoryStore) -> EngineUnitList? {
     ctx engine = Engine.opened(store, definitions())
     let _ = placed(joined_path(root, "p"), standing().std)
     ctx.engine.resumed("units")
-    let list = unit_list("p", "src/main.av", LinkKind.Development).list
+    let list = unit_list("p", "src/main.av", ObjectKind.developed()).list
     ctx.engine.kept_frontier("units")
     list
 }
@@ -773,30 +794,37 @@ spec "objects — the list of a program's units" {
 }
 
 /// Small fns of one file, each laid into its caller: `under` calls `plain`; `kept` is worked out once; `opened` opens a
-/// question's level.
+/// question's level, and `paused` pauses the noting.
 fn small(plain: string) -> string {
     [
         "extern fn avra_engine_units_open() -> int",
+        "extern fn avra_engine_units_paused() -> int",
         "export fn plain(n: int) -> int { ${plain} }",
         "export fn under(n: int) -> int { plain(n) * 3 }",
         "export once fn kept() -> List<int> { [1, 2] }",
         "export fn handed(n: int) -> int { n - 1 }",
         "export fn begun(n: int) -> int { n * 5 }",
         "export fn opened() -> int { avra_engine_units_open() }",
+        "export fn paused() -> int { avra_engine_units_paused() }",
+        "export fn beneath(n: int) -> int { n * 7 }",
         "",
     ]
         .join("\n")
 }
 
-/// A file of fns that call those: by name, by a lambda handed on, past a level opened, and none.
+/// A file of fns that call those: by name, by a lambda handed on, past a level opened, past a pause of its own, and none.
 const CALLERS: string = [
-    "use small.{begun, handed, kept, opened, under}",
+    "use small.{begun, beneath, handed, kept, opened, paused, under}",
     "export fn carrier(n: int) -> int { under(n) + 1 }",
     "export fn reader(n: int) -> int { kept()[0] + n }",
     "export fn hands(n: int) -> int { handed(n) + [n].map(handed)[0] }",
     "export fn opener(n: int) -> int {",
     "    let at = opened()",
     "    begun(n) + at",
+    "}",
+    "export fn stepper(n: int) -> int {",
+    "    let was = paused()",
+    "    beneath(n) + was",
     "}",
     "export fn neighbour(n: int) -> int { n / 7 }",
     "",
@@ -807,7 +835,7 @@ const CALLERS: string = [
 fn of_callers(plain: string, shown: fn(List<AvraUnitAt>) -> string) -> string {
     of_lib(
         CALLERS,
-        "use lib.{carrier, hands, neighbour, opener, reader}\nlet n = carrier(1) + hands(1) + neighbour(1) + opener(1) + reader(1)\n",
+        "use lib.{carrier, hands, neighbour, opener, reader, stepper}\nlet n = carrier(1) + hands(1) + neighbour(1) + opener(1) + reader(1) + stepper(1)\n",
         shown,
         ["src/small.av", small(plain)],
     )
@@ -818,9 +846,12 @@ fn quiet_there() -> string {
     of_callers(
         "n + 1",
         (at) -> {
-            let units = at.map((a) -> unit_at("p", "src/main.av", a).whole(LinkKind.Release)!)
-            let quiet = match quiet_prints(units) { .Ok(q) -> q.keys(), .Err(why) -> [why] }
-            ["begun", "handed", "kept", "opened", "plain", "under"]
+            let units = at.map((a) -> unit_at("p", "src/main.av", a).whole(FINISHED)!)
+            let quiet = match quiet_prints(units, FINISHED) {
+                .Ok(q) -> q.keys(),
+                .Err(why) -> [why],
+            }
+            ["begun", "beneath", "handed", "kept", "opened", "paused", "plain", "under"]
                 .filter((n) -> quiet.any(it.contains(n)))
                 .join(" ")
         },
@@ -832,23 +863,160 @@ fn prints_of(plain: string) -> List<string> {
     of_callers(
         plain,
         (at) -> {
-            let made = unit_objects(at.map((a) -> unit_at("p", "src/main.av", a)), LinkKind.Release) catch []
+            let made = unit_objects(at.map((a) -> unit_at("p", "src/main.av", a)), FINISHED) catch []
             [if u == null { "none" } else { "${u!.name} ${u!.print}" } for u in made].join("\n")
         },
     )
         .split("\n")
 }
 
+/// A program of one fn beside its entry, `body` its code, as an image that stands alone and one run between edits each hold
+/// it: whether each of its objects calls what notes that a body ran.
+fn noting_with(body: string) -> string {
+    of_lib(
+        "extern fn avra_engine_units_open() -> int\nexport fn plain(n: int) -> int { ${body} }\n",
+        "use lib.{plain}\nlet n = plain(1)\n",
+        (_units) -> {
+            let parts = image_parts("p", "src/main.av") catch why -> { return why.told() }
+            [LinkKind.Release, LinkKind.Development]
+                .map(
+                    (kind) -> [noting(u.object.blob()) for h in parts.homes for u in home_linked("p", "src/main.av", h, parts.objects(kind)) catch []]
+                        .concat(
+                            [
+                                match entry_program("p", "src/main.av")
+                                    .object_told(parts.objects(kind)) {
+                                    .Ok(o) -> noting(o.blob()),
+                                    .Err(why) -> why,
+                                },
+                            ],
+                        )
+                        .join(" "),
+                )
+                .join(", ")
+        },
+    )
+}
+
+/// Whether the object that is the blob `h` names what notes that a body ran.
+fn noting(h: EngineHash) -> string {
+    let octets? = in_force().blob(h) else { return "lost" }
+    if octets.index_of("avra_unit_ran".bytes(), 0) >= 0 { "notes" } else { "still" }
+}
+
+spec "objects — a body notes that it ran only where something asks" {
+    then "in an image that stands alone none does, its entry neither, where nothing it reaches opens a question's level" { same(noting_with("n + 1"), "still still, notes notes") }
+    then "the first that opens one has every body note" { same(noting_with("n + avra_engine_units_open()"), "notes notes, notes notes") }
+}
+
 spec "objects — a small body laid into its caller" {
-    then "notes nothing where its caller is noted by whatever runs it, the lambda a fn is handed on by among them, and itself where it is kept or called past a level opened" { same(quiet_there(), "handed plain under") }
+    then "notes nothing where its caller is noted by whatever runs it, the lambda a fn is handed on by among them, a program's own pause no other call, and itself where it is kept or called past a level opened" { same(quiet_there(), "beneath handed plain under") }
     then "is code of the unit it is laid into: one edited, two calls down, moves that unit's print and no neighbour's" {
         let before = prints_of("n + 1")
         let moved = prints_of("n + 2").filter((line) -> !before.contains(line))
         same(
             "${before.length}: ${moved.map((line) -> if line.contains("carrier") { "carrier" } else { line }).join(" ")}",
-            "6: carrier",
+            "7: carrier",
         )
     }
+}
+
+/// A pause of the noting and its end, each a fn that does no more.
+const PAUSE: string = [
+    "extern fn avra_engine_units_paused() -> int",
+    "extern fn avra_engine_units_resumed(was: int)",
+    "export fn paused() -> int { avra_engine_units_paused() }",
+    "export fn resumed(was: int) { avra_engine_units_resumed(was) }",
+    "",
+]
+    .join("\n")
+
+/// A file of fns that pause: `whole` over all it does, on both its paths; `handing` over all but its answer; `working`, which works on
+/// past the pause, `leaving` on one path alone; `late`, which works before it; `branching`, which pauses on one path; and
+/// `twice`, which works between two.
+const STEPPERS: string = [
+    "use pause.{paused, resumed}",
+    "export fn whole(n: int) -> int {",
+    "    let was = paused()",
+    "    defer resumed(was)",
+    "    if n > 3 { return n * 2 }",
+    "    n * 3",
+    "}",
+    "export fn handing(n: int) -> int {",
+    "    let was = paused()",
+    "    let k = n * 2",
+    "    resumed(was)",
+    "    k",
+    "}",
+    "export fn working(n: int) -> int {",
+    "    let was = paused()",
+    "    let k = n * 2",
+    "    resumed(was)",
+    "    k + 1",
+    "}",
+    "export fn leaving(n: int) -> int {",
+    "    let was = paused()",
+    "    if n > 3 {",
+    "        resumed(was)",
+    "        return n * 2",
+    "    }",
+    "    let k = n * 3",
+    "    resumed(was)",
+    "    k",
+    "}",
+    "export fn late(n: int) -> int {",
+    "    let k = n * 2",
+    "    let was = paused()",
+    "    defer resumed(was)",
+    "    k",
+    "}",
+    "export fn branching(n: int) -> int {",
+    "    if n > 3 {",
+    "        let was = paused()",
+    "        defer resumed(was)",
+    "        return n * 2",
+    "    }",
+    "    n * 3",
+    "}",
+    "export fn twice(n: int) -> int {",
+    "    let was = paused()",
+    "    resumed(was)",
+    "    let k = n * 2",
+    "    let now = paused()",
+    "    resumed(now)",
+    "    k",
+    "}",
+    "",
+]
+    .join("\n")
+
+/// What the fn spelled `n` leaves the noting as, were the two of `PAUSE` the engine's.
+fn pause_named(n: string) -> NotingChange? {
+    when {
+        n.starts_with("paused@") -> NotingChange.Paused
+        n.starts_with("resumed@") -> NotingChange.Resumed
+        _ -> null
+    }
+}
+
+/// Which of those fns step aside, in the order they are told.
+fn aside_there() -> string {
+    let names = ["whole", "handing", "working", "leaving", "late", "branching", "twice"]
+    of_lib(
+        STEPPERS,
+        "use lib.{${names.join(", ")}}\nlet n = ${names.map("${it}(1)").join(" + ")}\n",
+        (at) -> {
+            let aside = at
+                .map((a) -> unit_at("p", "src/main.av", a).whole(FINISHED)!.own.unit)
+                .filter((u) -> steps_aside(u, pause_named))
+                .map(it.symbol.spelled())
+            names.filter((n) -> aside.any(it.starts_with("${n}@"))).join(" ")
+        },
+        ["src/pause.av", PAUSE],
+    )
+}
+
+spec "objects — a body that pauses the noting" {
+    then "notes nothing where all it does on every path stands in the pause but handing its answer on, and itself where any work of its own stands before, past or beside it" { same(aside_there(), "whole handing") }
 }
 
 /// A program's units as one process found them over a store: each one's object and row, by its name and its package's, and
@@ -857,7 +1025,7 @@ type Linked = { objects: Map<string, string>, rows: Map<string, string>, made: i
 
 /// The program `src/main.av` of the package `package` at `root` linked for an image of `kind` by a process of its own over
 /// `store`.
-fn linked_over(store: EngineMemoryStore, root: string, package: string, kind: LinkKind) -> Linked {
+fn linked_over(store: EngineMemoryStore, root: string, package: string, kind: ObjectKind) -> Linked {
     ctx engine = Engine.opened(store, definitions())
     let _ = placed(root, standing().std)
     mut objects: Map<string, string> = {}
@@ -903,7 +1071,7 @@ fn read_twice(words: string, left: string) -> List<string> {
 
 /// What an image of `kind` makes anew once that program stands as `now` where it stood as `was`: the objects that moved, the
 /// rows that did, and how many modules were made.
-fn made_anew(was: List<string>, now: List<string>, kind: LinkKind) -> string {
+fn made_anew(was: List<string>, now: List<string>, kind: ObjectKind) -> string {
     let store = memory_store()
     let root = laid(was)
     let before = linked_over(store, root, "p", kind)
@@ -920,31 +1088,31 @@ const LONGER_TABLE: string = "\"one\", \"two\", \"three\", \"four\""
 spec "objects — the data a const lays is in its own unit alone" {
     then "its value edited, its unit's object is made anew and no reader's; the rows of its readers move with its own" {
         same(
-            made_anew(read_twice(TABLE, "0"), read_twice(EDITED_TABLE, "0"), LinkKind.Development),
+            made_anew(read_twice(TABLE, "0"), read_twice(EDITED_TABLE, "0"), ObjectKind.developed()),
             "4 units, objects WORDS, rows WORDS left right, 1 made",
         )
     }
     then "and so in an optimized image" {
         same(
-            made_anew(read_twice(TABLE, "0"), read_twice(EDITED_TABLE, "0"), LinkKind.Release),
+            made_anew(read_twice(TABLE, "0"), read_twice(EDITED_TABLE, "0"), FINISHED),
             "4 units, objects WORDS, rows WORDS left right, 1 made",
         )
     }
     then "a word added to it, a reader run between edits still names it alone" {
         same(
-            made_anew(read_twice(TABLE, "0"), read_twice(LONGER_TABLE, "0"), LinkKind.Development),
+            made_anew(read_twice(TABLE, "0"), read_twice(LONGER_TABLE, "0"), ObjectKind.developed()),
             "4 units, objects WORDS, rows WORDS left right, 1 made",
         )
     }
     then "and one of an optimized image is made anew, told how many words it holds" {
         same(
-            made_anew(read_twice(TABLE, "0"), read_twice(LONGER_TABLE, "0"), LinkKind.Release),
+            made_anew(read_twice(TABLE, "0"), read_twice(LONGER_TABLE, "0"), FINISHED),
             "4 units, objects WORDS left right, rows WORDS left right, 3 made",
         )
     }
     then "a reader edited, the data is not laid again" {
         same(
-            made_anew(read_twice(TABLE, "0"), read_twice(TABLE, "1"), LinkKind.Development),
+            made_anew(read_twice(TABLE, "0"), read_twice(TABLE, "1"), ObjectKind.developed()),
             "4 units, objects left, rows left, 1 made",
         )
     }
@@ -964,8 +1132,8 @@ spec "objects — the data a const lays is in its own unit alone" {
                 "use @o.q.{WORDS, word}\nfn first() -> string { WORDS[0] }\nlet s = \"\${first()}\${word(1)}\"\n",
             ],
         )
-        let alone = linked_over(store, joined_path(root, "q"), "@o.q", LinkKind.Development)
-        let after = linked_over(store, joined_path(root, "p"), "p", LinkKind.Development)
+        let alone = linked_over(store, joined_path(root, "q"), "@o.q", ObjectKind.developed())
+        let after = linked_over(store, joined_path(root, "p"), "p", ObjectKind.developed())
         let _ = removed_tree(root)
         same(
             "${alone.made}: ${otherwise({}, alone.objects)}; ${after.made}: ${otherwise(alone.objects, after.objects)}; ${after.objects.get("WORDS") == alone.objects.get("WORDS")}",

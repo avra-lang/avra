@@ -7,13 +7,7 @@
 // callee, compiled once, computes its own.
 #include "avra_hot.h"
 
-void avra_rc_retain(void* p) {
-    Header* h = avra_hdr(p);
-    if (h == 0 || avra_kind(h) < 0) return;
-    COUNTED(p, g_rc_retains++; note_retain(p, AVRA_CALLER()));
-    if (__builtin_expect(avra_rc_guard_on, 0)) { avra_retain_noted(p, h); return; }
-    h->rc++;
-}
+void avra_rc_retain(void* p) { avra_retained(p); }
 
 void avra_rc_release(void* p) {
     Header* h = avra_hdr(p);

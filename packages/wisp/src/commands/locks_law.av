@@ -1,0 +1,106 @@
+//! `wisp locks_law` — A LOCK BETWEEN PROCESSES IS TAKEN BY ONE PAIR. A run that holds a lock and waits for memory stands
+//! still for good where the run asleep on that lock holds the memory. `avra_lock_taken` and `avra_lock_ended`
+//! (runtime/avra_runtime.c) mark the holder, and one so marked never waits for the pool. Every C source of the runtime and
+//! the packages is read, but tests and what is vendored: a function that locks a file and is neither of the pair is refused
+//! unless `APART` names it and says why no run that holds memory sleeps on what it takes.
+use @std.cli.{CliResult, Runnable, command}
+use @std.io.{read_text}
+use @std.path.{joined_path}
+use commands.suites.{files_under}
+
+/// A function that locks by itself: the file it stands in, its name, and why none that holds memory sleeps on its lock.
+export type LocksApart = { path: string, named: string, why: string }
+
+/// A C source, by its path from the tree's root.
+export type LocksRead = { path: string, text: string }
+
+/// Where C stands.
+const READ: List<string> = ["runtime", "packages"]
+
+/// How C spells a lock on a file.
+const SPELLED: List<string> = ["flock(", "lockf(", "F_SETLK", "F_OFD_SETLK"]
+
+/// The pair.
+const PAIR: List<string> = ["avra_lock_taken", "avra_lock_ended"]
+
+type LocksLawCmd = {}
+
+impl Runnable for LocksLawCmd {
+    fn run(_args: CliResult) -> int {
+        let read = locks_read(".")
+        let refused = locks_refused(read, APART)
+        for line in refused { println(line) }
+        println("locks_law: ${read.length} C source(s) read, ${refused.length} refused")
+        if refused.is_empty() { 0 } else { 1 }
+    }
+}
+
+export command locks_law {
+    description: "Refuse a lock between processes taken outside the pair that marks its holder (avra_lock_taken)"
+    run: LocksLawCmd {}
+}
+
+/// Every C source the law judges in the tree at `root`.
+export fn locks_read(root: string) -> List<LocksRead> {
+    // LICENSED compiler.read_emptied: every path is one just listed; a file gone since holds nothing to find
+    [LocksRead { path: d + p.substring(at.length, p.length), text: read_text(p) catch "" } for d in READ for at in [joined_path(root, d)] for p in files_under(at) if locks_judged(d + p.substring(at.length, p.length))]
+}
+
+/// Whether the law reads `path`: C of the tree's own that no test is.
+export fn locks_judged(path: string) -> bool {
+    [".c", ".h"].any((e) -> path.ends_with(e)) &&
+        !["/tests/", "/vendor/", "/build/", "/probe/"].any((d) -> path.contains(d))
+}
+
+/// What `read` breaks the law by beside the functions `apart` names: each that locks by itself, and each row of none.
+export fn locks_refused(read: List<LocksRead>, apart: List<LocksApart>) -> List<string> {
+    let found = [LocksApart { path: r.path, named: n, why: "" } for r in read for n in lockers(r.text) if !PAIR.contains(n)]
+    let alone = [locks_alone(f.path, f.named) for f in found if !apart.any(it.path == f.path && it.named == f.named)]
+    alone.concat([locks_gone(a.path, a.named) for a in apart if !found.any(it.path == a.path && it.named == a.named)])
+}
+
+/// The functions of the C source `text` that lock a file, each once.
+export fn lockers(text: string) -> List<string> {
+    mut inside = ""
+    mut found: List<string> = []
+    for line in text.split("\n") {
+        inside = function_begun(line) ?? inside
+        if !in_comment(line) && SPELLED.any((s) -> line.contains(s)) { found.push(inside) }
+    }
+    found.distinct()
+}
+
+/// The name of the function `line` begins: its first word before a bracket, where the line stands at the margin.
+fn function_begun(line: string) -> string? {
+    let at = line.index_of("(")
+    if at < 1 || in_comment(line) || " \t#}_".contains(line.substring(0, 1)) { return null }
+    line.substring(0, at).split(" ").last()?.replace("*", "")
+}
+
+fn in_comment(line: string) -> bool { ["//", "*", "/*"].any((w) -> line.trim().starts_with(w)) }
+
+// voices
+
+fn locks_alone(path: string, named: string) -> string {
+    "${path}: `${named}` locks a file by itself, so a run that holds it may wait for memory the run asleep on it holds — take it by `avra_lock_taken` and let it go by `avra_lock_ended`, or name it in `APART` (wisp/src/commands/locks_law.av) with why none that holds memory sleeps on it"
+}
+
+fn locks_gone(path: string, named: string) -> string { "${path}: `${named}` locks nothing any more — strike its row of `APART` (wisp/src/commands/locks_law.av)" }
+
+/// The functions that lock by themselves.
+export const APART: List<LocksApart> = table<LocksApart> {
+    path                                           | named                         | why
+    "runtime/avra_pool.c"                          | "slot_taken"                  | "a slot of the pool itself, asked for and never slept on"
+    "runtime/avra_pool.c"                          | "slot_holder"                 | "a slot of the pool itself, asked for and never slept on"
+    "packages/std-io/src/c/std_io.c"               | "slot_join"                   | "the line for a compile slot, joined as a process begins, before it holds memory"
+    "packages/std-io/src/c/std_io.c"               | "avra_io_compile_slot"        | "the line for a compile slot, joined as a process begins, before it holds memory"
+    "packages/std-engine/src/c/std_engine_store.c" | "avra_engine_store_open"      | "held beside others for a store's life: none takes it alone but a compiler that still compacts under it"
+    "packages/std-engine/src/c/std_engine_store.c" | "number_taken"                | "held beside others for a store's life: who would have it alone asks and never sleeps"
+    "packages/std-engine/src/c/std_engine_store.c" | "segment_met"                 | "a segment's writer, asked after and never slept on"
+    "packages/std-engine/src/c/std_engine_store.c" | "segment_staged"              | "a segment's writer, asked after and never slept on"
+    "packages/std-engine/src/c/std_engine_store.c" | "number_held"                 | "a number's holders, asked after and never slept on"
+    "packages/std-engine/src/c/std_engine_store.c" | "leased_in"                   | "a lease's reader, asked after and never slept on"
+    "packages/std-engine/src/c/std_engine_store.c" | "owner_gone"                  | "an owner asked after and never slept on"
+    "packages/std-engine/src/c/std_engine_store.c" | "avra_engine_scratch_opened"  | "a scratch directory's owner, asked after and never slept on"
+    "packages/std-engine/src/c/std_engine_store.c" | "avra_engine_store_job_taken" | "the store's job, asked for before its asker holds memory and looked for a bounded while"
+}

@@ -131,4 +131,13 @@ int avra_units_made(const char* name);
 // The value the process keeps under `name` let go: whether there was one, and one its reader can make anew.
 int avra_once_forgotten(const char* name);
 
+// A box counted once more: `avra_rc_retain` where it is written out.
+static inline void avra_retained(void* p) {
+    Header* h = avra_hdr(p);
+    if (h == 0 || avra_kind(h) < 0) return;
+    COUNTED(p, g_rc_retains++; note_retain(p, AVRA_CALLER()));
+    if (__builtin_expect(avra_rc_guard_on, 0)) { avra_retain_noted(p, h); return; }
+    h->rc++;
+}
+
 #endif

@@ -160,6 +160,11 @@ void avra_pool_forked(void);
 // the peak that compile was measured at, every process it forks counted among it; what it holds in
 // bytes, 0 with no pool.
 int64_t avra_pool_admitted(const char* where);
+// THE LOCKS ANOTHER PROCESS MAY SLEEP ON are taken and let go of by this pair alone. While this process holds one it never
+// waits for the pool, so none that holds memory sleeps on one that waits for it. Taken is 0, or the errno it was refused with.
+int avra_lock_taken(int fd, int how);
+void avra_lock_ended(int fd);
+int avra_locks_held(void);
 // A group of `n` cores about to be forked, counted toward this process's peak.
 void avra_pool_cores(int64_t n);
 // THE MACHINE'S MEMORY POOL as the runtime asks it: the pool's member installs its table when a
@@ -174,6 +179,7 @@ typedef struct {
     void (*forked)(void);
     int64_t (*admitted)(const char* where);
     void (*cores)(int64_t n);
+    void (*locks)(void);
     // The words of a refusal `allowed` answered (a negative code), one format over the MB in use.
     const char* (*refused)(int64_t code);
 } AvraPool;

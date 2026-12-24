@@ -48,6 +48,9 @@
 #include "avra_box.h"
 #include "avra_cores.h"
 
+int avra_lock_taken(int fd, int how);
+void avra_lock_ended(int fd);
+
 /* This process's number, asked of the system once: a fork's child asks for its own. */
 static pid_t own_process;
 static void process_numbered(void) { own_process = getpid(); }
@@ -204,22 +207,17 @@ static int empty(const Slot* v) { return !v->high && !v->low; }
 /* The file `file`, made where it is none, opened to be locked and never written through: its descriptor, or -1. */
 static int lock_opened(const char* file) { return open(file, O_RDONLY | O_CREAT | O_CLOEXEC, 0644); }
 
-/* The file open at `fd` locked `how`, waited for: 0, or -1 where it is refused. */
-static int locked(int fd, int how) {
-    int r;
-    do r = flock(fd, how); while (r != 0 && errno == EINTR);
-    return r;
-}
-
-/* The lock `name` of the directory `dir`, taken `how`: its descriptor, or -1 where it cannot be. */
+/* The lock `name` of the directory `dir`, taken `how` until it is let go: its descriptor, or -1 where it cannot be. */
 static int lock_taken(const char* dir, const char* name, int how) {
     char file[1200];
     snprintf(file, sizeof file, "%s/%s", dir, name);
     int fd = lock_opened(file);
-    if (fd < 0 || locked(fd, how) == 0) return fd;
+    if (fd < 0 || avra_lock_taken(fd, how) == 0) return fd;
     close(fd);
     return -1;
 }
+
+static void lock_let_go(int fd) { avra_lock_ended(fd), close(fd); }
 
 /* ── A table: open addressing over a power of two, never more than 7/8 full ── */
 
@@ -843,7 +841,7 @@ static void scanned_kept(Store* s) {
     if (s->fresh.used < RECORDS_MOST && settled < SEGMENTS_MOST) return;
     int turn = merging(s, LOCK_EX | LOCK_NB);
     if (turn >= 0 && tier_merged(s, GROWN) == 0) tier_kept(s);
-    if (turn >= 0) close(turn);
+    lock_let_go(turn);
 }
 
 /* What this open gathered so far written as a tier and let go, to be read from the tiers that stand now. What none of
@@ -878,7 +876,7 @@ static void segments_met(Store* s) {
         if (turn < 0) turn = merging(s, LOCK_EX);
         refused = gathered_kept(s) != 0;
     }
-    if (turn >= 0) close(turn);
+    lock_let_go(turn);
     if (!refused) scanned_kept(s);
 }
 
@@ -891,8 +889,10 @@ void* avra_engine_store_open(const char* dir) {
     held_here(s);
     mkdir(dir, 0755);
     /* Counted among the stores standing open, once no sweep runs. */
-    s->standing = lock_taken(dir, "standing", LOCK_SH);
     char made[1024];
+    snprintf(made, sizeof made, "%s/standing", dir);
+    s->standing = lock_opened(made);
+    while (flock(s->standing, LOCK_SH) != 0 && errno == EINTR) {}
     snprintf(made, sizeof made, "%s/leaving", dir);
     mkdir(made, 0755);
     number_taken(s);
@@ -1145,7 +1145,7 @@ static void number_taken(Store* s) {
         number_path(s, n ? n : 1, file, sizeof file);
         int fd = n ? open(file, O_RDONLY | O_CLOEXEC) : lock_opened(file);
         if (fd < 0) { if (errno == ENOENT && n) continue; break; }
-        if (locked(fd, LOCK_SH) == 0 && newest_number(s) == (n ? n : 1)) {
+        if (flock(fd, LOCK_SH) == 0 && newest_number(s) == (n ? n : 1)) {
             if (s->number_fd >= 0) close(s->number_fd);
             s->number_fd = fd;
             s->number = n ? n : 1;
@@ -1246,7 +1246,7 @@ static void file_taken_up(Store* s, int64_t high, int64_t low) {
     int said = turn >= 0;
     for (int64_t i = 0; i < count && all[i] < s->number; i++) if (list_written(s, all[i], line, 35) != 0 && errno != ENOENT) said = 0;
     free(all);
-    if (turn >= 0) close(turn);
+    lock_let_go(turn);
     if (said) at->written++;
 }
 
@@ -1441,7 +1441,7 @@ void avra_engine_store_close(void* p) {
     }
     lease_ended(&s->begun);
     int held[] = { s->standing, s->number_fd, s->turn };
-    for (int k = 0; k < 3 && s->holder == own_process; k++) if (held[k] >= 0) close(held[k]);
+    for (int k = 0; k < 3 && s->holder == own_process; k++) lock_let_go(held[k]);
     tiers_closed(s);
     free(s->named);
     scanned_gone(s);
@@ -1882,7 +1882,7 @@ static void gathered_bounded(Store* s) {
     if (s->fresh.used < RECORDS_AT_ONCE) return;
     int turn = merging(s, LOCK_EX);
     gathered_kept(s);
-    if (turn >= 0) close(turn);
+    lock_let_go(turn);
 }
 
 /* The next of the segments to leave, as many as hold `copy_most` octets to keep, written again and listed to leave: from
@@ -1959,7 +1959,7 @@ static void files_gone(Store* s, int64_t n) {
     }
     free(said.slots);
     free(list);
-    if (turn >= 0) close(turn);
+    lock_let_go(turn);
 }
 
 /* What the number `n` lists let go: no store is open that was opened before it was listed, and what those that were kept
@@ -2054,7 +2054,7 @@ static void tiers_anew(Store* s) {
         tiers_opened(s);
         segments_covered(s);
     }
-    if (turn >= 0) close(turn);
+    lock_let_go(turn);
 }
 
 /* Whether anything is listed to leave under the number this store holds. */
@@ -2168,11 +2168,11 @@ int64_t avra_engine_store_turn_taken(void* p) {
     Store* s = p;
     held_here(s);
     if (s->turn < 0) return s->turn = lock_taken(s->dir, "turn", LOCK_EX);
-    locked(s->turn, LOCK_EX);
+    avra_lock_taken(s->turn, LOCK_EX);
     return s->turn;
 }
 
-void avra_engine_store_turn_ended(int64_t turn) { if (turn >= 0) flock((int)turn, LOCK_UN); }
+void avra_engine_store_turn_ended(int64_t turn) { avra_lock_ended((int)turn); }
 
 /* How many big blobs the segments standing record whose file is gone, only those last told to be kept where `kept`: of
    these a whole store has none. Nothing is written. */

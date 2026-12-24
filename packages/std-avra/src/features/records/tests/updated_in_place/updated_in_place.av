@@ -1,0 +1,122 @@
+// proves: a record made again by `with` is written where it stands when nothing else holds it, and is copied when something
+// does, whoever reads it after; and that such an update makes no box, counted by the runtime in runs of this very program
+use @std.io.{env}
+use @std.process.{cmd, inherited, this_program}
+use @std.text.{parse_int}
+
+type Spot = { x: int, y: int }
+
+enum Mood { Calm, Loud(string), Odd(int) }
+
+type Seen = { ..Spot, name: string, note: string?, tags: List<string>, mood: Mood, at: Spot, few: int? }
+
+type Tally = { state n: int, name: string }
+
+type Knot = { name: string, next: Knot? }
+
+const FIRST: Seen = Seen { x: 1, y: 2, name: "first", note: null, tags: ["t"], mood: Mood.Calm, at: Spot { x: 3, y: 4 }, few: null }
+
+fn mood(m: Mood) -> string {
+    match m { .Calm -> "calm", .Loud(s) -> "loud ${s}", .Odd(n) -> "odd ${n}" }
+}
+
+fn told(s: Seen) -> string {
+    "${s.x} ${s.y} ${s.name} ${s.note ?? "-"} ${s.tags.join("+")} ${mood(s.mood)} ${s.at.x},${s.at.y} ${s.few ?? -1}"
+}
+
+fn seen(n: int) -> Seen {
+    FIRST with { name: "n${n}", note: "o${n}", tags: ["a${n}", "b"], mood: Mood.Loud("l${n}") }
+}
+
+/// Each field of every shape given in turn, one record after another standing in one name.
+fn in_turn() -> string {
+    mut s = seen(1)
+    s = s with { x: 7 }
+    s = s with { note: null, few: 5 }
+    s = s with { mood: Mood.Odd(9), at: Spot { x: 8, y: 9 } }
+    s = s with { note: "again${s.x}", few: null, mood: Mood.Loud("m${s.x}") }
+    s = s with { tags: s.tags.concat([s.name]), name: "${s.name}!" }
+    told(s)
+}
+
+/// Fields given out of each other, and the record itself put in its own next.
+fn from_itself() -> string {
+    mut s = seen(2)
+    s = s with { name: s.note ?? "", note: s.name }
+    s = s with { name: s.note ?? "", note: s.name, tags: [s.tags[0], s.tags[0]] }
+    mut k = Knot { name: "k${1}", next: null }
+    k = k with { next: k, name: "${k.name}+" }
+    k = k with { next: k }
+    "${told(s)} / ${k.name} ${k.next?.name ?? "-"} ${k.next?.next?.name ?? "-"}"
+}
+
+fn renamed(s: Seen, name: string) -> Seen { s with { name: name } }
+
+/// What each holder of a record reads after another was made of it.
+fn held() -> string {
+    let s = seen(3)
+    let one = s with { name: "one" }
+    let two = renamed(s, "two")
+    let all = [s, one, two]
+    let three = all[1] with { x: 3, name: "three" }
+    let four = FIRST with { name: "four" }
+    [s, one, two, three, four, FIRST, all[1]].map("${it.x} ${it.name}").join(" / ")
+}
+
+/// A record in a map changed under its key, one of them held outside it.
+fn mapped() -> string {
+    mut m: Map<string, Seen> = {}
+    for i in 0..3 { m.set("k${i}", seen(i)) }
+    let kept = m.get("k1")!
+    for _i in 0..4 {
+        for k in ["k0", "k1"] { m.set(k, m.get(k)! with { x: m.get(k)!.x + 1, name: "${m.get(k)!.name}." }) }
+    }
+    "${[m.get("k0")!, m.get("k1")!, m.get("k2")!, kept].map("${it.x} ${it.name}").join(" / ")}"
+}
+
+/// A `state` field kept is one place for both, and one given is a place of its own.
+fn stated() -> string {
+    let t = Tally { n: 1, name: "t" }
+    let same = t with { name: "same" }
+    let own = t with { n: 5 }
+    t.n = 2
+    "${t.n} ${same.n} ${own.n} ${same.name}"
+}
+
+fn updated(turns: int) -> int {
+    mut s = seen(4)
+    mut m: Map<string, Seen> = {}
+    m.set("k", seen(5))
+    for i in 0..turns {
+        s = s with { x: s.x + i, few: i }
+        m.set("k", m.get("k")! with { x: m.get("k")!.x + 1, few: i })
+    }
+    s.x + (s.few ?? 0) + m.get("k")!.x
+}
+
+/// How many boxes a line of the runtime's account says its site made.
+fn made_there(line: string) -> int {
+    let said = line.split(" live of ")
+    if said.length < 2 { 0 } else { parse_int(said[1].split(" made")[0]) ?? 0 }
+}
+
+/// The boxes a run of `turns` updates makes.
+fn made(turns: int) -> int {
+    let told = inherited()
+        .with_var("UPDATED_TURNS", "${turns}")
+        .with_var("AVRA_MEM_STATS", "1")
+        .with_var("AVRA_MEM_SITES", "1000")
+    match (cmd(this_program(), []) with { env: told }).outcome() {
+        .Ok(o) -> o.out.stderr.split("\n").map(made_there(it)).sum(),
+        .Err(e) -> 0,
+    }
+}
+
+match env("UPDATED_TURNS") {
+    turns? -> println("${updated(parse_int(turns) ?? 0)}")
+    null -> {
+        for said in [in_turn(), from_itself(), held(), mapped(), stated()] { println(said) }
+        let few = made(2000)
+        println("counted: ${few > 0}, boxes an update: ${(made(12000) - few + 5000) / 10000}")
+    }
+}

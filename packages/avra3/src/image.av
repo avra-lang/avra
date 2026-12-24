@@ -16,6 +16,7 @@ use @std.engine.engine.{engine, in_force, not_kept}
 use @std.engine.files.{EngineLocation, EnginePlace, file_standing}
 use @std.engine.hash.{EngineHash, hash, hash_of_words}
 use @std.engine.marks.{question}
+use @std.engine.ran.{LEVEL_OPENED}
 use @std.io.{IoError, make_dirs, read_bytes, write_text}
 use @std.link.{LinkAsk, LinkKind, image_laid_again, image_outgrown, linked_image}
 use @std.link.units.{LinkUnit}
@@ -24,6 +25,7 @@ use @std.native.{host_kept_words, units_kept, unreached_dropped}
 use @std.path.{file_name, joined_path}
 use @std.test.{HostKind}
 use objects.{
+    ObjectKind,
     PLACE_TABLE,
     UNIT_CHUNK,
     chunks_object,
@@ -33,7 +35,6 @@ use objects.{
     hash_fns,
     homes_listed,
     homes_parts,
-    level,
     objects_ahead,
     places_object,
 }
@@ -60,7 +61,24 @@ impl ImageRefusal {
 /// What a link reads of a program: its package's file it begins at, the files its units stand in, in the order it reaches
 /// them, and the packages it stands in, whose C it links. Each file's units are a question of their own.
 @Encoded
-type ImageParts = { entry: string, homes: List<AvraPackageFile>, packages: List<string>, hosted: List<string> = [] }
+type ImageParts = {
+    entry: string,
+    homes: List<AvraPackageFile>,
+    packages: List<string>,
+    hosted: List<string> = [],
+    /// Whether code it reaches opens a question's level: that alone asks what ran.
+    asks: bool,
+}
+
+impl ImageParts {
+    /// What its objects are made for in an image of `kind`: one that stands alone notes what runs only where something asks.
+    fn objects(kind: LinkKind) -> ObjectKind {
+        match kind {
+            .Development -> ObjectKind.developed(),
+            .Release -> ObjectKind { image: kind, noted: self.asks },
+        }
+    }
+}
 
 /// THE IMAGE of `package`'s program that begins at its file `entry`, and where it stands: linked beside there and moved over it, so a
 /// binary standing there is replaced, never written through. What it is for is `kind`'s to say.
@@ -98,7 +116,7 @@ export fn generators_owed_ahead(package: string, entry: string, kind: LinkKind) 
 export fn objects_owed_ahead(package: string, entry: string, kind: LinkKind) {
     if !in_force().doubted(image_question(package, entry, kind)) { return }
     let parts = image_parts(package, entry) catch { return }
-    objects_ahead(package, parts.entry, parts.homes, kind)
+    objects_ahead(package, parts.entry, parts.homes, parts.objects(kind))
 }
 
 /// What a link of `package`'s program reads, apart from its objects: an edit inside a body moves none of it.
@@ -131,11 +149,12 @@ fn parts_made(package: string, entry: string) -> Result<ImageParts, ImageRefusal
         homes: r.homes.map(it.home),
         packages: r.packages(),
         hosted: me.hosted_body_names(entry),
+        asks: r.hosted.contains(LEVEL_OPENED),
     }
 }
 
 /// The units `parts` links into an image of `kind` that stand in none of its files, each with its object, its entry last.
-fn own_units(package: string, parts: ImageParts, kind: LinkKind) -> Result<List<LinkUnit>, string> {
+fn own_units(package: string, parts: ImageParts, kind: ObjectKind) -> Result<List<LinkUnit>, string> {
     let entry = entry_program(package, parts.entry)
     .Ok(
         [
@@ -144,17 +163,30 @@ fn own_units(package: string, parts: ImageParts, kind: LinkKind) -> Result<List<
                 object: (codes_object(package, parts.entry, kind)?).blob(),
                 fns: hash_fns(package, parts.entry),
             },
-            LinkUnit {
-                name: "unit chunks",
-                object: (chunks_object(package, parts.entry, kind)?).blob(),
-                fns: [UNIT_CHUNK],
-            },
+            ..chunks_linked(package, parts, kind)?,
             LinkUnit {
                 name: "trap places",
                 object: (places_object(package, parts.entry, parts.homes, kind)?).blob(),
                 fns: [PLACE_TABLE],
             },
             LinkUnit { name: entry.name(), object: (entry.object_told(kind)?).blob() },
+        ],
+    )
+}
+
+/// What answers the chunks of the units of `parts`, in an image whose bodies note what they run; none in any other.
+fn chunks_linked(package: string, parts: ImageParts, kind: ObjectKind) -> Result<
+    List<LinkUnit>,
+    string,
+> {
+    if !kind.noted { return .Ok([]) }
+    .Ok(
+        [
+            LinkUnit {
+                name: "unit chunks",
+                object: (chunks_object(package, parts.entry, kind)?).blob(),
+                fns: [UNIT_CHUNK],
+            },
         ],
     )
 }
@@ -216,9 +248,11 @@ fn image_ask(package: string, entry: string, kind: LinkKind) -> Result<LinkAsk, 
     let dir? = in_force().on_disk(build) else { fail ImageRefusal.Stopped("`${package}` stands nowhere") }
     let _ = written(make_dirs(dir))?
     let out = joined_path(dir, image_name(package, entry))
-    let units = stopped(own_units(package, parts, kind))?
-    let homes = stopped(homes_parts(package, parts.entry, parts.homes, kind))?
-    let listed = stopped(homes_listed(package, parts.entry, parts.homes, kind))?
+    let made = parts.objects(kind)
+    let units = stopped(own_units(package, parts, made))?
+    let homes = stopped(homes_parts(package, parts.entry, parts.homes, made))?
+    let listed = stopped(homes_listed(package, parts.entry, parts.homes, made))?
+    let chunks = if made.noted { stopped(chunks_parts(package, parts.entry, made))? } else { [] }
     let linked = link_words(package, parts.packages, kind, parts.hosted)?
     let libraries = [w for p in parts.packages for w in stopped(manifest_words(p))?]
     let _ = written(write_text("${out}.units", "${listed}${units_listed(units)}"))?
@@ -227,7 +261,7 @@ fn image_ask(package: string, entry: string, kind: LinkKind) -> Result<LinkAsk, 
             kind: kind,
             at: standing_image(package, entry),
             units: units,
-            parts: homes.concat(stopped(chunks_parts(package, parts.entry, kind))?),
+            parts: homes.concat(chunks),
             words: linked.words,
             libraries: libraries,
             alone: ["-w", unreached_dropped()].concat(units_kept()),
@@ -355,7 +389,7 @@ fn link_words(root: string, packages: List<string>, kind: LinkKind, hosted: List
 fn pool_words(root: string) -> List<string> { if AvraPackage { name: root }.pooled() { host_kept_words([POOL]) } else { [] } }
 
 /// What pulls the deeper task stack of code that is not optimized, whose frames are wider; none for code that is.
-fn stack_words(kind: LinkKind) -> List<string> { if level(kind) == 0 { host_kept_words([DEEP_STACK]) } else { [] } }
+fn stack_words(kind: LinkKind) -> List<string> { if kind == LinkKind.Development { host_kept_words([DEEP_STACK]) } else { [] } }
 
 /// The runtime's name for that stack: nothing reaches it either.
 const DEEP_STACK: string = "avra_task_stack_unoptimised"

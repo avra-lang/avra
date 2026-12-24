@@ -1,0 +1,73 @@
+//! A STORE LAID BY LINKS TO ANOTHER'S FILES, as a runner lays a landing's: `--verify` calls it whole where it has every
+//! file, and not where it lacks files its records name.
+use generators.{STD_ROOT}
+use tested.{standing}
+use @std.io.{link, list_dir, make_dirs, removed_tree, this_process, write_text}
+use @std.process.{cmd, inherited, tool_at}
+use @std.test.{same}
+use @std.time.{now_ms}
+
+/// This run's own directory.
+once fn base() -> string { "/tmp/avra3-linked-${this_process()}-${now_ms()}" }
+
+/// The compiler this test was made by, given `words` over the store in `store`: how it ended and what it printed.
+fn compiled(store: string, words: List<string>) -> string {
+    let at = standing()
+    let env = inherited()
+        .with_var(STD_ROOT, at.std)
+        .with_var("AVRA_MACHINE_STORE_DIR", store)
+        .with_var("AVRA_CACHE_DIR", "${base()}/cache")
+    match (cmd(tool_at("avra3", at.compiler), words) with { env: env }).outcome() {
+        .Ok(o) -> "${if o.exit is .Clean { "well" } else { "not well" }}: ${o.out.stdout}",
+        .Err(e) -> e.describe().message,
+    }
+}
+
+/// The store a program was built over twice, an edit between the two, so what the second keeps reads what the first wrote.
+once fn built_over() -> string {
+    let root = "${base()}/p"
+    let _ = make_dirs("${root}/src")
+    let _ = write_text(
+        "${root}/avra.toml",
+        "[package]\nname = \"p\"\nversion = \"0.0.1\"\n\n[bin]\nname = \"p\"\npath = \"src/main.av\"\n",
+    )
+    for n in 1..3 {
+        let _ = write_text(
+            "${root}/src/main.av",
+            "fn one() -> int { ${n} }\n\nprintln(\"\${one()}\")\n",
+        )
+        let _ = compiled("${base()}/pack", [root])
+    }
+    "${base()}/pack"
+}
+
+/// The files of the one root of the store at `store`, each by its directory there and its name.
+fn files_of(store: string) -> List<string> {
+    let root = "${store}/engine3/${root_in(store)}"
+    ["${sub}/${n}" for sub in ["segments", "blobs"] for n in list_dir("${root}/${sub}") catch []]
+}
+
+/// The name of the one root of the store at `store`.
+fn root_in(store: string) -> string { (list_dir("${store}/engine3") catch []).first() ?? "none" }
+
+/// How `--verify` ends over links to those files of the store that `given` lets through, laid as `name`.
+fn verified_over(name: string, given: fn(string) -> bool) -> string {
+    let from = built_over()
+    let root = "engine3/${root_in(from)}"
+    let to = "${base()}/${name}"
+    for sub in ["segments", "blobs"] { let _ = make_dirs("${to}/${root}/${sub}") }
+    for f in files_of(from) { if given(f) { let _ = link("${from}/${root}/${f}", "${to}/${root}/${f}") } }
+    let said = compiled(to, ["--verify"])
+    "${said.split(":").first() ?? ""}, ${if said.contains(": 0 blobs recorded whose file is gone") { "no" } else { "some" }} file gone"
+}
+
+spec "a store laid by links to another's files" {
+    then "is whole where it has every file, and not where it lacks files its records name" {
+        let told = [
+            verified_over("whole", (_f) -> true),
+            verified_over("cut", (f) -> !f.starts_with("blobs/")),
+        ]
+        let _ = removed_tree(base())
+        same(told.join(" | "), "well, no file gone | not well, some file gone")
+    }
+}

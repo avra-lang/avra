@@ -1,0 +1,60 @@
+// The locks law: what it refuses and what it lets stand, and the tree held to it.
+use @std.io.{exists}
+use @std.test.{same}
+use commands.{APART, LocksApart, LocksRead, lockers, locks_judged, locks_read, locks_refused}
+
+/// The tree this suite stands in.
+fn tree() -> string { [".", "..", "../..", "../../.."].find(exists("${it}/runtime/tests/flow_test.c")) ?? "." }
+
+/// The functions of `texts` that lock by themselves, a word each.
+fn locking(texts: List<string>) -> string { texts.flat_map(lockers(it)).join(" ") }
+
+/// How many lines `text` is refused with beside a row for each function `named`.
+fn refused(text: string, named: List<string>) -> int {
+    locks_refused(
+        [LocksRead { path: "a.c", text: text }],
+        named.map((n) -> LocksApart { path: "a.c", named: n, why: "asked for" }),
+    )
+        .length
+}
+
+const SLEEPS: string = "static int taken(int fd) {\n    return flock(fd, LOCK_EX);\n}\n"
+
+spec "wisp locks_law — a lock between processes is taken by one pair" {
+    given "a function that locks a file" {
+        then "it is found by its name, however the lock is spelled" {
+            same(
+                locking([SLEEPS, "int64_t* at(int fd) {\n    lockf(fd, F_LOCK, 0);\n}", "void on(int fd) { fcntl(fd, F_SETLKW, &all); }"]),
+                "taken at on",
+            )
+        }
+        then "one that locks twice is found once, and one that only speaks of it never" {
+            same(
+                locking(["int a(int fd) {\n    flock(fd, 1);\n    flock(fd, 2);\n}", "int b(int fd) {\n    // flock(fd, 1)\n    return 0;\n}"]),
+                "a",
+            )
+        }
+    }
+    given "what the law lets stand" {
+        then "the pair, and a function its row names" {
+            refused(SLEEPS, []) == 1 &&
+                refused(SLEEPS, ["taken"]) == 0 &&
+                refused("int avra_lock_taken(int fd, int how) {\n    return flock(fd, how);\n}", []) == 0
+        }
+        then "a row of a function that locks nothing is refused" { refused(SLEEPS, ["taken", "gone"]) == 1 }
+        then "neither tests nor what is vendored are read" {
+            locks_judged("runtime/avra_pool.c") &&
+                !locks_judged("runtime/tests/pool_claim_test.c") &&
+                !locks_judged("packages/std-sqlite/vendor/sqlite3.c") &&
+                !locks_judged("packages/x/src/a.av")
+        }
+    }
+    given "the tree" {
+        let read = locks_read(tree())
+        then "its C is read" {
+            read.any(it.path == "runtime/avra_runtime.c") &&
+                read.any(it.path == "packages/std-link/src/c/std_link.c")
+        }
+        then "every lock is the pair's, or its row says why none that holds memory sleeps on it" { same(locks_refused(read, APART).join("\n"), "") }
+    }
+}

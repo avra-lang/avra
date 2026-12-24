@@ -1,6 +1,6 @@
 // The trunk's compilers on a runner and in the pool runners share: `host/there.sh` is run here over a tree of its own, by the names
 // `remote_spec.av` has for it.
-use @std.io.{env, exists, list_dir, make_dirs, text_at, write_text}
+use @std.io.{env, exists, list_dir, make_dirs, renamed, text_at, write_text}
 use @std.path.{dir_of, joined_path}
 use @std.test.{awaited, same}
 use @std.text.{base64}
@@ -159,6 +159,9 @@ fn rooted(at: string, name: string, text: string) {
 
 /// What the file `name` of the bench's store root holds.
 fn in_root(at: string, name: string) -> string { text_at("${at}/store/engine3/noted-1/${name}") ?? "none" }
+
+/// What each of the blobs `names` of the bench's store root holds.
+fn held_in(at: string, names: List<string>) -> string { [in_root(at, "blobs/${n}").trim() for n in names].join(", ") }
 
 /// What `there.sh trunk` says of `commit` once it is not building.
 fn trunk_waited(at: string, commit: string) -> string {
@@ -422,23 +425,35 @@ spec "wisp2/remote, the trunk's compilers there" {
         rooted(one, "segments/7-1-1.seg", "of one")
         rooted(one, "segments/8-1-1.seg", "of both")
         rooted(one, "tiers/7-1-1.tier", "a tier")
-        rooted(two, "blobs/bb", "blob b")
-        rooted(two, "segments/7-1-1.seg", "of two")
-        rooted(two, "segments/8-1-1.seg", "of both")
+        let three = trunk_bench("pool-three", "exit 1")
+        for at in [two, three] {
+            rooted(at, "blobs/bb", "blob b")
+            rooted(at, "segments/7-1-1.seg", "of two")
+            rooted(at, "segments/8-1-1.seg", "of both")
+        }
         let built = made_by_pool(one, pool, "c1")
         let laid = made_by_pool(two, pool, "c1")
         // after whatever the first still does of it
         let _ = there(one, "trunk_later c1", by_pool(pool))
         then "is laid by the other, which builds nothing" { built == "Stands" && laid == "Stands" && !exists("${two}/trunk/c1/build.log") }
         then "with the answers of the root it opens" { in_root(two, "blobs/aa") == "blob a" }
-        then "beside those the other learned, none of them replaced" {
-            in_root(two, "blobs/bb") == "blob b" && in_root(two, "segments/7-1-1.seg") == "of two"
+        then "and none of those the other learned" { in_root(two, "blobs/bb") == "none" && in_root(two, "segments/7-1-1.seg") == "of one" }
+        // a run may stand in the store by its old name
+        let _ = by_sh("mkdir -p ${three}/warm/live; : > ${three}/warm/live/9")
+        let _ = made_by_pool(three, pool, "c1")
+        then "beside what one learned that a run may stand in, none of it replaced" {
+            in_root(three, "blobs/aa") == "blob a" &&
+                in_root(three, "blobs/bb") == "blob b" &&
+                in_root(three, "segments/7-1-1.seg") == "of two"
         }
-        then "a segment whose name was taken under a name of its own, one that is the same but once" {
-            let segments = list_dir("${two}/store/engine3/noted-1/segments") catch []
+        then "there a segment whose name was taken under a name of its own, one that is the same but once" {
+            let segments = list_dir("${three}/store/engine3/noted-1/segments") catch []
             segments.length == 3 &&
                 segments
-                    .any((s) -> s.starts_with("7-1-1-") && in_root(two, "segments/${s}") == "of one")
+                    .any(
+                        (s) -> s.starts_with("7-1-1-") &&
+                            in_root(three, "segments/${s}") == "of one",
+                    )
         }
         then "and no tier, which the store writes for itself" { !exists("${two}/store/engine3/noted-1/tiers/7-1-1.tier") }
         then "leaves no claim, and nothing in the open" {
@@ -447,6 +462,63 @@ spec "wisp2/remote, the trunk's compilers there" {
                 !held.any(it.ends_with(".claim")) &&
                 !bash("cat ${pool}/*").contains("blob a")
         }
+    }
+    given "a second landing laid while a run stands over the first's store" {
+        let pool = pool_dir("anew")
+        let one = trunk_bench("pool-anew-one", NOTING)
+        let two = trunk_bench("pool-anew-two", NOTING)
+        rooted(one, "blobs/aa", "of both")
+        rooted(one, "blobs/first", "of the first")
+        put_by_pool(one, pool, "c1")
+        let _ = made_by_pool(two, pool, "c1")
+        let _ = by_sh("find ${one}/store/engine3/noted-1/blobs -name first -delete")
+        rooted(one, "blobs/second", "of the second")
+        proven_in(one, pool, "c2")
+        let _ = ran_over(two, 90, "shared", "mkdir -p \"$AVRA_MACHINE_STORE_DIR/wisp2-build/k1\"")
+        let stood = by_sh("readlink ${two}/store").trim()
+        // the landing is laid as soon as the run began, and the run goes on once it is
+        let line = "r=\"$AVRA_MACHINE_STORE_DIR/engine3/noted-1\"; mkdir -p \"$r/blobs\"; echo mine > \"$r/blobs/mine\"; : > began; while [ ! -f moved ]; do sleep 0.05; done; cat \"$r/blobs/first\"; echo; cat \"$r/blobs/mine\"; echo late > \"$r/blobs/late\"; echo \"$AVRA_MACHINE_STORE_DIR\""
+        let ran = there(
+            two,
+            "go t 91 . share ${base64(line.bytes())} - shared",
+            "${by_pool(pool)}(awaited 'the run to begin' '[ -f ${two}/lanes/t/began ]'; bash ${THERE} trunk_later c2; touch ${two}/lanes/t/moved) > /dev/null 2>&1 & ",
+        )
+        then "leaves the run the store it began over, whole" { same(ran.trim().split("\n").join(" "), "of the first mine ${stood}") }
+        then "stands for the next, with the second's root and none of the first's" {
+            let stands = by_sh("readlink ${two}/store").trim()
+            same(
+                held_in(two, ["aa", "second", "first"]),
+                if stands == stood { "the one before" } else { "of both, of the second, none" },
+            )
+        }
+        let _ = awaited(() -> !exists("${stood}/engine3"))
+        then "holds nothing that was worked out over the one before" { same(held_in(two, ["mine", "late"]), "none, none") }
+        then "and the compilers kept by key; the one before is let go of once nothing stands in it" {
+            exists("${two}/store/wisp2-build/k1") && !exists("${stood}/engine3")
+        }
+        let by_job = ran_over(
+            two,
+            92,
+            "shared",
+            "flock -nx \"$AVRA_MACHINE_STORE_DIR/engine3/noted-1/job\" echo taken || echo held",
+        )
+        then "is swept by no job of a run over it" { same(by_job, "held\n") }
+        // a file the trunk laid is gone: nothing says what a store laid anew is to hold
+        let gone = "${two}/store/engine3/noted-1/blobs/second"
+        let _ = renamed(gone, "${two}/aside")
+        rooted(two, "blobs/since", "since")
+        let full = "export WARM_STORE_MB=0; "
+        let _ = there(two, "stores", full)
+        let let_be = held_in(two, ["aa", "since"])
+        then "past its size is let be where a file the trunk laid is gone from it" { same(let_be, "of both, since") }
+        let _ = renamed("${two}/aside", gone)
+        let _ = make_dirs("${two}/store/engine3/noted-2/blobs")
+        let _ = write_text("${two}/store/engine3/noted-2/used", "")
+        let _ = write_text("${two}/store/engine3/noted-2/blobs/theirs", "another's")
+        let _ = there(two, "stores", full)
+        then "is laid anew past its size, once all of that lies there: what a trunk laid, and no more" { same(held_in(two, ["aa", "second", "since"]), "of both, of the second, none") }
+        let _ = there(two, "stores", full)
+        then "keeps a root of another compiler where it lies, through every store laid since" { same(text_at("${two}/store/engine3/noted-2/blobs/theirs") ?? "none", "another's") }
     }
     given "a segment its writer still holds as its root is put" {
         let pool = pool_dir("held")
