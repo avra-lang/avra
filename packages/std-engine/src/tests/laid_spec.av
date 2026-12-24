@@ -594,23 +594,28 @@ fn alone_engine(store: EngineDiskStore) -> Engine {
         )
 }
 
-/// One process asking those from `from` up to `to`: whether it lays its graph anew, or says laying it is owed, and how
+/// One process asking those from `from` up to `to`, another laying the graph anew meanwhile where `beside`: whether it lays its graph anew, or says laying it is owed, and how
 /// many it worked out.
-fn grown(dir: EnginePath, from: int, to: int) -> string {
+fn grown(dir: EnginePath, from: int, to: int, beside: bool = false) -> string {
     let store = disk_store(dir)
     let e = alone_engine(store)
+    if beside { e.laying.set(.Beside) }
     e.resumed("w")
     for i in from..to { let _ = e.asked(alone(i)) }
     let worked = [i for i in from..to if e.ran(alone(i))].length
     let anew = e.over_resumed() == null
     e.kept_frontier("w")
     store.closed()
-    "${if anew { "anew" } else if e.laying_owed.get() { "owed" } else { "played" }} ${worked}"
+    let told = match e.laying.get() { .None -> "played", .Owed -> "owed", .Beside -> "beside" }
+    "${if anew { "anew" } else { told }} ${worked}"
 }
 
-/// The run `k`: the first asks a hundred, each after it the next one. The run `k` plays back the k - 1 learned since the
-/// hundred were laid, each once a run, k (k - 1) / 2 in all: 5 for each, against 3 for each of the hundred.
-fn grown_run(dir: EnginePath, k: int) -> string { grown(dir, if k == 0 { 0 } else { 99 + k }, 100 + k) }
+/// How many questions the first run lays: two of them are the share a run may play back each time.
+const GROWN: int = 400
+
+/// The run `k`: the first asks `GROWN`, each after it the next one. The run `k` plays back the k - 1 learned since those were
+/// laid, each once a run, k (k - 1) / 2 in all: 5 for each, against 3 for each laid.
+fn grown_run(dir: EnginePath, k: int) -> string { grown(dir, if k == 0 { 0 } else { GROWN - 1 + k }, GROWN + k) }
 
 /// The frontier laid aside in a process of its own, `meanwhile` done before it is named: whether it was laid, and named.
 fn aside(dir: EnginePath, meanwhile: fn() -> bool) -> string {
@@ -628,33 +633,71 @@ fn runs_told(runs: List<string>, word: string) -> string {
 }
 
 spec "a frontier whose graph is played back run after run" {
-    then "is owed laying once that has cost what laying it does, and laid by the run that keeps it at twice that" {
+    then "is owed laying once a run plays back more than a share of it, and laid by a run only where no job laid it" {
         let dir = EnginePath("${case_dir()}/grown")
-        let runs = [grown_run(dir, k) for k in 0..19]
+        let runs = [grown_run(dir, k) for k in 0..34]
         same(
-            "anew ${runs_told(runs, "anew")}, owed ${runs_told(runs, "owed")}",
-            "anew 0 17, owed 12 13 14 15 16",
+            "anew ${runs_told(runs, "anew")}, played ${runs_told(runs, "played")}, owed ${runs.filter(it.starts_with("owed")).length}",
+            "anew 0 32, played 1 2 33, owed 29",
         )
+    }
+    then "is laid by no run while another process lays it" {
+        let dir = EnginePath("${case_dir()}/beside")
+        let _ = [grown_run(dir, k) for k in 0..32]
+        let beside = grown(dir, GROWN + 31, GROWN + 32, beside: true)
+        let alone = grown(dir, GROWN + 32, GROWN + 33)
+        same("${beside} | ${alone}", "beside 1 | anew 1")
     }
     then "is laid aside only once owed, and what it held stands in the next run, played back no more" {
         let dir = EnginePath("${case_dir()}/aside")
-        let early = [grown_run(dir, k) for k in 0..11]
+        let early = [grown_run(dir, k) for k in 0..3]
         let before = aside(dir, () -> true)
-        let owed = [grown_run(dir, k) for k in 11..13]
+        let owed = [grown_run(dir, k) for k in 3..5]
         let laid = aside(dir, () -> true)
         let again = aside(dir, () -> true)
-        let after = grown(dir, 0, 112)
+        let after = grown(dir, 0, GROWN + 4)
         same(
             "${runs_told(early, "owed")}| ${before} | ${owed.join(", ")} | ${laid} | ${again} | ${after}",
-            "| false false | played 1, owed 1 | true true | false false | played 0",
+            "| false false | owed 1, owed 1 | true true | false false | played 0",
         )
     }
-    then "is not named where a run kept its own meanwhile, and what that run learned stands" {
+    then "is named though a run kept its own meanwhile, where that learned little, which stands by its traces" {
         let dir = EnginePath("${case_dir()}/outrun")
-        let _ = [grown_run(dir, k) for k in 0..13]
-        let outrun = aside(dir, () -> grown_run(dir, 13) == "owed 1")
-        let after = grown(dir, 0, 113)
-        same("${outrun} | ${after}", "true false | owed 0")
+        let _ = [grown_run(dir, k) for k in 0..5]
+        let outrun = aside(dir, () -> grown_run(dir, 5) == "owed 1")
+        let after = grown(dir, 0, GROWN + 5)
+        same("${outrun} | ${after}", "true true | played 0")
+    }
+    then "is not named where the runs kept much meanwhile, which stands, and the next job lays it" {
+        let dir = EnginePath("${case_dir()}/outgrown")
+        let _ = [grown_run(dir, k) for k in 0..5]
+        let outrun = aside(dir, () -> [grown_run(dir, k) for k in 5..8].length == 3)
+        let after = grown(dir, 0, GROWN + 7)
+        let next = aside(dir, () -> true)
+        let last = grown(dir, 0, GROWN + 7)
+        same(
+            "${outrun} | ${after} | ${next} | ${last}",
+            "true false | owed 0 | true true | played 0",
+        )
+    }
+    then "stays named where a run that began before it keeps little after it, and gives way to one that keeps much" {
+        let told = [1, 3]
+            .map(
+                (more) -> {
+                    let dir = EnginePath("${case_dir()}/after${more}")
+                    let _ = [grown_run(dir, k) for k in 0..5]
+                    let store = disk_store(dir)
+                    let e = alone_engine(store)
+                    e.resumed("w")
+                    for i in 0..more { let _ = e.asked(alone(GROWN + 4 + i)) }
+                    let laid = aside(dir, () -> true)
+                    e.kept_frontier("w")
+                    let owed = e.laying.get() == .Owed
+                    store.closed()
+                    "${laid}, owed ${owed}, ${grown(dir, 0, GROWN + 4 + more)}"
+                },
+            )
+        same(told.join(" | "), "true true, owed false, played 0 | true true, owed true, owed 0")
     }
 }
 

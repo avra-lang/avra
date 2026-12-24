@@ -200,7 +200,7 @@ use layer_index.{
 use importing.{AvraPackage as ImportingPackage}
 use laid_reads.{AvraPackage as LaidPackage, laid_at_home}
 use layouts.{LIST, avra_defaulted, avra_seats}
-use names.{AVRA_SCOPING, OWNED, avra_resolved, names_in}
+use names.{AVRA_SCOPING, OWNED, avra_resolved, names_in, names_once}
 use names_apart.{AvraPackage as NamedPackage}
 use run_order.{in_file_order, in_run}
 use walks.{walked}
@@ -633,10 +633,10 @@ impl AvraPackage {
     /// whole as one where it cuts into no item.
     fn item_texts(file: AvraSourceFile, words: List<string>) -> Map<int, string> {
         let text = self.text(file)
-        let pieces = self.pieces_with(file, words)
-        if pieces.is_empty() { return {0: text} }
+        let cuts = self.item_cuts(file, words).items
+        if cuts.is_empty() { return {0: text} }
         mut out: Map<int, string> = {}
-        for p in pieces { out.set(p.item.from, text.substring(p.item.from, p.item.to)) }
+        for c in cuts { out.set(c.from, text.substring(c.from, c.to)) }
         out
     }
 
@@ -932,18 +932,13 @@ impl AvraPackage {
         f with { import: i with { hygienic: true } }
     }
 
-    /// Where each type the files of the parts `parts` of this package declare stands, by its name — a companion's among
+    /// Where each type the files of the part `part` of this package declare stands, by its name — a companion's among
     /// them, each file read as its marks leave it: read by one name at a time.
     @question
     @by_key
-    fn homes(parts: List<AvraPart>) -> Map<string, List<AvraHome>> {
-        homes_joined(
-            [h for part in parts for h in if part.reached() {
-                [homes_by_name(self.written_in(part).flat_map((f) -> self.homes_in(f, false)))]
-            } else {
-                self.directories(part).map((d) -> self.homes_beside_whole(d, false))
-            }],
-        )
+    fn homes(part: AvraPart) -> Map<string, List<AvraHome>> {
+        if part.reached() { return homes_by_name(self.written_in(part).flat_map((f) -> self.homes_in(f, false))) }
+        homes_joined(self.directories(part).map((d) -> self.homes_beside_whole(d, false)))
     }
 
     /// Each directory the files of the part `part` stand in, below the sources' root.
@@ -994,7 +989,7 @@ impl AvraPackage {
 
     /// Where the name `n` of the parts `parts` of this package stands, of its written files alone where `written`: one
     /// answer a name, so a name come or gone beside it moves no file that does not import it.
-    fn home_named(parts: List<AvraPart>, written: bool, n: string) -> List<AvraHome> { (if written { self.written_homes_at(n) } else { self.homes_at(parts, n) }) ?? [] }
+    fn home_named(parts: List<AvraPart>, written: bool, n: string) -> List<AvraHome> { if written { self.written_homes_at(n) ?? [] } else { parts.flat_map((part) -> self.homes_at(part, n) ?? []) } }
 
     /// The file `file` as its package reads it, each type name it sees spelled as the one type it names.
     @question
@@ -1023,11 +1018,7 @@ impl AvraPackage {
     /// Each name the file `file` may write, once: it stands where an edit writes no name the file did not.
     @question
     fn names_written(file: AvraSourceFile) -> List<string> {
-        self
-            .item_texts(file, self.words(file))
-            .values()
-            .flat_map((t) -> self.text_names(t))
-            .distinct()
+        names_once(self.item_texts(file, self.words(file)).values().map((t) -> self.text_names(t)))
     }
 
     /// Each name the item text `text` may write, once, kept by its text.
@@ -1726,7 +1717,7 @@ impl AvraPackage {
     /// or another.
     @question
     fn declared_named_in(parts: List<AvraPart>, n: string) -> List<AvraSurface> {
-        [narrowed(s!, [f]) for p in self.by_name_at(parts, n) ?? [] for s in [self.file_faces(p).at(n)] if s != null for f in s!.faces]
+        [narrowed(s!, [f]) for p in self.files_naming(parts, n) for s in [self.file_faces(p).at(n)] if s != null for f in s!.faces]
     }
 
     /// What the import `i` takes of this package: in each file of its module, the exports it names and

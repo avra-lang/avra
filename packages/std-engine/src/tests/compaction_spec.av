@@ -4,14 +4,8 @@ use @std.engine.encoding.{Encoded}
 use @std.engine.ran.{code_print, engine_image, unit_ran}
 use @std.engine.asks.{EngineAsk}
 use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion, traces_key}
-use @std.engine.frontier.{
-    EngineRooted,
-    EngineRoots,
-    EngineStoodBack,
-    LAYOUT,
-    OUTGROWN,
-    OUTGROWN_SEGMENTS,
-}
+use @std.engine.frontier.{EngineRooted, EngineRoots, EngineStoodBack, LAYOUT}
+use @std.engine.outgrown.{EngineOwed, OUTGROWN, OUTGROWN_SEGMENTS}
 use @std.engine.hash.{EngineHash, EngineHashes, hash, hashes}
 use @std.engine.flat_frontier.{EngineFlatFrontier, EngineReaders}
 use @std.engine.store.{
@@ -44,6 +38,17 @@ type World = { blob: EngineHash }
 
 /// What one process saw: whether it worked the world out, and the blob the world names.
 type Ran = { worked: bool, blob: EngineHash }
+
+/// Whether a store of so much owes a compaction, a hundred octets kept.
+fn owes(octets: int, segments: int, kept_segments: int = 100) -> bool {
+    EngineOwed {
+        octets: octets,
+        kept_octets: 100,
+        segments: segments,
+        kept_segments: kept_segments,
+    }
+        .owed()
+}
 
 /// The source a world is made from: set from outside, as an editor sets a buffer.
 fn source() -> EngineAsk { EngineQuestion { query: "source", arguments: "".bytes() }.keyed() }
@@ -711,6 +716,16 @@ fn kept_worlds(dir: EnginePath, n: int) {
     store.closed()
 }
 
+/// A frontier kept under `name` in the store in `dir`.
+fn kept_as(dir: EnginePath, name: string) {
+    let store = disk_store(dir)
+    let e = Engine.opened(store, definitions())
+    e.set(source(), Words { words: name }.saved())
+    let _ = e.asked(world_of(name))
+    e.kept_frontier(name)
+    store.closed()
+}
+
 /// What a compaction of the store in `dir` came to: whether it ended, and why it did not.
 fn came_to(dir: EnginePath, less: bool = false) -> string {
     let store = disk_store(dir)
@@ -913,17 +928,40 @@ spec "a compaction looks before it writes" {
                 let went = none.ended()
                 let first = "${went == null} ${none.given_up.get()} ${files(dir) == before} ${staged(dir)}"
                 let looks: Cell<int> = Cell.new(0)
+                let marked = Cell.new(false)
                 let some = e
                     .compacting(
                         goes_on: () -> {
-                            looks.set(looks.get() + 1)
+                            if marked.get() { looks.set(looks.get() + 1) }
                             looks.get() < 3
                         },
                     )
+                marked.set(true)
                 let half = "${some.ended() == null} ${some.given_up.get()} ${lost(dir)}"
                 let after = "${e.compacted() != null} ${lost(dir)}"
                 e.store.closed()
                 same("${first} | ${half} | ${after}", "true true true 0 | true true 0 | true 0")
+            },
+        )
+    }
+    then "it is asked whether it may go on before each kept build it reads, and reads none after it may not" {
+        in_dir(
+            "asked-each",
+            (dir) -> {
+                for name in ["a", "b", "c", "d"] { kept_as(dir, name) }
+                let e = Engine.opened(disk_store(dir), definitions())
+                let all = e.compacting().frontiers.get().length
+                let read = Cell.new(0)
+                let cut = e
+                    .compacting(
+                        goes_on: () -> {
+                            read.set(read.get() + 1)
+                            read.get() < 2
+                        },
+                    )
+                let first = "${cut.given_up.get()} ${read.get()} ${cut.frontiers.get().length < all}"
+                e.store.closed()
+                same("${all >= 4} ${first}", "true true 2 true")
             },
         )
     }
@@ -1283,34 +1321,42 @@ spec "a compaction beside builds — what a build begins from and finds" {
         )
     }
 
-    then "a store is owed a compaction once its segments stand at four times what the last compaction kept, though its octets have not doubled" {
+    then "a store's segments owe it a compaction past five thousand and four times those it kept, and its octets at twice" {
+        same(
+            [
+                owes(octets: 199, segments: 5000),
+                owes(octets: 199, segments: 5001),
+                owes(octets: 200, segments: 1),
+                owes(octets: 199, segments: 5001, kept_segments: 1251),
+                owes(octets: 199, segments: 5004, kept_segments: 1251),
+                owes(octets: 199, segments: 90000, kept_segments: 0),
+            ]
+                .map("${it}")
+                .join(" "),
+            "false true true false true false",
+        )
+    }
+
+    then "a store of many small keeps is owed no compaction for their count" {
         in_dir(
-            "segments_owed",
+            "segments_free",
             (dir) -> {
                 let _ = ran(dir, "one")
                 let _ = ran(dir, "sixsix")
                 let job = Engine.opened(disk_store(dir), definitions())
                 let _ = job.compacted()
                 job.store.closed()
-                let store = disk_store(dir)
-                let kept_segments = store.segments()
-                let kept_octets = store.octets()
-                let settled = Engine.opened(disk_store(dir), definitions()).outgrown()
                 mut n = 0
-                while store.segments() < kept_segments * OUTGROWN_SEGMENTS && n < 64 {
+                while n < 24 {
                     let _ = ran_kept(dir, "s${n}", null, "sixsix")
                     n = n + 1
                 }
-                let segments = store.segments()
-                let octets = store.octets()
-                store.closed()
-                let after = Engine.opened(disk_store(dir), definitions())
+                let owed = Engine.opened(disk_store(dir), definitions()).compaction_owed()
                 facts(
                     {
-                        "not owed right after its own compaction": !settled,
-                        "octets did not reach twice what the compaction kept": octets < OUTGROWN * kept_octets,
-                        "segments reached four times what the compaction kept": segments >= kept_segments * OUTGROWN_SEGMENTS,
-                        "a compaction is owed": after.outgrown(),
+                        "its segments stand at four times those it kept": owed.segments >= OUTGROWN_SEGMENTS * owed.kept_segments,
+                        "its octets stand under twice": owed.octets < OUTGROWN * owed.kept_octets,
+                        "nothing is owed": !owed.owed(),
                     },
                 )
             },

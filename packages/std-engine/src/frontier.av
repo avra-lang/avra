@@ -28,6 +28,7 @@ use @std.engine.graph.{
     laid_columns,
 }
 use @std.engine.hash.{EngineHash, EngineHashes, hash, hashes}
+use @std.engine.outgrown.{EngineOwed}
 use @std.engine.store.{COPY_MOST, EngineStore, EngineSwept}
 use @std.io.{exists, is_dir, list_dir, real_path}
 use @std.path.{joined_path, normalized, relative_path}
@@ -109,9 +110,6 @@ type EngineTakenUp = { at: EngineChainAt, besides: EngineChainAt?, frontier: Eng
 /// A frontier to start from: its blob, the chain that is, that chain folded, and the graph it keeps.
 type EngineBegun = { blob: EngineHash, chain: EngineChain, taken: EngineTakenWhole, graph: EngineGraph }
 
-/// A frontier laid anew beside the runs: the blob it was laid from, and the one it is kept as now.
-export type EngineLaidAside = { from: EngineHash, now: EngineHash }
-
 /// A package and the directory it lay in.
 @Encoded
 export type EnginePlacement = { package: string, dir: string }
@@ -173,7 +171,7 @@ type EngineStandings = { all: List<EngineStanding> }
 type EngineCompacted = { octets: int }
 
 /// How many segments a store kept its records in when it was last compacted, or, before the first time, while nothing
-/// was let go of: a store whose segments stand at `OUTGROWN_SEGMENTS` times this is owed a compaction though its octets have not doubled.
+/// was let go of: what its segments are judged against (`EngineOwed.owed`).
 @Encoded
 @root_form
 type EngineCompactedSegments = { segments: int }
@@ -210,14 +208,17 @@ impl Engine {
         self
             .store
             .in_turn(
-                () -> self
-                    .named_anew(
-                        if shared == null { [name] } else { [name, shared!] },
-                        () -> {
-                            self.frontier_replaced(name, now)
-                            if shared != null { self.frontier_replaced(shared!, now) }
-                        },
-                    ),
+                () -> {
+                    if self.laid_meanwhile(name, f) { return }
+                    self
+                        .named_anew(
+                            if shared == null { [name] } else { [name, shared!] },
+                            () -> {
+                                self.frontier_replaced(name, now)
+                                if shared != null { self.frontier_replaced(shared!, now) }
+                            },
+                        )
+                },
             )
         // LICENSED input.clock: when a frontier was last kept, read only by compaction to retire one nobody keeps
         let at_ms = wall_secs() * 1000
@@ -388,24 +389,16 @@ impl Engine {
     }
 
     /// Whether a compaction is owed (`compaction_owed`).
-    fn outgrown() -> bool { self.compaction_owed().owed }
+    fn outgrown() -> bool { self.compaction_owed().owed() }
 
-    /// Whether a compaction is owed: the store holds `OUTGROWN` times the octets it held when it was last told whole, or
-    /// `OUTGROWN_SEGMENTS` times the segments. While nothing is let go of each keep tells it whole, so it is owed none. An empty
-    /// store is owed nothing; one that holds anything and was never told whole is owed one; one told whole that did not say how
-    /// many segments it kept is judged by octets alone.
+    /// What the store holds against what it held when it was last told whole: `owed` says whether a compaction is owed. While
+    /// nothing is let go of each keep tells it whole, so it is owed none.
     fn compaction_owed() -> EngineOwed {
-        let kept_octets = self.compacted_octets()
-        let kept_segments = self.compacted_segments()
-        let octets = self.store.octets()
-        let segments = self.store.segments()
         EngineOwed {
-            owed: octets > 0 && octets >= OUTGROWN * kept_octets ||
-                kept_segments > 0 && segments >= OUTGROWN_SEGMENTS * kept_segments,
-            octets: octets,
-            kept_octets: kept_octets,
-            segments: segments,
-            kept_segments: kept_segments,
+            octets: self.store.octets(),
+            kept_octets: self.compacted_octets(),
+            segments: self.store.segments(),
+            kept_segments: self.compacted_segments(),
         }
     }
 
@@ -424,41 +417,6 @@ impl Engine {
             )
     }
 
-    /// What this engine knows over the columns it resumed, as a frontier resting on them. None where it resumed none, where
-    /// what it learned beyond what it resumed has outgrown a share of them, where all it knows over them has outgrown
-    /// them, or where playing that back run after run has cost `LAID_HERE` times what laying them does. Once it has cost
-    /// what laying them does, laying them is owed: a job beside no run does it (`laid_aside`), and the run that keeps
-    /// does it only where each such job was outrun.
-    fn over_resumed() -> EngineFrontier? {
-        let laid? = self.graph.get().laid else { return null }
-        let over = self.graph.get().over(self.keeps)
-        let now = self.revision.get()
-        if (over.size() - self.graph.get().resumed) * OVER_SHARE > laid.count ||
-            over.size() > laid.count ||
-            played_out(over, now, laid.count, LAID_HERE) { return null }
-        self.laying_owed.set(played_out(over, now, laid.count, 1))
-        self.frontier_of(laid.blob, over)
-    }
-
-    /// The frontier `name` of the program at `root` laid in columns anew as it stands kept, asked nothing and nothing of it
-    /// settled, and not yet named. None where none stands, or playing it back has not yet cost what laying it does. To be
-    /// asked of an engine that resumed nothing.
-    fn laid_aside(name: string, root: string? = null) -> EngineLaidAside? {
-        let from? = self.begun_at(frontier_named(name, root), root) else { return null }
-        let taken? = self.taken_whole(from) else { return null }
-        let graph? = self.graph_of(taken.frontier) else { return null }
-        // the next run is the one spared
-        if !played_out(taken.frontier.over, taken.revision + 1, graph.laid!.count, 1) { return null }
-        graph.owed.outside_before.set(taken.outside)
-        self.revision.set(taken.revision)
-        self.graph.set(graph)
-        self.besides_up.set(from)
-        let laid = self.laid_anew() with { inputs: taken.frontier.inputs, places: taken.frontier.places }
-        let now = self.taken_kept(taken with { frontier: laid })
-        self.besides_untold(now, laid.columns)
-        EngineLaidAside { from: from, now: now }
-    }
-
     /// The frontier kept as the blob `h`, its chain folded: none where `h` is none, or a link of it is gone.
     fn taken_whole(h: EngineHash) -> EngineTakenWhole? { self.chain_whole(self.chain_at(LAYOUT, h)?) }
 
@@ -467,44 +425,6 @@ impl Engine {
         let from? = self.begun_at(frontier_named(name, root), root) else { return null }
         let taken? = self.taken_whole(from) else { return null }
         self.graph_of(taken.frontier)
-    }
-
-    /// The frontier laid aside named wherever the one it was laid from is named still: whether it was anywhere. The one kept
-    /// before stays the one before, since this holds what the one it replaces does.
-    fn aside_named(laid: EngineLaidAside) -> bool {
-        let done = Cell.new(false)
-        self
-            .store
-            .in_turn(
-                () -> self
-                    .named_anew(
-                        self.frontier_names(),
-                        () -> {
-                            for k in self
-                                .frontier_names()
-                                .flat_map((n) -> [frontier_key(n), ..other_keys(n)]) {
-                                if self.store.named(k) != laid.from { continue }
-                                self.store.name(k, laid.now)
-                                done.set(true)
-                            }
-                        },
-                    ),
-            )
-        done.get()
-    }
-
-    /// Everything this engine holds laid in columns anew, and what its answers kept beside them told by those columns.
-    fn laid_anew() -> EngineFrontier {
-        let folded = self.graph.get().folded(self.keeps, self.revision.get())
-        let columns = self.store.kept(folded.columns.saved())
-        let before = self.graph.get().laid
-        self
-            .besides_kept(
-                columns,
-                () -> self
-                    .besides_all(self.every_held(), self.besides_of_laid(before).concat(self.besides_taken())),
-            )
-        self.frontier_of(columns, EngineOver { suspects: folded.suspects, gone: folded.gone })
     }
 
     /// The frontier `f` kept as a chain's whole link.
@@ -1214,7 +1134,7 @@ export type EngineCompaction = {
     lost: Cell<List<EngineFrontierTold>> = Cell.new([]),
     /// Why it went no further, when last asked.
     stopped: Cell<EngineStoodBack> = Cell.new(EngineStoodBack.Crowded),
-    /// Whether it may go on, as whoever began it says: asked before each step, and every `MET_A_LOOK` questions marked.
+    /// Whether it may go on, as whoever began it says: asked before each step and each root read, and every `MET_A_LOOK` questions marked.
     goes_on: fn() -> bool = () -> true,
     /// Whether it was told not to: it marks and lets go of nothing more.
     given_up: Cell<bool> = Cell.new(false),
@@ -1387,6 +1307,7 @@ impl EngineCompaction {
         if strange != null { self.strange.set("${strange!.name}, laid as ${strange!.layout}") }
         for k in e.listing_reached().concat(e.set_inputs.get().values()) { self.reached.mark(k) }
         for r in e.compaction_roots(retired) {
+            if self.gives_up() { break }
             let now = e.store.named(r.key)!
             if self.roots.get().get(r.key) == now { continue }
             self.roots.put(r.key, now)
@@ -1431,12 +1352,6 @@ impl EngineCompaction {
 
 /// The name the frontier kept as the blob `h` is held under by what took it up.
 fn taken_up_key(h: EngineHash) -> EngineHash { hash("taken up ${h.spelled()}".bytes()) }
-
-/// How many times the octets a store held after its last compaction it holds before it is compacted again.
-export const OUTGROWN: int = 2
-
-/// How many times the segments it kept after its last compaction a store keeps before it is compacted again.
-export const OUTGROWN_SEGMENTS: int = 4
 
 /// The name what the answers of the frontier kept as the blob `h` kept beside them is told under.
 fn besides_key(h: EngineHash) -> EngineHash { hash("beside ${h.spelled()}".bytes()) }
@@ -1546,16 +1461,6 @@ fn compacted_segments_key() -> EngineHash { hash("compacted segments".bytes()) }
 /// Each keeper tells it, so a store that names nothing so was kept by one that does not.
 fn let_go_key() -> EngineHash { hash("let go of".bytes()) }
 
-/// What a store holds against what it held when it was last told whole: whether a compaction is owed, and both sides of both
-/// measures (its octets and segments, and the octets and segments it held then).
-export type EngineOwed = {
-    owed: bool,
-    octets: int,
-    kept_octets: int,
-    segments: int,
-    kept_segments: int,
-}
-
 /// How `inputs` are asked as a link keeps it, `asked` saying how by an input's key: each pair of a query and its layout
 /// once, and each input's place among them; an input `asked` does not know is laid at -1.
 fn asked_columns(inputs: List<EngineStamped>, asked: Map<EngineHash, EngineInputAsked>) -> EngineAskedColumns {
@@ -1570,26 +1475,8 @@ fn asked_columns(inputs: List<EngineStamped>, asked: Map<EngineHash, EngineInput
     }
 }
 
-/// Whether playing `over` back, run after run up to the revision `now`, has cost more than `times` what laying the `count`
-/// places it stands over does.
-fn played_out(over: EngineOver, now: int, count: int, times: int) -> bool {
-    over.played(now) * PLAYED_COST > count * LAID_COST * times
-}
-
 /// Whether the input `s` was kept with something to tell it by: a stamp, or a pin.
 fn told(s: EngineStamped) -> bool { s.stamp != null || s.pin != null }
-
-/// How many times what is known over columns they must hold, or the graph is laid anew.
-const OVER_SHARE: int = 4
-
-/// What a place known over the columns costs a run that plays it back, and what laying one costs, as one to the other: 4.7
-/// and 2.9 microseconds of the compiler's own graph, of 42,700 places played back and 880,908 laid.
-const PLAYED_COST: int = 5
-
-const LAID_COST: int = 3
-
-/// How many times what laying a graph costs playing it back has cost before the run that keeps it lays it itself.
-const LAID_HERE: int = 2
 
 /// The question known as `key` marked. A place of a relation is read by a key no store holds, and answers by a version of
 /// its rows none holds either: marked, they would be told as lying nowhere, and the frontier that reaches them let go whole.

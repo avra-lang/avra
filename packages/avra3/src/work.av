@@ -7,18 +7,13 @@ use @std.avra.items.{AvraSourceFile}
 use @std.avra.code_hash.{RUNTIME}
 use @std.avra.features.annotations.generated.{generating, refusal_told}
 use @std.avra.features.annotations.tool_reach.{reached_told}
-use collection_bound.{CollectionBound, bound_begun, stands_by, stood_by, unfit_now}
+use collection_bound.{CollectionBound, bound_begun, over_within, stands_by, stood_by, unfit_now}
 use generators.{STD_ROOT, in_tool, runner, tool_package}
 use @std.engine.engine.{Engine, engine, in_force}
 use @std.engine.events.{EngineBeat, unwatched, watched}
 use @std.engine.work.{WORK_AS, child_work, work_left_at}
-use @std.engine.frontier.{
-    EngineFrontierTold,
-    EngineOwed,
-    EngineStoodBack,
-    OUTGROWN,
-    OUTGROWN_SEGMENTS,
-}
+use @std.engine.frontier.{EngineFrontierTold, EngineStoodBack}
+use @std.engine.outgrown.{EngineOwed, OUTGROWN, OUTGROWN_SEGMENTS, SEGMENTS_FREE}
 use @std.engine.marks.{definitions}
 use @std.engine.store.{
     EngineDiskStore,
@@ -29,7 +24,17 @@ use @std.engine.store.{
     machine_store,
     store_under,
 }
-use @std.io.{env, exists, is_file, read_text, this_process, write_bytes, write_text}
+use @std.io.{
+    AppendFile,
+    env,
+    exists,
+    is_file,
+    opened_for_append,
+    read_text,
+    this_process,
+    write_bytes,
+    write_text,
+}
 use @std.link.{LINK_PACKAGE, LinkKind}
 use full.{command_store}
 use named.{named_at}
@@ -191,6 +196,7 @@ export fn over_store<T>(
     let answer = in_force().step("the command's own work, between its questions", asked)
     asking.set(false)
     in_force().eased()
+    if laid_now() { in_force().laying.set(.Beside) }
     in_force()
         .step(
             "what it learned kept",
@@ -201,9 +207,15 @@ export fn over_store<T>(
     in_force()
         .step(
             "the next job started aside",
-            () -> started_aside(
-                if in_force().laying_owed.get() { [GRAPH_ASIDE, kept, root] } else { aside() },
-            ),
+            () -> {
+                // whoever lays a graph starts the job after it
+                if laid_now() { return }
+                if in_force().laying.get() == .Owed {
+                    started_aside([GRAPH_ASIDE, kept, root], NICE)
+                } else {
+                    started_aside(aside(), NICEST)
+                }
+            },
         )
     in_force().step("what it did kept", () -> ended())
     unwatched()
@@ -347,6 +359,10 @@ export fn collected(said: bool, less: bool = false, force: bool = false) -> int 
             stood_back(said, why)
         },
         .GaveUp(words) -> past_bound(said, words),
+        .Outwaited -> {
+            compaction_logged(laid_still())
+            told(said, laid_still())
+        },
     }
 }
 
@@ -368,7 +384,7 @@ export fn collection_owed() -> int {
     let store = disk_store(at)
     let owed = Engine.opened(store, definitions()).compaction_owed()
     store.closed()
-    if owed.owed {
+    if owed.owed() {
         println(owed_said(owed))
         0
     } else {
@@ -384,7 +400,7 @@ fn owed_said(owed: EngineOwed) -> string {
     } else {
         "${owed.kept_octets / 1000000} MB"
     }
-    "compaction is owed: the store holds ${owed.octets / 1000000} MB in ${owed.segments} segments; the last compaction kept ${kept} (owed at ${OUTGROWN} times the octets or ${OUTGROWN_SEGMENTS} times the segments)"
+    "compaction is owed: the store holds ${owed.octets / 1000000} MB in ${owed.segments} segments; the last compaction kept ${kept} (owed at ${OUTGROWN} times the octets or ${OUTGROWN_SEGMENTS} times the segments past ${SEGMENTS_FREE})"
 }
 
 /// What a compaction begun now would keep and let go of, said; nothing done.
@@ -525,14 +541,23 @@ extern fn avra_cores_stderr_to(path: string) -> int
 /// and how many records no frontier but a standing build asks for and that lie nowhere.
 type Compacted = { went: int, lost: List<string>, absent: int }
 
-/// How the store's job ended: whole, stood back and why, or past its bound, in words.
-enum CompactionEnd { Whole(done: Compacted), StoodBack(why: EngineStoodBack), GaveUp(words: string) }
+/// How the store's job ended: whole, stood back and why, past its bound, in words, or while a graph was laid still.
+enum CompactionEnd { Whole(done: Compacted), StoodBack(why: EngineStoodBack), GaveUp(words: string), Outwaited }
 
 /// The store compacted beside every build, and what it lists to leave let go once those that stood before have closed,
 /// looked for every `JOB_WAIT` up to `JOB_LOOKS` times: what went, or why it stood back, or that it passed `bound`. What it
-/// leaves listed the next job lets go.
+/// leaves listed the next job lets go. While a graph of the store is laid it is at rest, up to `LAID_LOOKS` looks: then it
+/// ends, and the next job goes on from what is kept.
 fn store_compacted(less: bool, bound: CollectionBound?) -> CompactionEnd {
-    let job = in_force().compacting(less: less, goes_on: () -> bound?.holds() ?? true)
+    let outwaited = Cell.new(false)
+    let job = in_force()
+        .compacting(
+            less: less,
+            goes_on: () -> {
+                outwaited.set(!over_within(LAID_LOOKS, laid_now, () -> sleep(secs(JOB_WAIT))))
+                !outwaited.get() && (bound?.holds() ?? true)
+            },
+        )
     for _look in 0..JOB_LOOKS {
         let went = job.ended()
         if went != null {
@@ -544,7 +569,7 @@ fn store_compacted(less: bool, bound: CollectionBound?) -> CompactionEnd {
                 },
             )
         }
-        if job.given_up.get() { return .GaveUp(bound!.passed()) }
+        if job.given_up.get() { return if outwaited.get() { .Outwaited } else { .GaveUp(bound!.passed()) } }
         if job.stopped.get() != EngineStoodBack.Crowded { break }
         sleep(secs(JOB_WAIT))
     }
@@ -556,6 +581,9 @@ const JOB_WAIT: int = 5
 
 const JOB_LOOKS: int = 60
 
+/// How many times it looks whether a graph is laid still: three minutes, where laying one takes seconds.
+const LAID_LOOKS: int = 36
+
 /// How many milliseconds apart, and how many times, another process's job is looked at: twice as long as a job looks for
 /// the store standing alone.
 const JOB_LOOKED: int = 100
@@ -563,25 +591,53 @@ const JOB_LOOKED: int = 100
 const JOB_AWAITED: int = 6000
 
 /// The frontier `kept` of the program at `dir` laid in columns anew, and named where no run kept it meanwhile: status 0
-/// where it was, 1 where it was not. One such job a store at a time, and never beside its compaction.
+/// where it was, 1 where it was not. One such job a store at a time: the next is asked for by the next run. The store's compaction
+/// comes after it, never beside it.
 export fn graph_laid_aside(kept: string, dir: string) -> int {
     let at = machine_store(STORE)
-    if !(EngineDiskStore.job_taken(at) is .Here) { return 1 }
+    if !exists(at.of) { return 1 }
+    let turn? = laying_turn(at) else { return 1 }
+    if !(turn.locked() catch false) { return 1 }
+    let store = disk_store(at)
     // LICENSED compiler.engine_context_set: a command's entry, choosing the engine before any question
-    ctx engine = Engine.opened(disk_store(at), definitions())
-    let laid? = in_force().laid_aside(kept, root: dir) else { return 1 }
-    if in_force().aside_named(laid) { 0 } else { 1 }
+    ctx engine = Engine.opened(store, definitions())
+    let laid = in_force().laid_aside(kept, root: dir)
+    let named = laid != null && in_force().aside_named(laid!)
+    store.closed()
+    let _ = turn.closed() catch 0
+    started_aside([COLLECT_ASIDE], NICEST)
+    if named { 0 } else { 1 }
 }
 
-/// This compiler given `words` started beside this build at the lowest priority, in a process group of its own that outlives
+/// Whether another process lays a graph of the machine's store anew now.
+fn laid_now() -> bool {
+    let at = machine_store(STORE)
+    if !exists(at.of) { return false }
+    let turn? = laying_turn(at) else { return false }
+    let free = turn.free() catch true
+    let _ = turn.closed() catch 0
+    !free
+}
+
+/// The file of the store at `at` whose one writer is the process that lays a graph anew.
+fn laying_turn(at: EnginePath) -> AppendFile? { opened_for_append(joined_path(at.of, "laying")) catch null }
+
+/// The lowest priority: a job nobody is the slower for not having yet.
+const NICEST: int = 19
+
+/// The priority of a job each run is the slower for until it ends, the build's own. Where every core was busy with an edit each two
+/// seconds, two edits paid at this one, five at 5 and seven at 10.
+const NICE: int = 0
+
+/// This compiler given `words` started beside this build `nice` below its own priority, in a process group of its own that outlives
 /// this one: never waited for, holding none of its streams, and a start the system refuses is no build's failure.
-fn started_aside(words: List<string>) {
+fn started_aside(words: List<string>, nice: int) {
     // the build that asked for the tool starts it
     if in_tool() { return }
-    let nice = tool("nice") catch { return }
+    let lowered = tool("nice") catch { return }
     let job = Command {
-        tool: nice,
-        args: ["-n", "19", this_program().path].concat(words),
+        tool: lowered,
+        args: ["-n", "${nice}", this_program().path].concat(words),
         env: Env.Inherit([]),
         streams: Streams.Dropped,
     }
@@ -625,6 +681,8 @@ fn not_known(what: string) -> string {
 fn far_less(now: int, before: int) -> string {
     "the store is not compacted: what its kept builds hold fell from ${before} answers to ${now}. Where that is meant, run `avra3 ${COLLECT} ${COLLECT_LESS}`"
 }
+
+fn laid_still() -> string { "the store is not compacted: another process lays a graph of it still, and the next job goes on from what is kept" }
 
 fn not_alone() -> string { "a build that stood before stands yet: what is to go waits for it, and the next job lets it go" }
 
