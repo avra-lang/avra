@@ -1,0 +1,380 @@
+//! A UNION OVER PARTS IS READ BY KEY, AND A PART THAT MOVED MOVES ITS OWN KEYS ALONE. A question marked `@union_by_key` answers its
+//! parts, in order, and names the question that answers one part's rows; no map is ever made of them. What is kept is short:
+//! each part beside the hash of its rows, and the rows of all of them in chunks (cut.av), by the hash of their key. A reader
+//! of one key opens the chunk that key falls in, and reads what it finds in the parts themselves, in the parts' order. As a
+//! part moves, its rows as they were and as they are name the chunks written again; of every other part, nothing is read.
+//!
+//! A join kept as its inputs move (Gupta, Mumick & Subrahmanian, SIGMOD 1993), stored by content.
+use @std.engine.cut.{EngineChunk, EngineCut, EngineRowsMoved, between, chunk_of, less, rows_moved}
+use @std.engine.encoding.{EngineBroken, EngineInts, EngineView, EngineWriter, Encoded, writer}
+use @std.engine.hash.{EngineHash, hash, hash_of_words}
+
+/// What a union answers where each of its parts stands under every key its rows, a list of `K`, name.
+export type EngineKeyedParts<K, P> = { parts: List<P> }
+
+/// What a union answers where the rows of a part are a map by `K`: under a key, the lists of `T` its parts hold there, one
+/// after another.
+export type EngineKeyedLists<P, K, T> = { parts: List<P> }
+
+/// How the parts of a union are written, and the rows of each asked for. Where the rows are a map, they are read by its index;
+/// else `keys` reads the hash of each key their answer lists.
+export type EngineUnionOf<P> = {
+    written: fn(EngineWriter, P),
+    asked: fn(P) -> EngineAsk,
+    definition: EngineDefinition,
+    mapped: bool,
+    keys: fn(EngineView) -> Result<List<EngineHash>, EngineBroken>,
+}
+
+/// A row: its key's hash, the hash of the part it is of, and a word of what that part holds there.
+type EngineUnionRow = { named: EngineHash, part: EngineHash, tells: int }
+
+impl EngineUnionRow {
+    /// All it says, as one hash: the rows of a key stand together, by its high word.
+    fn key() -> EngineHash { hash_of_words(self.named.high, self.named.low ^ self.part.low ^ self.tells) }
+}
+
+/// The rows of one chunk, in columns.
+@Encoded
+type EngineUnionRows = {
+    highs: List<int>,
+    lows: List<int>,
+    part_highs: List<int>,
+    part_lows: List<int>,
+    tells: List<int>,
+}
+
+/// `rows` in columns, in the order they stand in.
+fn union_columns(rows: List<EngineUnionRow>) -> EngineUnionRows {
+    EngineUnionRows {
+        highs: rows.map(it.named.high),
+        lows: rows.map(it.named.low),
+        part_highs: rows.map(it.part.high),
+        part_lows: rows.map(it.part.low),
+        tells: rows.map(it.tells),
+    }
+}
+
+impl EngineUnionRows {
+    fn rows() -> List<EngineUnionRow> {
+        [EngineUnionRow {
+            named: hash_of_words(h, self.lows[i]),
+            part: hash_of_words(self.part_highs[i], self.part_lows[i]),
+            tells: self.tells[i],
+        } for i, h in self.highs]
+    }
+}
+
+/// The chunks of a union, in columns: the word each follows, the first the least there is, and its blob.
+@Encoded
+type EngineUnionChunks = { afters: List<int>, highs: List<int>, lows: List<int> }
+
+/// The word the first chunk follows: none is less.
+const FIRST_WORD: int = 1 << 63
+
+/// A part of a union: its hash, and the answer of its rows.
+type EngineUnionPart = { named: EngineHash, rows: EngineHash }
+
+impl EngineUnionPart {
+    /// It with its rows as they are, as one hash.
+    fn key() -> EngineHash { hash_of_words(self.named.high ^ self.rows.high, self.named.low ^ self.rows.low) }
+}
+
+/// The answer of a union read where it lies: its parts, by the hash of each, and the columns of its chunks.
+type EngineUnited = {
+    parts: EngineInParts,
+    mapped: bool,
+    afters: EngineInts,
+    highs: EngineInts,
+    lows: EngineInts,
+}
+
+/// The slots of a union's answer past the parts and their index, and those of a part past the part itself.
+const CHUNKS_SLOT: int = 2
+
+const MAPPED_SLOT: int = 3
+
+const ROWS_SLOT: int = 1
+
+/// The union laid at `root`.
+fn united_at(root: Result<EngineView, EngineBroken>) -> Result<EngineUnited, EngineBroken> {
+    let chunks = (root?).child(CHUNKS_SLOT)?
+    EngineUnited {
+        parts: in_parts(root)?,
+        mapped: (root?).bool(MAPPED_SLOT)?,
+        afters: column(EngineUnionChunks.afters_node(chunks))?,
+        highs: column(EngineUnionChunks.highs_node(chunks))?,
+        lows: column(EngineUnionChunks.lows_node(chunks))?,
+    }
+}
+
+impl EngineUnited {
+    fn chunk_at(i: int) -> EngineChunk {
+        let after = self.afters.at(i)
+        EngineChunk {
+            after: if after == FIRST_WORD { null } else { after },
+            rows: hash_of_words(self.highs.at(i), self.lows.at(i)),
+        }
+    }
+
+    fn chunks() -> List<EngineChunk> { [self.chunk_at(i) for i in 0..self.afters.length] }
+
+    /// The answer of the rows of the part whose entry is `entry`.
+    fn rows_of(entry: EngineView) -> EngineHash? { hash_of_words(entry.int(ROWS_SLOT).ok()?, entry.int(ROWS_SLOT + 1).ok()?) }
+
+    /// Its parts, in order; none where one does not read.
+    fn listed() -> List<EngineUnionPart>? {
+        let order = [i for i in 0..self.parts.count()].sorted_by_key((i) -> self.parts.at.at(i))
+        mut out: List<EngineUnionPart> = []
+        for i in order {
+            out
+                .push(
+                    EngineUnionPart {
+                        named: self.parts.key_at(i),
+                        rows: self.rows_of(self.parts.entry(i)?)?,
+                    },
+                )
+        }
+        out
+    }
+}
+
+/// What a union holds under one key: a hash of it, and where each part that holds it stands in its index, in the parts' order.
+type EngineUnionFound = { saw: EngineHash, parts: List<int> }
+
+/// What a reader saw of a key whose rows say `tells`, in the parts' order.
+fn saw_of(tells: List<int>) -> EngineHash {
+    match tells {
+        [] -> ABSENT_PART,
+        [alone] -> hash_of_words(alone, PART_LOW),
+        more -> {
+            let w = writer()
+            for t in more { w.int(t) }
+            w.packed(more.length)
+            w.record(1)
+            hash_of_words(hash(w.finished()).high, PART_LOW)
+        },
+    }
+}
+
+impl Engine {
+    /// Whether the question `q` answers a union.
+    fn unites(q: EngineAsk) -> bool { self.definitions.get().get(q.question.query)?.unites ?? false }
+
+    /// The union laid as `answer`; none where the store lost it.
+    fn laid_united(answer: EngineHash) -> EngineUnited? { united_at(self.store.laid(answer)?).ok() }
+
+    /// The rows of the chunk `h`; none where the store lost it.
+    fn union_rows(h: EngineHash) -> List<EngineUnionRow>? { EngineUnionRows.from_saved(self.store.blob(h)?)?.rows() }
+
+    /// What `u` holds under the key hashed `named`; none where the store lost the chunk it falls in.
+    fn united_found(u: EngineUnited, named: EngineHash) -> EngineUnionFound? {
+        if u.afters.length == 0 { return EngineUnionFound { saw: ABSENT_PART, parts: [] } }
+        let laid? = self.laid_whole(u.chunk_at([u.afters.first(named.high) - 1, 0].max()!).rows) else { return null }
+        let highs = column(EngineUnionRows.highs_node(laid)).ok()?
+        let lows = column(EngineUnionRows.lows_node(laid)).ok()?
+        let part_highs = column(EngineUnionRows.part_highs_node(laid)).ok()?
+        let part_lows = column(EngineUnionRows.part_lows_node(laid)).ok()?
+        let tells = column(EngineUnionRows.tells_node(laid)).ok()?
+        mut found: List<EngineUnionHeld> = []
+        mut i = highs.first(named.high)
+        while i < highs.length && highs.at(i) == named.high {
+            if lows.at(i) == named.low {
+                let at? = u.parts.place_of(hash_of_words(part_highs.at(i), part_lows.at(i))) else { return null }
+                found.push(EngineUnionHeld { at: at, tells: tells.at(i) })
+            }
+            i = i + 1
+        }
+        let ordered = if found.length < 2 { found } else { found.sorted_by_key((h) -> u.parts.at.at(h.at)) }
+        EngineUnionFound { saw: saw_of(ordered.map(it.tells)), parts: ordered.map(it.at) }
+    }
+
+    /// Where each part of `u` standing at `parts` holds the key hashed `named`: its own entry, or, where its rows are a map, the
+    /// entry of that. None where the store lost one.
+    fn united_entries(u: EngineUnited, parts: List<int>, named: EngineHash) -> List<EngineView>? {
+        mut out: List<EngineView> = []
+        for at in parts {
+            let entry? = u.parts.entry(at) else { return null }
+            if !u.mapped {
+                out.push(entry)
+                continue
+            }
+            let rows? = self.laid_in_parts(u.rows_of(entry)?) else { return null }
+            out.push(rows.entry(rows.place_of(named))?)
+        }
+        out
+    }
+
+    /// The hash of each key that `now` holds otherwise than `was`: of the rows in chunks one of the two has alone. None where the
+    /// store lost one, or parts both hold stand in another order, which any key two of them hold may tell.
+    fn united_moved(was: EngineUnited, now: EngineUnited) -> List<EngineHash>? {
+        let parts = between(was.listed()?, now.listed()?, (p) -> p.named)
+        let left = parts.gone.map(it.named)
+        let came = parts.come.map(it.named)
+        if left.filter((p) -> came.contains(p)) != came.filter((p) -> left.contains(p)) { return null }
+        let before = was.chunks().map(it.rows)
+        let after = now.chunks().map(it.rows)
+        let gone = less(before, after, (h) -> h)
+        let come = less(after, before, (h) -> h)
+        mut were: List<EngineUnionRow> = []
+        for h in gone { were.extend(self.union_rows(h)?) }
+        mut are: List<EngineUnionRow> = []
+        for h in come { are.extend(self.union_rows(h)?) }
+        less(were, are, (r) -> r.key()).concat(less(are, were, (r) -> r.key())).map(it.named)
+    }
+
+    /// What the union being worked out answered last, whatever moved since; none where it never did, or the store lost it.
+    fn united_last() -> EngineUnited? { self.laid_united(self.last_answer(self.frames.get().last()?.key?)?) }
+
+    /// The rows of the part `p`, each key of it once; none where the store lost them.
+    fn part_rows(
+        p: EngineUnionPart,
+        mapped: bool,
+        keys: fn(EngineView) -> Result<List<EngineHash>, EngineBroken>,
+    ) -> List<EngineUnionRow>? {
+        if mapped {
+            let rows? = self.laid_in_parts(p.rows) else { return null }
+            return [EngineUnionRow { named: rows.key_at(i), part: p.named, tells: rows.saws.at(i) } for i in 0..rows.count()]
+        }
+        let named = keys(self.laid_whole(p.rows)?).ok()?
+        [EngineUnionRow { named: k, part: p.named, tells: p.named.high } for k in named.distinct()]
+    }
+
+    /// The chunks of the union of `now`, made from `last`; none where the store lost what that takes.
+    fn chunks_moved<P>(last: EngineUnited?, now: List<EngineUnionPart>, by: EngineUnionOf<P>) -> List<
+        EngineChunk,
+    >? {
+        let was = if last == null { [] } else { last!.listed()? }
+        let chunks = if last == null { [] } else { last!.chunks() }
+        let moved = rows_moved(
+            was,
+            now,
+            (p) -> p.key(),
+            (p) -> self.part_rows(p, by.mapped, by.keys),
+            (r) -> r.key(),
+        )?
+        let cut = EngineCut {
+            key: (r) -> r.key(),
+            read: (h) -> self.union_rows(h),
+            keep: (rows) -> self.kept(union_columns(rows).saved()),
+            holds: (h) -> self.store.contains(h),
+        }
+        let made = cut.moved(chunks, moved)?
+        // a chunk that stood was kept by the answer before, and is this one's too
+        let stood = chunks.map(it.rows)
+        for c in made { if stood.contains(c.rows) { self.kept_too(c.rows) } }
+        made
+    }
+
+    /// The answer of the union of `parts`, made from the one it answered last: of one made from nothing it is the same octets.
+    fn united<P>(parts: List<P>, by: EngineUnionOf<P>) -> Bytes {
+        self.defined(by.definition)
+        let now = [EngineUnionPart {
+            named: part_hash((w) -> (by.written)(w, p)),
+            rows: self.asked_hash((by.asked)(p)),
+        } for p in parts]
+        let made = self.chunks_moved(self.united_last(), now, by) ?? self
+            .chunks_moved(null, now, by)
+        if made == null {
+            self.lost_let_go()
+            return self.united(parts, by)
+        }
+        let w = writer()
+        for i, p in parts {
+            (by.written)(w, p)
+            w.int(now[i].rows.high)
+            w.int(now[i].rows.low)
+            w.record(ROWS_SLOT + 2)
+        }
+        w.list(parts.length)
+        index_of(now.map(it.named), now.map(it.rows.high)).written(w)
+        EngineUnionChunks {
+            afters: made!.map(it.after ?? FIRST_WORD),
+            highs: made!.map(it.rows.high),
+            lows: made!.map(it.rows.low),
+        }
+            .written(w)
+        w.bool(by.mapped)
+        w.record(MAPPED_SLOT + 1)
+        w.finished()
+    }
+}
+
+/// A part that holds a key: where it stands in its union's index, and a word of what it holds there.
+type EngineUnionHeld = { at: int, tells: int }
+
+/// The hash of each key the answer laid at `v` lists, each read by `read` and written by `write`.
+export fn keys_named<K>(
+    v: EngineView,
+    read: fn(EngineView, int) -> Result<List<K>, EngineBroken>,
+    write: fn(EngineWriter, K),
+) -> Result<List<EngineHash>, EngineBroken> {
+    [part_hash((w) -> write(w, k)) for k in read(v, 0)?]
+}
+
+/// The parts of the union `q` answers that stand under the key `named` writes, each read by `read`; none where none does.
+export fn under_asked<P>(
+    q: EngineAsk,
+    definition: EngineDefinition,
+    named: fn(EngineWriter),
+    read: fn(EngineView, int) -> Result<P, EngineBroken>,
+) -> EngineLive<List<P>?> {
+    entries_asked(q, definition, named, (v) -> [read(v, 0)?])
+}
+
+/// What the parts of the union `q` answers hold under the key `named` writes, one after another, each read by `read`; none
+/// where none holds it.
+export fn joined_asked<T>(
+    q: EngineAsk,
+    definition: EngineDefinition,
+    named: fn(EngineWriter),
+    read: fn(EngineView, int) -> Result<List<T>, EngineBroken>,
+) -> EngineLive<List<T>?> {
+    entries_asked(q, definition, named, (v) -> read(v, 1))
+}
+
+/// What each entry of the union `q` answers holds under the key `named` writes, as `read` reads it, as one list.
+fn entries_asked<T>(
+    q: EngineAsk,
+    definition: EngineDefinition,
+    named: fn(EngineWriter),
+    read: fn(EngineView) -> Result<List<T>, EngineBroken>,
+) -> EngineLive<List<T>?> {
+    let e = in_force()
+    e.defined(definition)
+    let part = e.part_read(q, part_hash(named))
+    mut held: List<T> = []
+    for v in part.entries {
+        match read(v) {
+            .Ok(xs) -> held.extend(xs),
+            .Err(_) -> {
+                e.key_mended(q, e.answer_of(q))
+                return entries_asked(q, definition, named, read)
+            },
+        }
+    }
+    EngineLive {
+        engine: e.id,
+        key: part.key,
+        answer: part.saw,
+        value: if part.entries.is_empty() { null } else { held },
+    }
+}
+
+/// What the layout of a union is known by: the code that writes what it is asked, a part and a key of it, that reads what
+/// stands under one, and that writes its rows and its chunks.
+export fn union_shaped<T>(
+    arguments: Bytes,
+    part: fn(EngineWriter),
+    key: fn(EngineWriter),
+    read: fn(EngineView, int) -> Result<T, EngineBroken>,
+) -> int {
+    let w = writer()
+    part(w)
+    key(w)
+    union_columns([]).written(w)
+    EngineUnionChunks { afters: [], highs: [], lows: [] }.written(w)
+    w.record(4)
+    let _ = read_back(w.finished(), (v) -> read(v, 0))
+    arguments.length
+}

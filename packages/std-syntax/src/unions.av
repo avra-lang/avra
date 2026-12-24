@@ -1,9 +1,10 @@
 //! A VALUE THAT FILLS A UNION SEAT is one of its members, and the seat never says which: a value not yet known waits to say
 //! its own type, a literal's is its default's where the union holds that, else the one named member it fills as its shape,
 //! and one two named members would take is refused. What a union seat expects of a join is the union, so each arm fills it
-//! by itself.
+//! by itself. A name standing over a union is filled by a literal as the union is, and its members are read through the name.
 //!
-//! COST: nothing where no seat is a union; else one fit filed for each value not yet known that fills one.
+//! COST: nothing where no seat is a union; else one fit filed for each value not yet known that fills one, and one look at
+//! what a name stands over where a read of it finds no member of its own.
 use terms.{SyntaxMismatch}
 use types.{NULLABLE, UNION, SyntaxHead}
 
@@ -40,7 +41,69 @@ impl SyntaxSolving {
         let own = self.terms.head(given)
         let members = self.members_of(self.present(want))
         if members.any((m) -> self.terms.head(m) == own) { return [] }
-        members.filter((m) -> self.terms.head(self.terms.seen(m, null)) == own)
+        members.filter((m) -> self.stands_over(m, own))
+    }
+
+    /// Whether the type `t` is a name standing over `own`, or over a union a value of `own` is a member of, through each name.
+    fn stands_over(t: int, own: SyntaxHead?) -> bool {
+        let shape = self.terms.seen(t, null)
+        if shape == t { return false }
+        self.members_of(shape).any((m) -> self.terms.head(m) == own || self.stands_over(m, own))
+    }
+
+    /// The members named `name` a value of the union `s` may receive: called by one of its member types' names, that member
+    /// whole (`.IoError(e)` takes an `IoError`); by any other name, what its members name so.
+    fn union_candidates(s: int, name: string, called: bool) -> List<SyntaxRead> {
+        let whole = [m for m in self.terms.arguments(s) if called && self.terms.head(m)?.name() == name]
+        if !whole.is_empty() { return whole.map((m) -> self.member_whole(m)) }
+        [c for m in self.terms.arguments(s) for c in self.candidates(m, name, called)]
+    }
+
+    /// The members named `name` of the union the type `s`, which has none of its own, is a name for: none where it is none.
+    fn named_candidates(s: int, name: string, called: bool) -> List<SyntaxRead> {
+        let shape = self.terms.seen(s, null)
+        if shape == s || self.terms.head(shape) != UNION { return [] }
+        self.union_candidates(shape, name, called).map((c) -> self.made_as(c, s))
+    }
+
+    /// The read `c` of a member of the union the name `s` stands over: what makes a value of that member makes one of `s`.
+    fn made_as(c: SyntaxRead, s: int) -> SyntaxRead {
+        let own = self.terms.head(c.receiver)
+        if own == null || self.terms.head(c.seats.last()!) != own { return c }
+        c with { seats: c.seats.take(c.seats.length - 1).concat([s]) }
+    }
+
+    /// The literal at `e` of the type `given`, filling the name `slot` for a union: the one member it is, or fills as its shape.
+    mut fn member_taken(e: int, slot: int, given: int, defaults: List<SyntaxHead>) {
+        let own = self.terms.head(given)
+        let members = self.terms.arguments(self.terms.shaped(slot, null))
+        let same = members.filter((m) -> self.terms.head(m) == own)
+        let fits = if same.is_empty() { members.filter((m) -> self.stands_over(m, own)) } else { same }
+        if fits.length > 1 { return self.undivided(e, slot, given, fits) }
+        let member? = fits.first() else { return self.missed(e, self.terms.met(given, slot)) }
+        self.member_viewed(e, member)
+        self.defaulted(e, member, given, defaults)
+    }
+
+    /// The node `e`, and each around it of its type made of values of that member alone (`2 + 3`), read as the `member` of
+    /// the union they were typed as.
+    mut fn member_viewed(e: int, member: int) {
+        let own = self.terms.root(self.slots[e])
+        mut at: int? = e
+        while at != null && self.terms.root(self.slots[at!]) == own {
+            self.views.set(at!, member)
+            let around = self.tree.around(at!)
+            at = if around != null && self.tree.nodes_in(around!).all((n) -> self.viewed_like(n, member)) { around } else { null }
+        }
+    }
+
+    /// Whether no member of the union `s` is named `name`, nor has a member so named, each known whole.
+    fn union_lacks(s: int, name: string) -> bool {
+        !self.empty_union(s) &&
+            self
+                .terms
+                .arguments(s)
+                .all((m) -> self.terms.head(m)?.name() != name && self.lacked(self.terms.seen(m, null), name))
     }
 
     /// The named types, standing over what `given` is, that the declared seat the value `root` fills awaits, filled by it or
@@ -71,6 +134,12 @@ impl SyntaxSolving {
                 self.terms.said(given, slot) with { members: named.map((m) -> self.terms.voiced(m)) },
             )
         self.terms.refuse(slot)
+    }
+
+    /// Whether the node `n` is read as a value of the constructor `member` holds.
+    fn viewed_like(n: int, member: int) -> bool {
+        let view? = self.views.get(n) else { return false }
+        self.terms.head(view) == self.terms.head(member)
     }
 
     /// Whether `have` widens the seat `want` holds, left unwritten and only assumed so far, to a union: each a type its own

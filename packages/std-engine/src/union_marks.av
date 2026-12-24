@@ -1,0 +1,186 @@
+//! `@union_by_key`: WHAT A UNION'S QUESTION DECLARES. Its body answers its parts, and the mark names the question that answers one
+//! part's rows; what a key holds is said by what the question answers: the parts themselves, or lists they hold, joined.
+use @std.engine.encoding.{SavedShape, shape, writer}
+use @std.meta.{
+    Code,
+    Decls,
+    Diagnostic,
+    Fn,
+    Kind,
+    Node,
+    Stmts,
+    as_code,
+    name,
+    refuse_as_at,
+    type_named,
+}
+
+/// `@union_by_key(rows)`, beside `@question`: a fn answering its parts in order, as an `EngineKeyedParts<K, P>` where the question
+/// `rows` answers the list of a part's keys, or an `EngineKeyedLists<P, K, T>` where it answers a map from each to a list of `T`.
+/// `rows` is asked of a part, then of what the mark writes after it; a method's stands on the same type, and is named by it: `T.rows`. The union is asked a key at a time, by `<name>_at(…, key)`,
+/// which answers every part under it, or what they hold there one after another, in the parts' order; a part that moved
+/// moves who read a key of it that moved, and no other.
+export fn union_by_key(_f: Fn, _rows: Code, _also: Code = as_code(Node.Name(""))) {}
+
+const UNION_BY_KEY: string = "union_by_key"
+
+/// The two types a union answers.
+const UNDER: string = "EngineKeyedParts"
+
+const JOINED: string = "EngineKeyedLists"
+
+/// How a union gathers: the question of a part's rows and what it is asked with after the part, a part, a key, an item
+/// of what stands under one, and whether the rows are a map.
+type Gathered = {
+    rows: string,
+    also: List<string>,
+    part: Kind,
+    key: Kind,
+    item: Kind,
+    mapped: bool,
+}
+
+/// The names a union's code binds: a part of it.
+const PART_OF: string = "question_part"
+
+impl Remembered {
+    /// Whether the question is marked a union.
+    fn united() -> bool { self.f.annotations.any(it.name == UNION_BY_KEY) }
+
+    /// How it gathers; none where it is no union, or answers what no union does.
+    fn gathered() -> Gathered? {
+        let a? = self.f.annotations.find(it.name == UNION_BY_KEY) else { return null }
+        let rows? = self.rows_named() else { return null }
+        let answers = self.answer_args()
+        let also = a.args.drop(1)
+        if self.answers_a(UNDER) && answers.length == 2 {
+            return Gathered {
+                rows: rows,
+                also: also,
+                part: answers[1],
+                key: answers[0],
+                item: answers[1],
+                mapped: false,
+            }
+        }
+        if !self.answers_a(JOINED) || answers.length != 3 { return null }
+        Gathered { rows: rows, also: also, part: answers[0], key: answers[1], item: answers[2], mapped: true }
+    }
+
+    /// The name of the question of a part's rows: a fn's as the mark writes it, a method's past the type it stands on; none where
+    /// it stands anywhere else.
+    fn rows_named() -> string? {
+        let written? = self.f.annotations.find(it.name == UNION_BY_KEY)?.args?.first() else { return null }
+        let named = if self.f.owner == null { written } else { written.strip_prefix(self.owner_prefix(".")) ?? "" }
+        if named == "" || named.contains(".") { null } else { named }
+    }
+
+    fn answer_args() -> List<Kind> { match self.f.answers { .Named(_n, args) -> args, rest -> [] } }
+
+    fn answers_a(type_name: string) -> bool { match self.f.answers { .Named(n, _args) -> type_named(n)?.name == type_name, rest -> false } }
+
+    /// The question of the rows of the part `part`, asked of `receiver`.
+    fn rows_asked(g: Gathered, receiver: Code, part: Code) -> Code {
+        let handed = [receiver for _owner in some(self.f.owner)]
+            .concat([part])
+            .concat(g.also.map(spliced))
+        quote { ${"${self.owner_prefix("_")}${g.rows}_question"}(..${handed}) }
+    }
+
+    /// A fn nothing runs, whose types say that the question of a part's rows is asked a part, and answers what the union says it
+    /// does: the engine reads that answer by the union's word alone.
+    fn rows_typed(g: Gathered) -> Decls {
+        let seats = [quote { fn _(${RECEIVER}: ${owner}) {} } for owner in some(self.f.owner)]
+            .concat([quote { fn _(${PART_OF}: ${g.part.spelled()}) {} }])
+            .concat(
+                [quote { fn _(${NAMED}: ${g.key.spelled()}) {} } for _mapped in some(if g.mapped { true } else { null })],
+            )
+        let handed = [name(PART_OF)].concat(g.also.map(spliced))
+        let verb = if g.mapped { g.rows + "_at" } else { g.rows }
+        let asked = if g.mapped { handed.concat([name(NAMED)]) } else { handed }
+        let call = if self.f.owner == null { quote { ${verb}(..${asked}) } } else { quote { ${name(RECEIVER)}.${verb}(..${asked}) } }
+        let answers = if g.mapped { "List<${g.item.spelled()}>?" } else { "List<${g.key.spelled()}>" }
+        quote { fn ${"${self.base_name()}_rows_typed"}(..${seats}) -> ${answers} { ${call} } }
+    }
+
+    /// What asks for what the union holds under one key.
+    fn union_asked(g: Gathered) -> Code {
+        let read = if g.mapped { shape(Kind.List(g.item))! } else { shape(g.item)! }
+        let verb = if g.mapped { "joined_asked" } else { "under_asked" }
+        quote {
+            ${verb}(
+                ${self.question_name()}(..${self.handed(quote { self })}),
+                ${self.definition_name()}(),
+                (${WRITER}) -> ${shape(g.key)!.written(name(NAMED), name(WRITER), 0)},
+                ${read.reader(0)},
+            )
+        }
+    }
+
+    /// The fn whose code says how the union is laid out: a part and a key of it written, and what stands under one read.
+    fn union_shaping(g: Gathered) -> Decls {
+        quote {
+            fn ${self.shaped_name()}(${ARGUMENTS}: Bytes, ${PART_OF}: ${g.part.spelled()}, ${NAMED}: ${g.key.spelled()}) -> int {
+                union_shaped(
+                    ${self.arguments_name()}(..${self.read_seats()}),
+                    (${WRITER}) -> ${shape(g.part)!.written(name(PART_OF), name(WRITER), 0)},
+                    (${WRITER}) -> ${shape(g.key)!.written(name(NAMED), name(WRITER), 0)},
+                    ${shape(g.item)!.reader(0)},
+                )
+            }
+        }
+    }
+
+    /// Each kind the union keeps that has no byte form, refused.
+    fn union_unsaved(g: Gathered) -> List<Diagnostic> {
+        let kinds = [
+            Seat { label: "a part of it", kind: g.part, value: quote { 0 } },
+            Seat { label: "a key of it", kind: g.key, value: quote { 0 } },
+            Seat { label: "what stands under one", kind: g.item, value: quote { 0 } },
+        ]
+        [unsavable(self.f, s.label, s.kind) for s in kinds if shape(s.kind) == null]
+    }
+
+    /// The answer of the union, made of what its body answers.
+    fn uniting(g: Gathered) -> Stmts {
+        let part = shape(g.part)!
+        let keys = shape(Kind.List(g.key))!
+        let read_keys = if g.mapped { quote { (_view) -> [] } } else { quote { (${VIEW}) -> keys_named(${name(VIEW)}, ${keys.reader(0)}, (${WRITER}, ${ITEM}) -> ${shape(g.key)!.written(name(ITEM), name(WRITER), 0)}) } }
+        let owned = [quote { let ${RECEIVER} = ${self.read_seats()[0]} } for _owner in some(self.f.owner)]
+        quote {
+            ${owned}
+            _engine.united(
+                (${self.called()}).parts,
+                EngineUnionOf {
+                    written: (${WRITER}, ${PART_OF}) -> ${part.written(name(PART_OF), name(WRITER), 0)},
+                    asked: (${PART_OF}) -> ${self.rows_asked(g, name(RECEIVER), name(PART_OF))},
+                    definition: ${"${self.owner_prefix("_")}${g.rows}_definition"}(),
+                    mapped: ${g.mapped},
+                    keys: ${read_keys},
+                },
+            )
+        }
+    }
+}
+
+/// A union whose rows are asked of no question beside it.
+fn misrowed(f: Fn) -> Diagnostic {
+    refuse_as_at(
+        UNION_BY_KEY,
+        f.at,
+        "`@union_by_key` asks the rows of a part of a question that stands beside `${f.name}`, and it names none",
+        "name a fn's by its name, and a method's by the type both stand on: `@union_by_key(${f.owner ?? "T"}.rows)`",
+    )
+}
+
+fn unjoined(f: Fn) -> Diagnostic {
+    refuse_as_at(
+        UNION_BY_KEY,
+        f.at,
+        "`@union_by_key` keeps the parts a question answers by key, and `${f.name}` answers `${f.answers.spelled()}`",
+        "answer an `EngineKeyedParts<K, P>` where the rows of a part list its keys, or an `EngineKeyedLists<P, K, T>` where they are a map from each to a list",
+    )
+}
+
+/// The code `written` spells.
+fn spliced(written: string) -> Code { as_code(Node.Name(written)) }

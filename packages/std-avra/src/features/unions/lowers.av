@@ -2,11 +2,11 @@
 //! and pattern matching, and the voice of a failure that does not fit the error union it is carried into.
 use @std.engine.hash.{hash}
 use @std.ir.{Ins, Layout, Operation, Reg}
-use @std.syntax.{SyntaxType, UNION}
+use @std.syntax.{SyntaxLowered, SyntaxType, UNION}
 use layouts.{avra_layout, union_holds, union_members}
 use lowers.{AvraLowering, AvraScrutinee, unread_member}
 use items.{AvraVoice, avra_shown}
-use features.unions.voices.{UNION_UNJOINED, UNION_VARIANT_ARMED}
+use features.unions.voices.{UNION_UNJOINED}
 
 /// Whether a value of layout `l` is a union box: a member behind its type's tag.
 export fn union_box(l: Layout) -> bool {
@@ -30,11 +30,54 @@ export fn unjoined(from: SyntaxType, into: SyntaxType) -> AvraVoice {
 }
 
 export impl AvraLowering {
-    /// `v`, node `e`'s value of type `own`, laid out in `l`: where `l` is a union box and `v` is not one already, what `v`
-    /// holds boxed behind its type's tag, an absence the seat's own absence; else laid out as `l`.
-    fn union_seated(e: int, v: Reg, own: SyntaxType, l: Layout) -> Reg? {
+    /// What a value of the type `t` is read as where it is present.
+    fn past_absence(t: SyntaxType) -> SyntaxType {
+        let seen = self.shape_seen(t)
+        if seen.nullable() { self.shape_seen(seen.args()[0]) } else { seen }
+    }
+
+    /// The member of the union the seat type `t` is, or is a name for, that a value of `own` stands behind: `own` itself, else
+    /// the member naming a union it stands behind; none where it is no member, being that union or another.
+    fn behind(t: SyntaxType, own: SyntaxType) -> SyntaxType? {
+        let seen = self.past_absence(t)
+        if own == t || seen.head() != UNION { return null }
+        let members = union_members(seen)
+        members.find(it == own) ?? members.find((m) -> self.behind(m, own) != null)
+    }
+
+    /// `v`, node `e`'s value of type `own`, as the seat type `t` lays it out: where that is a union and `own` a member of it,
+    /// boxed behind its type's tag — first behind each name of a union it is a member of — an absence the seat's own
+    /// absence; else as it stands, laid out as `t` is.
+    fn union_seated(e: int, v: Reg, own: SyntaxType, t: SyntaxType) -> Reg? {
+        let l? = avra_layout(t, self.laying) else { return v }
         let held = self.held_layout(v)
-        if !union_box(l) || union_box(held) || held is .Bare { return self.laid_as(e, v, l) }
+        if !union_box(l) || held is .Bare { return self.laid_as(e, v, l) }
+        let member? = self.behind(t, if own.nullable() { own.args()[0] } else { own }) else {
+            return if union_box(held) { self.laid_as(e, v, l) } else { self.present_seated(e, v, own, l) }
+        }
+        if member == own { return self.member_boxed(e, v, own, l) }
+        if own.nullable() { return self.present_seated(e, v, own, l) }
+        let inner? = self.union_seated(e, v, own, member) else { return null }
+        self.member_boxed(e, inner, member, l)
+    }
+
+    /// `v`, node `e`'s value or one the seat type `t` filled already, as `t` lays it out: a union box stands as it is, never
+    /// boxed again behind the tag of what `e` is.
+    fn union_filled(e: int, v: Reg, t: SyntaxType) -> Reg? {
+        self.union_seated(e, v, if union_box(self.held_layout(v)) { t } else { self.type_of(e) }, t)
+    }
+
+    /// `v`, what the node `value` holds answered, as the name `names` holds it binds it: a literal, typed as the member it is,
+    /// behind that member's tag where a later seat says the name is a union's.
+    fn named_union(names: SyntaxLowered, value: SyntaxLowered, v: Reg) -> Reg? {
+        let name? = self.nodes(names).first() else { return v }
+        let at? = self.nodes(value).first() else { return v }
+        let t = self.type_of(name)
+        if union_box(self.held_layout(v)) || self.past_absence(t).head() != UNION { v } else { self.filled_unseated(at, v, t) }
+    }
+
+    /// `v`, node `e`'s value of type `own`, in the union box `l` behind its type's tag, an absence that box's own.
+    fn present_seated(e: int, v: Reg, own: SyntaxType, l: Layout) -> Reg? {
         if !own.nullable() { return self.member_boxed(e, v, own, l) }
         let member = own.args()[0]
         let laid? = avra_layout(member, self.laying) else { return self.unlaid_at(e, member) }
@@ -48,6 +91,33 @@ export impl AvraLowering {
                 },
                 (c) -> c.absent(l),
             )
+    }
+
+    /// The member of the union `t` is, or is a name for, that declares the variant `name`, itself or through a union of its
+    /// own; none where `t` is no union, or none declares it.
+    fn owning(t: SyntaxType, name: string) -> SyntaxType? {
+        let seen = self.shape_seen(t)
+        if seen.head() != UNION { return null }
+        union_members(seen)
+            .find(
+                (m) -> (self.variant_names(m.head()!)?.contains(name) ?? false) ||
+                    self.owning(m, name) != null,
+            )
+    }
+
+    /// The enum a variant `name` written into the seat type `t` is one of: the union's member that declares it, else `t`.
+    fn declaring(t: SyntaxType, name: string) -> SyntaxType {
+        let member? = self.owning(t, name) else { return t }
+        self.declaring(member, name)
+    }
+
+    /// The variant `name` of the seat type `t`, carrying `payloads`, for node `e`: a union's behind the tag of the member that
+    /// declares it.
+    fn variant_in(e: int, t: SyntaxType, name: string, payloads: List<Reg>) -> Reg? {
+        let member? = self.owning(t, name) else { return self.variant_of(e, t, name, payloads) }
+        let v? = self.variant_in(e, member, name, payloads) else { return null }
+        let l? = avra_layout(t, self.laying) else { return self.unlaid_at(e, t) }
+        self.member_boxed(e, v, member, l)
     }
 
     /// `v`, a value of the member type `member`, in the union box `l` behind that type's tag.
@@ -95,13 +165,11 @@ export impl AvraLowering {
 
     /// A pattern `.M(p)` over the value of the union `t` `s` holds (spec 12.3, 12.6): `M` names one of its member types, and the value
     /// is taken where it holds that member, behind its tag — `p` taking the member whole. A name no member type wears is
-    /// refused — a union's arms name its members, never a member's variants — its names met, so a read says nothing more.
+    /// refused, as the law of a union's arms refuses it, its names met, so a read says nothing more.
     fn union_variant_taken(e: int, name: string, parts: List<int>, s: AvraScrutinee, t: SyntaxType) -> Reg? {
         let members = union_members(t)
         let member? = members.find((m) -> m.head()?.name() == name) else {
-            let owner = members.find((m) -> (self.variant_names(m.head()!)?.index_of(name) ?? -1) >= 0)
-            let said = if owner == null { unread_member(UNION, name) } else { variant_armed(name, avra_shown(owner!)) }
-            let _ = self.refuse(e, said)
+            let _ = self.refuse(e, unread_member(UNION, name))
             let under = parts.flat_map(self.under)
             for d in self.reads.values().distinct().filter((d) -> under.contains(d)) { self.attempted.put(d, true) }
             return null
@@ -124,6 +192,3 @@ export impl AvraLowering {
             )
     }
 }
-
-/// An arm over a union naming `name`, a variant of its member `member`, where an arm names a member type.
-fn variant_armed(name: string, member: string) -> AvraVoice { UNION_VARIANT_ARMED.said({"name": name, "member": member}) }

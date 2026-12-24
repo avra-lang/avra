@@ -1,0 +1,154 @@
+//! ROWS STAND IN ONE ORDER, IN CHUNKS THE ROWS THEMSELVES CUT, AND AN EDIT WRITES AGAIN ONLY WHERE IT FELL. A row is known by
+//! a hash, whose high word is its word; a chunk ends after each word whose low bits are none, so a word says alone
+//! whether a chunk ends with it: a row that comes or goes moves the chunk it falls in, or cuts that one or joins it to the
+//! next, and never another. The same rows are cut alike whatever they were before, so chunks made from the last ones are
+//! those made from nothing, and nobody need be told which they were.
+//!
+//! Chunks cut by content (Muthitacharoen, Chen & Mazières, "A low-bandwidth network file system", SOSP 2001), of one form
+//! whatever the history (Auvolat & Taïani, SRDS 2019).
+use @std.engine.hash.{EngineHash}
+
+/// How many rows a chunk holds, on average: a power of two.
+const CHUNK: int = 256
+
+/// The rows past the word `after`, up to and with the next that ends a chunk: the blob of them. The first follows none.
+export type EngineChunk = { after: int?, rows: EngineHash }
+
+/// How rows are told apart, by a hash of all each says, and where a chunk of them stands: one read, none where it is
+/// lost, one kept, and whether one is held.
+export type EngineCut<R> = {
+    key: fn(R) -> EngineHash,
+    read: fn(EngineHash) -> List<R>?,
+    keep: fn(List<R>) -> EngineHash,
+    holds: fn(EngineHash) -> bool,
+}
+
+/// Whether a chunk ends with the rows of the word `word`.
+fn cuts(word: int) -> bool { word & (CHUNK - 1) == 0 }
+
+/// Which of the chunks `chunks` the rows of the word `word` fall in: the last that follows a lesser one.
+export fn chunk_of(chunks: List<EngineChunk>, word: int) -> int {
+    mut low = 0
+    mut high = chunks.length
+    while low < high {
+        let mid = (low + high) / 2
+        let after = chunks[mid].after
+        if after == null || after! < word { low = mid + 1 } else { high = mid }
+    }
+    [low - 1, 0].max()!
+}
+
+/// Those of `these` that `those` does not hold, one there answering for one here.
+export fn less<T>(these: List<T>, those: List<T>, key: fn(T) -> EngineHash) -> List<T> {
+    if those.is_empty() { return these }
+    mut held: Map<EngineHash, int> = {}
+    for t in those { held.set(key(t), (held.get(key(t)) ?? 0) + 1) }
+    mut out: List<T> = []
+    for t in these {
+        let left = held.get(key(t)) ?? 0
+        if left == 0 { out.push(t) } else { held.set(key(t), left - 1) }
+    }
+    out
+}
+
+/// Rows gone from some, and rows come to them.
+export type EngineRowsMoved<R> = { gone: List<R>, come: List<R> }
+
+/// The rows by which the parts `now` differ from the parts `was`, the parts both hold passed over by what `named` calls each:
+/// `rows` reads the others, those of `was` as they were. None where it finds one lost.
+export fn rows_moved<P, R>(
+    was: List<P>,
+    now: List<P>,
+    named: fn(P) -> EngineHash,
+    rows: fn(P) -> List<R>?,
+    key: fn(R) -> EngineHash,
+) -> EngineRowsMoved<R>? {
+    let parts = between(was, now, named)
+    let were? = rows_of(less(parts.gone, parts.come, named), rows) else { return null }
+    let are? = rows_of(less(parts.come, parts.gone, named), rows) else { return null }
+    EngineRowsMoved { gone: less(were, are, key), come: less(are, were, key) }
+}
+
+/// Those of `was` and those of `now` that stand between the ones both begin with and the ones both end with.
+export fn between<P>(was: List<P>, now: List<P>, named: fn(P) -> EngineHash) -> EngineRowsMoved<P> {
+    let most = [was.length, now.length].min()!
+    let from = alike(most, (i) -> named(was[i]) == named(now[i]))
+    let past = alike(
+        most - from,
+        (i) -> named(was[was.length - 1 - i]) == named(now[now.length - 1 - i]),
+    )
+    EngineRowsMoved {
+        gone: was.slice(from, was.length - past),
+        come: now.slice(from, now.length - past),
+    }
+}
+
+/// How many of the first `most` `same` says yes of, before one it does not.
+fn alike(most: int, same: fn(int) -> bool) -> int {
+    mut i = 0
+    while i < most && same(i) { i = i + 1 }
+    i
+}
+
+/// The rows of the parts `parts`, as `rows` reads each; none where one is lost.
+fn rows_of<P, R>(parts: List<P>, rows: fn(P) -> List<R>?) -> List<R>? {
+    mut out: List<R> = []
+    for p in parts {
+        let read? = rows(p) else { return null }
+        for r in read { out.push(r) }
+    }
+    out
+}
+
+/// `rows`, each known by `key`, in the order chunks hold them in.
+export fn cut_ordered<R>(rows: List<R>, key: fn(R) -> EngineHash) -> List<R> { rows.sorted_by_key(key(it).low).sorted_by_key(key(it).high) }
+
+/// `rows`, in that order, in the chunks they are cut into; the last may end with no word that cuts.
+export fn cut_by<R>(rows: List<R>, key: fn(R) -> EngineHash) -> List<List<R>> {
+    let words = [key(r).high for r in rows]
+    let last = rows.length - 1
+    let ends = [i + 1 for i, w in words if i == last || cuts(w) && words[i + 1] != w]
+    [rows.slice(if i == 0 { 0 } else { ends[i - 1] }, to) for i, to in ends]
+}
+
+impl EngineCut<R> {
+    fn word(r: R) -> int { (self.key)(r).high }
+
+    /// The chunks of the rows `chunks` hold, less `moved.gone` and with `moved.come`; none where a chunk it would read or name
+    /// again is lost: what `chunks` were may be of a run whose blobs nothing keeps.
+    fn moved(chunks: List<EngineChunk>, moved: EngineRowsMoved<R>) -> List<EngineChunk>? {
+        let gone = moved.gone.grouped_by((r) -> chunk_of(chunks, self.word(r)))
+        let come = moved.come.grouped_by((r) -> chunk_of(chunks, self.word(r)))
+        mut out: List<EngineChunk> = []
+        mut after: int? = null
+        // the rows past the last cut, where the word that cut them from the next chunk is gone
+        mut open: List<R> = []
+        for i in 0..[chunks.length, 1].max()! {
+            let was = chunks.get(i)
+            let less_by = gone.get(i) ?? []
+            let more_by = open.concat(come.get(i) ?? [])
+            if was != null && less_by.is_empty() && more_by.is_empty() {
+                if !(self.holds)(was!.rows) { return null }
+                out.push(EngineChunk { after: after, rows: was!.rows })
+                after = chunks.get(i + 1)?.after
+                continue
+            }
+            let held? = if was == null { [] } else { (self.read)(was!.rows) } else { return null }
+            open = []
+            for c in cut_by(
+                cut_ordered(less(held, less_by, self.key).concat(more_by), self.key),
+                self.key,
+            ) {
+                let last = self.word(c.last()!)
+                if !cuts(last) {
+                    open = c
+                    continue
+                }
+                out.push(EngineChunk { after: after, rows: (self.keep)(c) })
+                after = last
+            }
+        }
+        if !open.is_empty() { out.push(EngineChunk { after: after, rows: (self.keep)(cut_ordered(open, self.key)) }) }
+        out
+    }
+}

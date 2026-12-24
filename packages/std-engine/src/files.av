@@ -55,6 +55,9 @@ impl EngineLocation {
     }
 }
 
+/// Where a package lies on this machine, and whether only a run before this one said so.
+export type EngineLies = { dir: string, kept: bool }
+
 /// What a directory holds by one name: a file, or a directory.
 @Encoded
 export type EngineEntry = { name: string, dir: bool }
@@ -314,8 +317,8 @@ impl Engine {
     /// nothing, and was stamped by nothing — is.
     fn place(package: string, at: string) {
         let dir = real_path(at) ?? normalized(at)
-        let was = self.places.get().get(package)
-        self.places.put(package, dir)
+        let was = self.places.get().get(package)?.dir
+        self.places.put(package, EngineLies { dir: dir, kept: false })
         if was == dir { return }
         self
             .changed(
@@ -331,6 +334,10 @@ impl Engine {
         self.places.set(left)
         self.changed([k for k, _s in self.stamped.get() if self.input_in(k, package)])
     }
+
+    /// Each package that lies only where a run before this one placed it, unplaced: said once a command has placed all it
+    /// reaches, so what it answers rests on what it reaches and never on what ran before.
+    fn kept_places_left() { for p, l in self.places.get() { if l.kept { self.unplaced(p) } } }
 
     /// Whether the input known as `key` reads a file or a directory of `package`.
     fn input_in(key: EngineHash, package: string) -> bool {
@@ -402,12 +409,12 @@ impl Engine {
     fn on_disk(at: EngineLocation) -> string? {
         match at.place {
             .Package(name) -> {
-                let dir? = self.places.get().get(name) else { return null }
+                let dir? = self.places.get().get(name)?.dir else { return null }
                 if climbs(at.path) { return null }
                 if at.path.is_empty() { dir } else { "${dir}/${at.path}" }
             },
             .Above(name, up) -> {
-                let dir? = self.places.get().get(name) else { return null }
+                let dir? = self.places.get().get(name)?.dir else { return null }
                 if climbs(at.path) { return null }
                 let segments = dir.split("/")
                 if up >= segments.length { null } else { "${segments.take(segments.length - up).join("/")}/${at.path}" }

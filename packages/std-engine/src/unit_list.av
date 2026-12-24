@@ -1,12 +1,8 @@
-//! THE UNITS OF AN IMAGE STAND IN ONE ORDER, AND AN EDIT WRITES AGAIN ONLY WHERE IT FELL. A unit is a word of its name's hash
-//! and its print; the list of them all is cut into chunks after each word whose low bits are none, so a word says alone
-//! whether a chunk ends with it: one that comes or goes moves the chunk it falls in, or cuts that one or joins it to the
-//! next, and never another. The same units are cut alike whatever the list was before, so one made from the last list is
-//! one made from nothing, and nobody need be told which it was.
-//!
-//! Chunks cut by content (Muthitacharoen, Chen & Mazières, "A low-bandwidth network file system", SOSP 2001), of one form
-//! whatever the history (Auvolat & Taïani, SRDS 2019). An edit reads the units of each file it moved, as they were and as
-//! they are, and the chunks those words fall in; of the rest, a hash a file and a hash a chunk.
+//! THE UNITS OF AN IMAGE STAND IN ONE ORDER, IN CHUNKS (cut.av), SO AN EDIT WRITES AGAIN ONLY WHERE IT FELL. A unit is a word
+//! of its name's hash and its print. The same units are cut alike whatever the list was before, so one made from the last
+//! list is one made from nothing, and nobody need be told which it was. An edit reads the units of each file it moved, as
+//! they were and as they are, and the chunks those words fall in; of the rest, a hash a file and a hash a chunk.
+use @std.engine.cut.{EngineChunk, EngineCut, cut_by, cut_ordered, rows_moved}
 use @std.engine.encoding.{Encoded}
 use @std.engine.hash.{EngineHash}
 
@@ -32,124 +28,45 @@ export type EngineUnitBlobs = {
     holds: fn(EngineHash) -> bool,
 }
 
-/// How many units a chunk holds, on average: a power of two.
-const CHUNK: int = 256
-
 type EngineUnitRow = { word: int, print: int }
 
 impl EngineUnitRow {
     fn key() -> EngineHash { EngineHash { high: self.word, low: self.print } }
 }
 
-/// `rows` as columns: by word, those of one word by print.
-fn in_columns(rows: List<EngineUnitRow>) -> EngineUnits {
-    let order = rows.sorted_by_key(it.print).sorted_by_key(it.word)
-    EngineUnits { names: order.map(it.word), prints: order.map(it.print) }
-}
+/// `rows` as columns, in the order they stand in.
+fn in_columns(rows: List<EngineUnitRow>) -> EngineUnits { EngineUnits { names: rows.map(it.word), prints: rows.map(it.print) } }
 
 impl EngineUnits {
     fn rows() -> List<EngineUnitRow> { [EngineUnitRow { word: w, print: self.prints[i] } for i, w in self.names] }
 
     /// They in the order a list holds them in.
-    fn ordered() -> EngineUnits { in_columns(self.rows()) }
+    fn ordered() -> EngineUnits { in_columns(cut_ordered(self.rows(), (r) -> r.key())) }
 
-    /// They in the chunks a list of them is cut into; the last may end with no word that cuts.
-    fn cut() -> List<EngineUnits> {
-        let last = self.names.length - 1
-        let ends = [i + 1 for i, w in self.names if i == last || cuts(w) && self.names[i + 1] != w]
-        [self.stretch(if i == 0 { 0 } else { ends[i - 1] }, to) for i, to in ends]
-    }
-
-    fn stretch(from: int, to: int) -> EngineUnits { EngineUnits { names: self.names.slice(from, to), prints: self.prints.slice(from, to) } }
+    /// They, in that order, in the chunks a list of them is cut into.
+    fn cut() -> List<EngineUnits> { cut_by(self.rows(), (r) -> r.key()).map(in_columns) }
 }
 
-/// Whether a chunk ends with the units of the word `word`.
-fn cuts(word: int) -> bool { word & (CHUNK - 1) == 0 }
+impl EngineUnitBlobs {
+    fn rows(h: EngineHash) -> List<EngineUnitRow>? { (self.read)(h)?.rows() }
 
-/// How many of the first `most` `same` says yes of, before one it does not.
-fn alike(most: int, same: fn(int) -> bool) -> int {
-    mut i = 0
-    while i < most && same(i) { i = i + 1 }
-    i
-}
-
-/// Those of `these` that `those` does not hold, one there answering for one here.
-fn less<T>(these: List<T>, those: List<T>, key: fn(T) -> EngineHash) -> List<T> {
-    if those.is_empty() { return these }
-    mut held: Map<EngineHash, int> = {}
-    for t in those { held.set(key(t), (held.get(key(t)) ?? 0) + 1) }
-    mut out: List<T> = []
-    for t in these {
-        let left = held.get(key(t)) ?? 0
-        if left == 0 { out.push(t) } else { held.set(key(t), left - 1) }
+    fn cut() -> EngineCut<EngineUnitRow> {
+        EngineCut {
+            key: (r) -> r.key(),
+            read: (h) -> self.rows(h),
+            keep: (rows) -> (self.keep)(in_columns(rows)),
+            holds: self.holds,
+        }
     }
-    out
 }
 
 impl EngineUnitList {
     /// The list of the units of `files`, each file's by its blob, made from this one; none where a blob it would read
     /// or name again is lost: the list this is may be of a run whose blobs nothing keeps.
     fn moved_to(files: List<EngineHash>, blobs: EngineUnitBlobs) -> EngineUnitList? {
-        let from = alike([self.files.length, files.length].min()!, (i) -> self.files[i] == files[i])
-        let past = alike(
-            [self.files.length, files.length].min()! - from,
-            (i) -> self.files[self.files.length - 1 - i] == files[files.length - 1 - i],
-        )
-        let left = self.files.slice(from, self.files.length - past)
-        let come_in = files.slice(from, files.length - past)
-        let were? = rows_in(less(left, come_in, (h) -> h), blobs) else { return null }
-        let are? = rows_in(less(come_in, left, (h) -> h), blobs) else { return null }
-        let gone = less(were, are, (r) -> r.key()).grouped_by((r) -> self.chunk_of(r.word))
-        let come = less(are, were, (r) -> r.key()).grouped_by((r) -> self.chunk_of(r.word))
-        mut chunks: List<EngineUnitChunk> = []
-        mut after: int? = null
-        // the units past the last cut, where the word that cut them from the next chunk is gone
-        mut open: List<EngineUnitRow> = []
-        for i in 0..[self.chunks.length, 1].max()! {
-            let was = self.chunks.get(i)
-            let less_by = gone.get(i) ?? []
-            let more_by = open.concat(come.get(i) ?? [])
-            if was != null && less_by.is_empty() && more_by.is_empty() {
-                if !blobs.holds(was!.units) { return null }
-                chunks.push(EngineUnitChunk { after: after, units: was!.units })
-                after = self.chunks.get(i + 1)?.after
-                continue
-            }
-            let held? = if was == null { [] } else { rows_in([was!.units], blobs) } else { return null }
-            open = []
-            for c in in_columns(less(held, less_by, (r) -> r.key()).concat(more_by)).cut() {
-                let last = c.names.last()!
-                if !cuts(last) {
-                    open = c.rows()
-                    continue
-                }
-                chunks.push(EngineUnitChunk { after: after, units: blobs.keep(c) })
-                after = last
-            }
-        }
-        if !open.is_empty() { chunks.push(EngineUnitChunk { after: after, units: blobs.keep(in_columns(open)) }) }
-        EngineUnitList { files: files, chunks: chunks }
+        let moved? = rows_moved(self.files, files, (h) -> h, (h) -> blobs.rows(h), (r) -> r.key()) else { return null }
+        let were = [EngineChunk { after: c.after, rows: c.units } for c in self.chunks]
+        let chunks? = blobs.cut().moved(were, moved) else { return null }
+        EngineUnitList { files: files, chunks: [EngineUnitChunk { after: c.after, units: c.rows } for c in chunks] }
     }
-
-    /// Which chunk the units of the word `word` fall in: the last that follows a lesser one.
-    fn chunk_of(word: int) -> int {
-        mut low = 0
-        mut high = self.chunks.length
-        while low < high {
-            let mid = (low + high) / 2
-            let after = self.chunks[mid].after
-            if after == null || after! < word { low = mid + 1 } else { high = mid }
-        }
-        if low == 0 { 0 } else { low - 1 }
-    }
-}
-
-/// The units of the blobs `files`; none where one is lost.
-fn rows_in(files: List<EngineHash>, blobs: EngineUnitBlobs) -> List<EngineUnitRow>? {
-    mut out: List<EngineUnitRow> = []
-    for f in files {
-        let units? = blobs.read(f) else { return null }
-        for r in units.rows() { out.push(r) }
-    }
-    out
 }

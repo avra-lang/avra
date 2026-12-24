@@ -1,7 +1,8 @@
 // A `..rest` seat takes the rest of a call's arguments as one list, on every call path: a free fn, a method, a static,
 // a generic method, and a method reached through `?.` — none, one or many arguments, and a `..xs` joined in.
-use @std.test.{same}
+use @std.test.{all_of, same}
 use tests.prelude_support.{prelude_built}
+use types.{mistyped_in}
 
 /// What lowering `text` over the real prelude refuses, `|` between.
 fn refused(text: string) -> string {
@@ -28,5 +29,45 @@ spec "rest seats — a call packs the rest of its arguments" {
     }
     then "a method reached through `?.` packs its rest" {
         same(refused("${ACC}let m: Acc? = a\n(m?.add() ?? 0) + (m?.add(1) ?? 0) + (m?.add(1, 2) ?? 0)"), "")
+    }
+}
+
+/// What a check of `text` refuses, then what its build does, each by its kind.
+fn both(text: string) -> string {
+    let checked = mistyped_in(text).map((m) -> m.voice.kind?.word ?? m.voice.said)
+    let built = prelude_built(text).refused.map((m) -> m.voice.kind?.word ?? m.voice.said)
+    "${checked.join(", ")} | ${built.join(", ")}"
+}
+
+spec "a seat that takes the rest of the arguments stands last" {
+    let last = "rest_seats.last | rest_seats.last"
+    then "of a fn, a method, a static and a trait's member" {
+        all_of(
+            [
+                same(both("fn h(..r: List<int>, a: int) -> int { a + r.length }\nprintln(\"\${h(7, 8, 9)}\")"), last),
+                same(both("type P = { n: int }\nimpl P { fn h(..r: List<int>, a: int) -> int { self.n + a + r.length } }\nprintln(\"\${P { n: 1 }.h(7, 8)}\")"), last),
+                same(both("type P = { n: int }\nimpl P { static fn h(..r: List<int>, a: int) -> int { a + r.length } }\nprintln(\"\${P.h(7, 8)}\")"), last),
+                same(both("trait T { fn h(..r: List<int>, a: int) -> int }"), last),
+            ],
+        )
+    }
+    then "of a component and of a fn value" {
+        all_of(
+            [
+                same(both("component c(..r: List<int>, a: int) {}"), last),
+                same(both("let f = fn(..r: List<int>, a: int) { a + r.length }\nprintln(\"\${f([7], 8)}\")").split(" | ").map(it.contains("rest_seats.last")).map((b) -> "${b}").join(" "), "true true"),
+            ],
+        )
+    }
+    then "before a seat with a default, and before another that takes the rest" {
+        all_of(
+            [
+                same(both("fn h(..r: List<int>, a: int = 1) -> int { a + r.length }\nprintln(\"\${h(7)}\")"), last),
+                same(both("fn h(..r: List<int>, ..q: List<int>) -> int { q.length + r.length }"), last),
+            ],
+        )
+    }
+    then "and is taken where it does" {
+        same(both("fn h(a: int, b: int = 1, ..r: List<int>) -> int { a + b + r.length }\nprintln(\"\${h(7, 8, 9)}\")"), " | ")
     }
 }

@@ -112,8 +112,16 @@ type Remembered = { f: Fn, input: bool, least: bool = false }
 
 impl Remembered {
     fn declared() -> Declared {
-        if self.by_key() && map_shape(self.f.answers) == null { return nothing_made([keyless(self.f)]) }
-        let unsaved = [unsavable(self.f, s.label, s.kind) for s in self.seats(quote { self }).concat([self.answer()]) if shape(s.kind) == null]
+        let gathered = self.gathered()
+        if self.united() && gathered == null {
+            return nothing_made(
+                [if self.rows_named() == null { misrowed(self.f) } else { unjoined(self.f) }],
+            )
+        }
+        if self.by_key() && gathered == null && map_shape(self.f.answers) == null { return nothing_made([keyless(self.f)]) }
+        let kept = if gathered == null { [self.answer()] } else { [] }
+        let unsaved = [unsavable(self.f, s.label, s.kind) for s in self.seats(quote { self }).concat(kept) if shape(s.kind) == null]
+            .concat([d for g in some(gathered) for d in self.union_unsaved(g)])
         if !unsaved.is_empty() { return nothing_made(unsaved) }
         Declared {
             made: [
@@ -127,16 +135,32 @@ impl Remembered {
                 declares(self.definition_name(), self.f.at, self.defining()),
                 declares(self.arguments_name(), self.f.at, self.arguing()),
                 declares(self.question_name(), self.f.at, self.questioning()),
-                declares(self.answer_name(), self.f.at, self.answering()),
-                declares(self.set_name(), self.f.at, self.setting()),
                 declares(self.laid_name(), self.f.at, self.laying()),
-                declares(self.shaped_name(), self.f.at, self.shaping()),
             ]
-                .concat(
-                    [declares(self.at_name(), self.f.at, self.parting(m)) for m in some(self.parted())],
-                )
+                .concat(if gathered == null { self.answered_whole() } else { self.gathering(gathered!) })
                 .concat(self.told_whole()),
         }
+    }
+
+    /// What writes and pins the answer of a question of one value, and asks it for one key where it is asked by its key.
+    fn answered_whole() -> List<Directive> {
+        [
+            declares(self.answer_name(), self.f.at, self.answering()),
+            declares(self.set_name(), self.f.at, self.setting()),
+            declares(self.shaped_name(), self.f.at, self.shaping()),
+        ]
+            .concat(
+                [declares(self.at_name(), self.f.at, self.parting(self.map_asked(m), m.named, m.holds.spelled())) for m in some(self.parted())],
+            )
+    }
+
+    /// What asks a union for one key, and says how it is laid out.
+    fn gathering(g: Gathered) -> List<Directive> {
+        [
+            declares(self.shaped_name(), self.f.at, self.union_shaping(g)),
+            declares(self.base_name() + "_rows_typed", self.f.at, self.rows_typed(g)),
+            declares(self.at_name(), self.f.at, self.parting(self.union_asked(g), g.key, "List<${g.item.spelled()}>")),
+        ]
     }
 
     /// The written body called on what the question was asked, read from its arguments.
@@ -222,7 +246,7 @@ impl Remembered {
     /// How the keys and the values of the map the question answers are laid out, where it is marked `@by_key`.
     fn parted() -> MapShape? { if self.by_key() { map_shape(self.f.answers) } else { null } }
 
-    fn by_key() -> bool { self.f.annotations.any(it.name == BY_KEY) }
+    fn by_key() -> bool { self.united() || self.f.annotations.any(it.name == BY_KEY) }
 
     fn together() -> bool { self.f.annotations.any(it.name == TOGETHER) }
 
@@ -236,14 +260,9 @@ impl Remembered {
         quote { (_engine, ${ASKED}) -> ${self.together_name()}(${name(ASKED)}.map(it.question.arguments).map((${ARGUMENTS}) -> ${read})) }
     }
 
-    /// `<name>_at(…, key)`: what the map the question answers, laid out as `m`, holds for one key, none where it holds none.
-    /// WHO ASKS READS THAT KEY ALONE, there or not: the map worked out otherwise works it again only where that key moved.
-    /// What it answered is kept live, as an answer is, by what it was asked, where that can key a map.
-    fn parting(m: MapShape) -> Decls {
-        let holds = "${m.holds.spelled()}?"
-        let seats = [quote { fn _(${p.name}: ${p.ty}) {} } for p in self.f.params]
-            .concat([quote { fn _(${NAMED}: ${m.named.spelled()}) {} }])
-        let asked = quote {
+    /// What asks for what the map the question answers, laid out as `m`, holds for one key.
+    fn map_asked(m: MapShape) -> Code {
+        quote {
             part_asked(
                 ${self.question_name()}(..${self.handed(quote { self })}),
                 ${self.definition_name()}(),
@@ -251,6 +270,15 @@ impl Remembered {
                 ${m.value.reader(0)},
             )
         }
+    }
+
+    /// `<name>_at(…, key)`: what the answer holds for one key, of the kind `named`, as `asked` asks: a `held_as`, none where it
+    /// holds none. WHO ASKS READS THAT KEY ALONE, there or not: the answer worked out otherwise works it again only where that
+    /// key moved. What it answered is kept live, as an answer is, by what it was asked, where that can key a map.
+    fn parting(asked: Code, named: Kind, held_as: string) -> Decls {
+        let holds = "${held_as}?"
+        let seats = [quote { fn _(${p.name}: ${p.ty}) {} } for p in self.f.params]
+            .concat([quote { fn _(${NAMED}: ${named.spelled()}) {} }])
         let verb = quote {
             fn ${self.f.name + "_at"}(..${seats}) -> ${holds} {
                 let ${ASIDE} = ran_aside()
@@ -262,7 +290,7 @@ impl Remembered {
             self
                 .live_table(
                     self.at_name(),
-                    self.typed_seats().concat([TypedSeat { ty: m.named.spelled() }]),
+                    self.typed_seats().concat([TypedSeat { ty: named.spelled() }]),
                     holds,
                 )
         } else {
@@ -416,11 +444,8 @@ impl Remembered {
                     laid: ${self.laid_name()}(),
                     body_print: image_code(),
                     input: ${self.input},
-                    run: (_engine, ${ARGUMENTS}) -> {
-                        let ${MADE} = ${self.called()}
-                        ${self.made_kept()}
-                        ${self.answer_name()}(${name(MADE)})
-                    },
+                    run: (_engine, ${ARGUMENTS}) -> { ${self.working()} },
+                    unites: ${self.united()},
                     cycle: ${self.cycled_by()},
                     shown: (${ARGUMENTS}) -> [..${self.seats_shown()}].join(", "),
                     fixpoint: ${self.solved_least()},
@@ -428,6 +453,17 @@ impl Remembered {
                     hand_out: ${self.handing()},
                 }
             }
+        }
+    }
+
+    /// The written body run, and its answer written.
+    fn working() -> Stmts {
+        let g = self.gathered()
+        if g != null { return self.uniting(g!) }
+        quote {
+            let ${MADE} = ${self.called()}
+            ${self.made_kept()}
+            ${self.answer_name()}(${name(MADE)})
         }
     }
 

@@ -1,0 +1,276 @@
+// A union read by key: under a key stand the parts that hold it, in their order, or what they hold there, joined. Each world
+// is edited at random, every answer held to what plain code makes of it, what was worked again to the keys that moved, and
+// the octets kept to those of a union made from nothing.
+use @std.engine.engine.{Engine, EngineDefinition, engine}
+use @std.engine.hash.{EngineHash}
+use @std.engine.marks.{by_key, input, question}
+use @std.engine.store.{EngineStore, memory_store}
+use @std.engine.union_marks.{union_by_key}
+use @std.engine.unions.{EngineKeyedLists, EngineKeyedParts}
+use @std.meta.{Annotation, Fn, Kind}
+use @std.test.{same}
+
+/// What each part's source says, and which parts there are, in order.
+type World = { parts: List<int>, texts: Map<int, string> }
+
+once fn world() -> Cell<World> { Cell.new(World { parts: [], texts: {} }) }
+
+@input
+fn parts() -> List<int> { world().get().parts }
+
+@input
+fn text(i: int) -> string { world().get().texts.get(i) ?? "" }
+
+/// The words the part `i` says, each as often as it does.
+@question
+fn words(i: int) -> List<string> { text(i).split(" ").filter(it != "") }
+
+/// How long the text of the part `i` is before each time it says a word, plus `more`.
+@question
+@by_key
+fn places(i: int, more: int) -> Map<string, List<int>> {
+    mut out: Map<string, List<int>> = {}
+    for at, w in words(i) { out.set(w, (out.get(w) ?? []).concat([at + more])) }
+    out
+}
+
+/// The parts that say each word.
+@question
+@union_by_key(words)
+fn saying() -> EngineKeyedParts<string, int> { EngineKeyedParts { parts: parts() } }
+
+/// Where each word stands, in every part.
+@question
+@union_by_key(places, 1000)
+fn placed_all() -> EngineKeyedLists<int, string, int> { EngineKeyedLists { parts: parts() } }
+
+@question
+fn said_by(w: string) -> string { shown(saying_at(w)) }
+
+@question
+fn placed_at(w: string) -> string { shown(placed_all_at(w)) }
+
+fn shown(xs: List<int>?) -> string { if xs == null { "none" } else { xs!.map("${it}").join(" ") } }
+
+fn defined() -> List<EngineDefinition> {
+    [
+        parts_definition(),
+        text_definition(),
+        words_definition(),
+        places_definition(),
+        saying_definition(),
+        placed_all_definition(),
+        said_by_definition(),
+        placed_at_definition(),
+    ]
+}
+
+/// The world made `now`, and who read what moved told.
+fn turned(now: World) {
+    let was = world().get()
+    world().set(now)
+    let texts = was
+        .parts
+        .concat(now.parts)
+        .distinct()
+        .filter((i) -> was.texts.get(i) != now.texts.get(i))
+    ctx.engine
+        .changed(
+            texts
+                .map(text_question(it).key)
+                .concat(if was.parts == now.parts { [] } else { [parts_question().key] }),
+        )
+}
+
+/// What plain code says of the word `w`: who says it, and where it stands.
+fn plainly(now: World, w: string) -> string {
+    let split = [now.texts.get(i)!.split(" ").filter(it != "") for i in now.parts]
+    let who = ["${now.parts[at]}" for at, ws in split if ws.contains(w)]
+    let where = ["${at + 1000}" for ws in split for at, x in ws if x == w]
+    "${if who.is_empty() { "none" } else { who.join(" ") }} / ${if where.is_empty() { "none" } else { where.join(" ") }}"
+}
+
+/// The hashes of both unions' octets.
+fn octets() -> string { "${ctx.engine.asked_hash(saying_question()).spelled()} ${ctx.engine.asked_hash(placed_all_question()).spelled()}" }
+
+/// Those of an engine that has nothing.
+fn octets_anew() -> string {
+    ctx engine = Engine.opened(memory_store(), defined())
+    octets()
+}
+
+/// How many questions named `query` were worked since the `from`th.
+fn worked(query: string, from: int) -> int { ctx.engine.worked().drop(from).filter(it.ends_with(":${query}")).length }
+
+/// The words of a world: past what one chunk holds, by some five.
+const WORDS: int = 700
+
+/// The next of a run of numbers, each made of the one before.
+fn next(n: int) -> int { (n * 1103515245 + 12345) & 2147483647 }
+
+/// The words the part `i` says as its text is made the `turn`th time.
+fn made(i: int, turn: int) -> string {
+    mut n = next(i * 7919 + turn * 104729 + 17)
+    mut out: List<string> = []
+    for _k in 0..60 {
+        n = next(n)
+        out.push("w${(n >> 8) % WORDS}")
+    }
+    out.join(" ")
+}
+
+/// `now` after its `turn`th edit: a word more or less, a part made anew, come, gone, moved among the others, or several of
+/// them at once.
+fn edited(now: World, turn: int) -> World {
+    let roll = next(turn * 7 + 3) >> 9
+    let i = now.parts[roll % now.parts.length]
+    match turn % 6 {
+        0 -> now with { texts: with_text(now.texts, i, "${now.texts.get(i)!} w${roll % WORDS}") },
+        1 -> now with { texts: with_text(now.texts, i, now.texts.get(i)!.split(" ").drop(1).join(" ")) },
+        2 -> now with { texts: with_text(now.texts, i, made(i, turn)) },
+        3 -> World {
+            parts: [100 + turn].concat(now.parts),
+            texts: with_text(now.texts, 100 + turn, made(i, turn)),
+        },
+        4 -> now with { parts: now.parts.filter(it != i) },
+        rest -> World {
+            parts: now.parts.drop(3).concat(now.parts.take(3)),
+            texts: with_text(now.texts, i, made(i, turn + 1)),
+        },
+    }
+}
+
+/// `texts` with the part `i` saying `text`.
+fn with_text(texts: Map<int, string>, i: int, text: string) -> Map<int, string> {
+    mut out = texts
+    out.set(i, text)
+    out
+}
+
+/// The world of `n` parts.
+fn first_world(n: int) -> World {
+    mut texts: Map<int, string> = {}
+    for i in 0..n { texts.set(i, made(i, 0)) }
+    World { parts: [i for i in 0..n], texts: texts }
+}
+
+/// What the engine says of the word `w`.
+fn asked(w: string) -> string { "${said_by(w)} / ${placed_at(w)}" }
+
+/// The questions that read a key, in the order `asked` tells what they answer.
+const READERS: List<string> = ["said_by", "placed_at"]
+
+/// What the reader `half` answered, of what `asked` tells.
+fn half_of(told: string, half: int) -> string { told.split(" / ")[half] }
+
+spec "a union by key" {
+    then "forty edits at random: each answer is plain code's, a key's reader is worked for what it never held before and for nothing else, and the octets are those made from nothing" {
+        world().set(first_world(24))
+        ctx engine = Engine.opened(memory_store(), defined())
+        let all = ["w${k}" for k in 0..WORDS]
+        let first = all.map(asked)
+        mut wrong: List<string> = [w for at, w in all if first[at] != plainly(world().get(), w)]
+        // what each reader has answered: one that comes back is answered by the trace it left
+        mut told: Map<string, bool> = {}
+        for half, of in READERS { for at, w in all { told.set("${of} ${w} ${half_of(first[at], half)}", true) } }
+        for turn in 0..40 {
+            let from = ctx.engine.worked().length
+            turned(edited(world().get(), turn))
+            let now = all.map(asked)
+            let plain = all.map(plainly(world().get(), it))
+            if now != plain { wrong.push("turn ${turn} answers") }
+            for half, of in READERS {
+                let anew = ["${of} ${w} ${half_of(now[at], half)}" for at, w in all]
+                    .filter((x) -> !told.has(x))
+                if worked(of, from) != anew.length { wrong.push("turn ${turn} ${of} ${worked(of, from)} for ${anew.length}") }
+                for x in anew { told.set(x, true) }
+            }
+            if octets() != octets_anew() { wrong.push("turn ${turn} octets") }
+        }
+        same(wrong.join(", "), "")
+    }
+    then "an edit of one word writes one chunk of each again, or two where it cut or joined them" {
+        world().set(first_world(24))
+        ctx engine = Engine.opened(memory_store(), defined())
+        let _ = octets()
+        let chunks = () -> [ctx.engine.laid_united(ctx.engine.asked_hash(q))!.chunks().map(it.rows) for q in [saying_question(), placed_all_question()]]
+        let was = chunks()
+        turned(edited(world().get(), 0))
+        let now = chunks()
+        same(
+            ["${cs.filter((c) -> !was[at].contains(c)).length} of ${cs.length}" for at, cs in now]
+                .join(", "),
+            "1 of 3, 1 of 3",
+        )
+    }
+    then "no part, a part of no word, and a word said twice" {
+        ctx engine = Engine.opened(memory_store(), defined())
+        world().set(World { parts: [], texts: {} })
+        let none = asked("a")
+        turned(World { parts: [4, 2], texts: {4: "", 2: "a b a"} })
+        let some = asked("a")
+        turned(World { parts: [4, 2], texts: {4: "a", 2: "a b a"} })
+        same(
+            "${none} | ${some} | ${asked("a")}",
+            "none / none | 2 / 1000 1002 | 4 2 / 1000 1000 1002",
+        )
+    }
+    then "another process over the store, a part moved between, works again who read a key that moved" {
+        world().set(first_world(24))
+        let store = memory_store()
+        let first = answers_over(store)
+        world().set(edited(world().get(), 0))
+        let second = answers_over(store)
+        same("${first} | ${second} | ${answers_over(store)}", "1400 true | 2 true | 0 true")
+    }
+    then "a chunk, or the rows of a part, the store lost is made again as a key is asked" {
+        world().set(first_world(24))
+        let store = memory_store()
+        let _ = answers_over(store)
+        let lost = lost_of(store)
+        same("${lost > 3} ${answers_over(store)}", "true 0 true")
+    }
+}
+
+/// What the mark says of a method `gathered` of `P` answering `answers`, its rows named `rows`.
+fn refused(answers: Kind, rows: string) -> string {
+    let f = Fn {
+        name: "gathered",
+        params: [],
+        answer: answers.spelled(),
+        at: null,
+        answers: answers,
+        annotations: [Annotation { name: "union_by_key", args: [rows], at: null }],
+        owner: "P",
+    }
+    let made = question(f)
+    "${made.made.length} ${made.problems.map(it.message).join("; ")}"
+}
+
+spec "a union by key — of what is none" {
+    then "a question that answers no parts is refused" {
+        same(
+            refused(Kind.Int, "P.rows"),
+            "0 `@union_by_key` keeps the parts a question answers by key, and `gathered` answers `int`",
+        )
+    }
+    then "rows named without the type they stand on, or on another, are refused" {
+        let says = "0 `@union_by_key` asks the rows of a part of a question that stands beside `gathered`, and it names none"
+        same([refused(Kind.Int, "rows"), refused(Kind.Int, "Q.rows")].distinct().join(" | "), says)
+    }
+}
+
+/// How many readers of a word a process over `store` works, and whether each says what plain code does.
+fn answers_over(store: dyn EngineStore) -> string {
+    ctx engine = Engine.opened(store, defined())
+    let right = [k for k in 0..WORDS].all(asked("w${it}") == plainly(world().get(), "w${it}"))
+    "${worked("said_by", 0) + worked("placed_at", 0)} ${right}"
+}
+
+/// Every chunk of both unions let go by `store`, and how many there were.
+fn lost_of(store: dyn EngineStore) -> int {
+    ctx engine = Engine.opened(store, defined())
+    let chunks = [c.rows for q in [saying_question(), placed_all_question()] for c in ctx.engine.laid_united(ctx.engine.asked_hash(q))!.chunks()]
+    for h in chunks { store.let_go(h) }
+    chunks.length
+}

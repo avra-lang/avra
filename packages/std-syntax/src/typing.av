@@ -1717,7 +1717,7 @@ impl SyntaxSolving {
         }
         if self.terms.head(given) == NULLABLE { return }
         let shape = self.terms.shaped(slot, null)
-        if shape != slot { return self.defaulted(e, shape, given, defaults) }
+        if shape != slot { return if self.terms.head(shape) == UNION { self.member_taken(e, slot, given, defaults) } else { self.defaulted(e, shape, given, defaults) } }
         if self.lift_into(head) != null { return self.filled(e, given, slot) }
         if self.terms.is_refused(slot) { return }
         if head == NULLABLE {
@@ -2032,14 +2032,9 @@ impl SyntaxSolving {
     /// The members named by the node `n` that the type slot `s` may receive, read: of those whose receiver agrees with
     /// `s`, the kind `called` asks for — a method where called, a field else — or the other where none is, save a call of a
     /// type whose members are open, which never stands a field in for a method it cannot see: a read uncalled takes a
-    /// declared method as a value. A union called by one of its member types' names reads that member whole
-    /// (`.IoError(e)` takes an `IoError`); by any other name, what its members name so.
+    /// declared method as a value. A union's are its members' (`union_candidates`).
     fn candidates(s: int, name: string, called: bool) -> List<SyntaxRead> {
-        if self.terms.head(s) == UNION {
-            let whole = [m for m in self.terms.arguments(s) if called && self.terms.head(m)?.name() == name]
-            if !whole.is_empty() { return whole.map((m) -> self.member_whole(m)) }
-            return [c for m in self.terms.arguments(s) for c in self.candidates(m, name, called)]
-        }
+        if self.terms.head(s) == UNION { return self.union_candidates(s, name, called) }
         let head? = self.terms.head(s) else { return [] }
         let borne = self.terms.arguments(s)
         if self.terms.facts.bears(head) && borne.length == 1 { return self.candidates(borne[0], name, called) }
@@ -2050,6 +2045,7 @@ impl SyntaxSolving {
                     .instances_of(s, head, name)
                     .filter((r) -> !r.seats.is_empty() && self.terms.agrees(r.seats[0], s)),
             )
+        if fitting.is_empty() { return self.named_candidates(s, name, called) }
         let asked = fitting.filter(it.member.property != called)
         self
             .taking(
@@ -2324,6 +2320,7 @@ impl SyntaxSolving {
     /// no member named `name`; never a refused value's.
     fn lacked(s: int, name: string) -> bool {
         let head? = self.terms.head(s) else { return false }
+        if head == UNION { return self.union_lacks(s, name) }
         !self.terms.is_refused(s) &&
             (self.terms.facts.complete(head) || head == NULLABLE) &&
             self.terms.facts.members(head, name).is_empty()

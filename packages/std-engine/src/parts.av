@@ -125,15 +125,10 @@ impl EngineInParts {
     /// Where the key hashed `named` stands in the index: the first whose high word is not below its own, then onward while it
     /// matches; none where the map holds no such key.
     fn place_of(named: EngineHash) -> int? {
-        mut low = 0
-        mut high = self.count()
-        while low < high {
-            let mid = (low + high) / 2
-            if self.highs.at(mid) < named.high { low = mid + 1 } else { high = mid }
-        }
-        while low < self.count() && self.highs.at(low) == named.high {
-            if self.lows.at(low) == named.low { return low }
-            low = low + 1
+        mut i = self.highs.first(named.high)
+        while i < self.count() && self.highs.at(i) == named.high {
+            if self.lows.at(i) == named.low { return i }
+            i = i + 1
         }
         null
     }
@@ -166,24 +161,63 @@ impl EngineInParts {
     }
 }
 
-/// A part as it is read: what the read is filed under, what it saw, and its entry where the map holds its key.
-type EnginePartRead = { key: EngineHash, saw: EngineHash, entry: EngineView? }
+/// An answer read by key where it lies: a map, or a union of parts.
+enum EngineByKey {
+    Map(EngineInParts)
+    Union(EngineUnited)
+}
+
+/// What an answer read by key holds under one: a hash of it, and each entry that holds it — a map's one, or none.
+type EngineKeyFound = { saw: EngineHash, entries: List<EngineView> }
+
+/// A part as it is read: what the read is filed under, what it saw, and the entries that hold its key.
+type EnginePartRead = { key: EngineHash, saw: EngineHash, entries: List<EngineView> }
 
 impl Engine {
+    /// The answer `answer` of `of`, read by key; none where the store lost it.
+    fn laid_by_key(of: EngineAsk, answer: EngineHash) -> EngineByKey? { if self.unites(of) { EngineByKey.Union(self.laid_united(answer)?) } else { EngineByKey.Map(self.laid_in_parts(answer)?) } }
+
+    /// What `lies` holds under the key hashed `named`; none where the store lost some of it.
+    fn found_in(lies: EngineByKey, named: EngineHash) -> EngineKeyFound? {
+        match lies {
+            .Map(m) -> {
+                let at = m.place_of(named)
+                if at == null { return EngineKeyFound { saw: ABSENT_PART, entries: [] } }
+                EngineKeyFound { saw: EngineHash { high: m.saws.at(at!), low: PART_LOW }, entries: [m.entry(at)?] }
+            },
+            .Union(u) -> {
+                let found = self.united_found(u, named)?
+                EngineKeyFound { saw: found.saw, entries: self.united_entries(u, found.parts, named)? }
+            },
+        }
+    }
+
+    /// What `answer`, what `of` answers, holds under the key hashed `named`; none where the store lost some of it.
+    fn found_by_key(of: EngineAsk, answer: EngineHash, named: EngineHash) -> EngineKeyFound? { self.found_in(self.laid_by_key(of, answer)?, named) }
+
+    /// The answer `answer` of `of`, or what it was made with, let go by the store that lost octets of it, and worked out again.
+    fn key_mended(of: EngineAsk, answer: EngineHash) {
+        if !self.unites(of) || self.laid_whole(answer) == null {
+            let _ = self.mended(of, answer)
+            return
+        }
+        self.lost_let_go()
+    }
+
     /// The part of `of`'s answer whose key hashes to `named`, read by the question asking, if any. Where that answer is not
     /// final, a cycle through it open, the question asking read all of it.
     fn part_read(of: EngineAsk, named: EngineHash) -> EnginePartRead {
         let was = ran_aside()
         defer ran_again(was)
         let answer = self.answer_of(of)
-        let lies? = self.laid_in_parts(answer) else {
-            let _ = self.mended(of, answer)
+        let found? = self.found_by_key(of, answer, named) else {
+            self.key_mended(of, answer)
             return self.part_read(of, named)
         }
-        let read = self.part_held(of, answer, lies, named) ?? EnginePartRead {
+        let read = self.part_held(of, answer, found, named) ?? EnginePartRead {
             key: of.key,
             saw: answer,
-            entry: lies.entry(lies.place_of(named)),
+            entries: found.entries,
         }
         self.read_noted(read.key, read.saw)
         read
@@ -192,21 +226,19 @@ impl Engine {
     /// The answer hashed `answer`, in its parts; none where the store lost it.
     fn laid_in_parts(answer: EngineHash) -> EngineInParts? { in_parts(self.store.laid(answer)?).ok() }
 
-    /// The part of `answer`, what `of` answers, laid as `lies`, whose key hashes to `named`, held from here on; none where
-    /// that answer is not held, so is not final.
-    fn part_held(of: EngineAsk, answer: EngineHash, lies: EngineInParts, named: EngineHash) -> EnginePartRead? {
+    /// The part of `answer`, what `of` answers, whose key hashes to `named`, which holds `found` there, held from here on; none
+    /// where that answer is not held, so is not final.
+    fn part_held(of: EngineAsk, answer: EngineHash, found: EngineKeyFound, named: EngineHash) -> EnginePartRead? {
         if self.held_answer(of.key) != answer { return null }
         let q = EnginePart { of: of.key, named: named }.question()
         let key = q.key
-        let at = lies.place_of(named)
-        let saw = if at == null { ABSENT_PART } else { EngineHash { high: lies.saws.at(at!), low: PART_LOW } }
-        if self.held_now(key) != saw {
+        if self.held_now(key) != found.saw {
             let reads = [EngineRead { question: of.key, saw: answer }]
             if !self.store.contains(key) { let _ = self.kept_shared(PARTS_KEPT, q.question.saved()) }
-            self.learned(key, saw, reads, self.graph.get().places_at(reads), true)
+            self.learned(key, found.saw, reads, self.graph.get().places_at(reads), true)
             self.fleeting_told(key, self.rests_on_run(reads))
         }
-        EnginePartRead { key: key, saw: saw, entry: lies.entry(at) }
+        EnginePartRead { key: key, saw: found.saw, entries: found.entries }
     }
 
     /// What the part `q` asks for answers now; none where the question of its map is one this engine cannot ask again, or
@@ -216,11 +248,11 @@ impl Engine {
         let of? = self.asked_again(part.of) else { return null }
         if self.checked_now.get().has(part.of) || self.open_at(part.of) != null { return null }
         let answer = self.answer_of(of)
-        let lies? = self.laid_in_parts(answer) else {
-            let _ = self.mended(of, answer)
+        let found? = self.found_by_key(of, answer, part.named) else {
+            self.key_mended(of, answer)
             return self.part_now(q)
         }
-        self.part_held(of, answer, lies, part.named)?.saw
+        self.part_held(of, answer, found, part.named)?.saw
     }
 
     /// The question a read of `key` is of, as the program asked it: a part's map's, else its own.
@@ -254,13 +286,25 @@ impl Engine {
         let graph = self.graph.get()
         let parts = readers.filter((r) -> graph.answered_at(r)?.of_part() ?? false)
         if parts.is_empty() { return standing }
-        let before? = self.laid_in_parts(was) else { return standing }
-        let now? = self.laid_in_parts(answer) else { return standing }
+        let keys? = self.keys_moved(key, was, answer) else { return standing }
         let moved = placed(
-            [p! for k in now.moved(before) for p in [graph.place_of(EnginePart { of: key, named: k }.question().key)] if p != null],
+            [p! for k in keys for p in [graph.place_of(EnginePart { of: key, named: k }.question().key)] if p != null],
         )
         standing.put_all(parts.filter((p) -> !moved.has(p)))
         standing
+    }
+}
+
+impl Engine {
+    /// The hash of each key the question known as `key` holds otherwise in `answer` than in `was`; none where that is not known.
+    fn keys_moved(key: EngineHash, was: EngineHash, answer: EngineHash) -> List<EngineHash>? {
+        let of? = self.question_known(key) else { return null }
+        let before? = self.laid_by_key(of, was) else { return null }
+        let now? = self.laid_by_key(of, answer) else { return null }
+        match before {
+            .Map(b) -> match now { .Map(n) -> n.moved(b), .Union(_) -> null },
+            .Union(b) -> match now { .Union(n) -> self.united_moved(b, n), .Map(_) -> null },
+        }
     }
 }
 
@@ -275,9 +319,9 @@ export fn part_asked<V>(
     let e = in_force()
     e.defined(definition)
     let part = e.part_read(q, part_hash(named))
-    let value: List<V?> = match part.entry {
-        null -> [null],
-        v? -> match read(v, 1) { .Ok(whole) -> [whole], .Err(_) -> [] },
+    let value: List<V?> = match part.entries {
+        [] -> [null],
+        [v, ..] -> match read(v, 1) { .Ok(whole) -> [whole], .Err(_) -> [] },
     }
     if value.is_empty() {
         let _ = e.mended(q, e.answer_of(q))

@@ -3,16 +3,16 @@
 //! is whole only where every record it spreads is whole, and its names are its own and theirs.
 //!
 //! COST: `open_names` reads every member of a type, so it is asked only for a voice, where a read is refused.
-use @std.syntax.{SyntaxHead, SyntaxTree, SyntaxType}
+use @std.syntax.{SyntaxHead, SyntaxTree, SyntaxType, UNION}
 use avra.{parse_avra_rule_id_assign, parse_avra_rule_id_init, parse_avra_rule_id_member, parse_avra_rule_id_postfix}
 use items.{AvraTypeMember, AvraVoice, LISTED}
 use layouts.{DYN_HEAD, avra_answer, avra_spread_of, avra_unmarked, avra_walked}
 use types.{AvraLayers, SHAPE_READ}
 
 export impl AvraLayers {
-    /// Whether one of `types`, those of a definition's values, is of a file that could not be read: what stays open beside it
-    /// follows from that, and is no mistake of the definition's.
-    fn half_known(types: List<SyntaxType>) -> bool { types.any(it.heads().any((h) -> self.hides(h))) }
+    /// Whether one of `types`, those of a definition's values, is of a file that could not be read, or has an impl in one: what
+    /// stays open beside it follows from that, and is no mistake of the definition's.
+    fn half_known(types: List<SyntaxType>) -> bool { types.any(it.heads().any((h) -> self.hides(h) || self.any(h, it.unread))) }
 
     /// The names of the fields and properties of the type `t`, its own then those of each record it spreads, inside the
     /// records `beneath`.
@@ -27,7 +27,7 @@ export impl AvraLayers {
     /// The names of the members a read of the type `t` may reach where these layers stand: off the type's own name, where
     /// `off_name`, an enum's variants and the statics; off a value, its fields and its methods, the methods first where
     /// the read is `called` — then those of the shape a named type stands over, none of the named types `beneath` again.
-    /// A `dyn` is read by its trait's.
+    /// A `dyn` is read by its trait's, a union by its members'.
     fn open_names(
         t: SyntaxType,
         off_name: bool = false,
@@ -37,6 +37,7 @@ export impl AvraLayers {
         let read_as = if t.head() == DYN_HEAD { t.args().first() ?? t } else { t }
         let head? = read_as.head() else { return [] }
         if beneath.contains(head) { return [] }
+        if head == UNION { return read_as.args().flat_map((m) -> self.open_names(m, off_name, called, beneath)).distinct() }
         let variants = self.variant_names(head)
         let all = self.every_member(head).filter(received(it, t))
         if off_name { return variants.concat([m.name for m in all if m.on_type]).distinct() }
@@ -82,9 +83,10 @@ export impl AvraLayers {
     }
 
     /// Whether the members of the type `t` are known whole: the nearest layer that knows it whole is nearer than any that
-    /// hides it, and each record it spreads is known whole — inside the records `beneath`, none of which is.
+    /// hides it, no torn file has an impl of it, and each record it spreads is known whole — inside the records `beneath`,
+    /// none of which is.
     fn known_whole(t: SyntaxHead, beneath: List<SyntaxHead>) -> bool {
-        if beneath.contains(t) { return false }
+        if beneath.contains(t) || self.any(t, it.unread) { return false }
         let nearest? = self.walked_to(t, self.count).find((e) -> e.hidden || e.whole) else { return false }
         !nearest.hidden && self.spread_heads(t).all((h) -> self.known_whole(h, beneath.concat([t])))
     }

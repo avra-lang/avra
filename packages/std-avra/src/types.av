@@ -90,7 +90,6 @@ use items.{
     avra_typing,
     avra_standing,
 }
-use homes.{homes_declared}
 use contracts.{AvraContract, contracted, contracts_of, spelled_member}
 use imports.{module_sources}
 use aliases.{AvraLayers as AliasLayers}
@@ -100,6 +99,7 @@ use layer_index.{
     AvraHeadSources,
     filled_in,
     outlines_of,
+    torn_heads,
     words_from,
 }
 use laws.{AvraFault, AvraTypedFile as JudgedFile, avra_laws, avra_warnings}
@@ -264,6 +264,8 @@ export type AvraDeclaredTypes = {
     whole: List<SyntaxHead> = [],
     /// The types a generator annotates, whose members stand beyond what is written.
     generated: List<SyntaxHead> = [],
+    /// The types a torn file has an impl of: what nobody declares of one may stand there, so nothing of it is said missing.
+    unread: List<SyntaxHead> = [],
     /// The marks each type declaration wears that the language reads of the type: `@owns`, `@supply`, `@instant`.
     type_marks: Map<SyntaxHead, AvraTypeMarks> = {},
     /// The impls each type has, by the type's head, each the trait it fills over the type it is for and the trait's
@@ -381,7 +383,8 @@ export fn declared_types_of(
         members: members,
         whole: [h.name for h in faces if h.face.import == null && !h.face.generates && h.face.laid((t) -> t) != null],
         impls: impls,
-        hidden: if own { [] } else { [s.head(f.declared.name!) for s in surfaces if s.torn for f in s.faces if f.declared.name != null] },
+        hidden: if own { [] } else { torn_heads(surfaces, (k) -> k != .Impl) },
+        unread: torn_heads(surfaces, (k) -> k == .Impl),
         traits: traits,
         consts: firsts(
             [Entry { key: h.name, value: h.face.exported } for h in faces if h.face.declared.kind == AvraItemKind.Const],
@@ -440,6 +443,7 @@ export type AvraTypeEntry = {
     hidden: bool = false,
     whole: bool = false,
     generated: bool = false,
+    unread: bool = false,
     trait: bool = false,
     /// The written files declaring it a type, where more than one does: which of them a name reads cannot be told.
     twice: List<AvraSourceFile> = [],
@@ -654,7 +658,7 @@ impl AvraLayers {
             nominal: (t) -> self.entries(t).any(it.lays),
             record: (t) -> self.lays_record(t),
             known: (h) -> self.names_type(h) && !self.hides(h),
-            open: (t) -> self.any(t, it.generated),
+            open: (t) -> self.any(t, (e) -> e.generated || e.unread),
             bears: (t) -> t == DYN_HEAD,
             said: avra_said,
             refused: (n) -> self.hides(head(n)),
@@ -1006,9 +1010,6 @@ const OWN_HEADS: List<SyntaxHead> = [
     SPREAD_FIELDS,
 ]
 
-/// Whether the face `f` lays its type out: a record, an enum, or a collected one.
-export fn lays_out(f: AvraFace) -> bool { f.gathers != null || f.laid((t) -> t) != null }
-
 /// A name wanted in a package: this one where `package` is absent.
 @Encoded
 export type AvraWant = { package: string?, name: string }
@@ -1173,12 +1174,6 @@ export fn type_marks_of(s: AvraSurface, face: AvraFace) -> AvraTypeMarks {
         resource: resource_of(s, face),
     }
 }
-
-/// The homes of each name of `at`.
-export fn homes_by_name(at: List<AvraDeclaredAt>) -> Map<string, List<AvraHome>> { at.grouped_by(it.name).map_values(it.map(it.home)) }
-
-/// Where each name the files read as `surfaces` declare stands.
-export fn name_homes(surfaces: List<AvraSurface>) -> Map<string, List<AvraHome>> { homes_by_name(surfaces.flat_map(homes_declared)) }
 
 /// A name a file passes on by `export use`: the name it is passed as, the file passing it, the import it comes by and
 /// the name it takes there.
@@ -1369,6 +1364,7 @@ impl AvraDeclaredTypes {
             hidden: self.hidden.contains(h),
             whole: self.whole.contains(h),
             generated: self.generated.contains(h),
+            unread: self.unread.contains(h),
             trait: self.traits.contains(h),
             twice: self.twice.get(h) ?? [],
             type_marks: self.type_marks.get(h) ?? AvraTypeMarks { owns: false, supply: false, instant: false, interval: false, placed: false, told: false, identity: false },
@@ -1435,13 +1431,13 @@ impl AvraDeclaredTypes {
 fn clash(m: SyntaxMismatch) -> AvraVoice {
     if m.writes { return unwritable_seat(m.left_said, m.right_said) }
     if m.member != "" && m.unseated != null { return untaken(m.member, m.unseated!.takes, m.unseated!.value) }
-    if m.absent { perhaps_absent(m.left_said, m.right_said) } else { disagree(m.left_said, m.right_said) }
+    if m.absent { perhaps_absent(m.left_said, m.right_said) } else { disagree(m.left_said, m.right_said, m.wraps) }
 }
 
-fn disagree(left: string, right: string) -> AvraVoice {
+fn disagree(left: string, right: string, wraps: string = "") -> AvraVoice {
     AvraVoice {
         said: "this is ${left}, and ${right} is wanted here — the two cannot be one",
-        help: "convert the value to ${right}, or want ${left} here",
+        help: if wraps.is_empty() { "convert the value to ${right}, or want ${left} here" } else { "say it is one — `${wraps}(…)` — or want ${left} here" },
     }
 }
 

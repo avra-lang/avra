@@ -5,9 +5,11 @@ use @std.engine.engine.{Engine, engine}
 use @std.engine.files.{EnginePlace}
 use @std.engine.marks.{definitions}
 use @std.engine.moved.{EngineMoved, moved_since}
-use @std.engine.store.{memory_store}
+use @std.engine.store.{EnginePath, EngineStore, memory_store}
+use @std.engine.store.disk.{disk_store}
+use @std.io.{env}
 use @std.test.{same}
-use package.{AvraSources}
+use package.{AvraPart, AvraSources}
 
 /// An edit of one file, and how many questions one may work out again to the answer they had in a package of eight files.
 type WorldEdit = { named: string, at_most: int, made: fn(string, int) -> string }
@@ -58,11 +60,11 @@ fn chained_file(i: int) -> string {
 type World = { engine: Engine, texts: Cell<List<string>> }
 
 impl World {
-    static fn of(files: int) -> World {
-        let w = World {
-            engine: Engine.opened(memory_store(), definitions()),
-            texts: Cell.new([chained_file(i) for i in 0..files]),
-        }
+    static fn of(files: int) -> World { World.kept_in(memory_store(), [chained_file(i) for i in 0..files]) }
+
+    /// One of the files `texts`, over `store`.
+    static fn kept_in(store: dyn EngineStore, texts: List<string>) -> World {
+        let w = World { engine: Engine.opened(store, definitions()), texts: Cell.new(texts) }
         w.engine.timed_by_cpu()
         for i, t in w.texts.get() { w.engine.buffered(EnginePlace.Package(P.name).at(path_of(i)), t) }
         w
@@ -109,6 +111,21 @@ impl World {
         mut out: Map<string, int> = {}
         for m in self.engine.work_here(0).moved { if m.same > 0 { out.set("${query_word(m.of)}<-${query_word(m.by)}", m.same) } }
         out
+    }
+
+    /// What gathering the package's names by the files that say them wrote to its store so far, in octets, once it was asked
+    /// one name.
+    fn gathering_wrote() -> int {
+        ctx engine = self.engine
+        P.list(AvraSources { root: "src", paths: self.paths() })
+        let _ = P.files_naming([AvraPart.Package], "own0")
+        self
+            .engine
+            .work_here(0)
+            .work
+            .filter((w) -> query_word(w.of) == "by_name")
+            .map(it.wrote.all.octets)
+            .sum()
     }
 
     /// The file `at` edited by `e`, and what `count` says of each query's work since, once all is judged anew.
@@ -266,6 +283,15 @@ spec "work is proportional to the change" {
         let grew = [q for seed in [1, 2, 3] for q in grown(walked(6, seed), walked(12, seed))]
             .distinct()
         same(past_owed(grew, GROWS), "")
+    }
+    then "a name more writes again less than a third of what gathering four thousand names wrote" {
+        let many = ["fn many${k}() -> int { ${k} }" for k in 0..4000].join("\n")
+        let texts = ["${chained_file(0)}${many}\n", chained_file(1)]
+        let w = World.kept_in(disk_store(EnginePath("${env("TMPDIR") ?? "/tmp"}/names")), texts)
+        let first = w.gathering_wrote()
+        w.typed_in(0, EDITS.find(it.named == "a private fn")!, 7)
+        let again = w.gathering_wrote() - first
+        same(if again > 0 && again * 3 < first { "" } else { "${first} octets at first, ${again} again" }, "")
     }
     then "a question worked out to the answer it had reads no more in a package of three times the files, but what is owed" {
         let grew = [("${e.named}: ${q}") for e in EDITS for q in grown([reads_again(4, e)], [reads_again(12, e)])]
