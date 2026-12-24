@@ -4,7 +4,7 @@ use @std.engine.work.{EngineKeyed, EngineWork, EngineWorkDone}
 use @std.io.{env, exists, list_dir, make_dirs, removed_tree, stamp, text_at, write_bytes}
 use @std.path.{dir_of, joined_path}
 use @std.process.{cmd, inherited, tool_at}
-use @std.time.{ms}
+use @std.time.{Duration, ms, secs}
 use @std.test.{same, write_file, must}
 use commands.steps.{printed, run_of}
 use measure.limit.{MeasureJudged, MeasureLimit}
@@ -25,6 +25,7 @@ use runs.landing.{
     WispSide,
     aged,
     graphs_laid,
+    held_within,
     landing_table,
     peak_in,
 }
@@ -148,18 +149,43 @@ spec "an edit both sides build" {
     then "is first left to age, so neither side reads it more often than the other" { same(told_by_times(), "false aged true") }
 }
 
-/// An edit after which the after's compiler takes a second more, `always` or the one time: how many builds each side made, and
-/// whether the row of it holds.
-fn slowed(always: bool, edit: WispEdit = .Body) -> string {
-    let at = bench(
-        "slow-${if always { "always" } else { "once" }}-${if edit == .Body { "body" } else { "test" }}",
-    )
+/// When a compiler takes a second more.
+enum Late {
+    /// The after's, each time.
+    Always
+    /// The after's, its first time.
+    Once
+    /// Whichever builds the trees second.
+    Second
+}
+
+impl Late {
+    fn word() -> string { match self { .Always -> "always", .Once -> "once", .Second -> "second" } }
+
+    /// The line of the stand-in that takes it, for the side called `side`.
+    fn line(side: string) -> string {
+        let after = side == "after"
+        match self {
+            .Always -> if after { "sleep 1" } else { ":" },
+            .Once -> if after { "[ -f \$0.late ] || { : >\$0.late; sleep 1; }" } else { ":" },
+            .Second -> "mv \$AVRA_STD/../../turn \$AVRA_STD/../../turned 2>/dev/null && { sleep 1; } || : >\$AVRA_STD/../../turn",
+        }
+    }
+}
+
+/// An edit after which a compiler takes a second more, as `late` says: how many builds each side made, and whether the row of it holds.
+fn slowed(late: Late, edit: WispEdit = .Body) -> string {
+    let at = bench("slow-${late.word()}-${if edit == .Body { "body" } else { "test" }}")
     let of = WispLanding { before: "" }
-    let late = if always { "sleep 1" } else { "[ -f \$0.late ] || { : >\$0.late; sleep 1; }" }
-    write_file(joined_path(at, "late"), STAND_IN.replace("root=\${1%", "${late}\nroot=\${1%"))
-    let _ = printed(run_of("chmod", ["+x", joined_path(at, "late")]) catch { return "no chmod" })
-    let before = of.laid(at, "by", joined_path(at, "at/before")) catch why -> { return why }
-    let after = of.laid(at, "late", joined_path(at, "at/after")) catch why -> { return why }
+    for side in ["before", "after"] {
+        write_file(
+            joined_path(at, side),
+            STAND_IN.replace("root=\${1%", "${late.line(side)}\nroot=\${1%"),
+        )
+        let _ = printed(run_of("chmod", ["+x", joined_path(at, side)]) catch { return "no chmod" })
+    }
+    let before = of.laid(at, "before", joined_path(at, "at/before")) catch why -> { return why }
+    let after = of.laid(at, "after", joined_path(at, "at/after")) catch why -> { return why }
     let made = WispLandingRun { before: before, after: after }.edited(edit) catch why -> { return why }
     "${made.built.length} rows of ${builds_of(after)} builds, ${if made.rows.all(it.held()) { "held" } else { "past" }}"
 }
@@ -408,18 +434,19 @@ spec "an edit the before cannot build" {
 }
 
 spec "an edit past its limit" {
-    then "is built once more by both, and one slow sample is no verdict" { slowed(false) == "2 rows of 4 builds, held" }
-    then "slow both times is past" { slowed(true) == "2 rows of 4 builds, past" }
+    then "is read four times by both, and one slow sample is no verdict" { same(slowed(.Once), "2 rows of 8 builds, held") }
+    then "slow each time is past" { same(slowed(.Always), "2 rows of 8 builds, past") }
+    then "slow because it builds second is held, since each builds second as often" { same(slowed(.Second), "2 rows of 8 builds, held") }
     given "a test built once" {
-        then "slow the one time is held by another, built the other way round" { same(slowed(false, .NewTest), "2 rows of 2 builds, held") }
-        then "slow in both is past" { same(slowed(true, .NewTest), "2 rows of 2 builds, past") }
+        then "slow the one time is held by another, built the other way round" { same(slowed(.Once, .NewTest), "2 rows of 2 builds, held") }
+        then "slow in both is past" { same(slowed(.Always, .NewTest), "2 rows of 2 builds, past") }
     }
     given "a question worked out once more, and the time that took" {
         let row = "rework typed typed(main.av), body changed"
         let time = "Cost: rework-cpu, body changed | 200000 | the same work"
         then "is refused by its count from the first builds, where a line lets its time past" { same(reworked("count", time), "2 builds, refused: ${row}") }
         then "lands by a line of each, and builds nothing more for them" { same(reworked("lines", "${time} Cost: ${row} | 1 | for now"), "2 builds, refused: ") }
-        then "is built once more for its time alone, and both stay refused" { same(reworked("clock", ""), "4 builds, refused: rework-cpu, body changed; ${row}") }
+        then "is read again for its time alone, and both stay refused" { same(reworked("clock", ""), "8 builds, refused: rework-cpu, body changed; ${row}") }
     }
     then "a `Cost:` line written wrong refuses a table before anything is built" {
         match WispLanding { before: "", because: "Cost: twice for now" }.landed() {
@@ -514,6 +541,33 @@ fn known_before(name: string, before: string) -> List<string> {
         .trim()
         .replace("${s.at}/", "")
         .replace("\n", "; ") for s in [run.before, run.after]]
+}
+
+/// A landing whose after the pool is to hold only later, laid where the pool holds `commits` alone: why it is not laid.
+fn waited_for(name: string, commits: List<string>) -> string {
+    let at = pooling(name, commits) catch why -> { return why }
+    let of = WispLanding {
+        before: "c1",
+        proven: WispProven { before: WispCommit("c1"), after: WispCommit("c2"), waits: true },
+    }
+    let apart = inherited()
+        .with_var("WARM_POOL", joined_path(at, "pool"))
+        .with_var("WARM_FLOOR", "0")
+    match of.both_laid(at, joined_path(at, "at"), apart) { .Ok(_) -> "laid", .Err(why) -> why }
+}
+
+/// What asking for a thing that refuses until its `whole`th time comes to where it is asked for `most`: how often it was asked, and its last word.
+fn asked_until(whole: int, most: Duration) -> string {
+    let asked = Cell.new(0)
+    let why = held_within(
+        () -> {
+            asked.set(asked.get() + 1)
+            if asked.get() < whole { "not yet" } else { "" }
+        },
+        most,
+        ms(1),
+    )
+    if why.is_empty() { "held after ${asked.get()}" } else { why }
 }
 
 /// What each side holds of a landing whose trunk is `c1` and whose tree was proven as `c2`, where the pool holds `commits`: the
@@ -611,6 +665,17 @@ spec "a landing over what the pool holds" {
             )
         }
         then "goes on where the trunk's compiler does not build it" { same(known_before("unlike", "none").join(" | "), "packages/avra3 link=whole | nothing") }
+    }
+    given "neither, for a table made beside its proof" {
+        then "is refused at once, and never made over nothing" {
+            same(
+                waited_for("waited-none", ["c3"]),
+                "the pool does not hold both c1 and c2, so no table is made beside the proof",
+            )
+        }
+    }
+    given "the tree's only later" {
+        then "is asked again until it holds it, and no longer than it is to wait" { same("${asked_until(3, secs(60))}; ${asked_until(3, ms(0))}", "held after 3; not yet") }
     }
     given "the trunk's alone" {
         then "has no side for the tree, so neither begins ahead" { same(laid_of("half-pooled", ["c1"]).join("; "), "c1; not held") }

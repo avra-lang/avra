@@ -58,8 +58,9 @@ export fn links_line(of: string, at: string) -> string { "${THERE} store-beside 
 /// How much disk a pack more takes, in MB: links to what stands there, and one pack of less than half a whole one.
 const MORE_DISK_MB = 4096
 
-/// What puts what that half added to those packs as `tip`'s, and nothing where a whole one is to be put.
-export fn more_line(held: string, tip: string) -> string { "export ${BUILD_CEILING}; p=\"${put_at(held)}\"; AVRA_MACHINE_STORE_DIR=\"\$p/store\" ${THERE} trunk-more ${tip} \"\$p/avra3\"" }
+/// What puts what that half added to those packs as `tip`'s, and nothing where a whole one is to be put; by `trunk-ready` it is sent and
+/// given no name, so no runner asks for it before its proof holds.
+export fn more_line(held: string, tip: string, word: string = "trunk-more") -> string { "export ${BUILD_CEILING}; p=\"${put_at(held)}\"; AVRA_MACHINE_STORE_DIR=\"\$p/store\" ${THERE} ${word} ${tip} \"\$p/avra3\"" }
 
 /// What runs `line` over the compiler kept as `held` and what it answered, laid as `$t` beside them for that line alone, before they
 /// are put or since.
@@ -163,12 +164,12 @@ impl LandKept {
     fn put_lock() -> string { "${self.own}/put.lock" }
 }
 
-/// `line` run where `held` is kept, over the tree this is run in, once that is free within `waits_ms`: why it did not end well, empty where
+/// `line` run on `on`, which keeps what it is of, over the tree this is run in, once that is free within `waits_ms`: why it did not end well, empty where
 /// it did. A runner that is gone took it along, and is not waited for.
-fn asked_there(held: LandStore, line: string, room: RemoteRoom, waits_ms: int = 0) -> string {
+fn run_there(on: RemoteName, line: string, room: RemoteRoom, waits_ms: int = 0) -> string {
     let standing = RemoteStanding.now() catch why -> { return why }
-    if !standing.has(held.on) { return "${held.on.of}, which kept it, is gone" }
-    line_run(held.on, line, room, waits_ms: waits_ms)
+    if !standing.has(on) { return "${on.of}, which kept it, is gone" }
+    line_run(on, line, room, waits_ms: waits_ms)
 }
 
 /// `line` run on `on` once that is free within `waits_ms`, or on any runner but those of `avoid`: why it did not end well, empty where it did.
@@ -319,7 +320,35 @@ export fn put_ahead(kept: LandKept, tip: WispCommit) -> string {
     if why.is_empty() { "what its proof left is in the pool before it lands" } else { "!! WHAT ITS PROOF LEFT IS NOT IN THE POOL, so its landing puts it: ${why}" }
 }
 
-fn ahead_put(kept: LandKept, tip: WispCommit) -> string {
+/// What the half of `tip`'s proof over what is kept added, sent by the runner `on`, which holds it, as soon as that half ends: why it did not go,
+/// empty where it did. The pool names it nobody's until the proof holds.
+export fn added_sent(kept: LandKept, tip: WispCommit, on: RemoteName) -> string {
+    let main = main_checkout() catch why -> { return why }
+    let _ = make_dirs(kept.own) catch { return "${kept.own} could not be made" }
+    match lock_taken(kept.put_lock(), PUT_MOST_S) {
+        .Taken -> {},
+        .Held -> { return "another process puts it now" },
+        .Unable(why) -> { return why },
+    }
+    let line = more_line(tip.of, tip.of, "trunk-ready")
+    let why = put_alone(
+        main,
+        [() -> run_there(on, line, .Left(MORE_DISK_MB), SEED_ENDS_MS)],
+        () -> "",
+    )
+    lock_let_go(kept.put_lock())
+    why
+}
+
+/// What was sent so told as `tip`'s, whose proof holds: why it could not be, empty where the pool holds it as that.
+export fn added_named(kept: LandKept, tip: WispCommit) -> string {
+    let why = pool_word(["trunk-name", tip.of])
+    if why.is_empty() { kept.proves(tip) }
+    why
+}
+
+/// The same: why it is not, empty where the pool holds it as `tip`'s.
+export fn ahead_put(kept: LandKept, tip: WispCommit) -> string {
     if kept.proven() == tip { return "" }
     let held? = kept.stored() else { return "nobody wrote down where its proof left it" }
     let key = settled_key(tip.of) catch why -> { return why }
@@ -387,14 +416,14 @@ fn put_tries(kept: LandKept, held: LandStore, key: string, tip: WispCommit, wait
         () -> if held.added.is_empty() {
             "nobody wrote down where what it added stands"
         } else {
-            asked_there(
-                held with { on: RemoteName(held.added) },
+            run_there(
+                RemoteName(held.added),
                 more_line(held.tip.of, tip.of),
                 .Left(MORE_DISK_MB),
                 SEED_ENDS_MS,
             )
         },
-        () -> asked_there(held, put_line(held.tip.of, tip.of), .Left(PUT_DISK_MB), waits_ms),
+        () -> run_there(held.on, put_line(held.tip.of, tip.of), .Left(PUT_DISK_MB), waits_ms),
         () -> if held.sum.is_empty() {
             "nobody wrote down which compiler ${held.on.of} proved, so no other runner can put it"
         } else {
