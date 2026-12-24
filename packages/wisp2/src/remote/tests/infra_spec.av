@@ -1,14 +1,24 @@
 // A file stopped for infrastructure is told by cause, retried, and its runner left out where the runner is the cause.
-use remote.asked.{RemoteQuiet, end_on, insisted, quiet_watched, without_report}
+use remote.asked.{
+    RemoteQuiet,
+    RemoteSooner,
+    beating,
+    end_on,
+    insisted,
+    quiet_watched,
+    sooner,
+    without_report,
+}
 use remote.github.{RemoteName}
 use remote.job.{UnheardFault, last_word, unbegun_told, unheard_fault}
 use remote.hand.{wanted_room}
 use remote.infra.{INFRA_TRIES, InfraFault, InfraKind, infra_fault, retries_word, tree_lost}
 use remote.lane.{RemoteLane}
 use remote.pull.{own_asks, queue_known}
-use @std.process.{Exit, Outcome, Output}
+use @std.io.{env, make_dirs, removed_tree}
+use @std.process.{Exit, Outcome, Output, cmd, tool_at}
 use @std.test.{same}
-use @std.time.{ms, secs, sleep}
+use @std.time.{ms, now_ns, secs, sleep}
 use remote.runner.{cached_ticket, valid_ticket}
 use commands.steps.{refusal_of, stage_cause}
 use remote.pool.{
@@ -22,6 +32,7 @@ use remote.pool.{
     next_in_line,
     RemotePassed,
     passed_over,
+    places_given,
     lately,
     waits_told,
     dial_slot_hold,
@@ -107,29 +118,71 @@ fn begun_with(ends: List<Result<RemoteExit?, string>>) -> string {
     "${said}, ${tries.get()} begun, ${replaced.get()} replaced"
 }
 
-/// What is said of a run watched by `rule` that says one more octet at each of the first `words` looks, begun again before or not, and
-/// whether it is to be begun again; `goes on` where it is let be.
-fn quiet_told(rule: RemoteQuiet, words: int, again: bool = false) -> string {
+/// What is said of a run watched by `rule` that says one more octet at each of the first `words` looks, and
+/// whether it stands still; `goes on` where it is let be.
+fn quiet_told(rule: RemoteQuiet, words: int) -> string {
     let told: Cell<List<string>> = Cell.new([])
     let looks: Cell<int> = Cell.new(0)
     let watching = spawn quiet_watched(
         rule,
-        RemoteName("p5"),
+        () -> RemoteName("p5"),
         () -> {
             looks.set(looks.get() + 1)
             [looks.get(), words].min()!
         },
-        again,
         (said) -> { told.push(said) },
         ms(20),
     )
     let ended = within secs(4) { watching.await }
     watching.cancel()
     let how = match ended {
-        .Ok(yes) -> if yes { "begun again" } else { "ended" },
+        .Ok(yes) -> if yes { "stands still" } else { "ended" },
         .Err(_) -> "goes on",
     }
     told.get().concat([how]).join("; ")
+}
+
+/// How a run ends whose first runner comes to `first` after `first_ms`, stands still after `still_ms`, and whose second comes to `beside` at
+/// once: the end, whose it is, and who was let go.
+fn raced(
+    first: Result<RemoteExit, string>,
+    first_ms: int,
+    still_ms: int,
+    beside: Result<RemoteExit, string>,
+) -> string {
+    let gone: Cell<List<string>> = Cell.new([])
+    let got = sooner(
+        () -> {
+            sleep(ms(first_ms))
+            first
+        },
+        () -> {
+            sleep(ms(still_ms))
+            true
+        },
+        () -> beside,
+        (it_beside) -> { gone.push(if it_beside { "beside" } else { "first" }) },
+    )
+    let end = match got.end { .Ok(s) -> "status ${s.of}", .Err(why) -> why }
+    "${end} of the ${if got.beside { "one beside" } else { "first" }}, the ${gone.get().join(" and ")} let go"
+}
+
+/// What a beating line says that goes on for four looks at its processor time and then ends by 7, each look answering `spent`.
+fn beaten(spent: string) -> string {
+    let at = "${env("PWD") ?? "."}/build/beaten/${now_ns()}"
+    let _ = make_dirs(at)
+    let line = beating(
+        "until [ \"\$(cat looks 2>/dev/null | wc -l)\" -ge 4 ]; do sleep 0.1; done; exit 7",
+        "it",
+        1,
+        "echo x >> looks; ${spent}",
+    )
+    let said = match cmd(tool_at("sh", "/bin/sh"), ["-c", "cd ${at}; ${line}"]).outcome() {
+        .Ok(o) -> "${o.out.stdout.split("\n").map(it.trim()).distinct().join("|")}, ${o.exit == Exit.Code(7)}",
+        .Err(e) -> e.describe().message,
+    }
+    let _ = removed_tree(at)
+    said
 }
 
 /// What a command that ended by `exit` with `err` on its error stream is said to have refused with.
@@ -146,14 +199,39 @@ fn refused_by(exit: Exit, err: string) -> string {
 
 spec "a run of a landing" {
     given "one that stands still" {
-        let rule = RemoteQuiet { called: "the half", told_s: 1, again_s: 2 }
-        then "is named with its runner, then ended there and begun again on another" {
+        let rule = RemoteQuiet { called: "the half", told_s: 1, beside_s: 2 }
+        then "is named with its runner, then begun beside on another" {
             same(
                 quiet_told(rule, 5),
-                "the half on p5 has said nothing for 1 s; the half on p5 has said nothing for 2 s: it is ended there and begun again on another runner; begun again",
+                "the half on p5 has neither worked nor said anything for 1 s; the half on p5 has neither worked nor said anything for 2 s: it is begun beside on another runner, and the first to end counts; stands still",
             )
         }
-        then "is let be where it was begun again before" { same(quiet_told(rule, 5, true), "the half on p5 has said nothing for 1 s; goes on") }
+        then "ends as the first of the two to end does, red or green, and the other is let go" {
+            same(
+                [
+                    raced(.Ok(RemoteExit(0)), 1500, 1, .Ok(RemoteExit(3))),
+                    raced(.Ok(RemoteExit(0)), 1, 60000, .Ok(RemoteExit(3))),
+                    raced(.Ok(RemoteExit(0)), 600, 1, .Err("no runner")),
+                    raced(.Err("gone"), 600, 1, .Err("no runner")),
+                ]
+                    .join("; "),
+                "status 3 of the one beside, the first let go; status 0 of the first, the beside let go; status 0 of the first, the beside let go; gone of the first, the beside let go",
+            )
+        }
+        then "is not one whose builds say nothing but work: that is said for them, with what processor time they took" {
+            let said = beaten("echo \$((\$(cat looks | wc -l) * 10))")
+            said
+                    .contains(
+                        "it is still at work, 20 s of processor so far|it is still at work, 30 s of processor so far",
+                    ) &&
+                said.ends_with("true")
+        }
+        then "is one that takes none, of which nothing is said, or that this does not read" {
+            same(
+                "${beaten("echo 90")}; ${beaten("true")}",
+                ", true; it is there still; its processor time does not read, true",
+            )
+        }
         then "is not one that goes on saying something" { same(quiet_told(rule, 10000), "goes on") }
     }
     let silent = refused_by(Exit.Code(255), "")
@@ -1059,6 +1137,23 @@ spec "a run that waits" {
             ]
                 .join("; "),
             "waits for a runner of its own with 18 GB free: 2 of 60 have it, all taken, 11 min; waits for a place on a runner: 1 of 4 have it, 1 not taken, 1 min; waits for p18, which is taken, 3 min",
+        )
+    }
+    then "is given next places by the first that have one to give, past those that have not" {
+        let names = [RemoteName("p${n}") for n in 1..40]
+        let of = (gives: fn(RemoteName) -> bool) -> places_given(names, 2, gives)
+            .map(it.of)
+            .join(" ")
+        let asked: Cell<int> = Cell.new(0)
+        let none = of(
+            (_n) -> {
+                asked.set(asked.get() + 1)
+                false
+            },
+        )
+        same(
+            "${of((n) -> n.of != "p1" && n.of != "p2" && n.of != "p4")}; ${of((_n) -> true)}; ${none} of ${asked.get()}",
+            "p3 p5; p1 p2;  of 8",
         )
     }
     then "and one found standing after its asking was lost says so" {

@@ -89,7 +89,7 @@ fn offered(config: Config) -> Config {
 }
 
 fn unanchored(c: Conn, e: TlsError) -> Result<dyn Transport, WireError> {
-    let _ = c.close()
+    c.dropped()
     .Err(.Secure(e))
 }
 
@@ -155,7 +155,7 @@ fn opened_within(c: Conn, config: Config, d: Duration) -> dyn Transport? {
         .Ok(.Ok(t)) -> t,
         .Ok(.Err(_)) -> null,
         .Err(_) -> {
-            let _ = c.close()
+            c.dropped()
             null
         },
     }
@@ -167,15 +167,16 @@ fn opened_within(c: Conn, config: Config, d: Duration) -> dyn Transport? {
 /// flight. A socket that fails here is closed here; a handshake that
 /// fails closes its own.
 fn tls_opened(c: Conn, config: Config) -> Result<dyn Transport?, TlsError> {
-    errdefer { let _ = c.close() }
+    errdefer c.dropped()
     let heard? = wired(c.read(read_size()))? else {
-        let _ = c.close()
+        c.dropped()
         return .Ok(null)
     }
     if !opens_tls(heard) {
-        let _ = c.write(wire(plain_at_tls(), false, 1))
-        let _ = c.shutdown_write()
-        let _ = c.close()
+        // Told where it still listens.
+        let _ = c.write(wire(plain_at_tls(), false, 1)) catch _ -> 0
+        let _ = c.shutdown_write() catch _ -> 0
+        c.dropped()
         return .Ok(null)
     }
     let t: dyn Transport = Secured { t: handshake_after(c, config, "", heard)? }

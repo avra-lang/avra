@@ -1,0 +1,45 @@
+// One asker at a time, and none waited for that was let go of.
+use remote.in_turn.{in_turn}
+use @std.test.{same}
+use @std.time.{ms, secs, sleep}
+
+spec "what one asks for all" {
+    then "is asked by one at a time" {
+        let busy = Cell.new(false)
+        let at = Cell.new(0)
+        let most = Cell.new(0)
+        let asks = () -> in_turn(
+            busy,
+            () -> {
+                at.set(at.get() + 1)
+                most.set([most.get(), at.get()].max()!)
+                sleep(ms(5))
+                at.set(at.get() - 1)
+                at.get()
+            },
+        )
+        let all = [spawn asks() for _i in 0..4]
+        same(
+            "${[t.await for t in all].sum() ?? 0} left, ${most.get()} at once",
+            "0 left, 1 at once",
+        )
+    }
+    then "is asked by the next where the one that asks is let go of midway" {
+        let busy = Cell.new(false)
+        let began = Cell.new(false)
+        let gone = spawn in_turn(
+            busy,
+            () -> {
+                began.set(true)
+                sleep(secs(60))
+                "never"
+            },
+        )
+        while !began.get() { sleep(ms(1)) }
+        gone.cancel()
+        let next = spawn in_turn(busy, () -> "asked")
+        let got = within secs(5) { next.await }
+        next.cancel()
+        same(got catch _late -> "waits for ever", "asked")
+    }
+}

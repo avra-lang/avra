@@ -23,6 +23,7 @@ use @std.time.{duration_text, ms, now_ms, now_ns, secs, sleep}
 use @std.toml.{parse_toml, toml_text}
 use commands.children.{bounded, ended_well, room_for}
 use commands.steps.{git_said, git_said_over, printed, run_of, tenths}
+use remote.in_turn.{in_turn}
 use remote.avra2.{fresh_prefix_for, published_identity}
 use remote.copies.{copies_cleared, copies_root}
 use remote.dealing.{BEGUN, LineFile, LinePackage, LineSeat, LineTold, RemoteLine}
@@ -844,6 +845,7 @@ impl RemoteRound {
     /// `file` as a runner runs it, and by which compiler.
     fn test_of(file: RemoteTest) -> HandTest {
         let by_avra3 = self.judge is .Avra3 || self.compile_only
+        let proof = if self.compile_only { null } else { file.proofs.first() }
         HandTest {
             dir: file.cwd(),
             line: self.line_of(file),
@@ -851,6 +853,8 @@ impl RemoteRound {
             by: if by_avra3 { self.compiler_from("packages") } else { "\$(command -v avra2)" },
             asks_root: by_avra3,
             found: self.kept_by.get()?.found?.join(" ") ?? "",
+            ends: proof?.kind?.status() ?? 0,
+            voice: if proof == null || proof!.kind is .Expected { "" } else { proof!.text },
         }
     }
 
@@ -1345,14 +1349,16 @@ impl RemoteRound {
     fn compiler_key() -> Result<string, string> {
         let mode = self.compiler_mode()
         let of = "${self.lane.root}|${self.judge.word()}|${mode}"
-        while key_asked().get() { sleep(ms(20)) }
-        let known = keys_known().get().get(of)
-        if known != null { return .Ok(known!) }
-        key_asked().set(true)
-        defer key_asked().set(false)
-        let key = compiler_key_at(self.lane.root, self.judge, mode)?
-        keys_known().put(of, key)
-        .Ok(key)
+        in_turn(
+            key_asked(),
+            () -> {
+                let known = keys_known().get().get(of)
+                if known != null { return .Ok(known!) }
+                let key = compiler_key_at(self.lane.root, self.judge, mode)?
+                keys_known().put(of, key)
+                .Ok(key)
+            },
+        )
     }
 
     /// Where the official store keeps this compiler's build: the binary and the warm store pack.
@@ -1534,10 +1540,16 @@ impl RemoteRound {
 
     /// Whether this worker's place on `runner` is its own still, held anew where it is: one no run stood on for two minutes ran
     /// out, and another lane may have been given the runner while this one waited.
-    fn still_placed(runner: Runner) -> bool {
+    fn still_placed(runner: Runner) -> bool { self.held_anew(runner) ?? false }
+
+    /// Whether another was given it meanwhile; not where `runner` does not answer, which is asked again.
+    fn place_lost(runner: Runner) -> bool { self.held_anew(runner) == false }
+
+    /// Whether the place is its own after it is held anew; none where `runner` does not answer.
+    fn held_anew(runner: Runner) -> bool? {
         match runner.place(self.lane.id, self.token, self.room_as(self.elected.get())) {
             .Ok(p) -> if p == null { false } else { match p! { .Same or .Differs(_) -> true, .Busy or .Full -> false } },
-            .Err(_) -> false,
+            .Err(_) -> null,
         }
     }
 
@@ -1643,7 +1655,7 @@ impl RemoteRound {
                 while true {
                     match election_step(exists(holder), exists(lock), waited) {
                         .Built -> {
-                            if !self.still_placed(runner) { return .Ok(false) }
+                            if !self.still_placed(runner) { return .Ok(given_up(runner)) }
                             if !self.equip(runner, key)? {
                                 lost = true
                                 break
@@ -1655,6 +1667,10 @@ impl RemoteRound {
                             sleep(secs(1))
                             waited = waited + 1
                             continue
+                        },
+                        .Holds -> {
+                            if self.place_lost(runner) { return .Ok(given_up(runner)) }
+                            waited = waited + 1
                         },
                         .TimedOut -> {
                             fail "the elected builder of this tree's own avra3 ${key} did not finish in ${OWN_SECS} s"
@@ -2453,8 +2469,22 @@ export fn holder_among(names: List<RemoteName>, told: fn(RemoteName) -> bool?) -
 export enum ElectionStep {
     Built
     Wait
+    /// Its own place held anew, then waits.
+    Holds
     TimedOut
     Lost
+}
+
+/// How often one that waits on a runner with no run there holds its place anew, in seconds: a place nobody stands on runs out after 120.
+const HELD_EVERY_S = 30
+
+/// Said of a place on `runner` that another has: false, for the runner is gone to the one that waited there.
+fn given_up(runner: Runner) -> bool {
+    runner
+        .said(
+            "was given to another while this waited there for the tree's own avra3, so another is asked",
+        )
+    false
 }
 
 /// What the waiter of the tree's own avra3 does now, by whether the avra3 stands, the builder's lock stands, and the
@@ -2462,8 +2492,9 @@ export enum ElectionStep {
 /// itself on this same runner, with no other place or tree sent.
 export fn election_step(has_local: bool, has_lock: bool, waited: int) -> ElectionStep {
     if has_local { return .Built }
-    if has_lock { return if waited < OWN_SECS { .Wait } else { .TimedOut } }
-    .Lost
+    if !has_lock { return .Lost }
+    if waited >= OWN_SECS { return .TimedOut }
+    if waited > 0 && waited % HELD_EVERY_S == 0 { .Holds } else { .Wait }
 }
 
 /// What a worker looks for a place as, or that it does not yet.

@@ -6,9 +6,10 @@ use @std.json.codec.{json}
 use @std.path.{joined_path}
 use @std.process.{Command}
 use @std.text.{parse_int}
-use @std.time.{ms, now_ns, secs, sleep, wall_secs}
+use @std.time.{now_ns, secs, sleep, wall_secs}
 use commands.children.{bounded}
 use commands.steps.{git_told, printed, run_of}
+use remote.in_turn.{in_turn}
 use remote.pull.{queue_root, quietly}
 use runs.unkept.{gone, kept_or_told, not_kept}
 use runs.workload.{WispPath}
@@ -120,21 +121,16 @@ impl RemoteStanding {
         let at = standing_file()?
         let kept = RemoteStanding.kept_within(at, age)
         if kept != null { return .Ok(kept!) }
-        let busy = asking()
-        while busy.get() { sleep(ms(20)) }
-        let again = RemoteStanding.kept_within(at, age)
-        if again != null { return .Ok(again!) }
-        busy.set(true)
-        let said = match RemoteStanding.asked() {
-            .Ok(s) -> s,
-            .Err(why) -> {
-                busy.set(false)
-                return .Err(why)
+        in_turn(
+            asking(),
+            () -> {
+                let again = RemoteStanding.kept_within(at, age)
+                if again != null { return .Ok(again!) }
+                let said = RemoteStanding.asked()?
+                let _ = kept_or_told(at, "${wall_secs()}\n${said}")
+                RemoteStanding.read(said)
             },
-        }
-        let _ = kept_or_told(at, "${wall_secs()}\n${said}")
-        busy.set(false)
-        RemoteStanding.read(said)
+        )
     }
 
     /// What was kept at `at`, where it was said less than `age` seconds ago and still reads.
@@ -217,21 +213,16 @@ fn warm_runs_within(age: int) -> Result<List<WarmRun>, string> {
     let at = runs_file()?
     let kept = warm_runs_kept(at, age)
     if kept != null { return .Ok(kept!) }
-    let busy = runs_asking()
-    while busy.get() { sleep(ms(20)) }
-    let again = warm_runs_kept(at, age)
-    if again != null { return .Ok(again!) }
-    busy.set(true)
-    let said = match warm_runs_asked() {
-        .Ok(s) -> s,
-        .Err(why) -> {
-            busy.set(false)
-            return .Err(why)
+    in_turn(
+        runs_asking(),
+        () -> {
+            let again = warm_runs_kept(at, age)
+            if again != null { return .Ok(again!) }
+            let said = warm_runs_asked()?
+            let _ = kept_or_told(at, "${wall_secs()}\n${said}")
+            .Ok(warm_runs_from(said))
         },
-    }
-    let _ = kept_or_told(at, "${wall_secs()}\n${said}")
-    busy.set(false)
-    return .Ok(warm_runs_from(said))
+    )
 }
 
 /// What was kept at `at`, where it was said less than `age` seconds ago and still reads.
@@ -319,28 +310,28 @@ impl RemoteName {
 
     /// The `warm-runner` commit fetched once per start this driver was told about, never once per worker asking.
     fn fetched_start(root: string, starts: RemoteCommit) -> Result<string, string> {
-        let busy = start_fetch_busy()
-        let fetched = start_fetched()
-        let mark = "${starts.of} "
-        while true {
-            while busy.get() { sleep(ms(20)) }
-            let said = fetched.get()
-            if said.starts_with(mark) { return .Ok("refs/warm/start") }
-            busy.set(true)
-            let got = match run_of(
-                "git",
-                ["-C", root, "fetch", "-q", "origin", "+refs/heads/${HOST_BRANCH}:refs/warm/start"],
-            ) { .Ok(c) -> printed(c), .Err(why) -> .Err(why) }
-            busy.set(false)
-            match got {
-                .Ok(_) -> {
-                    fetched.set("${mark}1")
-                    return .Ok("refs/warm/start")
-                },
-                .Err(why) -> { return .Err(why) },
-            }
-        }
-        .Ok("refs/warm/start")
+        in_turn(
+            start_fetch_busy(),
+            () -> {
+                if start_fetched().get() != starts.of {
+                    let _ = printed(
+                        run_of(
+                            "git",
+                            [
+                                "-C",
+                                root,
+                                "fetch",
+                                "-q",
+                                "origin",
+                                "+refs/heads/${HOST_BRANCH}:refs/warm/start",
+                            ],
+                        )?,
+                    )?
+                    start_fetched().set(starts.of)
+                }
+                .Ok("refs/warm/start")
+            },
+        )
     }
 
     /// Its ref taken away, and whether it was asked to be: every warm run GitHub has for this name is cancelled first, so no job

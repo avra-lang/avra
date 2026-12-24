@@ -80,7 +80,7 @@ use commands.affected.{owed_since}
 use commands.owed_lists.{owed_at, owed_growth}
 use commands.steps.{git_told, printed, run_of, told, tree_over, tree_root}
 use remote.ahead.{LineAhead}
-use remote.asked.{RemoteAsked, RemoteQuiet}
+use remote.asked.{RemoteAsked, RemoteQuiet, beating}
 use remote.dealing.{RemoteLine, twice_told}
 use remote.github.{RemoteName, RemoteStanding}
 use remote.hand.{LLVM_TOLD}
@@ -940,7 +940,7 @@ fn row_proven(
         causes_between(".", base, "HEAD")?,
     )
     .Ok(
-        "${[suites.said, code_told(kept?.other_code()), beside].filter(!it.is_empty()).join("; ")}${again}",
+        "${[suites.said, code_told(kept?.other_code()), kept?.widest_told() ?? "", beside].filter(!it.is_empty()).join("; ")}${again}",
     )
 }
 
@@ -1239,15 +1239,17 @@ type LandProofAt = {
     next: Cell<string> = Cell.new("")
 }
 
-/// A half of a proof: what it is called, the runner it stood still on, and the one it ran on last.
+/// A half of a proof: what it is called, the runner it stood still on, and the one it ended on.
 export type LandHalf = { called: string, stilled: RemoteName?, on: RemoteName? }
 
 impl LandHalf {
-    /// Where it went after it stood still.
-    fn went() -> string { if self.on == null || self.on == self.stilled { "no other runner took it" } else { "was begun again on ${self.on!.of}" } }
+    /// Where it ended after it stood still.
+    fn went() -> string {
+        if self.on == null || self.on == self.stilled { "ended there all the same" } else { "the one begun beside it on ${self.on!.of} ended first" }
+    }
 }
 
-/// What a landing's last words say of the `halves` that stood still and were begun again, each on a line of its own; empty where none was.
+/// What a landing's last words say of the `halves` that stood still and were begun beside, each on a line of its own; empty where none was.
 export fn begun_again(halves: List<LandHalf>) -> string {
     ["\n  ${h.called} STOOD STILL on ${h.stilled!.of} and ${h.went()}" for h in halves if h.stilled != null]
         .join("")
@@ -1292,8 +1294,8 @@ fn proof_run(
     at: LandProofAt,
     holds: fn(),
 ) -> int {
-    match compiler_proof_run(tip, dry, kept, at) {
-        .Ok(_) -> holds(),
+    match compiler_proof_run(tip, dry, kept, at, holds) {
+        .Ok(_) -> {},
         .Err(why) -> {
             refused.set(why)
             next_kept(at.empty.get(), at.next.get(), 0)
@@ -1307,8 +1309,9 @@ fn proof_run(
 /// the same; on the other built over nothing until it makes itself, and that and all it answered held to what the first comes
 /// to. A few specs are judged by it on a third while the two still build. Where one of the two refuses, the others are stopped.
 /// What it came to stands on the second until the trunk does at `tip`, when it is put (`commands/land_put.av`). Sources proven
-/// before are not proven again while that still stands there, or the pool answers the very compiler it came to.
-fn compiler_proof_run(tip: string, dry: bool, kept: LandKept?, at: LandProofAt) -> Result<
+/// before are not proven again while that still stands there, or the pool answers the very compiler it came to. `holds` is done as
+/// soon as the compiler holds: whether the seed it writes links is asked on the first runner meanwhile, and refuses too.
+fn compiler_proof_run(tip: string, dry: bool, kept: LandKept?, at: LandProofAt, holds: fn()) -> Result<
     bool,
     string,
 > {
@@ -1320,7 +1323,10 @@ fn compiler_proof_run(tip: string, dry: bool, kept: LandKept?, at: LandProofAt) 
         (held) -> answers_proven(held, key),
     )
     if before.said() != "" { println("    the compiler's proof: ${before.said()}") }
-    if before.stands() { return .Ok(true) }
+    if before.stands() {
+        holds()
+        return .Ok(true)
+    }
     let line = proof_line(tip, dry)
     let first = kept_line(tip)
     proof_cleared(".")?
@@ -1338,20 +1344,24 @@ fn compiler_proof_run(tip: string, dry: bool, kept: LandKept?, at: LandProofAt) 
         at: at,
         readied: (runner, token) -> first_made(runner, token, tip),
     }
-    let over_kept = over(first, at.kept) with { quiet: RemoteQuiet { called: KEPT_HALF }, stilled: at.kept_stilled }
-    let over_nothing = over(line, at.empty) with { quiet: RemoteQuiet { called: EMPTY_HALF }, stilled: at.empty_stilled, readied: (runner, token) -> {
+    let over_kept = over(beating(first, KEPT_HALF), at.kept) with { quiet: RemoteQuiet { called: KEPT_HALF }, stilled: at.kept_stilled }
+    let over_nothing = over(beating(line, EMPTY_HALF), at.empty) with { quiet: RemoteQuiet { called: EMPTY_HALF }, stilled: at.empty_stilled, readied: (runner, token) -> {
         next_kept(runner.name, at.next.get(), COMING_S)
         first_made(runner, token, tip)
     } }
     let handing = spawn handed_over(over_kept, over_nothing, proof_key_of(tip))
-    let over_judged = over(beside_line(tip), Cell.new(null)) with { room: RemoteRoom.Helper, readied: (runner, _token) -> handed_to(runner.name, at.kept.get(), made_key_of(tip)) }
+    let over_judged = over(beside_line(tip), Cell.new(null)) with { room: RemoteRoom.Helper, readied: (runner, _token) -> {
+        // the one that stood as this was asked for may be gone since, and with it what it kept
+        if !stands_first(over_kept, over_nothing, made_key_of(tip)) { fail "the build over nothing ended before a first compiler stood" }
+        handed_to(runner.name, holder_of(over_kept, made_key_of(tip)), made_key_of(tip))
+    } }
     let judging = spawn judged_beside(over_judged, over_kept, over_nothing, tip)
-    let sooner = spawn first_handed(over_kept, over_nothing, tip)
+    let sooner = spawn first_handed(over_kept, over_nothing, made_key_of(tip))
     let status = over_nothing.ran().of
     let whole = over_kept.done.get()
-    // nothing is left to hand to where the build over nothing has refused
-    if !whole { over_kept.stop() }
-    let unhanded = handing.await catch _c -> ""
+    // nothing is left to hand to where the build over nothing has refused, and one that holds was handed what it is held to
+    if status != 0 && !whole { over_kept.stop() }
+    let unhanded = if status == 0 { "" } else { handing.await catch _c -> "" }
     let _ = judging.await catch _c -> false
     let _ = sooner.await catch _c -> ""
     let why = run_refused(
@@ -1366,8 +1376,16 @@ fn compiler_proof_run(tip: string, dry: bool, kept: LandKept?, at: LandProofAt) 
     let held = kept?.peaks_from(".") ?? ""
     if !held.is_empty() { println("    the compiler's memory: ${held}") }
     kept?.made_from(".")
-    let on = at.empty.get()
-    if on == null { return .Ok(true) }
+    kept?.widest_from(".")
+    proof_left(kept, at.empty.get(), key, tip)
+    holds()
+    let seedless = handing.await catch _c -> ""
+    if seedless.is_empty() { .Ok(true) } else { .Err(seedless) }
+}
+
+/// What a proof came to on the runner `on` kept, and put.
+fn proof_left(kept: LandKept?, on: RemoteName?, key: string, tip: string) {
+    if on == null { return }
     let held = LandStore {
         tip: WispCommit(tip),
         on: on!,
@@ -1378,7 +1396,6 @@ fn compiler_proof_run(tip: string, dry: bool, kept: LandKept?, at: LandProofAt) 
     let put = proved_put(on!, key, tip)
     if !put.sum.is_empty() { kept?.stores(held with { sum: put.sum }) }
     if !put.wrong.is_empty() { println("    ${put.wrong}") }
-    .Ok(true)
 }
 
 /// The compiler the proof of `tip` came to on the runner `on` put into the pool as `key`'s, whatever becomes of the landing: every
@@ -1389,10 +1406,12 @@ fn proved_put(on: RemoteName, key: string, tip: string) -> OwnPut {
 }
 
 /// The compiler that makes itself over what is kept, and the graph of its build, handed as `key` from the runner `from` made them on
-/// to whichever has the build over `nothing`, for as long as that runs: why there is nothing to hand, `nothing` stopped for it;
-/// empty where it went.
+/// to whichever has the build over `nothing` as soon as it keeps them, for as long as that runs: why there is nothing to hand, `nothing`
+/// stopped for it, or that the seed which that compiler writes does not link; empty where neither is so.
 fn handed_over(from: RemoteAsked, nothing: RemoteAsked, key: string) -> string {
+    let handing = spawn first_handed(from, nothing, key)
     let status = from.ran().of
+    if status == UNLINKED { return "the seed the compiler writes does not link, or does not run: `wisp2 seed --links`, whose words are above; the trunk is unchanged" }
     let why = run_refused(
         "the compiler's proof",
         status,
@@ -1403,7 +1422,7 @@ fn handed_over(from: RemoteAsked, nothing: RemoteAsked, key: string) -> string {
         nothing.stop()
         return why
     }
-    let lost = handed_while(from, nothing, key)
+    let lost = handing.await catch _c -> ""
     if lost.is_empty() { return "" }
     nothing.stop()
     "the compiler's proof could not be held together: ${lost}"
@@ -1412,15 +1431,14 @@ fn handed_over(from: RemoteAsked, nothing: RemoteAsked, key: string) -> string {
 /// What `from` keeps as `key` handed to whichever runner has the build over `nothing`, for as long as that runs: why it could not
 /// be, after `HANDED_TRIES`; empty where it went.
 fn handed_while(from: RemoteAsked, nothing: RemoteAsked, key: string) -> string {
-    mut had: RemoteName? = null
+    mut had: List<RemoteName> = []
     mut tries = 0
-    // a runner that is replaced has nothing of it, so whichever runs it now is asked for anew
+    // a runner that is replaced or begun beside has nothing of it, so each that runs it now is asked for
     while !nothing.done.get() {
-        let on = nothing.at.get()
-        if on != null && on != had {
-            match handed_to(on!, from.at.get(), key) {
+        for on in nothing.on_now().filter((n) -> !had.contains(n)) {
+            match handed_to(on, holder_of(from, key), key) {
                 .Ok(_) -> {
-                    had = on
+                    had = had.concat([on])
                     tries = 0
                 },
                 .Err(said) -> {
@@ -1435,15 +1453,14 @@ fn handed_while(from: RemoteAsked, nothing: RemoteAsked, key: string) -> string 
     ""
 }
 
-/// The first compiler `from` makes handed to the build over `nothing` as soon as it stands: where it is another file than the one
-/// that build began with, that begins again by it (`over_nothing_line`). Why it could not be, which refuses nothing.
-fn first_handed(from: RemoteAsked, nothing: RemoteAsked, tip: string) -> string {
-    if stands_first(from, nothing, tip) { handed_while(from, nothing, made_key_of(tip)) } else { "" }
-}
+/// What `from` is to keep as `key` handed to the build over `nothing` as soon as it stands: why it could not be. The first compiler `from`
+/// makes goes so, which refuses nothing: where it is another file than the one that build began with, that begins again by it
+/// (`over_nothing_line`).
+fn first_handed(from: RemoteAsked, nothing: RemoteAsked, key: string) -> string { if stands_first(from, nothing, key) { handed_while(from, nothing, key) } else { "" } }
 
-/// Whether the first compiler `from` makes stood, waited for as long as the build over `nothing` runs.
-fn stands_first(from: RemoteAsked, nothing: RemoteAsked, tip: string) -> bool {
-    while !keeps(from, made_key_of(tip)) {
+/// Whether what `from` is to keep as `key` stood, waited for as long as the build over `nothing` runs.
+fn stands_first(from: RemoteAsked, nothing: RemoteAsked, key: string) -> bool {
+    while holder_of(from, key) == null {
         if nothing.done.get() { return false }
         sleep(secs(3))
     }
@@ -1454,7 +1471,7 @@ fn stands_first(from: RemoteAsked, nothing: RemoteAsked, tip: string) -> bool {
 /// compiler handed to the build over `nothing`, which judges them itself where it comes to another or hears of none in time:
 /// whether they were. Ended with that build, however far it came.
 fn judged_beside(beside: RemoteAsked, from: RemoteAsked, nothing: RemoteAsked, tip: string) -> bool {
-    if !stands_first(from, nothing, tip) { return false }
+    if !stands_first(from, nothing, made_key_of(tip)) { return false }
     let watching = spawn ended_with(beside, nothing)
     let status = beside.ran().of
     watching.cancel()
@@ -1468,11 +1485,11 @@ fn judged_beside(beside: RemoteAsked, from: RemoteAsked, nothing: RemoteAsked, t
     handed_while(beside, nothing, judged_key_of(tip)).is_empty()
 }
 
-/// Whether the runner `asked` is on keeps the compiler `key`.
-fn keeps(asked: RemoteAsked, key: string) -> bool {
-    let on? = asked.at.get() else { return false }
-    let runner = Runner.named(on) catch _why -> { return false }
-    runner.store_has(key)
+/// The runner of those `asked` is on that keeps the compiler `key`; none where none does.
+fn holder_of(asked: RemoteAsked, key: string) -> RemoteName? {
+    asked
+        .on_now()
+        .find((n) -> match Runner.named(n) { .Ok(r) -> r.store_has(key), .Err(_) -> false })
 }
 
 /// `beside` stopped once `nothing` has ended.
@@ -1551,13 +1568,17 @@ const JUDGES_BESIDE = "build/judged/avra3"
 /// Where the first compiler made over what is kept lies on the runner that builds over nothing, once that begins again by it.
 const BEGINS_AGAIN = "build/again/avra3"
 
+/// How the half of a proof over what is kept ends where only the seed its compiler writes does not link.
+const UNLINKED = 44
+
 /// What builds the composed tree's compiler over what is kept until it makes itself, and keeps that one and the graph of its build
-/// to be handed to the runner that builds over nothing. The first it makes is kept to be handed on while the next is built.
+/// to be handed to the runner that builds over nothing. The first it makes is kept to be handed on while the next is built. Once that is
+/// done, whether the seed that compiler writes links, over the store it has just filled: `UNLINKED` where it does not.
 export fn kept_line(tip: string) -> string {
     // one an earlier proof left there is not taken for this one's
     let first = "find build/proved -delete 2>/dev/null; ( until [ -x ${FIRST_MADE} ]; do sleep 1; done; ${kept_put(made_key_of(tip), FIRST_MADE)} ) & w=\$!"
     let proven = "./wisp2 prove kept --compiler ${landing_own(tip)}/avra3 --hands \"\$d\" && { ${kept_put(proof_key_of(tip), "\$d/avra3", "\$d/engine3")}; }"
-    "export ${BUILD_CEILING}; ${COMPILERS_SHARED} || exit 1; d=\"\$TMPDIR/handed\"; ${first}; ${proven}; e=\$?; if [ \$e -eq 0 ]; then wait \$w; else kill \$w 2>/dev/null; fi; exit \$e"
+    "export ${BUILD_CEILING}; ${COMPILERS_SHARED} || exit 1; d=\"\$TMPDIR/handed\"; ${first}; ${proven}; e=\$?; if [ \$e -eq 0 ]; then wait \$w; ${clocked("the seed it writes linked, and", "./wisp2 seed --links --compiler \"\$d/avra3\"")} || e=${UNLINKED}; else kill \$w 2>/dev/null; fi; exit \$e"
 }
 
 /// What judges the specs of a proof by the first compiler made over what is kept, as that is handed here, over this runner's own

@@ -58,9 +58,10 @@ export type RemoteAsked = {
     // the token its place there is held by
     held: Cell<RemoteToken> = Cell.new(RemoteToken("")),
     avoid: Cell<List<RemoteName>> = Cell.new([]),
-    // what is done where it says nothing, and the runner it was ended on for that
+    // what is done where it says nothing, the runner it stood still on, and the two it is run as where another may be begun beside it
     quiet: RemoteQuiet? = null,
     stilled: Cell<RemoteName?> = Cell.new(null),
+    racing: Cell<List<RemoteAsked>> = Cell.new([]),
     // what has to stand on a runner before the line runs there, asked of each this gets, its place held by the token: false where
     // that runner is gone
     readied: fn(Runner, RemoteToken) -> Result<bool, string> = (_runner, _token) -> .Ok(true),
@@ -100,27 +101,41 @@ export fn end_on(runner: RemoteName, finished: RemoteExit, err: string) -> Resul
     .Ok(finished)
 }
 
-/// What is done of a run that says nothing: `called` so in the words, and told after `told_s` seconds; stopped after `again_s`, once, and
-/// begun again on another runner.
-export type RemoteQuiet = { called: string, told_s: int = 300, again_s: int = 480 }
+/// What is done of a run that says nothing: `called` so in the words, and told after `told_s` seconds; begun beside on another runner, once,
+/// after `beside_s`. Its line is a `beating` one, so what works is heard, and what is not heard for three beats stands still.
+export type RemoteQuiet = { called: string, told_s: int = 150, beside_s: int = 240 }
 
-export enum QuietNext { Nothing, Told, Again }
+/// How often a line that is `beating` is looked at, in seconds, and how much processor time since the last look is work.
+const BEAT_S = 60
+const BEAT_WORKED_S = 5
 
-/// What is due of one quiet for `quiet_s` seconds, `told` already or not, `again` where it was begun again before.
-export fn quiet_next(rule: RemoteQuiet, quiet_s: int, told: bool, again: bool) -> QuietNext {
-    if quiet_s >= rule.again_s && !again { return .Again }
+/// The processor time in seconds that all a run began has spent, as shell words: the system counts it of the run's own group.
+const SPENT = "sed -n 's/^usage_usec \([0-9]*\)[0-9]\{6\}\$/\1/p' \"/sys/fs/cgroup\$(cut -d: -f3 /proc/self/cgroup 2>/dev/null)/cpu.stat\" 2>/dev/null"
+
+/// `line`, which says every `every_s` seconds that what is `called` so is still at work and what processor time it has `spent` so far, where
+/// that moved: one that computes says so though its builds say nothing, and one that stands still says nothing. Where the time does not read it says that.
+export fn beating(line: string, called: string, every_s: int = BEAT_S, spent: string = SPENT) -> string {
+    let beat = "if [ -z \"\$n\" ]; then echo \"    ${called} is there still; its processor time does not read\"; elif [ \$((n - \${was:-0})) -ge ${BEAT_WORKED_S} ]; then echo \"    ${called} is still at work, \$n s of processor so far\"; fi"
+    // nothing the beat began holds the line's own streams once that ended
+    "{ was=\$(${spent}); while sleep ${every_s} > /dev/null 2>&1; do n=\$(${spent}); ${beat}; was=\$n; done; } & beat=\$!; trap 'kill \$beat 2>/dev/null' EXIT; ${line}"
+}
+
+enum QuietNext { Nothing, Told, Beside }
+
+/// What is due of one quiet for `quiet_s` seconds, `told` already or not.
+fn quiet_next(rule: RemoteQuiet, quiet_s: int, told: bool) -> QuietNext {
+    if quiet_s >= rule.beside_s { return .Beside }
     if quiet_s >= rule.told_s && !told { .Told } else { .Nothing }
 }
 
 /// How often a run is looked at for a word.
 const QUIET_LOOKED = ms(1000)
 
-/// The run on `runner` watched by `rule`, `said` how much it said so far, until it is cancelled: true once it is to be begun again.
+/// The run on the runner `on` says watched by `rule`, `said` how much it said so far, until it is cancelled: true once it stands still.
 export fn quiet_watched(
     rule: RemoteQuiet,
-    runner: RemoteName,
+    on: fn() -> RemoteName?,
     said: fn() -> int,
-    again: bool,
     tell: fn(string) -> void,
     looked: Duration = QUIET_LOOKED,
 ) -> bool {
@@ -136,15 +151,18 @@ export fn quiet_watched(
             told = false
         }
         let quiet_s = (now_ns() - since) / 1000000000
-        match quiet_next(rule, quiet_s, told, again) {
+        let runner = on()?.of ?? "no runner"
+        match quiet_next(rule, quiet_s, told) {
             .Nothing -> {},
             .Told -> {
                 told = true
-                tell("${rule.called} on ${runner.of} has said nothing for ${quiet_s} s")
-            },
-            .Again -> {
                 tell(
-                    "${rule.called} on ${runner.of} has said nothing for ${quiet_s} s: it is ended there and begun again on another runner",
+                    "${rule.called} on ${runner} has neither worked nor said anything for ${quiet_s} s",
+                )
+            },
+            .Beside -> {
+                tell(
+                    "${rule.called} on ${runner} has neither worked nor said anything for ${quiet_s} s: it is begun beside on another runner, and the first to end counts",
                 )
                 return true
             },
@@ -153,29 +171,114 @@ export fn quiet_watched(
     false
 }
 
+/// How a run that may stand on two runners ended: its end, and whether that is of the one begun `beside` the first.
+export type RemoteSooner = { end: Result<RemoteExit, string>, beside: bool }
+
+impl RemoteSooner {
+    /// Whether it came to a status of its own.
+    fn is_ended() -> bool { match self.end { .Ok(_) -> true, .Err(_) -> false } }
+}
+
+/// How long the one that is let go is waited for.
+const LET_GO_WITHIN = secs(20)
+
+/// The end of `first`, or of the same run begun `beside` it once `still` says that the first stands still: of the one that comes to a status of
+/// its own first, and the other is `let_go`, told whether that is the one beside. Where neither comes to one, that of the first.
+export fn sooner(
+    first: fn() -> Result<RemoteExit, string>,
+    still: fn() -> bool,
+    beside: fn() -> Result<RemoteExit, string>,
+    let_go: fn(bool) -> void,
+) -> RemoteSooner {
+    let ends: Cell<List<RemoteSooner>> = Cell.new([])
+    let two = Cell.new(false)
+    let one = spawn ended_into(ends, first, false)
+    let other = spawn begun_beside(ends, still, two, beside)
+    while sooner_of(ends.get(), two.get()) == null { sleep(ms(100)) }
+    let got = sooner_of(ends.get(), two.get())!
+    if !two.get() { other.cancel() }
+    let_go(!got.beside)
+    let _ = within LET_GO_WITHIN { [t.await catch _c -> false for t in [one, other]] }
+    one.cancel()
+    other.cancel()
+    got
+}
+
+/// Which of the `ends` of a run on one runner, or on `two`, is its end; none where that is still to come.
+fn sooner_of(ends: List<RemoteSooner>, two: bool) -> RemoteSooner? {
+    let held = ends.find(it.is_ended())
+    if held != null || ends.length < (if two { 2 } else { 1 }) { held } else { ends.find(!it.beside) }
+}
+
+/// The end of `run` kept among `ends`.
+fn ended_into(ends: Cell<List<RemoteSooner>>, run: fn() -> Result<RemoteExit, string>, beside: bool) -> bool {
+    let end = run()
+    ends.push(RemoteSooner { end: end, beside: beside })
+    true
+}
+
+/// The end of `beside` kept among `ends` once `still` says it is to be begun, which `two` says from then on.
+fn begun_beside(
+    ends: Cell<List<RemoteSooner>>,
+    still: fn() -> bool,
+    two: Cell<bool>,
+    beside: fn() -> Result<RemoteExit, string>,
+) -> bool {
+    if !still() { return false }
+    two.set(true)
+    ended_into(ends, beside, true)
+}
+
 impl RemoteAsked {
-    /// The run `job` ended where it stands still for as long as `quiet` allows, once: whether it was.
-    fn unstilled(job: RemoteJob) -> bool {
-        let rule? = self.quiet else { return false }
-        let said = () -> [(text_at(joined_path(job.log, f)) ?? "").length for f in ["out", "err"]]
-            .sum() ?? 0
-        if !quiet_watched(
-            rule,
-            job.runner.name,
-            said,
-            self.stilled.get() != null,
-            (words) -> println("    ${words}"),
-        ) { return false }
-        self.stilled.set(job.runner.name)
-        self.avoid.push(job.runner.name)
-        job.cancelled()
+    /// The runners it is on now.
+    fn on_now() -> List<RemoteName> {
+        let racing = self.racing.get()
+        [on! for r in if racing.is_empty() { [self] } else { racing } for on in [r.at.get()] if on != null]
+    }
+
+    /// Whether it stands still by `rule`, waited for until it does. Where it has no run under way it is not silent.
+    fn stands_still(rule: RemoteQuiet) -> bool {
+        let said = () -> {
+            let job? = self.now.get() else { return now_ns() }
+            [(text_at(joined_path(job.log, f)) ?? "").length for f in ["out", "err"]].sum() ?? 0
+        }
+        if !quiet_watched(rule, () -> self.at.get(), said, (words) -> println("    ${words}")) { return false }
+        let on = self.at.get()
+        self.stilled.set(on)
+        if on != null { self.avoid.push(on!) }
         true
+    }
+
+    /// Its end; where it is watched and stands still, that of the first to end of it and the same run on another runner, whose place it then has.
+    fn raced() -> Result<RemoteExit, string> {
+        let rule? = self.quiet else { return self.ended() }
+        let one = self with { stopped: Cell.new(false), racing: Cell.new([]) }
+        let other = self with { stopped: Cell.new(false), racing: Cell.new([]), now: Cell.new(null), at: Cell.new(null), held: Cell.new(RemoteToken("")), error: Cell.new("") }
+        self.racing.set([one, other])
+        let got = sooner(
+            () -> one.ended(),
+            () -> one.stands_still(rule),
+            () -> {
+                let end = other.ended()
+                if end is .Err(why) { println("    the one begun beside ${rule.called} came to nothing: ${why}") }
+                end
+            },
+            (beside) -> { (if beside { other } else { one }).stop() },
+        )
+        self.racing.set([])
+        if got.beside {
+            self.at.set(other.at.get())
+            self.held.set(other.held.get())
+            self.now.set(other.now.get())
+            self.error.set(other.error.get())
+        }
+        got.end
     }
 
     /// The line run, its words here as it says them: its own status.
     fn ran() -> RemoteExit {
         let listening = spawn self.interrupted()
-        let end = self.ended() catch why -> {
+        let end = self.raced() catch why -> {
             self.error.set(why)
             if self.verbose { eprintln("remote: ${why}") }
             UNREACHED
@@ -201,6 +304,9 @@ impl RemoteAsked {
     /// It ended from here: its run stopped where one stands, and none begun after.
     fn stop() {
         self.stopped.set(true)
+        let racing = self.racing.get()
+        for r in racing { r.stop() }
+        if !racing.is_empty() { return }
         let job? = self.now.get() else { return }
         job.cancelled()
         job.runner.left(job.lane.id, self.held.get())
@@ -231,6 +337,7 @@ impl RemoteAsked {
     fn begun(lane: RemoteLane, given: string, commit: WispCommit?) -> Result<RemoteExit?, string> {
         if self.stopped.get() { return .Ok(STOPPED) }
         self.at.set(null)
+        self.now.set(null)
         let seeker = RemoteSeeker {
             lane: lane,
             room: self.room,
@@ -260,17 +367,7 @@ impl RemoteAsked {
         let making = spawn job.made()
         let ears = if self.verbose { RemoteEars.Here } else { RemoteEars.Log }
         let started = now_ns()
-        let was = self.stilled.get()
-        let watching = spawn self.unstilled(job)
-        let ran = job.ran(".", self.line, self.room, ears)
-        watching.cancel()
-        let _ = watching.await catch _c -> false
-        if self.stilled.get() != was {
-            making.cancel()
-            runner.left(lane.id, seeker.token)
-            return .Ok(null)
-        }
-        let end = ran?
+        let end = job.ran(".", self.line, self.room, ears)?
         if self.verbose { runner.said("start ${tenths(now_ns() - started)}") }
         if self.stopped.get() {
             making.cancel()

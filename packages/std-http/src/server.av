@@ -87,7 +87,7 @@ use http.{
     within_length,
     completes,
 }
-use wire.{Transport, WireError, Secure, plainly, wire_timely}
+use wire.{Transport, WireError, Secure, let_go, plainly, said_all, wire_timely}
 use route.{Route, RouteFault, Routes, compiled, dispatch, gathered, route_faults, told}
 use h2.{H2Conn, H2Error, Exchange, Arrived, h2_server, preface}
 use h2_serve.{Pour, request_of, answered_on, refused_on, scheme_of, stream_body, handed_on}
@@ -336,7 +336,7 @@ impl Server {
     fn stop() {
         if !self.drain.asked.get() { self.drain.ends.set(now_ms() + self.timing.drain.ms()) }
         self.drain.asked.set(true)
-        let _ = self.listener.close()
+        self.listener.dropped()
         for fd, parked in self.drain.reading.get() { if parked { Conn { fd: fd }.interrupt() } }
         for b in self.drain.bells.get() { b?.rouse() }
         if self.group.get() != 0 { avra_cores_stop(self.group.get()) }
@@ -418,7 +418,7 @@ impl Server {
     /// none when a TLS connection never completed its handshake.
     fn conversation(c: Conn, app: A) -> int {
         let w? = self.transport(c) else { return c.fd }
-        defer { let _ = within secs(5) { w.wire_close() } }
+        defer let_go(w)
         mut serving = Serving {
             app: app,
             handle: self.handle,
@@ -435,7 +435,7 @@ impl Server {
     fn transport(c: Conn) -> dyn Transport? {
         let opener? = self.tls else { return plainly(c) }
         if self.shaking.get() >= self.timing.handshakes {
-            let _ = c.close()
+            c.dropped()
             return null
         }
         self.shaking.set(self.shaking.get() + 1)
@@ -684,13 +684,13 @@ impl Serving {
 
     /// The write side shut after the last byte, the socket closed.
     fn parted(l: Link) -> int {
-        let _ = l.conn.wire_shutdown()
+        said_all(l.conn)
         self.dropped(l)
     }
 
     /// The link's socket closed.
     fn dropped(l: Link) -> int {
-        let _ = l.conn.wire_close()
+        let_go(l.conn)
         l.conn.wire_fd()
     }
 
@@ -818,7 +818,8 @@ impl Serving {
         let parting = self.talked(l, t, inbox, b, answering)
         unpoured(t.pours)
         cut_lines(t.lines, b)
-        let _ = l.conn.wire_unheard()
+        // A connection closed already has no reader to wake.
+        let _ = l.conn.wire_unheard() catch _ -> l.conn.wire_fd()
         let _ = reader.await
         self.drain.unfiled(place)
         if parting { self.parted(l) } else { self.dropped(l) }
@@ -936,18 +937,18 @@ impl Serving {
     /// deadline — each cut to what a stop's drain has left.
     fn bell_waited(t: Talk, b: Bell, seen: int) -> bool {
         if t.pours.any((p) -> t.h.hungry(p.id)) {
-            let _ = b.waited(ms(0))
+            b.rested(ms(0))
             return true
         }
         let stall = self.stall_left(t)
         if !t.lines.is_empty() {
-            let _ = b.waited_since(seen, self.drain.bounding(stall))
+            b.rested(self.drain.bounding(stall), seen: seen)
             return true
         }
         let deadline = if t.h.streams.is_empty() { self.timing.idle } else { self.timing.body }
         let silence = deadline.ms() - (now_ms() - t.heard)
         if silence <= 0 { return false }
-        let _ = b.waited_since(seen, ms(self.drain.clipped(least(stall?.ms() ?? silence, silence))))
+        b.rested(ms(self.drain.clipped(least(stall?.ms() ?? silence, silence))), seen: seen)
         true
     }
 
@@ -1104,7 +1105,7 @@ const inbox_room: int = 262144
 fn read_beside(c: dyn Transport, inbox: Cell<Inbox>, b: Bell) -> int {
     while !inbox.get().closed && inbox.get().failed == null {
         if inbox.get().got.length >= inbox_room {
-            let _ = b.waited(null)
+            b.rested(null)
         } else {
             let r = c.wire_read(read_size())
             inbox.set(heard_into(inbox.get(), r))
@@ -1153,12 +1154,12 @@ fn cut_lines(lines: List<Line>, b: Bell) {
 /// octets answers the peer with a reset, and a reset may destroy the
 /// GOAWAY before the peer reads it.
 fn lingered(l: Link, inbox: Cell<Inbox>, b: Bell, linger: int) {
-    let _ = l.conn.wire_shutdown()
+    said_all(l.conn)
     let until = now_ms() + linger
     while !inbox.get().closed && inbox.get().failed == null && now_ms() < until {
         inbox.set(inbox.get() with { got: no_bytes })
         b.rouse()
-        let _ = b.waited(ms(until - now_ms()))
+        b.rested(ms(until - now_ms()))
     }
 }
 

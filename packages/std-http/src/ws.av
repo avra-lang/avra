@@ -20,7 +20,7 @@
 use @std.http_message.message.{Header, Method}
 use @std.errors.{Error}
 use @std.net.{NetError, connect, entropy32}
-use wire.{Transport, WireError, plainly, wire_timely}
+use wire.{Transport, WireError, let_go, plainly, said_all, wire_timely}
 use @std.time.{Duration, secs}
 use frame.{Limits, Reply, framed_reply, limits}
 use http.{Request, Response, Upgrade, text, read_size, lists_token}
@@ -263,7 +263,8 @@ impl Socket {
     fn close(code: int, reason: string, patience: Duration) -> Result<int, WsError> {
         if self.state.get().sent_close { return .Err(.Closed) }
         if !sendable_code(code) || reason.bytes().length > 123 { return .Err(.Protocol(protocol_error())) }
-        let _ = self.said_close(code, reason)
+        // A close that could not be sent is told by the wait for its answer.
+        let _ = self.said_close(code, reason) catch _ -> 0
         let answer: Result<int, WsError> = match within patience { self.awaited_close() } {
             .Ok(r) -> r,
             .Err(_) -> .Err(.TimedOut),
@@ -364,7 +365,7 @@ impl Socket {
         let m? = close_read(p) else { return .Err(self.broken(close_fault(p))) }
         self.state.set(self.state.get() with { got_close: true })
         let echo = if p.is_empty() { p } else { p.slice(0, 2) }
-        let _ = self.sent_close_payload(echo)
+        let _ = self.sent_close_payload(echo) catch _ -> 0
         self.ended()
         .Ok(m)
     }
@@ -372,7 +373,7 @@ impl Socket {
     /// A law broken: its close code sent, the connection ended, and the
     /// code as the error.
     fn broken(code: int) -> WsError {
-        let _ = self.said_close(code, "")
+        let _ = self.said_close(code, "") catch _ -> 0
         self.ended()
         .Protocol(code)
     }
@@ -414,9 +415,9 @@ impl Socket {
     /// gives the server a moment to close before it closes too.
     fn ended() {
         self.state.set(self.state.get() with { buf: "".bytes(), pending: null })
-        let _ = self.conn.wire_shutdown()
-        if self.side is .Client { let _ = within secs(2) { drained(self.conn) } }
-        let _ = self.conn.wire_close()
+        said_all(self.conn)
+        if self.side is .Client { let _ = within secs(2) { drained(self.conn) } catch _ -> false }
+        let_go(self.conn)
     }
 }
 
@@ -523,7 +524,7 @@ export fn opened_over(
     timeout: Duration,
     lim: WsLimits,
 ) -> Result<Socket, WsError> {
-    errdefer { let _ = within secs(5) { w.wire_close() } }
+    errdefer let_go(w)
     let key = base64(
         (mask_key()?).concat(mask_key()?).concat(mask_key()?).concat(mask_key()?).bytes()!,
     )

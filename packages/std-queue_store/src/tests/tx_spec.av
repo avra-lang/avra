@@ -34,7 +34,7 @@ fn shown(r: Result<string, HomeError>) -> string {
         .Ok(told) -> told,
         .Err(why) -> match why {
             .Refused(w) -> "refused: ${w}",
-            .Unreachable(_) -> "unreachable",
+            .Unreachable(_, w) -> "unreachable: ${w}",
             .TooBig(_, _) -> "too big",
             .Shape(_) -> "shape",
             .Denied -> "denied",
@@ -127,7 +127,7 @@ fn ends_once() -> Result<string, HomeError> {
 fn begun_as(r: Result<Tx, HomeError>) -> string {
     match r {
         .Ok(_) -> "began",
-        .Err(.Unreachable(_)) -> "unreachable",
+        .Err(.Unreachable(_, w)) -> if w.contains(" holds this connection") { "waited" } else { w },
         .Err(.Refused(_)) -> "refused",
         .Err(_) -> "failed",
     }
@@ -147,6 +147,22 @@ fn waits_its_patience() -> Result<string, HomeError> {
     let after = transaction(db, patience: ms(20))
     let began = match after { .Ok(t) -> t.stands(), .Err(_) -> false }
     "nested ${inner} | another's ${other} | outer stands ${still} | free again ${began}"
+}
+
+/// A send beside another task's transaction, past the connection's busy wait: the words its sender hears.
+fn sent_past_the_wait() -> Result<string, HomeError> {
+    ctx db = homed(Db.memory())?
+    ctx.db.turn.patience.set(20)
+    queue<int> jobs {
+        name: "jobs"
+        durable: stored_with(int_wire(), clock: ticking)
+    }
+    let _ = jobs.home().depth()?
+    let holds = transaction(ctx.db)?
+    let asked = spawn jobs.send(1)
+    let heard = asked.await
+    let _ = holds.rollback()
+    match heard { .Err(.Unreachable(_, w)) -> w, _ -> "no word of who holds it" }
 }
 
 /// A queue first used inside a transaction: on a database whose home
@@ -288,7 +304,13 @@ spec "std/queue_store a send in the caller's transaction" {
             shown(ends_once()) == "a transaction is ended once, by the task that began it: this one was committed, rolled back, or is another task's | undone 0 | users 1 | open false"
         }
         then "one asked for while another task's stands is unreachable past its patience, and a second of its own refused" {
-            shown(waits_its_patience()) == "nested refused | another's unreachable | outer stands true | free again true"
+            shown(waits_its_patience()) == "nested refused | another's waited | outer stands true | free again true"
+        }
+        then "a send past the wait hears which task holds the connection, and what to do" {
+            let heard = shown(sent_past_the_wait())
+            heard.starts_with("task ") &&
+                heard
+                    .contains(" holds this connection, and its transaction did not end in the 20 ms")
         }
     }
     given "a durable queue first used inside a transaction" {

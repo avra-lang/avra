@@ -7,6 +7,11 @@ use folder.{case_begun, group_begun, group_ended, group_folder, group_laid, own_
 use outcome.{Outcome}
 use part.{Part}
 
+extern fn avra_sched_seed(schedule: int)
+extern fn avra_sched_settle() -> int
+extern fn avra_sched_runs_wanted() -> int
+extern fn avra_sched_schedule_at(i: int) -> int
+
 /// How long one case may run, in microseconds: a bound for what never ends, past all a busy machine makes of a slow one.
 const LIMIT: int = 120000000
 
@@ -14,20 +19,57 @@ const LIMIT: int = 120000000
 const SETUP: int = 4 * LIMIT
 
 /// A run: the paths it takes, every one where none is named, and how long one case and one group's setup may run, in
-/// microseconds.
-export type Run = { only: List<List<string>> = [], limit: int = LIMIT, setup: int = SETUP }
+/// microseconds. A case whose tasks had a choice to make runs again in the next order, `orders` in all; with none named, as
+/// many as AVRA_SCHED_RUNS says, and 1 where it says nothing.
+export type Run = { only: List<List<string>> = [], limit: int = LIMIT, setup: int = SETUP, orders: int? = null }
 
-/// A part under way: its path, the child that runs it, and a group's folder.
-type Running = { path: List<string>, child: Child, folder: string? = null }
+/// A part under way: its path, the child that runs it, which of its orders that is, and a group's folder.
+type Running = { part: Part, path: List<string>, child: Child, order: int = 0, first: int? = null, folder: string? = null }
+
+impl Running {
+    /// What it came to, its process ended: a failure in any order but the first says how that order is run again.
+    fn came_to(e: Ended) -> List<Outcome> {
+        let outcomes = outcomes_of(self.path, e)
+        let schedule = avra_sched_schedule_at(self.order)
+        if !(self.part is .Case) || schedule < 1 { return outcomes }
+        [match o.verdict {
+            .Failed(why) -> o with { verdict: Verdict.Failed(why.concat([replayed(schedule)])) },
+            .Held or .Elsewhere -> o,
+        } for o in outcomes]
+    }
+}
 
 impl Run {
     /// What every case under `parts` came to; `at`, the path to them.
     fn all(parts: List<Part>, at: List<string> = []) -> List<Outcome> {
         Child.seats(processes_at_once())
-        let running = [self.started(p, at) for p in parts if self.takes(at.concat([p.name()]))]
-        let ended = [e! for _r in running for e in [Child.next()] if e != null]
-        for at in [r.folder! for r in running if r.folder != null] { group_ended(at) }
-        [o for r in running for o in outcomes_of(r.path, ended.find(it.child.id == r.child.id)!)]
+        let started = [self.started(p, at) for p in parts if self.takes(at.concat([p.name()]))]
+        // what runs, by its child, and what each part came to, by its first child
+        mut running: Map<int, Running> = {}
+        for r in started { running.set(r.child.id, r) }
+        mut came: Map<int, List<Outcome>> = {}
+        while !running.is_empty() {
+            let ended = Child.next()!
+            let r = running.get(ended.child.id)!
+            running.remove(ended.child.id)
+            let outcomes = r.came_to(ended)
+            if self.goes_on(r, outcomes) {
+                let next = self.started(r.part, at, r.order + 1)
+                running.set(next.child.id, next with { first: r.first ?? r.child.id })
+            } else {
+                came.set(r.first ?? r.child.id, outcomes)
+            }
+        }
+        for r in started { if r.folder != null { group_ended(r.folder!) } }
+        [o for r in started for o in came.get(r.child.id) ?? []]
+    }
+
+    /// Whether `r`, which came to `outcomes`, runs again in its next order: a case that held, with a choice to make, and
+    /// orders left. One that made no choice has one order.
+    fn goes_on(r: Running, outcomes: List<Outcome>) -> bool {
+        r.part is .Case &&
+            r.order + 1 < (self.orders ?? avra_sched_runs_wanted()) &&
+            outcomes.all(it.held() && it.choices > 0)
     }
 
     /// Whether the run takes what stands at `path`: what it names, what leads there and what is under it.
@@ -43,17 +85,22 @@ impl Run {
         Child.tell([o.told() for o in self.all(known, at)].join(""))
     }
 
-    fn started(part: Part, at: List<string>) -> Running {
+    fn started(part: Part, at: List<string>, order: int = 0) -> Running {
         let path = at.concat([part.name()])
         match part {
-            .Case(_name, run) -> Running { path: path, child: Child.case(self.limit, () -> case_told(run)) },
+            .Case(_name, run) -> Running {
+                part: part,
+                path: path,
+                child: Child.case(self.limit, () -> case_told(run, order)),
+                order: order,
+            },
             .Group(_name, parts) -> {
                 let folder = group_folder()
                 let work = () -> {
                     group_begun(folder)
                     self.group(parts, path)
                 }
-                Running { path: path, child: Child.forked(work, self.setup), folder: folder }
+                Running { part: part, path: path, child: Child.forked(work, self.setup), folder: folder }
             },
         }
     }
@@ -65,14 +112,21 @@ fn all_along(a: List<string>, b: List<string>) -> bool {
     a.take(n) == b.take(n)
 }
 
-/// What a case's own process does: it runs, and tells what it came to.
-fn case_told(run: fn() -> Verdict) {
+/// What a case's own process does: it runs, its tasks taken in the order the schedule draws, and tells what it came to.
+fn case_told(run: fn() -> Verdict, order: int) {
     case_begun()
-    Child.tell(told_of(run()))
+    avra_sched_seed(avra_sched_schedule_at(order))
+    let verdict = run()
+    Child.tell(told_of(verdict, avra_sched_settle()))
 }
 
-/// A case's verdict as its process tells it: an outcome with no path.
-fn told_of(v: Verdict) -> string { Outcome { path: [], verdict: v, said: "", micros: 0 }.told() }
+/// A case's verdict as its process tells it, with how many choices its tasks left the schedule: an outcome with no path.
+fn told_of(v: Verdict, choices: int) -> string {
+    Outcome { path: [], verdict: v, said: "", micros: 0, choices: choices }.told()
+}
+
+/// How a case that failed under `schedule` is run under it again.
+fn replayed(schedule: int) -> string { "under schedule ${schedule}: AVRA_SCHED_SEED=${schedule} runs that one alone" }
 
 /// What the part at `path` came to, its process ended: a case's one outcome, a group's every one.
 fn outcomes_of(path: List<string>, e: Ended) -> List<Outcome> {

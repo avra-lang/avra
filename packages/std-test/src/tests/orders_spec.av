@@ -1,0 +1,68 @@
+// A case whose tasks may go on in more than one order: how many are run, and what a red one says of its own.
+use answer.{Verdict}
+use outcome.{Outcome}
+use part.{Part}
+use run.{Run}
+use says.{same}
+
+/// What `run` came to as a case, run in up to `orders` orders.
+fn over(orders: int, run: fn() -> Verdict) -> Outcome { Run { orders: orders }.all([Part.Case("a", run)])[0] }
+
+fn told(o: Outcome) -> string {
+    match o.verdict { .Failed(why) -> why.join("|"), .Held -> "held", .Elsewhere -> "elsewhere" }
+}
+
+/// The names of three tasks, in the order they ran.
+fn ran_in() -> string {
+    let log = Cell.new("")
+    let a = spawn log.set(log.get() + "a")
+    let b = spawn log.set(log.get() + "b")
+    let c = spawn log.set(log.get() + "c")
+    a.await
+    b.await
+    c.await
+    log.get()
+}
+
+fn held_where(holds: bool, why: string) -> Verdict { if holds { Verdict.Held } else { Verdict.Failed([why]) } }
+
+/// Holds but where the last task spawned ran first.
+fn last_never_first() -> Verdict { held_where(!ran_in().starts_with("c"), "c first") }
+
+/// Holds in every order, and prints a line in each.
+fn three_told() -> Verdict {
+    println("${ran_in().length}")
+    Verdict.Held
+}
+
+/// The seed `why` names; none where it names none.
+fn seed_in(why: string) -> string {
+    let at = why.index_of("AVRA_SCHED_SEED=")
+    if at < 0 { return "none" }
+    why.substring(at, why.length).split(" ")[0]
+}
+
+spec "std/test/orders" {
+    given "a case whose tasks have a choice" {
+        let red = told(over(32, last_never_first))
+        then "is run in one order after another until one is red, which names the seed that runs it alone" {
+            let seed = seed_in(red)
+            let schedule = seed.split("=").last() ?? "none"
+            same(red, "c first|under schedule ${schedule}: ${seed} runs that one alone")
+        }
+        then "comes to the same each time it is run" { same(told(over(32, last_never_first)), red) }
+        then "holds where every order does, and prints what its last order did alone" {
+            let o = over(8, three_told)
+            same("${told(o)} ${o.said}", "held 3\n")
+        }
+        then "names no seed where its first order is red: that is the one it is run in" {
+            same(told(over(8, () -> held_where(ran_in().length != 3, "three"))), "three")
+        }
+    }
+    given "a case with one order" {
+        then "is run once" {
+            let o = over(8, () -> Verdict.Held)
+            same("${told(o)} ${o.choices}", "held 0")
+        }
+    }
+}
