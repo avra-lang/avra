@@ -1,7 +1,7 @@
 //! WHAT A RUNNER STARTS WITH: `host/`, put on a branch of its own where GitHub reads it. Anyone may read that branch, so it
 //! holds these files, the saved disk's name and nothing else.
-use @std.io.{make_dirs, removed_tree}
-use @std.path.{joined_path}
+use @std.io.{make_dirs, removed_tree, text_at, write_text}
+use @std.path.{dir_of, joined_path}
 use @std.process.{Command, inherited}
 use commands.steps.{git_told, printed, run_of, tree_root}
 use remote.github.{HOST_BRANCH, writer_push}
@@ -15,6 +15,22 @@ use remote.trunk.{tree_store}
 const HOST = "packages/wisp2/src/remote/host"
 const WORKFLOW = ".github/workflows/warm.yml"
 const SCRIPTS: List<string> = ["boot.sh", "there.sh", "disk.sh"]
+
+/// How such a script reads a file from beside itself, on a line of its own; what a runner starts with holds that file instead.
+const READS_BESIDE = ". \"\${SELF%/*}/"
+
+/// The script at `path` with each file it reads from beside itself laid where it reads it.
+export fn script_whole(path: string) -> Result<string, string> {
+    let text? = text_at(path) else { fail "${path} cannot be read" }
+    .Ok("${[line_whole(path, line)? for line in text.trim().split("\n")].join("\n")}\n")
+}
+
+/// `line` of the script at `path`, or the file it reads.
+fn line_whole(path: string, line: string) -> Result<string, string> {
+    if !line.starts_with(READS_BESIDE) { return .Ok(line) }
+    let name = line.substring(READS_BESIDE.length, line.length).split("\"")[0]
+    script_whole(joined_path(dir_of(path), name))
+}
 
 /// The specs of these files.
 const HOST_SPEC = "src/remote/tests/remote_spec.av"
@@ -38,15 +54,15 @@ impl RemoteHost {
 
     /// The branch made these files, once their specs hold over runners, or `here` where none can be had.
     fn published(here: bool) -> Result<string, string> {
-        for s in SCRIPTS { let _ = printed(run_of("bash", ["-n", joined_path(self.root, "${HOST}/${s}")])?)? }
+        for s in SCRIPTS { self.made(s)? }
         let _ = self.proven(here)?
         let _ = git_told(["fetch", "-q", "origin", "+refs/heads/${HOST_BRANCH}:${HEAD}"])?
         let tree = self
             .tree(
                 [
-                    self.row("warm.yml", WORKFLOW)?,
+                    self.row("${HOST}/warm.yml", WORKFLOW)?,
                     "100644 ${git_told(["rev-parse", "${HEAD}:${PACK}"])?}\t${PACK}",
-                    ..[self.row(s, s)? for s in SCRIPTS],
+                    ..[self.row(self.at(s), s)? for s in SCRIPTS],
                 ],
             )?
         if tree == git_told(["rev-parse", "${HEAD}^{tree}"])? { return .Ok("${HOST_BRANCH} says this already") }
@@ -66,9 +82,19 @@ impl RemoteHost {
         if here { round.ran_here() } else { round.ran(POOL.length) }
     }
 
-    /// The file `name` as a row of git's index, at `path`.
-    fn row(name: string, path: string) -> Result<string, string> {
-        .Ok("100644 ${git_told(["hash-object", "-w", "${HOST}/${name}"])?}\t${path}")
+    /// Where the script `name` lies whole here, as a runner is to have it.
+    fn at(name: string) -> string { "${self.index}.host/${name}" }
+
+    /// The script `name` written there, once bash reads it.
+    fn made(name: string) -> Result<void, string> {
+        let text = script_whole(joined_path(self.root, "${HOST}/${name}"))?
+        if make_dirs(dir_of(self.at(name))) is .Err(_) || write_text(self.at(name), text) is .Err(_) { fail "${self.at(name)} could not be written" }
+        let _ = printed(run_of("bash", ["-n", self.at(name)])?)?
+    }
+
+    /// The file `from` as a row of git's index, at `path`.
+    fn row(from: string, path: string) -> Result<string, string> {
+        .Ok("100644 ${git_told(["hash-object", "-w", from])?}\t${path}")
     }
 
     /// git's name for the tree of `rows` alone.

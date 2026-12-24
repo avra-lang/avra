@@ -2,11 +2,12 @@
 //! store its build from nothing answered into, on the runner it ran on; that very compiler and those answers are put, and no
 //! other compiler is built for it. The commit is claimed as its proof ends, before the trunk moves, so no runner begins to build it: each
 //! lane goes on with the compiler it has, and is told why. The put is the landing's last step, begun by it and waited for by
-//! nobody. A row puts it before that, as the commit it proved, and the landing then only tells it as its own, before the trunk moves. One that failed there, or whose runner is gone, is made on another runner, by the very compiler and over a store that holds
+//! nobody. A row puts it before that, as the commit it proved, and the landing then only tells it as its own, before the trunk moves. The other half of the proof began with the packs
+//! of the trunk's compiler, and what it added to them is put first, as one pack more, where that is less than half a whole one. One that failed there, or whose runner is gone, is made on another runner, by the very compiler and over a store that holds
 //! nothing. One that failed twice is owed, and the next landing says so first and has it made again beside itself; any runner builds
 //! the trunk's once the claim is past its time, and the next proof puts its own.
 use @std.io.{make_dirs, text_at}
-use @std.path.{joined_path}
+use @std.path.{dir_of, joined_path}
 use @std.time.{duration_text, now_ms, secs, sleep}
 use commands.land_apart.{ran_apart}
 use commands.land_debt.{LandLast, last_landing, lock_let_go, lock_taken}
@@ -42,6 +43,19 @@ export fn soon_line(held: string, tip: string) -> string { "${THERE} trunk-soon 
 
 /// What puts the compiler kept as `held`, and what it answered, as `tip`'s.
 export fn put_line(held: string, tip: string) -> string { "export ${BUILD_CEILING}; p=\"${put_at(held)}\"; AVRA_MACHINE_STORE_DIR=\"\$p/store\" ${THERE} trunk-put ${tip} \"\$p/avra3\"" }
+
+/// What names `p`, where the half over what is kept leaves the compiler of the proof of `tip`, and begins its store there with the packs of
+/// the trunk's.
+export fn based_line(tip: string) -> string { "p=\"${put_at(tip)}\"; find \"\$p\" -delete 2>/dev/null; ${THERE} store-based \"\$p/store\"" }
+
+/// What begins the store `at` as links to all the store `of` answered, so what is asked over it adds nothing to that one.
+export fn links_line(of: string, at: string) -> string { "${THERE} store-beside ${of} ${at}" }
+
+/// How much disk a pack more takes, in MB: links to what stands there, and one pack of less than half a whole one.
+const MORE_DISK_MB = 4096
+
+/// What puts what that half added to those packs as `tip`'s, and nothing where a whole one is to be put.
+export fn more_line(held: string, tip: string) -> string { "export ${BUILD_CEILING}; p=\"${put_at(held)}\"; AVRA_MACHINE_STORE_DIR=\"\$p/store\" ${THERE} trunk-more ${tip} \"\$p/avra3\"" }
 
 /// What runs `line` over the compiler kept as `held` and what it answered, laid as `$t` beside them for that line alone, before they
 /// are put or since.
@@ -283,6 +297,9 @@ export fn put_of_last(tree: string) -> Result<string, string> {
 /// How long a proof's own run may still stand on its runner once it has said its last word, in milliseconds.
 export const PROOF_ENDS_MS = 60000
 
+/// How long the half over what is kept may still ask after its seed once the compiler holds, in milliseconds.
+const SEED_ENDS_MS = 120000
+
 /// What the proof of the commit `tip` left put as that commit's before it lands, so its landing has a word to say and no octet to send, and its
 /// table is made on any runner: what is said of that. It is asked as the lane the runner's next place is kept for.
 /// One that never lands is let go of with the pool's others.
@@ -295,9 +312,10 @@ fn ahead_put(kept: LandKept, tip: WispCommit) -> string {
     if kept.proven() == tip { return "" }
     let held? = kept.stored() else { return "nobody wrote down where its proof left it" }
     let key = settled_key(tip.of) catch why -> { return why }
+    let main = main_checkout() catch why -> { return why }
     let _ = make_dirs(kept.own) catch { return "${kept.own} could not be made" }
     if !lock_taken(kept.put_lock(), PUT_MOST_S) { return "another process puts it now" }
-    let why = put_tried(put_tries(kept, held, key, tip, PROOF_ENDS_MS), () -> "")
+    let why = put_alone(main, put_tries(kept, held, key, tip, PROOF_ENDS_MS), () -> "")
     if why.is_empty() { kept.proves(tip) }
     lock_let_go(kept.put_lock())
     why
@@ -341,11 +359,22 @@ export fn put_tried(tries: List<fn() -> string>, left: fn() -> string) -> string
 }
 
 /// The ways what `kept` says was proven, as `held` and of the compiler `key`, comes to stand in the pool as `tip`'s, the soonest first: told so
-/// where the pool holds it as another commit's, put by the proof's own runner where that is free within `waits_ms`, or by any other.
+/// where the pool holds it as another commit's, by what one half of the proof added to the trunk's packs, or whole by the other's runner, each where
+/// that is free within `waits_ms`, or by any other.
 fn put_tries(kept: LandKept, held: LandStore, key: string, tip: WispCommit, waits_ms: int = 0) -> List<
     fn() -> string,
 > {
     let there = [
+        () -> if held.added.is_empty() {
+            "nobody wrote down where what it added stands"
+        } else {
+            asked_there(
+                held with { on: RemoteName(held.added) },
+                more_line(held.tip.of, tip.of),
+                .Left(MORE_DISK_MB),
+                SEED_ENDS_MS,
+            )
+        },
         () -> asked_there(held, put_line(held.tip.of, tip.of), .Left(PUT_DISK_MB), waits_ms),
         () -> if held.sum.is_empty() {
             "nobody wrote down which compiler ${held.on.of} proved, so no other runner can put it"
@@ -356,14 +385,28 @@ fn put_tries(kept: LandKept, held: LandStore, key: string, tip: WispCommit, wait
     if kept.proven() == null { there } else { [() -> kept.named(tip), ..there] }
 }
 
+/// The lock of whoever writes the pool's packs from this machine: one put may let go of packs the next is about to stand on.
+const PACKS_LOCK: string = "build/remote/packs.lock"
+
+/// Those `tries` made while nobody else writes the pool's packs from this machine, whose main checkout is `main`.
+fn put_alone(main: string, tries: List<fn() -> string>, left: fn() -> string) -> string {
+    let lock = joined_path(main, PACKS_LOCK)
+    let _ = make_dirs(dir_of(lock)) catch { return "${lock} could not be made" }
+    while !lock_taken(lock, PUT_MOST_S) { sleep(secs(5)) }
+    let why = put_tried(tries, left)
+    lock_let_go(lock)
+    why
+}
+
 /// What was proven of the files of the commit this is run in put as that commit's.
 export fn put_here() -> Result<string, string> {
     let tip = WispCommit(git_told(["rev-parse", "HEAD"])?)
     let files = tip.tree()?
-    let kept = kept_as(main_checkout()?, files, files)
+    let main = main_checkout()?
+    let kept = kept_as(main, files, files)
     let held? = kept.stored() else { fail "nothing is kept that was proven of ${tip.short()}" }
     let key = settled_key(tip.of)?
-    let why = put_tried(put_tries(kept, held, key, tip), () -> trunk_left(".", tip))
+    let why = put_alone(main, put_tries(kept, held, key, tip), () -> trunk_left(".", tip))
     if !why.is_empty() { fail why }
     .Ok("what was proven as ${held.tip.short()} is put as ${tip.short()}'s")
 }

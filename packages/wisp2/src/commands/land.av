@@ -63,7 +63,6 @@ use commands.land_looks.{
     LandLook,
 }
 use commands.land_put.{
-    COMPILERS_SHARED,
     PROOF_ENDS_MS,
     answers_proven,
     claimed,
@@ -72,12 +71,18 @@ use commands.land_put.{
     owed_first,
     proof_before,
     put_ahead,
-    put_at,
     put_here,
-    put_line,
     put_name,
     put_of_last,
-    soon_line,
+}
+use commands.land_proof.{
+    UNLINKED,
+    beside_line,
+    judged_key_of,
+    kept_line,
+    made_key_of,
+    proof_key_of,
+    proof_line,
 }
 use commands.land_said.{measured_aside, said_kept, said_told, verdict_said}
 use @std.text.{pad_right, parse_int}
@@ -89,7 +94,6 @@ use remote.ahead.{LineAhead}
 use remote.asked.{RemoteAsked, RemoteQuiet, beating}
 use remote.dealing.{RemoteLine, twice_told}
 use remote.github.{RemoteName, RemoteStanding}
-use remote.hand.{LLVM_TOLD}
 use remote.infra.{retries_word}
 use remote.lane.{RemoteLane, RemoteMachine}
 use remote.placing.{TABLE_DISK_MB}
@@ -97,7 +101,6 @@ use remote.pool.{COMING_S, POOL, landing_announced, lands_here}
 use remote.own_pool.{OwnMade, OwnPut}
 use remote.progress.{progress_line, watch_progress}
 use remote.room.{RemoteRoom, RemoteStore}
-use remote.compiler_key.{kept_laid, kept_put}
 use remote.known.{main_checkout, tree_stood_on}
 use remote.landing_suites.{
     LandSuite,
@@ -107,7 +110,7 @@ use remote.landing_suites.{
     line_judged,
     settled_key,
 }
-use remote.package_tests.{RemotePackage, SpecJudge, suite_files}
+use remote.package_tests.{RemotePackage, suite_files}
 use remote.round.{rounds_out}
 use remote.runner.{Runner}
 use remote.spec_key.{SpecLook}
@@ -120,7 +123,6 @@ use runs.cost.{WispRow}
 use runs.unkept.{added_or_told}
 use runs.peak.{BUILD_CEILING}
 use runs.verdict.{SpecRun, SpecVerdict, counted}
-use runs.way.{PACKAGE}
 
 /// One READY branch: the name it is called by, and the commit it stands at.
 export type ReadyRef = { label: string, tip: string }
@@ -1317,7 +1319,8 @@ export fn known_first<K>(known: fn() -> K, stands: fn(K) -> bool, alone: fn()) -
 /// The composed tree's compiler proven on two runners at once: on the one built by the trunk's, and by itself until two come out
 /// the same; on the other built over nothing until it makes itself, and that and all it answered held to what the first comes
 /// to. A few specs are judged by it on a third while the two still build. Where one of the two refuses, the others are stopped.
-/// What it came to stands on the second until the trunk does at `tip`, when it is put (`commands/land_put.av`). Sources proven
+/// What it came to stands on the second until the trunk does at `tip`, when it is put (`commands/land_put.av`), and what it added to
+/// the packs of the trunk's compiler on the first. Sources proven
 /// before are not proven again while that still stands there, or the pool answers the very compiler it came to. `holds` is done as
 /// soon as the compiler holds: whether the seed it writes links is asked on the first runner meanwhile, and refuses too.
 fn compiler_proof_run(tip: string, dry: bool, kept: LandKept?, at: LandProofAt, holds: fn()) -> Result<
@@ -1399,7 +1402,7 @@ fn compiler_proof_run(tip: string, dry: bool, kept: LandKept?, at: LandProofAt, 
     if !held.is_empty() { println("    the compiler's memory: ${held}") }
     kept?.made_from(".")
     kept?.widest_from(".")
-    proof_left(kept, at.empty.get(), key, tip)
+    proof_left(kept, at, key, tip)
     holds()
     let seedless = handing.await catch _c -> unsaid_told(["the build over what is kept"])
     if seedless.is_empty() { .Ok(true) } else { .Err(seedless) }
@@ -1431,14 +1434,17 @@ export fn kind_told(called: string, on: string, swift: bool?) -> string {
     "${called} on ${if on.is_empty() { "a runner that is gone" } else { on }}, ${kind}"
 }
 
-/// What a proof came to on the runner `on` kept, and put.
-fn proof_left(kept: LandKept?, on: RemoteName?, key: string, tip: string) {
+/// What a proof came to on the runners of `at` kept, and put. The first is kept for what puts what it added there.
+fn proof_left(kept: LandKept?, at: LandProofAt, key: string, tip: string) {
+    let on = at.empty.get()
     if on == null { return }
+    next_kept(at.kept.get(), at.next.get(), MORE_SOON_S)
     let held = LandStore {
         tip: WispCommit(tip),
         on: on!,
         sum: "",
         llvm: (text_at(PROVEN_BY) ?? "").trim(),
+        added: at.kept.get()?.of ?? "",
     }
     kept?.stores(held)
     let put = proved_put(on!, key, tip)
@@ -1547,6 +1553,9 @@ fn ended_with(beside: RemoteAsked, nothing: RemoteAsked) -> bool {
     true
 }
 
+/// How long the runner of a proof's half over what is kept is promised for what puts what it added, in seconds.
+const MORE_SOON_S = 180
+
 /// How many times what one runner of a proof hands another is sent before that is given up.
 const HANDED_TRIES = 5
 
@@ -1581,109 +1590,6 @@ fn first_made(runner: Runner, token: RemoteToken, tip: string) -> Result<bool, s
 /// from one where something did. Empty where it ended by 0, whatever else was lost of it.
 export fn run_refused(name: string, status: int, lost: string, verdict: string) -> string {
     if status == 0 { "" } else if lost.is_empty() { verdict } else { "${name} could not run: ${lost}" }
-}
-
-/// What the last compiler of a proof judges, which no suite is judged by: a spec of what reads a program, of what keeps its
-/// answers, and of what serves over a socket.
-const SETTLED_SPECS: List<string> = [
-    "std-avra/src/tests/package_spec.av",
-    "std-engine/src/tests/engine_spec.av",
-    "std-http/src/tests/server_components_spec.av",
-]
-
-/// What judges them by the compiler at `compiler`, from the tree's root, over the store that `s` names.
-fn settled_line(compiler: string) -> string {
-    let each = ["(cd packages/${s.split("/")[0]} && ${SpecJudge.Avra3.line(s.split("/").drop(1).join("/"), false, "avra2", "..", "\$PWD/../../${compiler}")})" for s in SETTLED_SPECS]
-    "export AVRA_MACHINE_STORE_DIR=\"\$s\"; ${each.join(" && ")}"
-}
-
-/// What the half of the proof of `tip` over what is kept is handed on as.
-fn proof_key_of(tip: string) -> string { "proof-${tip}" }
-
-/// What the first compiler made in that half is handed on as, and what that is handed on as once it has judged the specs.
-fn made_key_of(tip: string) -> string { "proof-made-${tip}" }
-
-fn judged_key_of(tip: string) -> string { "proof-judged-${tip}" }
-
-/// Where a proof leaves the first compiler it makes over what is kept, where it leaves the last it makes over nothing, and where
-/// the one that judges the specs beside them lies.
-const FIRST_MADE = "build/proved/avra3-1"
-
-const MADE_OVER_NOTHING = "build/proved/avra3-empty"
-
-const JUDGES_BESIDE = "build/judged/avra3"
-
-/// Where the first compiler made over what is kept lies on the runner that builds over nothing, once that begins again by it.
-const BEGINS_AGAIN = "build/again/avra3"
-
-/// How the half of a proof over what is kept ends where only the seed its compiler writes does not link.
-const UNLINKED = 44
-
-/// What builds the composed tree's compiler over what is kept until it makes itself, and keeps that one and the graph of its build
-/// to be handed to the runner that builds over nothing. The first it makes is kept to be handed on while the next is built. Once that is
-/// done, whether the seed that compiler writes links, over the store it has just filled: `UNLINKED` where it does not.
-export fn kept_line(tip: string) -> string {
-    // one an earlier proof left there is not taken for this one's
-    let first = "find build/proved -delete 2>/dev/null; ( until [ -x ${FIRST_MADE} ]; do sleep 1; done; ${kept_put(made_key_of(tip), FIRST_MADE)} ) & w=\$!"
-    let proven = "./wisp2 prove kept --compiler ${landing_own(tip)}/avra3 --hands \"\$d\" && { ${kept_put(proof_key_of(tip), "\$d/avra3", "\$d/engine3")}; }"
-    "export ${BUILD_CEILING}; ${COMPILERS_SHARED} || exit 1; d=\"\$TMPDIR/handed\"; ${first}; ${proven}; e=\$?; if [ \$e -eq 0 ]; then wait \$w; ${clocked("the seed it writes linked, and", "./wisp2 seed --links --compiler \"\$d/avra3\"")} || e=${UNLINKED}; else kill \$w 2>/dev/null; fi; exit \$e"
-}
-
-/// What judges the specs of a proof by the first compiler made over what is kept, as that is handed here, over this runner's own
-/// store, and keeps that compiler as the one that judged them.
-export fn beside_line(tip: string) -> string {
-    let judged = clocked("the specs judged beside the builds", "(${settled_line(JUDGES_BESIDE)})")
-    "export ${BUILD_CEILING}; ${COMPILERS_SHARED} || exit 1; s=\"\$AVRA_MACHINE_STORE_DIR\"; ${kept_laid(made_key_of(tip), JUDGES_BESIDE)} && ${judged} && { ${kept_put(judged_key_of(tip), JUDGES_BESIDE)}; }"
-}
-
-/// What has the last compiler of a proof judge the specs, but where the very same file judged them beside its builds.
-export fn judged_line(tip: string) -> string {
-    let after = clocked(
-        "the specs judged by the last compiler",
-        "(${settled_line(MADE_OVER_NOTHING)})",
-    )
-    "{ if cmp -s \"\$AVRA_MACHINE_STORE_DIR/wisp2-build/${judged_key_of(tip)}/avra3\" ${MADE_OVER_NOTHING}; then echo \"    the specs were judged beside the builds, by the very compiler they came to\"; else ${after}; fi; }"
-}
-
-/// What builds the compiler over nothing until it makes itself, its last store left at `$s`. Where the first compiler made over
-/// what is kept comes here before the first made over nothing stands, and is another file than the one that began, that build
-/// could only come to it: it is ended, and begun again over nothing by the one that came.
-export fn over_nothing_line(tip: string) -> string {
-    let given = "${landing_own(tip)}/avra3"
-    let proven = (by: string) -> "./wisp2 prove empty --compiler ${by} --leaves \"\$s\" & b=\$!"
-    let other = "[ -x \"\$k\" ] && ! cmp -s \"\$k\" ${given} && ${kept_laid(made_key_of(tip), BEGINS_AGAIN)}"
-    let again = "kill -KILL -- -\$b 2>/dev/null; wait \$b 2>/dev/null; mv \"\$s\" \"\$s.ended\" 2>/dev/null; find \"\$s.ended\" -delete 2>/dev/null & echo \"    the compiler's proof: the build over nothing BEGAN AGAIN after \$(( \$(date +%s) - t )) s, over nothing and by the first compiler made over what is kept, which is another file than it began with\"; ${proven(BEGINS_AGAIN)}"
-    // a build is a group of its own, so all it began ends with it
-    "{ find ${dir_of(MADE_OVER_NOTHING)} -delete 2>/dev/null; k=\"\$AVRA_MACHINE_STORE_DIR/wisp2-build/${made_key_of(tip)}/avra3\"; t=\$(date +%s); set -m; ${proven(given)}; while kill -0 \$b 2>/dev/null && [ ! -x ${MADE_OVER_NOTHING} ]; do if ${other}; then ${again}; break; fi; sleep 1; done; set +m; wait \$b; }"
-}
-
-/// How long the build over nothing waits, once it is made, for what it is held to, in seconds: the other half of the proof builds
-/// the same compiler as often as it does, over no less.
-const HELD_WITHIN = 1200
-
-/// What holds the compiler made over nothing to the one made over what is kept, as that is handed here: the same file, and each
-/// question that stands in both builds answered alike.
-export fn held_line(tip: string) -> string {
-    let made = MADE_OVER_NOTHING
-    let at = "h=\"\$AVRA_MACHINE_STORE_DIR/wisp2-build/${proof_key_of(tip)}\"; n=0"
-    let waited = "while [ ! -x \"\$h/avra3\" ]; do [ \$n -lt ${HELD_WITHIN} ] || { echo \"what was built over what is kept did not come within ${HELD_WITHIN} s\" >&2; exit 1; }; [ \$((n % 60)) -ne 59 ] || echo \"    what was built over what is kept is waited for since \$((n + 1)) s\"; sleep 1; n=\$((n + 1)); done"
-    let same = "cmp \"\$h/avra3\" ${made} >&2 || { echo \"over nothing the compiler comes to another file than over what is kept\" >&2; exit 1; }"
-    let alike = "AVRA_STD=\"\$PWD/packages\" AVRA_MACHINE_STORE_DIR=\"\$h\" ${made} --compare \"\$s\" \"\$PWD/${PACKAGE}\""
-    "{ ${at}; ${waited}; ${clocked("the comparison with what was built over what is kept, waited for \$n s,", "${same}; ${alike}")}; }"
-}
-
-/// `line` run, and how long it took said as `what` where it holds.
-fn clocked(what: string, line: string) -> string { "{ t=\$(date +%s); { ${line}; } && echo \"    ${what} took \$((\$(date +%s) - t)) s\"; }" }
-
-/// What proves the composed tree's compiler over nothing, held to the one made over what is kept, then judges a few
-/// specs by it where it did not judge them already: what the first compiler made is what every suite is judged by, and the two are one file unless the tree changes
-/// the code a compiler makes. The compiler and its store are left where the put takes them from, the compiler last, so what stands
-/// there was proven whole, and the commit is claimed for it: from then on no runner begins to build what is about to be put. Every
-/// build of it is under the ceiling a round's is, which the line names, so the tree that is proven need not. Where nothing is to
-/// land it is put at once, and both the pool and what the runner gives of it stand apart from the real ones.
-export fn proof_line(tip: string, dry: bool = false) -> string {
-    let apart = if dry { "export WARM_POOL=\"\$TMPDIR/pool\" WARM_TRUNKS=\"\$TMPDIR/trunks\"; mkdir -p \"\$WARM_POOL\" \"\$WARM_TRUNKS\"; " } else { "" }
-    "${apart}export ${BUILD_CEILING}; ${COMPILERS_SHARED} || exit 1; p=\"${put_at(tip)}\"; s=\"\$p/store\"; find \"\$p\" -delete 2>/dev/null; mkdir -p \"\$p\" ${dir_of(PROVEN_BY)}; ${LLVM_TOLD} > ${PROVEN_BY}; ${over_nothing_line(tip)} && ${held_line(tip)} && ${judged_line(tip)} && cp -p ${MADE_OVER_NOTHING} \"\$p/avra3.next\" && mv \"\$p/avra3.next\" \"\$p/avra3\"${if dry { " && ${put_line(tip, tip)}" } else { " && { ${soon_line(tip, tip)} || echo '!! NOT CLAIMED, so a runner may build this compiler before it is put'; }" }}"
 }
 
 /// The landing table on one runner of its own, its table printed in the land log either way: the compiler of `base` and
