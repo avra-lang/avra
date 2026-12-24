@@ -6,6 +6,7 @@ use @std.process.{inherited}
 use @std.test.{awaited, same, write_file}
 use commands.land_apart.{OUTLIVED, discard_scratch}
 use commands.land_put.{
+    ANSWERS_LEFT,
     COMPILERS_SHARED,
     LandPut,
     answers_proven,
@@ -417,13 +418,13 @@ spec "a trunk that git did not move" {
     }
 }
 
-/// What `script` says in a folder of its own whose store is `h`, and the status it ended by.
+/// What `script` says in a folder of its own whose store is `h`, run by the shell a runner runs a line by, and the status it ended by.
 fn proof_at(script: string) -> string {
     let at = "${env("PWD") ?? "."}/build/land-proof/${now_ns()}"
     let _ = make_dirs(at)
     let said = said_at(
         at,
-        "export AVRA_MACHINE_STORE_DIR=\"\$PWD/h\" TMPDIR=\"\$PWD/tmp\"; mkdir -p h tmp; (${script}) 2>&1; echo \"ended \$?\"",
+        "export AVRA_MACHINE_STORE_DIR=\"\$PWD/h\" TMPDIR=\"\$PWD/tmp\"; mkdir -p h tmp; bash -c ${shell_quoted(script)} 2>&1; echo \"ended \$?\"",
     )
     let _ = removed_tree(at)
     said
@@ -437,7 +438,11 @@ spec "the compiler's proof in a landing" {
                 .contains(
                     "--compare \"\$s\" \"\$PWD/build/runs/program\"; } && echo \"    the comparison with ",
                 ) &&
-            line.contains("p=\"\$AVRA_MACHINE_STORE_DIR/wisp2-build/put-abc\"; s=\"\$p/store\"") &&
+            line
+                .contains(
+                    "p=\"\$AVRA_MACHINE_STORE_DIR/wisp2-build/put-abc\"; s=\"\$p/store.first\"; find \"\$p\" -delete 2>/dev/null; ",
+                ) &&
+            line.contains(" && ${ANSWERS_LEFT} && cp -p ") &&
             line
                 .contains("mv \"\$p/avra3.next\" \"\$p/avra3\" && { ${soon_line("abc", "abc")} || echo ") &&
             !line.contains("trunk-put") &&
@@ -464,15 +469,31 @@ spec "the compiler's proof in a landing" {
         // a stand-in of `prove`: a slow compiler makes nothing, a quick one leaves its name in the store it was given
         let stand_in = "[ \"\$(cat \"\$4\")\" = slow ] || { [ ! -e \"\$6\" ] || exit 3; mkdir -p \"\$6\"; cat \"\$4\" > \"\$6/by\"; exit 0; }; : > begun; exec sleep 60"
         let begun = (given: string, came: string) -> proof_at(
-            "printf '%s\\n' '#!/bin/sh' ${shell_quoted(stand_in)} > wisp2; chmod +x wisp2; mkdir -p build/own/abc h/wisp2-build/proof-made-abc; echo ${given} > build/own/abc/avra3; ${came}; s=\"\$PWD/s\"; ${over_nothing_line("abc")}; e=\$?; echo \"by \$(cat s/by), \$e\"",
+            "printf '%s\\n' '#!/bin/sh' ${shell_quoted(stand_in)} > wisp2; chmod +x wisp2; mkdir -p build/own/abc h/wisp2-build/proof-made-abc; echo ${given} > build/own/abc/avra3; ${came}; s=\"\$PWD/s\"; ${over_nothing_line("abc")}; e=\$?; echo \"by \$(cat \"\$s/by\"), \$e\"",
         )
         let comes = (name: string) -> "(until [ -e begun ]; do sleep 0.1; done; printf '#!/bin/sh\\nexit 0\\n# %s\\n' ${name} > h/k; chmod +x h/k; mv h/k h/wisp2-build/proof-made-abc/avra3) &"
         let other = begun("slow", "${comes("quick")} true")
         let none = begun("quick", "true")
         same(
-            "${other.contains("the build over nothing BEGAN AGAIN after ")} ${other.contains("# quick, 0")} ${none.contains("BEGAN AGAIN")} ${none.contains("by quick, 0")}",
+            "${other.starts_with("the compiler's proof: the build over nothing BEGAN AGAIN after ")} ${other.contains("# quick, 0")} ${none.contains("BEGAN AGAIN")} ${none.contains("by quick, 0")}",
             "true true false true",
         )
+    }
+    then "begins it at a path of its own, which nothing that outlives the first writes to" {
+        // the slow compiler's build outlives its `prove`, as one does that leads a group: it writes into whatever stands at its store
+        let outlives = "perl -e 'setpgrp; exec @ARGV' sh -c 'for _i in \$(seq 200); do echo late > \"\$0/late\"; : > wrote; sleep 0.1; done' \"\$6\" 2>/dev/null &"
+        let stand_in = "mkdir -p \"\$6\"; [ \"\$(cat \"\$4\")\" = slow ] || { echo quick > \"\$6/by\"; for _i in 1 2; do find wrote -delete; until [ -e wrote ]; do sleep 0.1; done; done; exit 0; }; ${outlives} until [ -e \"\$6/late\" ]; do sleep 0.1; done; : > begun; exec sleep 60"
+        let comes = "(until [ -e begun ]; do sleep 0.1; done; printf '#!/bin/sh\nexit 0\n' > h/k; chmod +x h/k; mv h/k h/wisp2-build/proof-made-abc/avra3) &"
+        let said = proof_at(
+            "printf '%s\n' '#!/bin/sh' ${shell_quoted(stand_in)} > wisp2; chmod +x wisp2; mkdir -p build/own/abc h/wisp2-build/proof-made-abc; echo slow > build/own/abc/avra3; ${comes} s=\"\$PWD/s\"; ${over_nothing_line("abc")}; e=\$?; echo \"holds \$(echo \$(ls \"\$s\")), \$e\"",
+        )
+        same("${said.contains("BEGAN AGAIN")} ${said.contains("holds by, 0")}", "true true")
+    }
+    then "leaves the store that held under the name a put reads, and refuses where another stands there" {
+        let left = (stands: string) -> proof_at(
+            "p=\"\$PWD/p\"; s=\"\$p/store.first.again\"; mkdir -p ${stands} \"\$s\"; echo held > \"\$s/by\"; ${ANSWERS_LEFT}; e=\$?; echo \"\$(cat p/store/by 2>/dev/null) \$e\"",
+        )
+        same("${left("p")}, ${left("p/store")}", "held 0\nended 0, 1\nended 0")
     }
     then "goes on with the build over nothing it began, where the first compiler made over what is kept is the same file" {
         let said = proof_at(
