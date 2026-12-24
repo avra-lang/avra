@@ -356,24 +356,25 @@ pool_id() {
   [ -n "$id" ] || id=$(papi "$(pool_url api)/tags/$POOL_RELEASE" 2>/dev/null | jq -r '.id // empty')
   echo "$id"
 }
-# What the pool holds, the newest first: lines `<id> <name>`. A list one page of which did not come is none: it says nothing, and fails.
+# What the pool holds, the newest first: lines `<id> <name> <octets>`. A list one page of which did not come is none: it says nothing, and fails.
 pool_names() {
-  if [ -n "$WARM_POOL" ]; then ls -t "$WARM_POOL" | sed 's/^.*$/& &/'; return; fi
-  local id page p=1 all=; id=$(pool_id); [ -n "$id" ] || { echo "the pool's list did not come: its release does not answer" >&2; return 1; }
+  if [ -n "$WARM_POOL" ]; then ls -t "$WARM_POOL" | while read -r n; do echo "$n $n $(stat -c %s "$WARM_POOL/$n" 2>/dev/null)"; done; return; fi
+  local n id page p=1 all=; id=$(pool_id); [ -n "$id" ] || { echo "the pool's list did not come: its release does not answer" >&2; return 1; }
   while :; do
-    page=$(set -o pipefail; papi "$(pool_url api)/$id/assets?per_page=100&page=$p" | jq -r '.[] | "\(.created_at) \(.id) \(.name)"') || { echo "the pool's list did not come: its page $p failed" >&2; return 1; }
+    page=$(set -o pipefail; papi "$(pool_url api)/$id/assets?per_page=100&page=$p" | jq -r '.[] | "\(.created_at) \(.id) \(.name) \(.size)"') || { echo "the pool's list did not come: its page $p failed" >&2; return 1; }
     [ -z "$page" ] || all+=$page$'\n'
     [ "$(grep -c . <<< "$page")" = 100 ] || break; p=$((p + 1))
   done
   printf %s "$all" | sort -r | cut -d' ' -f2-
 }
-# The names the pool holds as <file>, the newest first, for whoever lets go by them: read twice and alike, since what another runner
-# lets go of between two pages takes a name out of the second. It fails where they did not come so.
+# The names the pool holds as <file>, each with its octets where `sized` is asked, the newest first, for whoever lets go by them: read
+# twice and alike, since what another runner lets go of between two pages takes a name out of the second. It fails where they did not
+# come so.
 UNTOLD="the pool's list did not come whole, so nothing in it was let go of"
-pool_told() { # <file>
+pool_told() { # <file> [sized]
   local n s=1; for n in 1 2 3; do
     pool_names > "$1.one" && pool_names > "$1.two" || break
-    ! cmp -s "$1.one" "$1.two" || { cut -d' ' -f2 "$1.one" > "$1"; s=0; break; }
+    ! cmp -s "$1.one" "$1.two" || { cut -d' ' -f2${2:+-} "$1.one" > "$1"; s=0; break; }
   done; find "$1.one" "$1.two" -delete 2>/dev/null; return $s
 }
 # <name> said whole; it fails where the pool has none. Asked under the second it is asked in: GitHub answers a name it had
@@ -627,7 +628,8 @@ OWN_KEPT=${WARM_OWN_KEPT:-60}; OWN_UNNAMED_S=3600; ANSWERS_S=${WARM_ANSWERS_S:-1
 # What the pool says of <key>'s compiler; nothing where it has none.
 own_told() { pool_down "own-$1.whole" | awk 'NF == 4'; }
 # The compiler this runner's store keeps as <key>, or as <kept>, put as <key>'s, the <which> of its tree: its sha256 after
-# `stands`, or after `other` where the pool holds another file of that key; then a line of its own where nothing old could be let go of.
+# `stands`, or after `other` where the pool holds another file of that key; then lines of their own: what answers it
+# let go of, or that nothing old could be.
 own_up() { # <key> <which> [<kept>]
   local key=$1 which=$2 d=$STORE/wisp2-build/${3:-$1} n w sum by there untold=
   [ -x "$d/avra3" ] || { echo "own-up $key: it does not stand here as $d" >&2; return 1; }
@@ -638,19 +640,35 @@ own_up() { # <key> <which> [<kept>]
   if [ -z "$(own_told "$key")" ]; then
     n=own-$key.$(date +%s)-$$; mkdir -p "$TEMP"; w=$(mktemp "$TEMP/own.XXXXXX")
     ( set -o pipefail; zstd -T0 -3 -q < "$d/avra3" | penc > "$w" ) && pool_up "$w" "$n" && echo "$n $sum $which ${by:-unknown}" > "$w" && { pool_up "$w" "own-$key.whole" || pool_off "$n"; }
-    if pool_told "$w"; then own_stale "$w" | while read -r n; do pool_off "$n"; done; else untold=$UNTOLD; fi
+    if pool_told "$w" sized; then own_stale "$w" | while read -r n; do pool_off "$n"; done; untold=$(answers_let_go "$w"); else untold=$UNTOLD; fi
     find "$w" -delete
   fi
   read -r _ there _ <<< "$(own_told "$key")"; [ -n "$there" ] || { echo "own-up $key: it did not go up" >&2; return 1; }
   if [ "$there" = "$sum" ]; then echo "stands $sum"; else echo "other $sum"; fi; [ -z "$untold" ] || echo "$untold"
 }
 # Of the pool's names in <file>, the newest first, those of a tree's own compiler that go: first what names one of more than OWN_KEPT,
-# then what is named by none, once it is no put that goes on, and answers handed on, whoever's.
+# then what is named by none, once it is no put that goes on. Answers handed on are none of them (answers_let_go).
 own_stale() {
-  awk -v kept="$OWN_KEPT" -v old=$(($(date +%s) - OWN_UNNAMED_S)) '!/^own-/ { next } { k = $0; sub(/[.].*/, "", k); part = substr($0, length(k) + 2) }
-    part ~ /-answers$/ { if (part + 0 < old) print; next }
-    part == "whole" { if (++n <= kept) stays[k] = 1; else print; next } { of[$0] = k; at[$0] = part + 0 }
+  awk -v kept="$OWN_KEPT" -v old=$(($(date +%s) - OWN_UNNAMED_S)) '!/^own-/ { next } { k = $1; sub(/[.].*/, "", k); part = substr($1, length(k) + 2) }
+    part ~ /-answers$/ { next }
+    part == "whole" { if (++n <= kept) stays[k] = 1; else print $1; next } { of[$1] = k; at[$1] = part + 0 }
     END { for (p in of) if (!(of[p] in stays) && at[p] < old) print p }' "$1"
+}
+# How many seconds after it was put a runner still begins to lay answers handed on, and how many after which they go: what began in time
+# has ended long before, since whoever asks for a laying stops it after minutes.
+ANSWERS_LAID_S=3600; ANSWERS_GONE_S=4200
+# Of the pool's names in <file>, each with its octets, the answers handed on that no runner lays any more let go of, each said: only what
+# bears the whole name answers_up gives, so no compiler and no root is ever one.
+answers_let_go() { # <file>
+  local n octets at; grep -E '^own-[0-9a-f]{16}[.][0-9]+-[0-9]+-answers ' "$1" | while read -r n octets; do
+    at=${n#*.}; [ $(($(date +%s) - ${at%%-*})) -gt "$ANSWERS_GONE_S" ] || continue
+    if pool_off "$n"; then echo "let go of $n, $octets octets"; else echo "$n, $octets octets, is past its hour and was not let go of here"; fi
+  done
+}
+# That by a list read for it, where no put has read one.
+pool_swept() {
+  local w; pool_there || return 0; mkdir -p "$TEMP"; w=$(mktemp "$TEMP/swept.XXXXXX")
+  if pool_told "$w" sized; then answers_let_go "$w"; else echo "$UNTOLD"; fi; find "$w" -delete
 }
 # What the pool holds of the compiler it calls <name>, as <file>; it fails unless its octets are <sha256>'s.
 own_got() { # <name> <sha256> <file>
@@ -660,7 +678,7 @@ own_got() { # <name> <sha256> <file>
 pooled_names() { echo "$1 $2"; (cd "$3/engine3/$2" && find segments blobs -type f | LC_ALL=C sort); } # <stamp> <root> <dir>
 # What the line's store <store> holds beyond the trunk's root it was begun from, all of it worked out by that line, put for every
 # runner of it, and told as the name it went up by, its root and its MB. A segment still written is left out after ANSWERS_S. It is
-# gone from the pool within the hour (own_stale).
+# let go of once no runner lays it any more (answers_let_go).
 answers_up() { # <key> <store>
   local o root w mb n stamp of over; o=$(own_dir x "${2:-shared}")
   pool_there || { echo "answers-up $1: this runner's boot holds no pool" >&2; return 1; }
@@ -684,7 +702,8 @@ trunk_beside() { # <commit>
 # stands over is linked there first, and that is laid from the pool where it was not. It fails, and lays none of it, where either
 # does not come whole: an answer may name what lies in both.
 answers_down() { # <name> <root> <mb> <store>
-  local o w names stamp over; o=$(own_dir x "${4:-shared}"); [ -n "$o" ] || { echo "answers-down $1: ${4:-shared} is no line's store" >&2; return 1; }
+  local o w names stamp over at=${1#*.}; o=$(own_dir x "${4:-shared}"); [ -n "$o" ] || { echo "answers-down $1: ${4:-shared} is no line's store" >&2; return 1; }
+  [ $(($(date +%s) - ${at%%-*})) -le "$ANSWERS_LAID_S" ] || { echo "answers-down $1: it was put over an hour ago, so it may be let go of as it is laid" >&2; return 1; }
   [ "$(free_mb)" -ge $(($3 + FLOOR)) ] || { echo "answers-down $1: $(free_mb) MB free, too few to lay $3 MB" >&2; return 1; }
   mkdir -p "$TEMP" "$o/store"; w=$(mktemp -d "$TEMP/answers.XXXXXX")
   ( set -o pipefail; pool_down "$1" | penc -d | zstd -dcq | tar xf - -C "$w" ) || { emptied "$w"; echo "answers-down $1: it did not come whole" >&2; return 1; }
@@ -1168,6 +1187,12 @@ compilers_shared() { # <dir>
   local k=$1/wisp2-build; [ "$1" != "$STORE" ] && [ ! -L "$k" ] || return 0
   emptied "$k"; mkdir -p "$1" "$STORE/wisp2-build" && ln -sn "$STORE/wisp2-build" "$k"
 }
+# The file <name> of what the official store keeps as <key>. The pack of a compiler that came here without one, as each from the pool
+# does, is made as it is asked for.
+store_get() { # <key> <name>
+  local d=$STORE/wisp2-build/$1
+  if [ "$2" = avra3.tgz ] && [ ! -f "$d/$2" ]; then ( set -o pipefail; tar cf - -C "$d" avra3 | gzip -1 ); else cat "$d/$2"; fi
+}
 # <key>'s compiler build put in the official store from a tar on stdin. Each failing step says what failed on stderr, with
 # the key and the disk's room where a write failed, so the driver can say why the compiler did not arrive.
 store_put() {
@@ -1224,12 +1249,13 @@ case $1 in
   own-is) own_is "$2" "$3" ;;
   answers-up) answers_up "$2" "${3:-}" ;;
   answers-down) answers_down "$2" "$3" "$4" "${5:-}" ;;
+  pool-swept) pool_swept ;;
   own-down) own_down "$2" ;;
   store-clean) rm -f "$LANES/$2/$3" ;;
   store-warm-save) k=$2; sw=$3; fmt=$4; o=$(own_dir x "$sw"); case $sw in own:*) s=$o/store ;; *) exit 0 ;; esac; mkdir -p "$o" || exit 1; with_lock "${s}.lock" "$SELF" store-warm-save-key "$k" "$sw" "$fmt" ;;
   store-warm-save-key) k=$2; sw=$3; fmt=$4; d=$STORE/wisp2-build/$k; mkdir -p "$d" || exit 1; with_lock "$d/.save.lock" "$SELF" store-warm-save-locked "$k" "$sw" "$fmt" ;;
   store-warm-save-locked) k=$2; sw=$3; fmt=$4; d=$STORE/wisp2-build/$k; o=$(own_dir x "$sw"); case $sw in own:*) s=$o/store ;; *) exit 0 ;; esac; rm -f "$d"/store.tgz.next.* "$d"/store.format.next.*; [ -d "$s" ] || exit 0; t="$d/store.tgz.next.$$"; f="$d/store.format.next.$$"; rm -f "$t" "$f"; if printf '%s\n' "$fmt" > "$f" && (cd "$s" && find . ! -type d -links 1 ! -name beside ! -path ./wisp2-build -print0 | tar czf "$t" --null -T -) && mv "$f" "$d/store.format" && mv "$t" "$d/store.tgz"; then :; else rm -f "$t" "$f"; exit 1; fi ;;
-  store-get) k=$2; n=$3; cat "$STORE/wisp2-build/$k/$n" ;;
+  store-get) store_get "$2" "$3" ;;
   store-warm-take) k=$2; sw=$3; o=$(own_dir x "$sw"); case $sw in own:*) s=$o/store ;; *) cat > /dev/null; exit 0 ;; esac; parent=$(dirname "$s"); mkdir -p "$parent" || exit 1; with_lock "${s}.lock" "$SELF" store-warm-restore "$k" "$sw" ;;
   store-warm-restore) k=$2; sw=$3; o=$(own_dir x "$sw"); s=$o/store; rm -rf "${s}.next."* "${s}.old."*; t="${s}.next.$$"; old="${s}.old.$$"; mkdir -p "$t" || exit 1; if tar xzf - -C "$t"; then [ ! -d "$s" ] || mv "$s" "$old"; if mv "$t" "$s"; then rm -rf "$old"; else { [ ! -e "$s" ] && [ -d "$old" ] && mv "$old" "$s"; }; rm -rf "$t"; exit 1; fi; else rm -rf "$t"; exit 1; fi ;;
   trunk) trunk_state "$2"; trunk_topped "$2" ;;
