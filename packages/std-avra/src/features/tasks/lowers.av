@@ -1,10 +1,11 @@
 //! TASKS' LOWERING: `spawn`, `.await`, `channel`, `produce` and `yield`, over `@std/task`'s `open_channel`, and an await whose cancel is caught.
 use @std.ir.{BoxKind, Ins, Layout, Level, Reg}
-use @std.syntax.{SyntaxHead, SyntaxLowered, SyntaxType, made_type}
+use @std.syntax.{SyntaxHead, SyntaxLowered, SyntaxType, made_type, void_type}
 use avra.{AvraAwait_catch, AvraStmt}
 use calls.{AvraCallSite}
 use features.tasks.voices.{TASKS_SUPPLY_PAIR, TASKS_YIELD_UNENCLOSED}
 use field_reads.{AvraLowering as FieldsLowering}
+use handed.{reader_of}
 use layouts.{avra_answer, avra_layout}
 use lowers.{
     AWAITED,
@@ -215,12 +216,19 @@ export impl AvraLowering {
     }
 
     /// What the statement `s` left, `v`: where it is an expression standing alone that no `collect` gathers, the tasks
-    /// it holds joined where the innermost frame ends — a task nothing binds is its block's.
-    fn left_owned(s: int, v: Reg?) -> Reg? {
+    /// it holds joined where the innermost frame ends — a task nothing binds is its block's, but where `s` ends the block
+    /// `ends` and something reads what that answers.
+    fn left_owned(s: int, v: Reg?, ends: int? = null) -> Reg? {
         let held? = v else { return v }
         let a? = AvraStmt { tree: self.file.meant.tree, at: s }.plain()?.assign() else { return v }
-        if a.set() == null && !self.gathers(s) { self.joining(held, self.type_of(s)) }
+        if a.set() == null && !self.gathers(s) && !self.handed_on(ends) { self.joining(held, self.type_of(s)) }
         v
+    }
+
+    /// Whether something reads what the block `e` answers; none where there is no block.
+    fn handed_on(e: int?) -> bool {
+        let block? = e else { return false }
+        reader_of(self.file.meant.tree, self.lowering, (n) -> self.type_of(n) == void_type(), block) != null
     }
 
     /// A `@supply` walked: each turn pulls its `next` (or `taken`) field, ending the loop where it hands none, and binds

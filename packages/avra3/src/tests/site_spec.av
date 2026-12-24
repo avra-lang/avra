@@ -1,0 +1,69 @@
+// A generator edited is run again, whatever its package is called: its tool may know that package by another name than its own.
+use generators.{STD_ROOT}
+use tested.{standing}
+use @std.io.{make_dirs, removed_tree, this_process, write_text}
+use @std.process.{cmd, inherited, tool_at}
+use @std.test.{same}
+use @std.time.{now_ms}
+
+let _ = standing()
+
+/// The module of a generator that lays down a fn answering what `says` comes to.
+fn generator(says: string) -> string {
+    [
+        "use @std.meta.{Declared, Type, declares, literal}",
+        "export fn seen(t: Type) -> Declared {",
+        "    let said = ${says}",
+        "    let told = \"\${t.name}_seen\"",
+        "    let telling = quote { fn \${told}() -> string { \${literal(said)} } }",
+        "    Declared { made: [declares(told, t.at, telling)] }",
+        "}",
+        "",
+    ]
+        .join("\n")
+}
+
+/// What a program named `name` prints, then again after the body of its generator is edited: declared in the module `module`,
+/// which stands in the file `file`, `rows` closing its manifest.
+fn printed_twice(name: string, module: string, file: string, rows: string = "") -> string {
+    let root = "/tmp/avra3-site-${this_process()}-${now_ms()}"
+    let _ = make_dirs("${root}/src") catch ""
+    let _ = make_dirs("${root}/gens/src") catch ""
+    let _ = write_text(
+        "${root}/avra.toml",
+        "[package]\nname = \"${name}\"\nversion = \"0.0.1\"\n\n[bin]\nname = \"ran\"\npath = \"src/main.av\"\n${rows}",
+    ) catch ""
+    let _ = write_text(
+        "${root}/gens/avra.toml",
+        "[package]\nname = \"@me/gens\"\nversion = \"0.0.1\"\n",
+    ) catch ""
+    let _ = write_text(
+        "${root}/src/main.av",
+        "use ${module}.{seen}\n\n@seen\ntype T = { n: int }\n\nprintln(T_seen())\n",
+    ) catch ""
+    let run = (says: string) -> {
+        let _ = write_text("${root}/${file}", generator(says)) catch ""
+        let c = cmd(tool_at("avra3", standing().compiler), ["run", root]) with { env: inherited().with_var(STD_ROOT, standing().std) }
+        match c.outcome() {
+            .Ok(o) -> if o.out.stdout == "" { o.out.stderr } else { o.out.stdout.trim() },
+            .Err(e) -> e.describe().message,
+        }
+    }
+    let first = run("t.name")
+    let then = run("\"other\"")
+    let _ = removed_tree(root)
+    "${first} then ${then}"
+}
+
+spec "generators — one edited, by the name of the package it stands in" {
+    then "a program with no scope runs its own again" { same(printed_twice("site", "seen", "src/seen.av"), "T then other") }
+    then "one with a hyphen in its name does" { same(printed_twice("my-site", "seen", "src/seen.av"), "T then other") }
+    then "one with a scope does" { same(printed_twice("@me/site", "seen", "src/seen.av"), "T then other") }
+    then "and each runs a dependency's again" {
+        let rows = "\n[dependencies]\n\"@me/gens\" = { path = \"gens\" }\n"
+        same(
+            "${printed_twice("site", "@me.gens.seen", "gens/src/seen.av", rows)}, ${printed_twice("@me/site", "@me.gens.seen", "gens/src/seen.av", rows)}",
+            "T then other, T then other",
+        )
+    }
+}

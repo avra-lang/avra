@@ -3,7 +3,7 @@
 //! asked once, so a type that holds itself ends.
 use @std.ir.{BoxKind, Ins, Layout, Operation, Reg}
 use @std.syntax.{NULLABLE, SyntaxType}
-use features.equality.voices.{unalike_said, unfiled_said}
+use features.equality.voices.{BITWISE, ORDERED, unalike_said, unfiled_said}
 use items.{AvraCause, AvraVoice}
 use layouts.{AvraLaying, LIST, MAP, RESULT_HEAD, avra_field_type, avra_layout, avra_payloads}
 use lowers.{AvraLowering}
@@ -33,28 +33,34 @@ export fn sameness(b: BoxKind) -> AvraSameness {
 }
 
 /// What a value laid out `l` is where two of them compare by no value — or, `filed` as a key, by one no hash hears; none
-/// where they do.
-fn never_alike(l: Layout, filed: bool) -> AvraUnalike? {
+/// where they do. A fraction compares as the `whole` value alone.
+fn never_alike(l: Layout, filed: bool, whole: bool) -> AvraUnalike? {
     match l {
         .Boxed(box) -> match sameness(box) {
             .Never(what) -> AvraUnalike { what: what, inside: null },
-            .Unfiled(_, what) -> if filed { AvraUnalike { what: what, inside: null, hashless: true } } else { null },
+            .Unfiled(_, what) -> if filed { AvraUnalike { what: what, inside: null, hashless: ORDERED } } else { null },
             .Row(_) -> null,
         },
-        .Void or .Word or .Truth or .Real or .Bare or .Fields(_) or .Tagged(_) or .Maybe(_) -> null,
+        .Real -> when {
+            whole -> null
+            filed -> AvraUnalike { what: "a fraction", inside: null, hashless: BITWISE }
+            _ -> AvraUnalike { what: "a fraction inside another", inside: null }
+        },
+        .Void or .Word or .Truth or .Bare or .Fields(_) or .Tagged(_) or .Maybe(_) -> null,
     }
 }
 
-/// A part of a value: its type, and the field or variant it stands in, none where it is one of many of one type.
-type AvraValuePart = { type: SyntaxType, inside: string? }
+/// A part of a value: its type, and the field or variant it stands in, none where it is one of many of one type; or the
+/// `whole` value.
+type AvraValuePart = { type: SyntaxType, inside: string?, whole: bool = false }
 
 /// A part that compares by no value: what it is, and the field or variant that holds it; or one that compares and is no
-/// key, for want of a hash that hears what `==` does and no more.
-export type AvraUnalike = { what: string, inside: string?, hashless: bool = false }
+/// key, `hashless` saying what a hash of it hears that `==` does not.
+export type AvraUnalike = { what: string, inside: string?, hashless: string? = null }
 
 impl AvraUnalike {
     /// What is said of it where it is compared, or filed as a key.
-    fn said() -> AvraVoice { if self.hashless { unfiled_said(self.what, self.inside) } else { unalike_said(self.what, self.inside) } }
+    fn said() -> AvraVoice { if self.hashless == null { unalike_said(self.what, self.inside) } else { unfiled_said(self.what, self.inside, self.hashless!) } }
 }
 
 export impl AvraLaying {
@@ -62,7 +68,8 @@ export impl AvraLaying {
     /// is, or a part's type is not known here.
     fn unalike(t: SyntaxType, filed: bool) -> AvraUnalike? {
         let none: Map<SyntaxType, bool> = {}
-        self.unalike_part(AvraValuePart { type: t, inside: null }, filed, Cell.new(none))
+        self
+            .unalike_part(AvraValuePart { type: t, inside: null, whole: true }, filed, Cell.new(none))
     }
 
     /// `unalike` of the part `p`, the types `met` asked on the way.
@@ -71,9 +78,13 @@ export impl AvraLaying {
         if met.get().has(t) { return null }
         met.put(t, true)
         let l = avra_layout(t, self)
-        let never = if l == null { null } else { never_alike(l!, filed) }
+        let never = if l == null { null } else { never_alike(l!, filed, p.whole) }
         if never != null { return never! with { inside: p.inside } }
-        self.value_parts(t, p.inside).find_map((q) -> self.unalike_part(q, filed, met))
+        // a nullable is there or not, and then its value: whole where it is compared, a part where it is filed
+        let whole = p.whole && !filed && t.nullable()
+        self
+            .value_parts(t, p.inside)
+            .find_map((q) -> self.unalike_part(q with { whole: whole }, filed, met))
     }
 
     /// The parts a value of `t` is made of, itself standing `inside`: a record's fields, an enum's payloads, what a list, a

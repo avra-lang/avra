@@ -1,0 +1,72 @@
+//! A TYPE'S OWN NAME READ AS A VALUE: the type itself, whose variants and statics are read off it and whose call converts
+//! into it. A type's names and a value's are two maps, so a value of that name — a fn, a const, a state — answers before it;
+//! and a member read off a fn's name is the type's, since a fn has none.
+//!
+//! COST: one read of a name's entries; where a fn answers it and a member is read off it, one look at what stands around it.
+use @std.syntax.{FN, SyntaxHead, SyntaxTree, SyntaxType, made_type}
+use avra.{AvraStep, parse_avra_rule_id_step}
+use features.declarations.spaces.{AvraFace as SpacedFace, AvraSpace}
+use items.{AvraItemKind, AvraScheme, AvraTypeMember}
+use types.{AvraFaceHeaded, AvraLayers, VARIANT_MARK}
+
+/// The signature of each of `faces` whose name stands in the map `space`, by its head, in the order they stand.
+export fn signed_in(faces: List<AvraFaceHeaded>, space: AvraSpace) -> List<Entry<SyntaxHead, AvraScheme>> { [Entry { key: h.name, value: h.face.signature!.spelled(h.surface.renamed) } for h in faces if h.face.signature != null && h.face.space() == space] }
+
+/// Each head of `faces` declaring a const or a state with no type written: its value says it, never a type of its name.
+export fn unwritten_in(faces: List<AvraFaceHeaded>) -> Map<SyntaxHead, bool> {
+    mut out: Map<SyntaxHead, bool> = {}
+    for h in faces.filter((h) -> h.face.signature == null && (h.face.declared.kind == AvraItemKind.Const || h.face.declared.kind == AvraItemKind.State)) { out.set(h.name, true) }
+    out
+}
+
+/// Each type with a static or a variant among `members`, read by its own name: the name is a value, those its members —
+/// `Result.Ok(x)` as `E.A(x)`, the name a value of the type its variants receive, over their parameters.
+export fn named_as_values(members: Map<SyntaxHead, Map<string, List<AvraTypeMember>>>) -> Map<
+    SyntaxHead,
+    AvraScheme,
+> {
+    mut named: Map<SyntaxHead, AvraScheme> = {}
+    for t, ms in members {
+        let all = ms.values().flatten()
+        let variant = all.find(it.marks.has(VARIANT_MARK))
+        if variant != null {
+            named
+                .set(
+                    t,
+                    AvraScheme {
+                        ty: variant!.scheme.ty.args().first() ?? made_type(t),
+                        names: variant!.scheme.names,
+                    },
+                )
+        } else if all.any(it.on_type) {
+            named.set(t, AvraScheme { ty: made_type(t), names: [] })
+        }
+    }
+    named
+}
+
+/// What the name at `e` of `t`, of the head `h`, reads as where the member read off it is a type's and the name's own answer
+/// a fn's: the type of that name; none where the name's own answer stands.
+export fn owner_read(t: SyntaxTree, seen: AvraLayers, e: int, h: SyntaxHead) -> SyntaxType? {
+    if seen.signature(h)?.ty?.head() != FN { return null }
+    let own? = seen.answered(h, (x) -> x.own) else { return null }
+    if member_read(t, e) { own.ty } else { null }
+}
+
+/// Whether a member is read off the name at `e` of `t`: a step naming one stands next after the outermost node that is the name
+/// alone.
+fn member_read(t: SyntaxTree, e: int) -> bool {
+    let holder? = t.around(e) else { return false }
+    if t.span_of(holder) == t.span_of(e) { return member_read(t, holder) }
+    let run = t.nodes_in(holder)
+    let next? = run.get(run.index_of(e) + 1) else { return false }
+    t.rule_of(next) == parse_avra_rule_id_step && AvraStep { tree: t, at: next }.named() != null
+}
+
+export impl AvraLayers {
+    /// Whether a layer declares a value of the head `h`, its type written or not.
+    fn valued(h: SyntaxHead) -> bool { self.any(h, it.signature != null || it.unwritten) }
+
+    /// Whether a member read off the name `h` is its value's: a layer declares one of it that is no fn, which has none.
+    fn read_by_value(h: SyntaxHead) -> bool { self.any(h, (e) -> e.unwritten || e.signature != null && e.signature!.ty.head() != FN) }
+}

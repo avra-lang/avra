@@ -1,0 +1,97 @@
+//! A FN READ AS A VALUE: a closure that catches nothing, its code a unit that takes the closure and the fn's own seats and
+//! calls the fn — one the file declares, one a `collect` lists, or a static read uncalled off its type's name.
+//!
+//! COST: one unit a fn or a static's instance, however often it is read, and one a read of a verb the compiler lowers; at
+//! each read an address in a box of one slot.
+use @std.ir.{BoxKind, Ins, Layout, Reg}
+use @std.syntax.{SyntaxType}
+use features.generics.lowers.{AvraLowering as GenericsLowering}
+use items.{AvraSymbol}
+use layouts.{avra_answer, avra_layout, avra_seat_writes, avra_seats}
+use lowers.{AvraLowering, AvraMemberCall, AvraPlace, AvraStepAt, generic_value, hands_back}
+use own_names.{AvraLayers as OwnNames}
+
+export impl AvraLowering {
+    /// The fn the file declares as `name`, read as a value at `e`.
+    fn fn_value(e: int, name: string) -> Reg? {
+        let own = avra_seat_writes(self.signature(name)?.ty ?? self.type_of(e))
+        self.symbol_value(e, self.named(name), self.type_of(e), own)
+    }
+
+    /// The fn `callee`, whose seats `own` marks write, read as a value of the fn type `t`: one unit a fn.
+    fn symbol_value(e: int, callee: AvraSymbol, t: SyntaxType, own: List<bool>) -> Reg? {
+        self.code_value(e, callee with { value: true }, t, own, (body, held, w) -> body.called(e, callee, held, w))
+    }
+
+    /// Whether `name`, read uncalled off the subject `at`, is a static of the type `at` names.
+    fn static_read(at: AvraStepAt, name: string) -> bool {
+        if at.held || self.binds(at.node) || self.declared.read_by_value(self.head(self.text_of(at.node))) { return false }
+        self.static_owner(at, name) != null || self.member(self.head_at(at.node, self.text_of(at.node)), name, true) != null
+    }
+
+    /// Whether the name at `n` is a type's and no value's: no binding of the body, and nothing declared a value under it.
+    fn names_type_alone(n: int) -> bool {
+        let name = self.text_of(n)
+        !self.binds(n) && self.names_type(name) && !self.declared.valued(self.head(name))
+    }
+
+    /// The static `name` of the type `at` names, read uncalled at `e`: the fn it is, or the instance the type wanted here
+    /// makes of it; refused where nothing settles its type's parameters.
+    fn static_value(e: int, at: AvraStepAt, name: string) -> Reg? {
+        let t = self.type_of(e)
+        if t.open() { return self.refuse(e, generic_value("${self.text_of(at.node)}.${name}")) }
+        let callee? = self.reached(e) else { return null }
+        match callee {
+            .Defined(symbol) -> {
+                let m? = self.static_member(self.static_type(at.node, self.static_head(at)), name, []) else { return self.symbol_value(e, symbol, t, avra_seat_writes(t)) }
+                self.symbol_value(e, self.static_standing(at.node, self.static_worn(e, at.node, symbol, m), m), t, avra_seat_writes(m.scheme.ty).drop(1))
+            },
+            .Verb(owner, n) -> {
+                let answered? = avra_answer(t) else { return self.unlaid_at(e, t) }
+                self.code_value(e, self.lambda_at(self.definer, e), t, avra_seat_writes(t), (body, held, w) -> body.verb_called(owner, n, AvraMemberCall { e: e, xs: held, l: w, receiver: answered }))
+            },
+            rest -> self.refuse(e, generic_value("${self.text_of(at.node)}.${name}")),
+        }
+    }
+
+    /// A value of the fn type `t` whose unit `code` hands its seats, `own` marking those written, to `calls`, which answers
+    /// in the layout it is given — each seat `t` writes through that rides in registers handed back as any fn of `t` hands
+    /// it — filed once, however often it is read.
+    fn code_value(
+        e: int,
+        code: AvraSymbol,
+        t: SyntaxType,
+        own: List<bool>,
+        calls: fn(AvraLowering, List<Reg>, Layout) -> Reg?,
+    ) -> Reg? {
+        if self.first_filed(code) {
+            let laid = avra_seats(t).map((s) -> avra_layout(s, self.laying))
+            let answered? = avra_answer(t) else { return self.unlaid_at(e, t) }
+            let answer? = avra_layout(answered, self.laying) else { return self.unlaid_at(e, t) }
+            if laid.any(it == null) { return self.unlaid_at(e, t) }
+            let body = self.fresh() with { definer: code, me: null, answer: answered }
+            let _ = body.seated(Layout.Boxed(BoxKind.Closure))
+            let held = laid.map((l) -> body.seated(l!))
+            let places = body.seats_stood(held, t)
+            let keeping = body with { seats_kept: [p!.cell! for p in places if p != null] }
+            let given = keeping.handing(e, held, own, answer, (w) -> calls(keeping, held, w), (i) -> places[i])
+            let back = keeping.answered_back(given ?? body.nothing())
+            body.ins.push(Ins.RetVal(back))
+            self.units.push(body.unit(code, body.layouts.get().take(held.length + 1), body.held_layout(back)))
+        }
+        let addr = self.minted(Layout.Word, (r) -> Ins.FnAddr(r, code.spelled()))
+        self.boxed_record(e, Layout.Boxed(BoxKind.Closure), [addr])
+    }
+
+    /// The cells keeping the seats `held` of a fn of type `t` that `t` writes through and that ride in registers: each
+    /// the place a call made with them writes its value back to; none for any other seat.
+    fn seats_stood(held: List<Reg>, t: SyntaxType) -> List<AvraPlace?> {
+        let writes = avra_seat_writes(t)
+        let seats = avra_seats(t)
+        [if hands_back(self.held_layout(v), writes.get(i) ?? false) {
+            AvraPlace { cell: self.stood(v), t: seats[i] }
+        } else {
+            null
+        } for i, v in held]
+    }
+}

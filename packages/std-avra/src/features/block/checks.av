@@ -24,9 +24,17 @@ use avra.{
 }
 use feature.{ANSWERS_ROLE}
 use features.block.marks.{MUST_USE}
-use features.block.voices.{arm_unanswered, catch_silent, catch_unanswered, unread, value_unanswered}
+use features.block.voices.{
+    arm_unanswered,
+    catch_silent,
+    catch_unanswered,
+    failure_dropped,
+    unread,
+    value_unanswered,
+}
 use items.{AvraVoice, avra_lowering}
 use laws.{AvraFault, AvraTelling, law}
+use layouts.{RESULT_HEAD}
 use lowers.{enclosing, played}
 use types.{AvraTypedFile}
 
@@ -61,10 +69,10 @@ fn arms_unanswered(t: AvraTypedFile, e: int) -> List<AvraFault> {
     [dropped(v, arm_unanswered(t.typed.type_at(v)))]
 }
 
-/// Each value the statements at `e` of `t` drop, of a type whose values are read.
+/// Each value the statements at `e` of `t` drop, of a type whose values are read: one that may be a failure, or one marked so.
 @law(parse_avra_rule_id_block, parse_avra_rule_id_program, parse_avra_rule_id_trail)
 fn drops_unread(t: AvraTypedFile, e: int) -> List<AvraFault> {
-    [AvraFault { at: v!, voice: unread(t.typed.type_at(v!)) } for s in t.dropping(e) for v in [t.tail_value(s)] if v != null && t.must_use(v!)]
+    [AvraFault { at: v!, voice: said! } for s in t.dropping(e) for v in [t.tail_value(s)] if v != null for said in [t.read_owed(v!)] if said != null]
 }
 
 /// The first arm of the `catch` at `e` of `t`, an `await`'s too, that does not answer what the value before it does, whoever
@@ -95,10 +103,15 @@ impl AvraTypedFile {
         if answer != null && nothing(answer!) { held } else { held.take(held.length - 1) }
     }
 
-    /// Whether the value of the node `e` is of a type that wears `@must_use`.
-    fn must_use(e: int) -> bool {
-        let h? = self.typed.type_at(e).head() else { return false }
-        self.seen.any(h, it.type_marks.has(MUST_USE))
+    /// Why the value of the node `e` is never dropped: it may be a failure, or its type wears `@must_use`; none where it may be.
+    fn read_owed(e: int) -> AvraVoice? {
+        let t = self.typed.type_at(e)
+        let h? = there(t).head() else { return null }
+        when {
+            h == RESULT_HEAD -> failure_dropped(t)
+            self.seen.any(h, it.type_marks.has(MUST_USE)) -> unread(t)
+            _ -> null
+        }
     }
 
     /// The fn at `e`, where it is written with no answer, or with `void`, and has a body.
@@ -149,6 +162,9 @@ const NEVER: string = "never"
 /// Whether a value of the type `t` says nothing, so nobody is told less where it is dropped: `void`, one no value is of, and
 /// a nullable of such — what a method that answers nothing is, called by `?.`.
 fn nothing(t: SyntaxType) -> bool { t == void_type() || t.head()?.plain() == NEVER || t.nullable() && nothing(t.args()[0]) }
+
+/// The type `t` where it is there: what a nullable is of.
+fn there(t: SyntaxType) -> SyntaxType { if t.nullable() { there(t.args()[0]) } else { t } }
 
 /// Whether a value of the type `t` is there and says nothing: `void`, or a nullable of it. One no value is of
 /// leaves, and is never there.

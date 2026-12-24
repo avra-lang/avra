@@ -52,7 +52,7 @@ use @std.hash.{blake3_hex}
 use @std.assets.{Picture, Blob, picture_of, blob_of}
 use @std.ui.realize.html.writer.{fetched_tags}
 use @std.http.sse.{Event, Next, Source, Resume, event_stream, quiet_default}
-use @std.net.{Bell, Listener}
+use @std.net.{Bell, Listener, NetError}
 use @std.io.{IoError, read_bytes, read_text, removed_tree, stamp, text_at}
 use @std.io.watch.{Watch, watch}
 use @std.task.{signals, Signals as Supply}
@@ -137,7 +137,8 @@ impl Runnable for DevCmd {
 
 /// `routes` served for `path` until the command is stopped: `turn` turned
 /// once before it says where it serves — loopback and port 8787 unless
-/// told — and `tend` run beside the server after.
+/// told — and `tend` run beside the server after. A server that fails ends the
+/// command: why is said, and the status is 1.
 fn hosted(
     args: CliResult,
     path: string,
@@ -166,13 +167,35 @@ fn hosted(
     println("dev: ${path} at ${at} — ${reach_words(bound.listener)}")
     let serving = spawn bound.run(1)
     if args.has_flag("open") { opened(at) }
-    tend(stopper)
+    tend(spawn first_ended(stopper, serving))
+    stopper.cancel()
     eprintln(stopping())
     bound.stop()
     eprintln(closed())
-    serving.await
-    eprintln(stopped())
-    0
+    status_served(serving.await)
+}
+
+/// The task a loop stops by: it ends when a signal arrives or the server
+/// does, whichever is first, so nothing is tended for a server that is gone.
+fn first_ended(stopper: Task<bool>, serving: Task<Result<int, NetError>>) -> bool {
+    select {
+        stopper -> true
+        serving -> true
+    }
+}
+
+/// The command's status once its server ended as `served`, its last line said.
+fn status_served(served: Result<int, NetError>) -> int {
+    match served {
+        .Ok(_) -> {
+            eprintln(stopped())
+            0
+        },
+        .Err(e) -> {
+            eprintln(serving_failed(e.describe().message))
+            1
+        },
+    }
 }
 
 /// What is served as it stands has nothing to tend; it waits on the stop
@@ -809,6 +832,8 @@ fn stopping() -> string { "dev: stopping — the listener closes" }
 fn closed() -> string { "dev: the listener is closed and every idle connection woken — what it serves drains" }
 
 fn stopped() -> string { "dev: stopped" }
+
+fn serving_failed(why: string) -> string { "dev: the server failed — ${why}" }
 
 fn not_opened(url: string) -> string { "dev: no browser could be opened here — the page is at ${url}" }
 

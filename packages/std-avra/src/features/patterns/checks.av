@@ -3,7 +3,7 @@
 //! line here.
 //!
 //! COST: each pattern's subtree is read once for each pattern around it.
-use @std.syntax.{NULLABLE, SyntaxNamed, SyntaxType, UNION}
+use @std.syntax.{SyntaxHead, SyntaxNamed, SyntaxType, UNION}
 use avra.{
     AvraArm,
     AvraEither,
@@ -22,6 +22,7 @@ use features.patterns.voices.{
     literal_unmet,
     parts_miscounted,
     rest_twice,
+    whole_ungathered,
 }
 use items.{AvraVoice, avra_shown}
 use laws.{AvraFault, AvraTelling, law}
@@ -43,6 +44,15 @@ fn binds_twice(t: AvraTypedFile, e: int) -> List<AvraFault> { t.repeats(e) }
 /// The pattern at `e` of `t`, a literal its value is never, or a variant taking other parts than it carries.
 @law(parse_avra_rule_id_pattern)
 fn never_met(t: AvraTypedFile, e: int) -> List<AvraFault> { t.pattern_misfits(AvraPattern { tree: t.meant.tree, at: e }) }
+
+/// The name after `as` in the pattern at `e` of `t`, whose variant gathers no record to take whole.
+@law(parse_avra_rule_id_pattern)
+fn whole_of_none(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let p = AvraPattern { tree: t.meant.tree, at: e }
+    let whole? = p.member() else { return [] }
+    let word? = p.variant()?.written() else { return [] }
+    if t.gathers_none(t.typed.type_at(e), word) { [fault(whole.at, whole_ungathered(word))] } else { [] }
+}
 
 /// The list pattern at `e` of `t`, written with more than one `..`.
 @law(parse_avra_rule_id_list_pattern)
@@ -137,10 +147,23 @@ impl AvraTypedFile {
         !known(held) || held.head() == UNION || wanted.contains(held.head()!.plain())
     }
 
+    /// The head of the type `met`, read as its shape, or of what it holds where it is nullable; none where it has none.
+    fn head_met(met: SyntaxType) -> SyntaxHead? {
+        let shape = self.seen.laying().seen(met)
+        let held = if shape.nullable() { shape.args()[0] } else { shape }
+        held.head()
+    }
+
+    /// Whether the type `met` has a variant `name`, and it gathers no record.
+    fn gathers_none(met: SyntaxType, name: string) -> bool {
+        let head? = self.head_met(met) else { return false }
+        let named = self.seen.nearest_named(head, name)
+        !named.is_empty() && named.all(it.gathered == null)
+    }
+
     /// How many parts the variant `name` of the type `met` carries; none where no layer lays the type out so.
     fn parts_carried(met: SyntaxType, name: string) -> int? {
-        let shape = self.seen.laying().seen(met)
-        let head? = if shape.head() == NULLABLE { shape.args()[0] } else { shape }.head() else { return null }
+        let head? = self.head_met(met) else { return null }
         let laid? = self.seen.laid(head) else { return null }
         match laid {
             .Enum(_, variants, names) -> {

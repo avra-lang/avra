@@ -825,7 +825,7 @@ impl SyntaxTree {
                     solving.terms.refuse(solving.slots[at])
                     continue
                 }
-                let declared? = outside(r.reference.name) else {
+                let declared? = facts.read_at(at, r.reference.name) ?? outside(r.reference.name) else {
                     solving.unresolved.push(solving.slots[at])
                     continue
                 }
@@ -858,6 +858,7 @@ impl SyntaxTree {
                 .narrowings
                 .concat([SyntaxLater { at: e, have: view, want: solving.slots[e] }])
         }
+        solving.names = [r.reference.at for r in found if r.definition >= 0 && !r.declared]
         let written = self.preorder()
         solving.holding = [solving.constraints_at(e, typing).filter((c) -> solving.applies(e, c)) for e in 0..self.count()]
         solving.read = solving.reads(written, typing)
@@ -866,6 +867,7 @@ impl SyntaxTree {
         for e in 0..self.count() { if !templated[e] { solving.each(e, .Says, typing.defaults) } }
         solving.settled(typing.defaults)
         let order = written.filter(!templated[it])
+        solving.mixed_parts_met()
         solving.wanted_in(order, typing.defaults)
         solving.settled(typing.defaults)
         // A default over arguments settles before a literal's, so a literal meets the seat its container learned.
@@ -1014,6 +1016,10 @@ type SyntaxSolving = {
     later: List<SyntaxLater> = [],
     /// References a test found present, each read as what its definition holds once that is known.
     narrowings: List<SyntaxLater> = [],
+    /// Each entry that reads a name this tree binds.
+    names: List<int> = [],
+    /// What a name holds that met a wider seat, whole or a part of it, each left to its own value to say.
+    own_parts: List<SyntaxOwnPart> = [],
     /// Each node a test finds present that is no bare name, and the term what holds it reads it as.
     views: Map<int, int> = {},
     /// Each term a test finds present, and the term its definition declares: what a question about the value as written,
@@ -1395,6 +1401,7 @@ impl SyntaxSolving {
         if w == NULLABLE && h != NULLABLE {
             return self.fitted(e, have, self.terms.arguments(want)[0], declared, false)
         }
+        if h == null && !self.beneath && self.left_to_value(e, have, want, have, want) { return null }
         let lift = if w != null && h != w { self.lift_into(w!) } else { null }
         if lift != null && h == null && (!lift!.direct || lift!.holds != "" && self.is_literal(have)) {
             self.lifting = self.lifting.concat([waiting(e, have, want)])
@@ -2049,6 +2056,7 @@ impl SyntaxSolving {
             for n in known { self.joined(n.at, n.have, self.present(n.want)) }
             return true
         }
+        if self.own_parts_met(false) { return true }
         let ripe = self.later.filter(self.ripe)
         if !ripe.is_empty() {
             self.later = self.later.filter((l) -> !self.ripe(l))
@@ -2077,19 +2085,6 @@ impl SyntaxSolving {
         self.flows = self.flows.filter((f) -> !flowing.contains(f))
         for f in flowing { self.missed(f.at, self.fitted(f.at, f.have, f.want)) }
         true
-    }
-
-    /// Whether a constraint still waiting reads a member of `t`: a value whose type only its seat can tell.
-    mut fn asked_of(t: int) -> bool {
-        let at = self.terms.root(t)
-        for p in self.pending {
-            for side in [p.constraint.left, p.constraint.right] {
-                for r in side.receivers() {
-                    if self.sided(p.at, r).any((s) -> self.terms.root(s) == at) { return true }
-                }
-            }
-        }
-        false
     }
 
     /// Every flow still open once nothing else can be held, its ends made one.
@@ -2272,6 +2267,7 @@ impl SyntaxSolving {
                 _ -> able
             }
             if forced.is_empty() {
+                if self.own_parts_met(true) { continue }
                 let asked = [l for l in self.lifting if self.asked_of(l.have)]
                 if !asked.is_empty() {
                     self.lifting = self.lifting.filter((l) -> !asked.contains(l))

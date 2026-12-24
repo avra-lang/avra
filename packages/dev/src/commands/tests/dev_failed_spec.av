@@ -1,0 +1,44 @@
+//! `avra dev`'s ending where its server ends first: the loop is told, why is said, and the status is not a clean one.
+use commands.{first_ended, status_served}
+use @std.http.http.{text}
+use @std.http.frame.{limits}
+use @std.http.server.{served, timing}
+use @std.net.{NetError, listen}
+use @std.test.{same}
+use @std.time.{secs, sleep}
+
+type App = {}
+
+/// What a server answers when its listener is closed under it, no stop having been asked.
+fn failed() -> Result<int, NetError> {
+    let l = listen("127.0.0.1", 0)?
+    let s = served(l, () -> App {}, limits(), timing()) { _app, _q -> text(200, "up") }
+    let _ = l.close()
+    s.run(1)
+}
+
+/// A signal that is long in coming: `came` says it did.
+fn late(came: Cell<bool>) -> bool {
+    sleep(secs(60))
+    came.set(true)
+    true
+}
+
+/// What stopped the loop of a command whose server failed.
+fn stopped_by_what() -> string {
+    let came = Cell.new(false)
+    let stopper = spawn late(came)
+    let _ = first_ended(stopper, spawn failed())
+    stopper.cancel()
+    if came.get() { "the signal" } else { "the server" }
+}
+
+spec "avra dev — a server that ends by itself" {
+    given "a server that failed, and no signal yet" {
+        then "the loop stops by the server's ending" { same(stopped_by_what(), "the server") }
+        then "the command answers 1" { status_served(failed()) == 1 }
+    }
+    given "a server that was stopped" {
+        then "the command answers 0" { status_served(.Ok(3)) == 0 }
+    }
+}

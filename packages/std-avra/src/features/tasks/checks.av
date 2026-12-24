@@ -1,23 +1,40 @@
 //! TASKS' TYPING LAWS: a `yield` stands in a producer, its value that producer's element, said under its own kind; and a task stays in the block
-//! that spawned it — no declaration answers, holds or carries one, and no binding holds one in a value nothing joins.
+//! that spawned it — no declaration answers, holds or carries one, no block or closure hands one out, no closure catches
+//! one, and no binding holds one in a value nothing joins.
+use @std.syntax.{SyntaxTree, void_type}
 use avra.{
     AvraEnum_,
     AvraFn_,
     AvraLet_,
     AvraTy,
     AvraType_,
+    parse_avra_rule_id_arrow,
+    parse_avra_rule_id_block,
     parse_avra_rule_id_enum_,
     parse_avra_rule_id_fn_,
+    parse_avra_rule_id_lambda,
     parse_avra_rule_id_let_,
     parse_avra_rule_id_produce_,
+    parse_avra_rule_id_program,
+    parse_avra_rule_id_spawn_,
+    parse_avra_rule_id_trail,
     parse_avra_rule_id_type_,
     parse_avra_rule_id_yield_,
 }
+use feature.{CLOSES_ROLE}
+use handed.{makers_of, reader_of}
+use items.{avra_lowering}
 use laws.{AvraFault, law}
-use lowers.{enclosing}
+use layouts.{avra_answer}
+use lowers.{enclosing, played, pronoun_of}
 use tasks_held.{AvraLaying as TasksLaying, task_unheld}
 use types.{AvraTypedFile, OWNS}
-use features.tasks.voices.{TASKS_YIELD_MISMATCH, TASKS_YIELD_UNENCLOSED, task_outlives}
+use features.tasks.voices.{
+    TASKS_YIELD_MISMATCH,
+    TASKS_YIELD_UNENCLOSED,
+    task_handed_out,
+    task_outlives,
+}
 
 /// The fn at `e` of `t`, whose answer carries a task past the block that would join it.
 @law(parse_avra_rule_id_fn_)
@@ -48,6 +65,77 @@ fn binds_unheld(t: AvraTypedFile, e: int) -> List<AvraFault> {
     let name? = AvraLet_ { tree: t.meant.tree, at: e }.bound() else { return [] }
     let held = t.typed.type_at(name.at)
     if t.seen.laying().unowned(held) { [AvraFault { at: name.at, voice: task_unheld(held) }] } else { [] }
+}
+
+/// The block at `e` of `t`, handing a task made in it to what reads its value: each such task, where it is made or named.
+/// What a closure answers is its own law's.
+@law(parse_avra_rule_id_block)
+fn hands_out(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let tree = t.meant.tree
+    if tree.rule_of(tree.around(e) ?? e) == parse_avra_rule_id_fn_ ||
+        !t.seen.laying().escapes(t.typed.type_at(e)) { return [] }
+    let l = avra_lowering()
+    let reader? = reader_of(tree, l, (n) -> t.typed.type_at(n) == void_type(), e) else { return [] }
+    if closes(tree, reader) { return [] }
+    [AvraFault { at: n, voice: task_handed_out() } for n in makers_of(tree, l, e) if t.holds_made(e, n)]
+}
+
+/// The closure at `e` of `t`, answering a task made as it runs.
+@law(parse_avra_rule_id_lambda, parse_avra_rule_id_arrow, parse_avra_rule_id_trail)
+fn closure_answers(t: AvraTypedFile, e: int) -> List<AvraFault> {
+    let answer? = avra_answer(t.typed.type_at(e)) else { return [] }
+    if t.seen.laying().escapes(answer) { [AvraFault { at: e, voice: task_outlives() }] } else { [] }
+}
+
+/// Each closure of the file `t` that catches a task bound around it, the outermost of those one read stands in: a task's own
+/// body is joined before what it catches ends.
+@law(parse_avra_rule_id_program)
+fn closure_catches(t: AvraTypedFile, _e: int) -> List<AvraFault> {
+    let laying = t.seen.laying()
+    let bound = t
+        .resolved
+        .filter((r) -> !r.signed() && r.definition >= 0)
+        .grouped_by(it.definition)
+    let held = [reads for d, reads in bound if laying.bears_task(t.typed.type_at(d))]
+    if held.is_empty() { return [] }
+    let tree = t.meant.tree
+    let pronouns = [p! for r in t.resolved for p in [pronoun_of(r)] if p != null]
+    let catching = (d: int, at: int) -> enclosing(tree, at)
+        .filter((n) -> n - tree.size(n) >= d || d > n)
+        .filter((n) -> closes(tree, n) || pronouns.contains(n))
+        .last()
+    [c! for reads in held for r in reads for c in [catching(r.definition, r.reference.at)] if c != null]
+        .distinct()
+        .map((c) -> AvraFault { at: c, voice: task_outlives() })
+}
+
+/// Whether the node `n` of `t` makes a closure that is no task's body.
+fn closes(t: SyntaxTree, n: int) -> bool { t.rule_of(n) != parse_avra_rule_id_spawn_ && played(t, avra_lowering(), n, CLOSES_ROLE) }
+
+impl AvraTypedFile {
+    /// Whether the value of the node `n` holds a task made in the block `e` and in no block or closure nearer: one spawned
+    /// there, or read from a `let` there, which joins what it binds.
+    fn holds_made(e: int, n: int) -> bool {
+        let tree = self.meant.tree
+        let from = n - tree.size(n) + 1
+        let laying = self.seen.laying()
+        let nearest = (x: int) -> enclosing(tree, x)
+            .find((a) -> tree.rule_of(a) == parse_avra_rule_id_block || closes(tree, a))
+        (from..n + 1)
+            .any((x) -> tree.rule_of(x) == parse_avra_rule_id_spawn_ && nearest(x) == e) ||
+            self
+                .resolved
+                .any(
+                    (r) -> from <= r.reference.at &&
+                        r.reference.at <= n &&
+                        !r.signed() &&
+                        e - tree.size(e) < r.definition &&
+                        r.definition < from &&
+                        tree.rule_of(tree.around(r.definition) ?? e) == parse_avra_rule_id_let_ &&
+                        nearest(r.definition) == e &&
+                        laying.bears_task(self.typed.type_at(r.definition)),
+                )
+    }
 }
 
 /// Each of the types `written` in a declaration of `t` that carries a task past the block that spawned it.

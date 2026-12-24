@@ -110,6 +110,7 @@ use features.collected.expand.{
     gathered_variants,
 }
 use names.{AVRA_SCOPING, avra_resolved}
+use own_names.{named_as_values, owner_read, signed_in, unwritten_in}
 use features.select.voices.{SELECT_UNWAITED}
 use layouts.{
     DYN_HEAD,
@@ -237,6 +238,9 @@ export fn mistyped_in(
 @parted_by_key
 export type AvraDeclaredTypes = {
     signatures: Map<SyntaxHead, AvraScheme> = {},
+    /// Each type's own name read as a value, and each const and state whose own value says its type.
+    owned: Map<SyntaxHead, AvraScheme> = {},
+    unwritten: Map<SyntaxHead, bool> = {},
     aliases: Map<SyntaxHead, AvraScheme> = {},
     shapes: Map<SyntaxHead, AvraScheme> = {},
     /// Each generic type's parameters, by place: the default each is written with, none for one written without.
@@ -346,10 +350,9 @@ export fn declared_types_of(
         if !inherited.is_empty() { members.set(name, filed(members.get(name) ?? {}, inherited)) }
     }
     AvraDeclaredTypes {
-        signatures: firsts(
-            [Entry { key: h.name, value: h.face.signature!.spelled(h.surface.renamed) } for h in faces if h.face.signature != null]
-                .concat(named_as_values(members).entries()),
-        ),
+        signatures: firsts(signed_in(faces, .Values)),
+        owned: firsts(signed_in(faces, .Types).concat(named_as_values(members).entries())),
+        unwritten: unwritten_in(faces),
         aliases: firsts(
             [Entry { key: h.name, value: h.face.expands!.spelled(h.surface.renamed) } for h in faces if h.face.expands != null],
         ),
@@ -411,6 +414,8 @@ export fn declared_types_of(
 @Encoded
 export type AvraTypeEntry = {
     signature: AvraScheme? = null,
+    own: AvraScheme? = null,
+    unwritten: bool = false,
     alias: AvraScheme? = null,
     shape: AvraScheme? = null,
     defaults: List<SyntaxType?>? = null,
@@ -442,6 +447,7 @@ impl AvraTypeEntry {
     /// a trait, members or parameters.
     fn answers() -> bool {
         self.signature != null ||
+            self.own != null ||
             self.lays ||
             self.trait ||
             self.alias != null ||
@@ -532,7 +538,7 @@ impl AvraLayers {
 
     /// These layers as a definition reading only the heads `reads` holds of sees them: no other head is signed.
     fn signing(reads: fn(SyntaxHead) -> bool) -> AvraLayers {
-        self with { walked: Cell.new({}), written: (i, h) -> if reads(h) { self.entry(i, h) } else { self.entry(i, h) with { signature: null } } }
+        self with { walked: Cell.new({}), written: (i, h) -> if reads(h) { self.entry(i, h) } else { self.entry(i, h) with { signature: null, own: null, unwritten: false } } }
     }
 
     /// These layers, then `rest`.
@@ -785,11 +791,12 @@ impl AvraLayers {
         m with { scheme: m.scheme with { ty: m.scheme.ty.mapped_params((at) -> if at < args.length { args[at] } else { null }) } }
     }
 
-    /// The signature the first layer to answer `h` gives it: none where none does.
-    fn signature(h: SyntaxHead) -> AvraScheme? { self.answered(h, (e) -> e.signature) }
+    /// The signature the first layer to answer `h` gives the value of that name, else the type of it read as a value: none
+    /// where neither is, nor where a value of the name leaves its type unwritten.
+    fn signature(h: SyntaxHead) -> AvraScheme? { self.answered(h, (e) -> e.signature) ?? if self.any(h, it.unwritten) { null } else { self.answered(h, (e) -> e.own) } }
 
     /// Whether the first layer to answer `name` answers it as unknown.
-    fn hides(name: SyntaxHead) -> bool { self.first(name, (e) -> e.hidden || e.signature != null)?.hidden ?? false }
+    fn hides(name: SyntaxHead) -> bool { self.first(name, (e) -> e.hidden || e.signature != null || e.own != null)?.hidden ?? false }
 
     /// The head `h` a rule writes standing in a package (`@std.time.TimedOut`), as the first layer laying it out declares
     /// it in the module the rule names; any other head itself.
@@ -1079,34 +1086,11 @@ export fn directory_of(path: string) -> string {
 
 /// The layer the prelude's verbs make: the language's own types, each with every member it has.
 export fn prelude_layer(verbs: AvraTypeMembers) -> AvraDeclaredTypes {
-    AvraDeclaredTypes { members: verbs, whole: verbs.keys().concat(heads_alone()), signatures: named_as_values(verbs) }
-}
-
-/// Each type with a static or a variant among `members`, read by its own name: the name is a value, those its members —
-/// `Result.Ok(x)` as `E.A(x)`, the name a value of the type its variants receive, over their parameters.
-fn named_as_values(members: AvraTypeMembers) -> Map<SyntaxHead, AvraScheme> {
-    mut named: Map<SyntaxHead, AvraScheme> = {}
-    for t, ms in members {
-        let all = ms.values().flatten()
-        let variant = all.find(it.marks.has(VARIANT_MARK))
-        if variant != null {
-            named
-                .set(
-                    t,
-                    AvraScheme {
-                        ty: variant!.scheme.ty.args().first() ?? made_type(t),
-                        names: variant!.scheme.names,
-                    },
-                )
-        } else if all.any(it.on_type) {
-            named.set(t, AvraScheme { ty: made_type(t), names: [] })
-        }
-    }
-    named
+    AvraDeclaredTypes { members: verbs, whole: verbs.keys().concat(heads_alone()), owned: named_as_values(verbs) }
 }
 
 /// The mark a prelude verb of a language-owned enum carries where it is one of its variants, in tag order.
-const VARIANT_MARK: string = "variant"
+export const VARIANT_MARK: string = "variant"
 
 /// The type whose instances are identities, told by what they are rather than a folded value.
 export const IDENTITY: string = "identity"
@@ -1382,6 +1366,8 @@ impl AvraDeclaredTypes {
     fn entry(h: SyntaxHead) -> AvraTypeEntry {
         AvraTypeEntry {
             signature: self.signatures.get(h),
+            own: self.owned.get(h),
+            unwritten: self.unwritten.has(h),
             alias: self.aliases.get(h),
             shape: self.shapes.get(h),
             defaults: self.defaults.get(h),
@@ -1443,6 +1429,7 @@ impl AvraDeclaredTypes {
     /// fields has one — a trait, members or parameters.
     fn answers(h: SyntaxHead) -> bool {
         self.signatures.has(h) ||
+            self.owned.has(h) ||
             self.laid.has(h) ||
             self.traits.contains(h) ||
             self.aliases.has(h) ||
@@ -1592,7 +1579,7 @@ export fn typed_under(
                 AVRA_SCOPING,
                 avra_typing(),
                 (n) -> signed(n)?.ty,
-                seen.facts(head) with { seats: (n) -> signed(n)?.seats ?? [], given_params: (n) -> signed(n)?.given_at() ?? {}, placed_at: (e, n) -> binders.placed_at(e, n) },
+                seen.facts(head) with { seats: (n) -> signed(n)?.seats ?? [], given_params: (n) -> signed(n)?.given_at() ?? {}, placed_at: (e, n) -> binders.placed_at(e, n), read_at: (e, n) -> owner_read(meant.tree, seen, e, head(n)) },
                 resolved: found,
             ),
         own: own,

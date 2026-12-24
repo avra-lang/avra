@@ -1,0 +1,76 @@
+//! WHERE A BLOCK'S VALUE GOES: the node that reads it, up through the arms and blocks that answer it as their own; and the
+//! nodes that make it, down through the same. A frame that ends keeps what its block does not hand on, so its lowering and
+//! its law ask here alike.
+//!
+//! COST: a climb of the nodes between the two, asked only of a block that may hold what its frame ends.
+use @std.syntax.{SyntaxLowering, SyntaxTree}
+use avra.{
+    AvraStmt,
+    parse_avra_rule_id_arm,
+    parse_avra_rule_id_await_catch,
+    parse_avra_rule_id_block,
+    parse_avra_rule_id_catch_,
+    parse_avra_rule_id_collected,
+    parse_avra_rule_id_control,
+    parse_avra_rule_id_expr,
+    parse_avra_rule_id_fn_,
+    parse_avra_rule_id_produce_,
+    parse_avra_rule_id_program,
+    parse_avra_rule_id_stmt,
+    parse_avra_rule_id_trail,
+}
+use grammar.stated.{LOOP_ROLE}
+use items.{avra_typing}
+use lowers.{played}
+
+/// The rules whose node reads nothing of what the statements it holds answer: a fn's answer is its declaration's to judge,
+/// and what a `collect` gathers is its list's.
+const READS_NOTHING: List<int> = [
+    parse_avra_rule_id_fn_,
+    parse_avra_rule_id_program,
+    parse_avra_rule_id_control,
+    parse_avra_rule_id_produce_,
+    parse_avra_rule_id_collected,
+]
+
+/// The node of `t` that reads what the node `n` answers, `silent` saying whether a node answers nothing; none where nothing
+/// does: it is a statement others follow, or a body whose end nobody hears.
+export fn reader_of(t: SyntaxTree, l: SyntaxLowering, silent: fn(int) -> bool, n: int) -> int? {
+    let up? = t.around(n) else { return null }
+    let r? = t.rule_of(up) else { return reader_of(t, l, silent, up) }
+    if READS_NOTHING.contains(r) || played(t, l, up, LOOP_ROLE) { return null }
+    if r == parse_avra_rule_id_trail && t.rule_of(n) == parse_avra_rule_id_arm { return up }
+    if r == parse_avra_rule_id_block || r == parse_avra_rule_id_trail {
+        if t.nodes_in(up).last() != n { return null }
+        if r == parse_avra_rule_id_trail { return up }
+    } else if !answering(t, l, up).contains(n) {
+        return up
+    }
+    if silent(up) { null } else { reader_of(t, l, silent, up) }
+}
+
+/// The nodes that make what the node `n` of `t` answers: the last statement of a block, each arm of a choice, through each
+/// node that stands for one alone; `n` itself where it makes it.
+export fn makers_of(t: SyntaxTree, l: SyntaxLowering, n: int) -> List<int> {
+    if t.rule_of(n) == parse_avra_rule_id_stmt && AvraStmt { tree: t, at: n }.plain() == null { return [] }
+    let under = answering(t, l, n)
+    if under.is_empty() { [n] } else { under.flat_map((c) -> makers_of(t, l, c)) }
+}
+
+/// The nodes in `n` of `t` one of whose values is the value of `n`; none where it makes its own.
+fn answering(t: SyntaxTree, l: SyntaxLowering, n: int) -> List<int> {
+    let r? = t.rule_of(n) else { return [] }
+    let held = t.nodes_in(n)
+    let way = avra_typing().leaving[r]
+    when {
+        held.is_empty() -> []
+        r == parse_avra_rule_id_block || r == parse_avra_rule_id_catch_ || r == parse_avra_rule_id_await_catch -> [
+            held[held.length - 1],
+        ]
+        r == parse_avra_rule_id_expr || r == parse_avra_rule_id_stmt -> held
+        !way.among.is_empty() -> t.along_any(n, way.among)
+        !way.runs.is_empty() -> t.along_any(n, way.runs)
+        held.length == 1 && t.lowering_at(n, l, null) == null -> held
+        _ -> []
+    }
+}

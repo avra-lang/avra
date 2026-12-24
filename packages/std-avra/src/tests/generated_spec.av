@@ -491,6 +491,16 @@ spec "generated — a declaring annotation's items" {
         )
         same("${APP.program("src/main.av").refused.filter(it.voice.said == "boom").length}", "1")
     }
+    then "a name what is made declares is its own, though the generator's module exports one" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx generating = per_ask(
+            (_a) -> AvraGenerated.Made([AvraMade { text: "impl T {\n    fn n() -> int { helped() }\n}\n\nfn helped() -> int { 1 }\n" }]),
+        )
+        listed(MAIN_TEXT, gen: GEN_TEXT + "\nexport fn helped() -> string { \"\" }\n")
+        let refused = APP.program("src/main.av").refused.map(it.voice.said)
+        let checked = APP.checked().map(it.voice.said).filter(it.contains("imported and declared"))
+        same(refused.concat(checked).join(" / "), "")
+    }
     then "an instance asks its component's `declares`, and what that makes is read like a written item" {
         ctx engine = Engine.opened(memory_store(), definitions())
         ctx generating = per_ask(
@@ -1407,6 +1417,72 @@ fn reached_edited(lib: string, gen: string = GEN_LIB_NAMES, before: string = LIB
     "${first} then ${handed.get() - first}"
 }
 
+/// The module of the generator `app` declares beside its site, what it makes named by `name`.
+fn own_generator(name: string) -> string { "use @std.meta.{Directive, Type}\n\nexport fn gen(t: Type) -> Directive { Directive { name: ${name} } }\n" }
+
+/// How many calls' codes are asked of a program with a generator of its own, whose tool says it reached `files`, then again
+/// after `edit`; then what the program is refused. The prelude's one verb is `last`, which answers 1.
+fn own_reach_edited(files: List<AvraToolReachedFile>, edit: fn()) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    let handed = Cell.new(0)
+    ctx generating = AvraRunner {
+        told: fresh_told(),
+        run: (asks, _known) -> untold(asks.map(made)),
+        codes: (calls) -> {
+            handed.set(handed.get() + calls.length)
+            calls.map((_c) -> AvraToolCode { code: "a", reached: AvraToolReached { files: files } })
+        },
+    }
+    ctx.engine.buffered(EnginePlace.Package("@std.meta").at("src/meta.av"), META_TEXT)
+    ctx.engine
+        .buffered(EnginePlace.Package("@std.prelude").at("verbs/int.av"), "fn last(n: int) -> int { 1 }\n")
+    ctx.engine.buffered(EnginePlace.Package("app").at("src/m/g.av"), own_generator("t.name"))
+    ctx.engine
+        .buffered(EnginePlace.Package("app").at("src/m/t.av"), "@gen\nexport type T = { k: int }\n")
+    AvraPackage { name: "@std.meta" }.list(AvraSources { root: "src", paths: ["src/meta.av"] })
+    AvraPackage { name: "@std.prelude" }
+        .list(AvraSources { root: "src", paths: [], verbs: ["verbs/int.av"] })
+    APP.list(AvraSources { root: "src", paths: ["src/m/g.av", "src/m/t.av"] })
+    APP.made_ahead([AvraPart.Package])
+    let first = handed.get()
+    edit()
+    APP.made_ahead([AvraPart.Package])
+    "${first} then ${handed.get() - first}, ${APP.refused().map(it.voice.said).join(" / ")}"
+}
+
+/// That `app`'s generator is reached, its package said to be `told`.
+fn own_reached(told: string) -> AvraToolReachedFile {
+    AvraToolReachedFile {
+        file: AvraPackageFile { package: told, file: AvraSourceFile.Written("src/m/g.av") },
+        names: ["gen"],
+    }
+}
+
+/// `own_reach_edited` by an edit of the generator's body, its package said to be `told`.
+fn own_generator_edited(told: string) -> string {
+    own_reach_edited(
+        [own_reached(told)],
+        () -> ctx.engine
+            .buffered(EnginePlace.Package("app").at("src/m/g.av"), own_generator("\"other\"")),
+    )
+}
+
+/// `own_reach_edited` by an edit of the body of the prelude's verb, reached where `names` holds it.
+fn verb_edited(names: List<string>) -> string {
+    let verbs = AvraToolReachedFile {
+        file: AvraPackageFile { package: "@std.prelude", file: AvraSourceFile.Written("verbs/int.av") },
+        names: names,
+    }
+    own_reach_edited(
+        [own_reached("@site.app"), verbs],
+        () -> ctx.engine
+            .buffered(
+                EnginePlace.Package("@std.prelude").at("verbs/int.av"),
+                "fn last(n: int) -> int { 2 }\n",
+            ),
+    )
+}
+
 /// How many files are placed again, `@q.gen`'s own among them, and for how many what a companion borrows is told again, as a
 /// private fn `name` comes to `@q.gen`'s one file.
 fn placed_again(name: string) -> string {
@@ -1692,6 +1768,14 @@ spec "generated — a tool key folds only the items its program can reach" {
             ],
         )
     }
+    then "a generator of a package no `use` names, which its tool knows by another name, is asked again by an edit of its body" { same(own_generator_edited("@site.app"), "1 then 1, ") }
+    then "a tool that reached a file by a name none is known by here is refused, never taken to have reached nothing" {
+        same(
+            "${own_generator_edited("app").contains("defect: its tool reached `app/src/m/g.av: gen`")}",
+            "true",
+        )
+    }
+    then "a verb of the prelude, which no `use` names, is read as a fn is: its generator is asked again by its body where it is reached" { all_of([same(verb_edited(["last"]), "1 then 1, "), same(verb_edited([]), "1 then 0, ")]) }
     then "and again where a fn it names is gone, reached or not; a fn nothing it reads names, come before them all, asks nothing" {
         all_of(
             [
@@ -2377,5 +2461,24 @@ spec "a private fn added beside a generator" {
             ),
             "",
         )
+    }
+    then "asks no law of a package again where it stands beside what wears an annotation" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        ctx.engine.timed_by_cpu()
+        ctx generating = per_ask(named)
+        listed("let v = 1\n")
+        let worn = "use @q.gen.{gen}\n\n@gen\nexport type N = { k: int }\n"
+        let written = (text: string) -> ctx.engine.buffered(EnginePlace.Package("app").at("src/n.av"), text)
+        written(worn)
+        ctx.engine.buffered(EnginePlace.Package("app").at("owed.toml"), "[annotations]\nmap_whole = [\"gone\"]\n")
+        APP.list(AvraSources { root: "src", paths: ["src/main.av", "src/n.av"] })
+        let first = APP.package_said().items.length
+        let before = ctx.engine.work_here(0).moved
+        written("${worn}\nfn other() -> int { 3 }\n")
+        let after = APP.package_said().items.length
+        let again = counted(moved_since(ctx.engine.work_here(0).moved, before), reads_of_again)
+            .keys()
+            .filter((q) -> q.starts_with("law_said<-") || q == "package_said<-faces")
+        same("${first} ${after} ${again.join(" ")}", "0 0 ")
     }
 }

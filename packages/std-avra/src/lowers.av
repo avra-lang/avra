@@ -80,6 +80,7 @@ use feature.{CLOSES_ROLE, NUMBERS_ROLE, RECEIVER_ROLE}
 use features.dyn.lowers.{AvraLowering as DynLowering, dyn_box, placed_entered, untabled}
 use features.bounds.lowers.{AvraLowering as BoundsLowering}
 use features.bytes.lowers.{AvraLowering as BytesLowering}
+use features.annotations.answering.{MARKED_BY, MARK_MARKED_BY, MARK_WORN_BY, WORN_BY}
 use features.equality.lowers.{AvraLaying as EqualityLaying, AvraLowering as EqualityLowering, sameness}
 use features.equality.voices.{unalike_said}
 use features.keys.lowers.{AvraLowering as KeysLowering, keys_made}
@@ -117,6 +118,7 @@ use features.members.lowers.{AvraLowering as MembersLowering}
 use members_known.{field_unsaid}
 use field_reads.{AvraLowering as FieldsLowering}
 use lent.{AvraGiven as LentGiven}
+use fn_values.{AvraLowering as FnValuesLowering}
 use features.members.receivers.{AvraLowering as ReceiversLowering, AvraPathFrom, AvraReceiverPlace}
 use features.components.lowers.{AvraLowering as ComponentsLowering, AvraNamedMember, loose_in}
 use features.components.voices.{unread_instance}
@@ -979,18 +981,6 @@ const WORN_HEAD: SyntaxHead = avra_head("worn", META, "")
 /// The head of `@std/meta`'s `worn_mark`, which names a mark's fn by its declaration.
 const WORN_MARK_HEAD: SyntaxHead = avra_head("worn_mark", META, "")
 
-/// `@std/meta`'s fn answering `marks`, handed the identity.
-const MARKED_BY: string = "marked_by"
-
-/// `@std/meta`'s fn answering `marked`, handed the identity.
-const MARK_MARKED_BY: string = "mark_marked_by"
-
-/// `@std/meta`'s fn answering `worn`, handed the written name, identity and args.
-const WORN_BY: string = "worn_by"
-
-/// `@std/meta`'s fn answering `worn_mark`, handed the written name, identity and args.
-const MARK_WORN_BY: string = "mark_worn_by"
-
 /// The names `u` reaches by name, in order: what it calls, what its statics hold the code of or are laid by, and each fn a
 /// code hash of it reads.
 export fn called_by(u: AvraUnit) -> List<string> {
@@ -1528,7 +1518,7 @@ impl AvraLowering {
     fn head(word: string) -> SyntaxHead { (self.heads)(word) }
 
     /// The signature a definition declares the fn or const `name` this file writes under; none where none declares it.
-    fn signature(name: string) -> AvraScheme? { self.declared.first(self.head(name), it.signature != null)?.signature }
+    fn signature(name: string) -> AvraScheme? { self.declared.signature(self.head(name)) }
 
     /// Whether the declaration of `name` stands in a file that did not read whole: what it is is not known, and its
     /// file's own refusal already says why.
@@ -4007,55 +3997,6 @@ impl AvraLowering {
         true
     }
 
-    /// The fn the file declares as `name`, read as a value at `e`.
-    fn fn_value(e: int, name: string) -> Reg? {
-        let own = avra_seat_writes(self.signature(name)?.ty ?? self.type_of(e))
-        self.symbol_value(e, self.named(name), self.type_of(e), own)
-    }
-
-    /// The fn `callee`, whose seats `own` marks write, read as a value of the fn type `t`: a closure that catches
-    /// nothing, its code a unit that takes the closure then the fn's own seats and calls the fn — each seat `t` writes
-    /// through that rides in registers handed back as any fn of `t` hands it — filed once per fn, however often it is
-    /// read.
-    fn symbol_value(e: int, callee: AvraSymbol, t: SyntaxType, own: List<bool>) -> Reg? {
-        let code = callee with { value: true }
-        if self.first_filed(code) {
-            let laid = avra_seats(t).map((s) -> avra_layout(s, self.laying))
-            let answered? = avra_answer(t) else { return self.unlaid_at(e, t) }
-            let answer? = avra_layout(answered, self.laying) else { return self.unlaid_at(e, t) }
-            if laid.any(it == null) { return self.unlaid_at(e, t) }
-            let body = self.fresh() with { definer: code, me: null, answer: answered }
-            let _ = body.seated(Layout.Boxed(BoxKind.Closure))
-            let held = laid.map((l) -> body.seated(l!))
-            let places = body.seats_stood(held, t)
-            let keeping = body with { seats_kept: [p!.cell! for p in places if p != null] }
-            let given = keeping
-                .handing(e, held, own, answer, (w) -> keeping.called(e, callee, held, w), (i) -> places[i])
-            let back = keeping.answered_back(given ?? body.nothing())
-            body.ins.push(Ins.RetVal(back))
-            self
-                .units
-                .push(
-                    body
-                        .unit(code, body.layouts.get().take(held.length + 1), body.held_layout(back)),
-                )
-        }
-        let addr = self.minted(Layout.Word, (r) -> Ins.FnAddr(r, code.spelled()))
-        self.boxed_record(e, Layout.Boxed(BoxKind.Closure), [addr])
-    }
-
-    /// The cells keeping the seats `held` of a fn of type `t` that `t` writes through and that ride in registers: each
-    /// the place a call made with them writes its value back to; none for any other seat.
-    fn seats_stood(held: List<Reg>, t: SyntaxType) -> List<AvraPlace?> {
-        let writes = avra_seat_writes(t)
-        let seats = avra_seats(t)
-        [if hands_back(self.held_layout(v), writes.get(i) ?? false) {
-            AvraPlace { cell: self.stood(v), t: seats[i] }
-        } else {
-            null
-        } for i, v in held]
-    }
-
     /// Whether `name` names a declared type: no value, read only for what a step takes off it.
     fn names_type(name: string) -> bool {
         let h = self.head(name)
@@ -4179,7 +4120,7 @@ export fn arguments(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg?
     let scheme = match callee {
         .Defined(_) -> {
             let shape = cx.laying.shape(cx.head(cx.text_of(at.node)))
-            if shape != null { return cx.named_into(e, given, cx.laying.opened(cx.type_of(e)) ?? shape!, l) }
+            if shape != null && cx.signature(cx.text_of(at.node))?.ty?.head() != FN { return cx.named_into(e, given, cx.laying.opened(cx.type_of(e)) ?? shape!, l) }
             let declared? = cx.signature(cx.text_of(at.node)) else {
                 return cx
                     .refuse(
@@ -4731,7 +4672,7 @@ fn unit_sites(cx: AvraLowering, e: int, args: List<SyntaxLowered>, at: AvraSitin
 }
 
 /// A property read: one runtime row of its subject's type, handed the subject — or, where it names a method, the method read
-/// uncalled, the closure calling it.
+/// uncalled, the closure calling it; off a type's name, a static of it as a value.
 @lowering
 fn property(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
     let at? = cx.subject else { return cx.refuse(e, unstepped()) }
@@ -4740,7 +4681,8 @@ fn property(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
     if cx.names_variant(at.step(), e, cx.text(args[0])) { return cx.made_variant(e, cx.text(args[0]), []) }
     if cx.head_of(at.node) == null { return cx.unlaid_at(e, cx.type_of(at.node)) }
     if cx.absent_read(e, at.node, cx.text(args[0])) { return null }
-    if at.held == null && !cx.binds(at.node) && cx.names_type(cx.text_of(at.node)) { return cx.refuse(e, unread_member(cx.head_of(at.node), cx.text(args[0]))) }
+    if cx.static_read(at.step(), cx.text(args[0])) { return cx.static_value(e, at.step(), cx.text(args[0])) }
+    if at.held == null && cx.names_type_alone(at.node) { return cx.refuse(e, unread_member(cx.head_of(at.node), cx.text(args[0]))) }
     let me? = cx.subject_value(at) else { return null }
     let name = cx.text(args[0])
     if cx.method_read(at.step(), name) && !cx.property_named(cx.type_of(at.node), name) {
@@ -6299,13 +6241,14 @@ impl AvraLowering {
     }
 }
 
-/// A method read uncalled's site: what the member reaches on its subject's value, as a call of it would.
+/// A method or a static read uncalled's site, as a call of it reaches it; a read of a variant, no fn, asks nothing of its enum.
 @resolving("property")
 fn property_site(cx: AvraLowering, e: int, args: List<SyntaxLowered>, at: AvraSiting) -> List<
     AvraCallSite,
 > {
     let step? = at.step else { return cx.sites_within(e, at) }
     let name = cx.text(args[0])
+    if held_type(cx.type_of(e)).head() == FN && cx.static_read(step, name) { return cx.site(e, cx.type_callee(step, name), at) }
     if !cx.method_read(step, name) { return cx.sites_within(e, at) }
     cx.site(e, cx.member_callee(cx.type_of(step.node), name), at)
 }

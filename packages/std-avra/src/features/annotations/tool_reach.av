@@ -13,6 +13,7 @@ use @std.text.{text_before}
 use avra.{AVRA, parsed}
 use code_hash.{c_linked}
 use declarations.{declared_name}
+use features.annotations.answering.{ANSWERING}
 use features.annotations.generated.{calls_program}
 use homes.{PRELUDE}
 use imports.{modules_of}
@@ -24,12 +25,13 @@ use items.{
     AvraPackageFile,
     AvraSourceFile,
     AvraTypeMember,
+    META,
     read_tree,
     statements,
 }
 use cuts.{names_in_order}
 use names.{names_in}
-use package.{AvraItemName, AvraPackage, AvraPart}
+use package.{AvraItemName, AvraPackage, AvraPart, tool_site_name}
 use walks.{walked, walked_by}
 
 /// A fn a file declares, free or a method, by its name, and whether another package may name it.
@@ -333,6 +335,32 @@ impl AvraToolPart {
         }
         self with { takes: tool_file_fns(self.file.package, self.file.file).map((fns) -> fns.map(take)) }
     }
+
+    /// Each name an item of its file answers to, and whether it takes one of that name.
+    fn names_taken() -> Map<string, bool> {
+        let taken = self.taken_items()
+        named_any(
+            [Entry { key: n, value: taken?.has(at) ?? true } for at, i in tool_file_faces(self.file.package, self.file.file) for n in i.names],
+        )
+    }
+}
+
+impl AvraToolReachedFile {
+    /// Each name it asks that `taken` holds as not taken, beside its file: every one where that is none, the file being no part of
+    /// its tool.
+    fn astray(taken: Map<string, bool>?) -> List<string> {
+        self
+            .names
+            .filter((n) -> taken == null || !(taken!.get(n) ?? true))
+            .map((n) -> "${self.file.shown()}: ${n}")
+    }
+}
+
+/// Each name of `named`, and whether any of it holds.
+fn named_any(named: List<Entry<string, bool>>) -> Map<string, bool> {
+    mut out: Map<string, bool> = {}
+    for n in named { out.set(n.key, n.value || (out.get(n.key) ?? false)) }
+    out
 }
 
 /// What `parts`, each of one file, take of that file together.
@@ -343,6 +371,21 @@ fn taken_together(parts: List<AvraToolPart>) -> AvraToolPart {
 
 /// What orders the item `item` among those a tool takes of its file.
 fn item_key(item: AvraItemName) -> string { "${item.declared.name ?? ""}#${item.nth}" }
+
+/// What a tool calls the file of each of `parts`, in order: a package no `use` names by its own name stands in it under a name
+/// of the tools' (`tool_site_name`).
+fn told_by_tool(parts: List<AvraToolPart>) -> List<string> {
+    mut named: Map<string, string> = {}
+    for p in parts.map(it.file.package).distinct() { named.set(p, tool_site_name(p)) }
+    parts.map((p) -> (p.file with { package: named.get(p.file.package)! }).shown())
+}
+
+/// Each name `reached` asks of a file that a tool calling generators of the modules `calling` is not known to take: none, unless
+/// the reach told here falls short of the program's, and then an edit there would move nothing its calls rest on.
+export fn reached_astray(reached: AvraToolReached, calling: List<AvraModulePath>) -> List<string> {
+    let astray = calling.map(it.tool_astray(reached))
+    (astray.first() ?? []).filter((n) -> astray.all((names) -> names.contains(n)))
+}
 
 /// What the parts `parts` hold, as one print.
 @question
@@ -379,31 +422,59 @@ impl AvraModulePath {
     @question
     fn tool_print_reaching(reached: AvraToolReached) -> string { tool_parts_print(self.tool_parts_reaching(reached)).spelled() }
 
+    /// Each name `reached` asks of a written file that a tool of this module's generators alone is not known to take. A companion
+    /// is no part of a tool: the asks that make it tell of it. A name no item of its file answers to is one the compiler made, and
+    /// told by what it was made of.
+    @question
+    fn tool_astray(reached: AvraToolReached) -> List<string> {
+        let parts = self.tool_parts()
+        mut placed: Map<string, AvraToolPart> = {}
+        for i, told in told_by_tool(parts) { placed.set(told, parts[i]) }
+        [n for f in reached.files if f.file.file is .Written(_) for n in f.astray(placed.get(f.file.shown())?.names_taken())]
+    }
+
     /// `tool_parts`, of a tool whose build said it reached `reached`.
     @question
     fn tool_parts_reaching(reached: AvraToolReached) -> List<AvraToolPart> {
         let names = reached.by_file()
         let parts = self.tool_parts()
         let packages = parts.map(it.file.package).distinct()
+        let told = told_by_tool(parts)
         mut alone: Map<string, Map<string, bool>> = {}
         for p in packages { alone.set(p, AvraPackage { name: p }.fns_alone_among(packages)) }
-        parts
-            .map(
-                (p) -> p
-                    .reached_by(names.get(p.file.shown()) ?? [], alone.get(p.file.package) ?? {}),
-            )
+        // a file the program reads and runs no fn of is told by none: its fns are read by their faces
+        [p.reached_by(names.get(told[i]) ?? [], alone.get(p.file.package) ?? {}) for i, p in parts]
     }
 
     /// What the tool's program takes of each file it reads, by the file's name: this module and each a companion it compiles
-    /// may borrow from whole, what its own text and the prelude import, and all those lead to by name. An edit that moves no
-    /// name an item answers to, reads of its module or takes by import moves none of it.
+    /// may borrow from whole, what its own text and the prelude import, and all those lead to by name; and what the
+    /// compiler calls though no `use` names it: the prelude's verbs with what they name of it, the fns that fill a quote's holes,
+    /// and those that answer for another (`ANSWERING`). An edit that moves no name an item answers to, reads of its module or
+    /// takes by import moves none of it.
     @question
     fn tool_parts() -> List<AvraToolPart> {
         let companions = [AvraToolStep.Whole(c) for m in self.tool_modules() for c in m.owner().companion_reach()]
         let own = [s for i in read_tree(parsed(calls_program([]))).items for u in [i.face.import] if u != null for s in u!.tool_steps("")]
         let start = [AvraToolStep.Whole(self), AvraToolStep.Read(root_module(PRELUDE))]
-        tool_walked(start.concat(companions).concat(own).distinct())
+        let verbs = AvraPackage { name: PRELUDE }
+            .verbs_listed()
+            .map((p) -> AvraSourceFile.Written(p))
+        let lowered = AvraPackage { name: META }
+            .hole_fills()
+            .map(it.head.name())
+            .distinct()
+            .concat(ANSWERING)
+            .map((n) -> AvraToolStep.Named(root_module(META), n))
+        tool_walked(
+            start
+                .concat(companions)
+                .concat(own)
+                .concat(lowered)
+                .concat(verbs.flat_map((f) -> tool_prelude_reads(PRELUDE, f)))
+                .distinct(),
+        )
             .flat_map((s) -> s.takes())
+            .concat(verbs.map((f) -> root_module(PRELUDE).tool_part(f, null)))
             .grouped_by(it.file.shown())
             .values()
             .map(taken_together)
@@ -563,14 +634,14 @@ impl AvraPackage {
         out
     }
 
-    /// What the program at `path` reached, as a tool's build says it.
+    /// What the program at `path` reached, as a tool's build says it, but its own files: its calls tell of those.
     fn tool_reached(path: string) -> AvraToolReached {
         AvraToolReached {
             files: [AvraToolReachedFile {
                 file: h.home,
                 names: [n! for p in h.pieces for n in [p.asked.member ?? p.asked.head?.name()] if n != null]
                     .distinct(),
-            } for h in self.reached(path).homes],
+            } for h in self.reached(path).homes if h.home.package != self.name],
         }
     }
 }

@@ -26,7 +26,7 @@ use features.annotations.marks.{
     marked_methods,
 }
 use features.annotations.type_reach.{AvraTypePlace, AvraTypeReach}
-use features.annotations.tool_reach.{AvraToolReached, module_named, tool_reads}
+use features.annotations.tool_reach.{AvraToolReached, module_named, reached_astray, tool_reads}
 use features.annotations.voices.{ANNOTATIONS_OVERRAN, companion_unreached}
 use homes.{AvraPackage as HomedPackage, PRELUDE}
 use features.annotations.composed.{AvraPackage as ComposedPackage}
@@ -304,8 +304,18 @@ export type AvraRunner = {
     program: string? = null,
 }
 
-/// The code a call reaches in a tool, as one hash, and what that tool's program reached where its build said it.
-export type AvraToolCode = { code: string, reached: AvraToolReached? = null }
+/// What a call's answer rests on of its tool's code, as one hash, and each file and fn its tool reached that is no part of what
+/// that hash is told by: none, but by a defect.
+@Encoded
+type AvraCallCode = { code: string, astray: List<string> = [] }
+
+/// The code a call reaches in a tool, as one hash, and what that tool's program reached where its build said it, by the calls it
+/// makes: of generators of the modules `calling`, the call's own alone where that is empty.
+export type AvraToolCode = {
+    code: string,
+    reached: AvraToolReached? = null,
+    calling: List<AvraModulePath> = [],
+}
 
 once fn runner_serial() -> Cell<int> { Cell.new(0) }
 
@@ -453,7 +463,7 @@ impl AvraGeneratorAsk {
     fn makers() -> string {
         let told = tools_told()
         let call? = call_of(self) else { return "${told} ${tools_maker() ?? "none"}" }
-        "${told} ${call.code()} ${call.generator.module.tool_c()} ${self.handed_print().spelled()}"
+        "${told} ${call.code().code} ${call.generator.module.tool_c()} ${self.handed_print().spelled()}"
     }
 
     /// What it hands a tool whatever its generator asks for, and the call it makes, as one hash: whatever that is made of,
@@ -461,9 +471,12 @@ impl AvraGeneratorAsk {
     @question
     fn handed_print() -> EngineHash { hash(asks_worded([ask_values(self, self.handed())], [call_shown(self)], "").bytes()) }
 
-    /// `answer`, read as this run's alone where it is `passing`: asked again next run, never kept. A refusal of its tool's
-    /// source rests on all that source, whatever code its call reaches; one of a compiler that cannot be told never stands.
-    fn kept(answer: AvraAnswered) -> AvraAnswered {
+    /// `said`, or that its tool reached what is not known here, read as this run's alone where it is `passing`: asked again next
+    /// run, never kept. A refusal of its tool's source rests on all that source, whatever code its call reaches; one of a
+    /// compiler that cannot be told never stands.
+    fn kept(said: AvraAnswered) -> AvraAnswered {
+        let astray = call_of(self)?.code()?.astray ?? []
+        let answer = if astray.is_empty() { said } else { unasking(AvraGenerated.Stopped(reached_unknown(astray))) }
         if self.passing(answer.made) { not_kept() }
         match answer.made {
             .Made(_) or .Unrun -> {}
@@ -562,21 +575,25 @@ impl AvraToolCall {
     /// says. Where no tool says it, what the files it may read hold. A const's is told of its own units, with no tool.
     @question
     @together
-    fn code() -> string {
+    fn code() -> AvraCallCode {
         let l? = self.lift else { return self.code_or_read((ctx.generating!.codes)([self]).first() ?? null) }
         let beneath? = self.generator.module.owner().code_beneath(l.of) else { return self.code_or_read(null) }
-        "${beneath} ${tools_maker() ?? "none"}"
+        AvraCallCode { code: "${beneath} ${tools_maker() ?? "none"}" }
     }
 
     /// The code `said`, else what the written files its tool may read hold: read either way, so what is kept stands no
     /// longer than they do — of a tool that said what it reached, those as it reached them — and which compiler builds the
     /// tool that says it.
-    fn code_or_read(said: AvraToolCode?) -> string {
+    fn code_or_read(said: AvraToolCode?) -> AvraCallCode {
         let maker = tools_maker() ?? "none"
         let module = self.generator.module
         let reached = said?.reached
         let read = if reached == null { module.tool_print() } else { module.tool_print_reaching(reached!) }
-        said?.code ?? "${read} ${maker}"
+        let calling = said?.calling ?? []
+        AvraCallCode {
+            code: said?.code ?? "${read} ${maker}",
+            astray: if reached == null { [] } else { reached_astray(reached!, if calling.is_empty() { [module] } else { calling }) },
+        }
     }
 
     /// `code` settled as what a tool over many calls said, `said`.
@@ -1125,24 +1142,31 @@ impl AvraPackage {
     /// The module the import `i` of this package's files names.
     fn home_of(i: AvraImport) -> AvraModulePath { AvraModulePath { package: i.package ?? self.name, path: i.path } }
 
+    /// The names the file `file` declares or imports itself: each is its own wherever it reads it, whatever it borrows.
+    fn own_names(file: AvraSourceFile) -> Map<string, bool> {
+        mut out: Map<string, bool> = {}
+        for n in self.file_declared(file).concat(self.own_brings(file)) { out.set(n, true) }
+        out
+    }
+
     /// Each name the companion at `file` reads that two of the modules it borrows
     /// bring under one spelling, said at the first item reading it: never one of them picked.
     fn clashes_in(file: AvraSourceFile) -> List<AvraRefusal> {
         let source? = file.made_by() else { return [] }
-        let clashes = self.clashes_among(self.borrowed_written(file, source), self.own_brings(file))
+        let clashes = self.clashes_among(self.borrowed_written(file, source), self.own_names(file))
         if clashes.is_empty() { return [] }
         [refusal_at(ITSELF, at!, clashed(c, source)) for c in clashes for at in [self.item_reading(file, c.name)] if at != null]
     }
 
     /// Each name two of `faces` bring as two declarations, `taken` aside: the name, the module that brought it first and
     /// the one that brought it again. One declaration reached two ways — through its file and its directory — is one.
-    fn clashes_among(faces: List<AvraFace>, taken: List<string>) -> List<AvraClash> {
+    fn clashes_among(faces: List<AvraFace>, taken: Map<string, bool>) -> List<AvraClash> {
         mut first: Map<string, AvraImport> = {}
         mut out: List<AvraClash> = []
         for f in faces {
             let i? = f.import else { continue }
             for n in f.brings {
-                if taken.contains(n) || out.any(it.name == n) { continue }
+                if taken.has(n) || out.any(it.name == n) { continue }
                 let was = first.get(n)
                 if was == null {
                     first.set(n, i)
@@ -1940,6 +1964,11 @@ fn clashed(c: AvraClash, source: AvraModulePath) -> AvraVoice {
         said: "`${c.name}` names two declarations in what the generators of `${source.shown()}` make: `${c.first.shown()}`'s and `${c.second.shown()}`'s — what a generator makes reads its quotes' names and its site's in one scope, and a name there names one declaration",
         help: "rename one of them, or take one by another name — `use ${c.second.shown()}.{${c.name} as other}`",
     }
+}
+
+/// What is said of an ask whose tool reached each of `astray`, a file or a fn of one, that it is not known here to be made of.
+fn reached_unknown(astray: List<string>) -> string {
+    "defect: its tool reached ${astray.map("`${it}`").join(", ")}, which it is not known to be made of, so an edit there would go unseen — report it with the program"
 }
 
 /// What is said of an ask the runner answered nothing for: which of how many.

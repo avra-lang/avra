@@ -1,4 +1,4 @@
-// A task stays in the block that spawned it, wherever a declaration would carry it out — reached or not.
+// A task stays in the block that spawned it, wherever a declaration, a block or a closure would carry it out — reached or not.
 use @std.test.{all_of, same}
 use tests.prelude_support.{prelude_built}
 use types.{mistyped_in}
@@ -15,6 +15,146 @@ fn said(text: string) -> string {
 
 /// The kinds the program `entry` refuses, over the real prelude.
 fn refused(entry: string) -> string { prelude_built(entry).refused.map(it.voice.kind?.word ?? "none").join(" / ") }
+
+/// A fn to spawn, one that may fail, and the fn of `on`, a task and a list of tasks whose body is `body`.
+fn around(body: string) -> string {
+    "fn one() -> int { 1 }\nfn may(n: int) -> Result<int, string> { if n > 0 { .Ok(n) } else { .Err(\"bad\") } }\nfn f(on: bool, n: int, t: Task<int>, ts: List<Task<int>>) {\n    ${body}\n}\n"
+}
+
+/// What typing says of such a body, each at its place.
+fn body_said(body: string) -> string { said(around(body)) }
+
+spec "a task a block hands to what reads its value" {
+    then "is refused where it is spawned: an arm of an `if`, of a `match`, of a `when`, of a `catch`, and a plain block" {
+        all_of(
+            [
+                same(
+                    body_said("let a = if on { spawn one() } else { null }"),
+                    "spawn one(): tasks.outlives",
+                ),
+                same(
+                    body_said("let a = if on { null } else if n > 1 { null } else { spawn one() }"),
+                    "spawn one(): tasks.outlives",
+                ),
+                same(
+                    body_said(
+                        "let a = match n {\n        1 -> { spawn one() }\n        _ -> null\n    }",
+                    ),
+                    "spawn one(): tasks.outlives",
+                ),
+                same(
+                    body_said(
+                        "let a = when {\n        on -> { spawn one() }\n        _ -> null\n    }",
+                    ),
+                    "spawn one(): tasks.outlives",
+                ),
+                same(
+                    body_said(
+                        "let r: Result<Task<int>, string> = .Err(\"none\")\n    let a = r catch _ -> { spawn one() }",
+                    ),
+                    "r: tasks.unheld / spawn one(): tasks.outlives",
+                ),
+                same(
+                    body_said("let a = {\n        spawn one()\n    }"),
+                    "spawn one(): tasks.outlives",
+                ),
+            ],
+        )
+    }
+    then "is refused in a list, bound in the block, or named from a block inside it" {
+        all_of(
+            [
+                same(
+                    body_said("let a = if on { [spawn one(), t] } else { [t] }"),
+                    "[spawn one(), t]: tasks.outlives",
+                ),
+                same(
+                    body_said(
+                        "let a = if on {\n        let made = spawn one()\n        made\n    } else {\n        t\n    }",
+                    ),
+                    "made: tasks.outlives",
+                ),
+                same(
+                    body_said(
+                        "let a = {\n        let made = spawn one()\n        if on { made } else { t }\n    }",
+                    ),
+                    "made: tasks.outlives",
+                ),
+            ],
+        )
+    }
+    then "is refused where a call, not a binding, reads it" {
+        same(
+            body_said("println(\"\${n}\")\n    let a = [if on { spawn one() } else { t }].length"),
+            "spawn one(): tasks.outlives",
+        )
+    }
+    then "is lawful where the block names one bound outside it, and in an arm that is no block" {
+        all_of(
+            [
+                same(body_said("let a = if on { t } else { ts[0] }"), ""),
+                same(
+                    body_said("let a = match n {\n        1 -> spawn one()\n        _ -> null\n    }"),
+                    "",
+                ),
+                same(body_said("let a = spawn if on { one() } else { 0 }"), ""),
+            ],
+        )
+    }
+    then "is its block's where nothing reads the value" {
+        all_of(
+            [
+                same(
+                    body_said(
+                        "if on { spawn one() } else { spawn one() }\n    if on { spawn one() }\n    for i in 0..n { spawn one() }\n    let a = 1",
+                    ),
+                    "",
+                ),
+                same(
+                    refused(around(
+                        "let all: List<Task<int>> = collect {\n        if on { spawn one() }\n        spawn one()\n    }",
+                    )),
+                    "",
+                ),
+            ],
+        )
+    }
+}
+
+spec "a task a closure carries" {
+    then "is refused where the closure catches it, once for the outermost" {
+        all_of(
+            [
+                same(body_said("let g = () -> t.await"), "() -> t.await: tasks.outlives"),
+                same(
+                    body_said("let g = [1].map((x) -> [x].map((y) -> y + ts.length))"),
+                    "(x) -> [x].map((y) -> y + ts.length): tasks.outlives",
+                ),
+                same(
+                    body_said("let g = [1].map(it + ts.length)"),
+                    "it + ts.length: tasks.outlives",
+                ),
+                same(
+                    body_said("let g = fn() { for x in ts { x.cancel() } }"),
+                    "fn() { for x in ts { x.cancel() } }: tasks.outlives",
+                ),
+            ],
+        )
+    }
+    then "is refused where the closure answers it" { same(body_said("let g = () -> spawn one()"), "() -> spawn one(): tasks.outlives") }
+    then "is lawful in the task that catches it, and where the closure is handed it" {
+        all_of(
+            [
+                same(body_said("let g = spawn t.await + 1"), ""),
+                same(refused(around("let g = ts.map((x) -> x.await)\n    let h = ts.map(it.await)")), ""),
+                same(
+                    refused(around("let g = () -> {\n        let own = spawn one()\n        own.await\n    }")),
+                    "",
+                ),
+            ],
+        )
+    }
+}
 
 spec "a task escaping in a declared type" {
     then "a field, a nullable field, a payload and an answer each carry one out" {

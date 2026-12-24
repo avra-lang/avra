@@ -1,0 +1,153 @@
+//! A NAME'S TYPE IS SETTLED WHERE ITS VALUE IS MADE: a seat a name is handed to later never widens what the name holds. So
+//! where the seat takes a wider type, a literal read through a name (`let dogs = [rex]`), or the part of one, waits for what
+//! it is made of to say it, and the value fills the seat by what it is. What a member read gives (`dogs.filter(old)`) waits
+//! the same way for the value it is read of.
+//!
+//! WHAT NO VALUE SAYS, THE SEAT DOES: the part of an empty list, what a literal fn takes, and the name a literal goes by
+//! where the seat's part is a name standing over the literal's type. So does a list whose items are of two types, which has
+//! none of its own. And a value made right in the seat takes the seat's.
+//!
+//! COST: nothing where each part is known when it is met, or the seat's part is no wider type; else one walk of the names
+//! read in the value and one of the nodes, for the one that makes it.
+use notation.{SyntaxMark}
+use types.{FN, NULLABLE, UNION}
+
+/// What fills a seat at node `at`, or a part of it, `have`, waiting for its own value to meet the seat or its part, `want`;
+/// and the two whole types, for whoever says why they do not fit.
+type SyntaxOwnPart = { at: int, have: int, want: int, value: int, seat: int }
+
+impl SyntaxSolving {
+    /// Whether `have`, of the value `value` that fills `seat` at `e`, is left to its own value before it meets `want`: kept, where
+    /// it is.
+    mut fn left_to_value(e: int, have: int, want: int, value: int, seat: int) -> bool {
+        if self.terms.head(have) != null ||
+            self.terms.is_refused(have) ||
+            !self.widens(want) { return false }
+        let from = self.flowing_into(have)
+        let named = (self.read_by_name(e, have) || self.read_by_name(e, from)) && self.yet_said(from)
+        if !named && (self.beneath || !self.given_by_member(have)) { return false }
+        self.own_parts.push(SyntaxOwnPart { at: e, have: have, want: want, value: value, seat: seat })
+        true
+    }
+
+    /// The open part that flows into the open part `t`, itself where none does: `filter`'s own `T` is the list's once that is
+    /// said.
+    fn flowing_into(t: int) -> int {
+        mut from = t
+        for _step in self.flows {
+            let f? = self.flows.find((f) -> self.terms.root(f.want) == self.terms.root(from)) else { return from }
+            from = f.have
+        }
+        from
+    }
+
+    /// Whether the open value `t` is what a member read gives, or a call answers whose callee is one, of a value whose own type is
+    /// still to be said; the values of `met` asked after already.
+    mut fn given_by_member(t: int, met: List<int> = []) -> bool {
+        let at = self.terms.root(t)
+        if met.contains(at) { return false }
+        for p in self.pending {
+            let read = self.slots[p.at]
+            let given = if self.terms.head(read) == FN { self.terms.arguments(read).last()! } else { read }
+            if self.terms.root(given) != at { continue }
+            let c = p.constraint
+            for r in c.left.receivers().concat(c.right.receivers()) {
+                if self.sided(p.at, r).any((s) -> self.terms.head(s) == null) { return true }
+            }
+            for side in c.read_sides() {
+                for s in self.sided(p.at, side) {
+                    if self.terms.head(s) == null && self.given_by_member(s, met.concat([at])) { return true }
+                }
+            }
+        }
+        false
+    }
+
+    /// Whether a value of another type fills the type `want`, or some part of it, made a wider one there. A fn's own parts
+    /// aside: a literal fn takes them from the seat.
+    fn widens(want: int) -> bool {
+        let head? = self.terms.head(want) else { return false }
+        if head == NULLABLE { return self.terms.head(self.terms.arguments(want)[0]) != FN }
+        head == UNION ||
+            self.lift_into(head) != null ||
+            head != FN && self.terms.arguments(want).any(self.widens)
+    }
+
+    /// Whether the class of `t` stands in the type of a name read at the node `e` or within it.
+    fn read_by_name(e: int, t: int) -> bool {
+        let at = self.terms.root(t)
+        self.names.any((n) -> n > e - self.tree.size(e) && n <= e && self.names_part(self.slots[n], at))
+    }
+
+    /// Whether something is still to say what the open class of `t` is: a value that fills it by the rule of the node that
+    /// makes it, what such a node, a literal, holds, or, for a part, a literal or a node waiting whose type it is.
+    mut fn yet_said(t: int) -> bool {
+        let at = self.terms.root(t)
+        if self.beneath &&
+            (self.literals.any((l) -> !l.given.get() && self.terms.root(l.slot) == at) ||
+                self.pending.any((p) -> self.terms.root(self.slots[p.at]) == at)) { return true }
+        !self.fillings(at).is_empty()
+    }
+
+    /// The type of each value that fills the open class `at` by the rule of the node that makes it, or that such a node, a
+    /// literal, holds.
+    mut fn fillings(at: int) -> List<int> {
+        mut out: List<int> = []
+        for n, s in self.slots {
+            if !self.names_part(s, at) || self.names.contains(n) { continue }
+            for c in self.holding[n] {
+                if c.mark != SyntaxMark.Fills { continue }
+                let into = c.right is .Term && self.terms.root(s) == at
+                if into || self.sided(n, c.right).any((r) -> self.terms.root(r) == at) { out = out.concat(self.sided(n, c.left)) }
+            }
+        }
+        out
+    }
+
+    /// Each part whose values are of two types, which has no type of its own, met with the seat's before the first of them says
+    /// it.
+    mut fn mixed_parts_met() {
+        if self.own_parts.is_empty() { return }
+        mut literal: Map<int, SyntaxHead> = {}
+        for l in self.literals { if l.head != null { literal.set(self.terms.root(l.slot), l.head!) } }
+        let mixed = [self.is_mixed(self.fillings(self.terms.root(self.flowing_into(p.have))), literal) for p in self.own_parts]
+        let met = [p for i, p in self.own_parts if mixed[i]]
+        self.own_parts = [p for i, p in self.own_parts if !mixed[i]]
+        for p in met { self.own_part_met(p) }
+    }
+
+    /// Whether `types` are of two types, what may be absent aside, each literal of the type `literal` gives its class: one fills a
+    /// named type that stands over its own.
+    fn is_mixed(types: List<int>, literal: Map<int, SyntaxHead>) -> bool {
+        let known = types.find((t) -> self.terms.head(t) != null && self.terms.head(t) != NULLABLE)
+        let kinds = types.map((t) -> literal.get(self.terms.root(t)))
+        let first = if known == null { kinds.find(it != null && it != NULLABLE) ?? null } else { self.terms.head(known!) }
+        let shape = if known == null { null } else { self.terms.head(self.terms.shaped(known!, null)) }
+        types
+            .any((t) -> {
+                let head = self.terms.head(t)
+                let own = head ?? literal.get(self.terms.root(t))
+                own != null && own != NULLABLE && first != null && own != first && (head != null || own != shape)
+            })
+    }
+
+    /// Each of what was left to its own value that it has said by now, met with the seat's: whether any was. What nothing will
+    /// say once no more can be learned (`last`) is the seat's.
+    mut fn own_parts_met(last: bool) -> bool {
+        let said = self
+            .own_parts
+            .filter((p) -> last || self.told(p.have) || self.is_absence(p.have))
+        if said.is_empty() { return false }
+        self.own_parts = self.own_parts.filter((p) -> !said.contains(p))
+        for p in said { self.own_part_met(p) }
+        true
+    }
+
+    /// What `p` holds met with the seat's, both whole types said where they do not fit.
+    mut fn own_part_met(p: SyntaxOwnPart) {
+        self.beneath = p.have != p.value
+        let m = if self.terms.head(p.have) == null { self.terms.unified(p.have, p.want) } else { self.fitted(p.at, p.have, p.want) }
+        self.beneath = false
+        if m != null { self.missed(p.at, self.terms.met(p.value, p.seat)) }
+    }
+}

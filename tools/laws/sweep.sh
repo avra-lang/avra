@@ -6,7 +6,8 @@
 #   sh tools/laws/sweep.sh <out> [pattern]      AVRA3 names the compiler, JOBS how many cases at once (3),
 #                                             LIMIT how many seconds a check or a build may take (60)
 # WHAT A CASE OWES is its own file's word, the old compiler's, unless tools/laws/ruled.tsv rules it: case, owes (prints, warns,
-# refuses, or dropped, which is not judged), what (the print, `|` for a line's end, or the law a warning wears), why.
+# traps, refuses, or dropped, which is not judged), what (the print, `|` for a line's end, what a trap says, or the law a warning
+# wears), why.
 # A row's columns, a tab between:
 #   1 case   2 owes: refuses, warns, traps, prints, or lacks (the case's own files are not whole)   3 the law owed   4 where, <file>:<line>
 #   5 check's status   6 the laws check said   7 build's status   8 the laws build said
@@ -66,7 +67,9 @@ judge() {
         if [ "$built" = 0 ]; then
             (cd "$app" && timeout 30 "$(head -1 "$at/image")" > "$at/ran" 2>&1 < /dev/null); ran=$?
             sed "s#$app#<case>#g" "$at/ran" > "$at/printed"
-            if [ "$owes" = traps ]; then grep -qF "$(sed -n 's/^trap names //p' "$from/refuses.expected"):" "$at/ran" && print=same || print=other
+            if [ "$owes" = traps ]; then
+                words=$(sed -n 's/^trap names \(.*\)/\1:/p' "$from/refuses.expected"); [ -n "$ruling" ] && words=$(ruled "$name" 3)
+                grep -qF "$words" "$at/ran" && print=same || print=other
             elif [ "$ran" != 0 ]; then print=died:$ran
             elif [ -n "$ruling" ]; then [ "$(tr '\n' '|' < "$at/printed")" = "$(ruled "$name" 3)" ] && print=same || print=other
             elif cmp -s "$at/printed" "$from/prints.expected"; then print=same

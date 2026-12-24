@@ -412,8 +412,8 @@ impl AvraPackage {
     /// neither declares nor imports: such a name is its own, so a sibling's of that name is never what it reads.
     fn reached_beside(path: string, tests: List<AvraSourceFile>, root: string) -> List<string> {
         let file = AvraSourceFile.Written(path)
-        let own = self.file_declared(file).concat(self.own_brings(file))
-        let writes = self.names_written(file).filter((n) -> !own.contains(n))
+        let own = self.own_names(file)
+        let writes = self.names_written(file).filter((n) -> !own.has(n))
         [t.path() for t in tests if t.path() != path &&
             module_dir(t.path(), root) == module_dir(path, root) &&
             self.file_declared(t).any((n) -> writes.contains(n))]
@@ -906,14 +906,14 @@ impl AvraPackage {
     }
 
     /// The file `file` as its package reads it: its items' signatures, each read from that item's own tree — a
-    /// companion's with what it borrows of the file it stands beside, never a name its own module declares.
+    /// companion's with what it borrows of the file it stands beside, never a name it or its module declares.
     @question
     fn surface(file: AvraSourceFile) -> AvraSurface {
         let read = self.read(file).surface()
         let own = read with { faces: read.faces.map(self.site_read).concat(self.expansions_lent(file)), home: self.file_home(file) }
         let from? = file.made_by() else { return own with { faces: own.faces.concat(self.specs_lent(file)) } }
-        let brought = self.own_brings(file)
-        own with { faces: own.faces.concat(each_once(self.borrowed_written(file, from), (n) -> brought.contains(n))) }
+        let taken = self.own_names(file)
+        own with { faces: own.faces.concat(each_once(self.borrowed_written(file, from), taken.has)) }
     }
 
     /// The faces the file `file` reads as, apart from what an edit inside an item moves.
@@ -1127,7 +1127,7 @@ impl AvraPackage {
             return f with { declared: f.declared with { name: moved_aside(name) }, exported: false }
         }
         if f.declared.kind != AvraItemKind.Fn || !self.moved(file.origin()).contains(name) { return f }
-        f with { exported: self.surface(file.origin()).faces.any(it.declared.name == name && it.exported) }
+        f with { exported: self.surface(file.origin()).faces.any(it.declared.name == name && it.exported && it.declared.kind == AvraItemKind.Fn) }
     }
 
     /// Whether the annotation `name`, read in the file `file` whose surface is `s`, generates: its fn, taken by an
@@ -3339,7 +3339,7 @@ export impl AvraAnnotated {
     fn rule() -> bool {
         let found? = self.made() else { return true }
         let placed = self.owner.written_placed(found.file)
-        let face? = placed.faces.find((f) -> f.declared.name == self.name) else { return true }
+        let face? = placed.faces.find((f) -> f.declared.name == self.name && generator_of(found.file, f) != null) else { return true }
         let first? = match face.declared.kind {
             .Fn -> face.signature?.ty?.args()?.first(),
             .Trait -> self.owner.trait_derive_first(face),
