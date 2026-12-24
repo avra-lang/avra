@@ -2,8 +2,17 @@ use @std.json.{Json, field}
 use commands.{
     contract_failures,
     gate_fixture_failures,
-    go_fixture_failures,
-    go_fixture_refused,
+    peer_fixture_failures,
+    peer_fixture_refused,
+    part_beside,
+    part_recorded,
+    part_again,
+    counted_rows,
+    least_rows,
+    disagreements,
+    Measure,
+    Run,
+    Said,
     flow_fixture_failures,
     fixed,
     general,
@@ -28,9 +37,86 @@ use commands.{
 spec "bench — the suite's rules on fixtures" {
     then "the row contract holds" { contract_failures().is_empty() }
     then "the baseline gate's rules hold" { gate_fixture_failures().is_empty() }
-    then "the Go gate refuses both rows past their target" { go_fixture_refused() == 2 }
-    then "the Go gate's rules hold" { go_fixture_failures().is_empty() }
+    then "the target gate refuses both rows past their target" { peer_fixture_refused() == 2 }
+    then "the target gate's rules hold" { peer_fixture_failures().is_empty() }
     then "the flow gate's rules hold" { flow_fixture_failures().is_empty() }
+}
+
+spec "bench — a part beside its peer's of the same run" {
+    then "a time at its target passes, and one past it by no more than a run's noise" {
+        part_beside(120.0, 2000.0, null).is_empty() && part_beside(179.0, 2000.0, null).is_empty()
+    }
+    then "a time past the noise it is given is refused" { part_beside(181.0, 2000.0, null) == ["FAIL: 1.81x of rust, past 1.80x"] }
+    then "memory is judged beside the peer's, with no slack where its unit is given none" { part_beside(100.0, 2500.0, null) == ["FAIL: 1.25x of rust, past 1.20x"] }
+    then "memory under the least judged passes at any ratio" { part_beside(100.0, 999.0, null).is_empty() }
+    then "an owed time stands at what it is owed" { part_beside(400.0, 2000.0, 4.0).is_empty() }
+    then "an owed time that got worse is refused" { part_beside(601.0, 2000.0, 4.0) == ["FAIL: 6.01x of rust, past 6.00x"] }
+    then "an owed time that reached its target asks for its line" { part_beside(120.0, 2000.0, 4.0)[0].starts_with("PAID: 1.20x") }
+    then "Avra's counts, memory and answer are recorded for the platform, its time and its misses nowhere" {
+        part_recorded("avra") == [
+            "",
+            "linux-x86_64|avra|values/one|p_instructions",
+            "",
+            "linux-x86_64|avra|values/one|p_kb",
+            "linux-x86_64|avra|values/one|p_sum",
+        ]
+    }
+    then "nothing of the peer's is recorded" { part_recorded("rust").all(it == "") }
+    then "memory inside its margin and what runs of one program differ by passes" { part_again(2299.0, 1000000.0).is_empty() }
+    then "memory past both is refused" { part_again(2301.0, 1000000.0) == ["FAIL: 1.15x past the 1.05x and 200 KB gate"] }
+    then "a count of instructions is given its margin alone" { part_again(2000.0, 1051000.0) == ["FAIL: 1.05x past the 1.05x gate"] }
+}
+
+fn read_once(name: string, value: float) -> Measure { Measure { name: name, unit: "ms", value: value, samples: 1 } }
+
+fn run_of_rows(language: string, rows: List<Measure>) -> Run {
+    Run { benchmark: "values/one", language: language, version: "", machine: "", at: "", rows: rows, notes: "" }
+}
+
+spec "bench — many runs of one part" {
+    then "a row keeps its least, the most beside it and how many runs it had" {
+        match least_rows(
+            [read_once("a", 3.0), read_once("b", 7.0), read_once("a", 2.0), read_once("a", 5.0)],
+            [],
+        ) {
+            .Ok(rows) -> rows.map(it.name) == ["a", "b"] &&
+                rows[0].value == 2.0 &&
+                (rows[0].most ?? 0.0) == 5.0 &&
+                rows[0].samples == 3 &&
+                rows[1].most == null,
+            .Err(_) -> false,
+        }
+    }
+    then "a witness that changed between runs is refused" {
+        match least_rows([read_once("a", 3.0), read_once("a", 2.0)], ["a"]) {
+            .Err(why) -> why == "row a: its answer changed from one run to the next",
+            .Ok(_) -> false,
+        }
+    }
+    then "a witness two languages answer differently is named with both" {
+        disagreements(
+            [run_of_rows("rust", [read_once("a", 3.0)]), run_of_rows("avra", [read_once("a", 2.0)])],
+            ["a"],
+        ) == ["row a: rust answers 3, avra answers 2"]
+    }
+    then "one they answer alike is not" {
+        disagreements(
+            [run_of_rows("rust", [read_once("a", 3.0)]), run_of_rows("avra", [read_once("a", 3.0)])],
+            ["a"],
+        )
+            .is_empty()
+    }
+    then "a counter's line is a row of the part, and one it could not count is none" {
+        let rows = counted_rows(
+            "# started\n\n120,,instructions:u,99,100.00,,\n<not counted>,,cache-misses:u,0,,\n",
+            "p",
+            [
+                Said { key: "instructions:u", text: "instructions" },
+                Said { key: "cache-misses:u", text: "misses" },
+            ],
+        )
+        rows.map(it.name) == ["p_instructions"] && rows[0].value == 120.0
+    }
 }
 
 spec "bench — a float spelled as the report spells it" {

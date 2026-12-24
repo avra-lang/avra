@@ -13,7 +13,8 @@
 //! (`benchmarks/README.md`), so a language knows nothing of JSON, versions or machines. A run
 //! prints its rows; `--record` stores them in `benchmarks/results/runs.jsonl` (latest wins per
 //! benchmark, language and machine) and accepts them into `benchmarks/baseline.json`; `--gate`
-//! judges a fresh run against that baseline and each Avra row against Go's.
+//! judges a fresh run against that baseline and each Avra row against its peer's: Go's, or the
+//! language the benchmark's spec names.
 use @std.cli.{CliResult, Runnable, command, flag, option, arg}
 use @std.io.{read_text, text_at, write_text, list_dir, is_dir, is_file, make_dirs, env}
 use @std.json.{Json, Field, field, parse}
@@ -30,15 +31,18 @@ use @std.text.{
     text_before,
 }
 use @std.time.{secs, now}
-use @std.toml.{TomlDoc, TomlValue, parse_toml}
+use @std.toml.{TomlDoc, TomlEntry, TomlValue, parse_toml, toml_field}
+
+/// The language the suite is for.
+const OURS: string = "avra"
 
 /// Directories under `benchmarks/` that are not families.
 const NOT_FAMILIES: List<string> = ["results", "report", "build"]
 
 // ── the suite's vocabulary ───────────────────────────────────────
 
-/// One row a program printed: its name, unit, value and rounds.
-export type Measure = { name: string, unit: string, value: float, samples: int }
+/// One row a program printed: its name, unit, value and rounds; and, where it ran more than once, the most it read.
+export type Measure = { name: string, unit: string, value: float, samples: int, most: float? = null }
 
 /// One (benchmark, language, machine) run: the fixed schema.
 export type Run = {
@@ -52,7 +56,7 @@ export type Run = {
 }
 
 /// A key and its value as text.
-type Said = { key: string, text: string }
+export type Said = { key: string, text: string }
 
 /// A row's own factor.
 type Factor = { row: string, factor: float }
@@ -69,18 +73,24 @@ type Language = {
     cwd: string,
 }
 
-/// `bench.toml`: the languages in order and the gate's data.
+/// `bench.toml`: the languages in order, the gate's data and the counters.
 type Registry = {
     languages: List<Language>,
     margin: float,
+    counted: float,
+    spread: List<Factor>,
     floor: string,
-    target: float,
-    targets: List<Factor>,
+    against: string,
+    targets: List<PeerTarget>,
     missing: List<Said>,
+    counters: EventCounters,
 }
 
-/// A row a spec declares: its unit, its words, and whether it is a witness count.
-type RowSpec = { name: string, unit: string, about: string, exact: bool }
+/// A row a spec declares: its unit, its words, and how it is judged.
+type RowSpec = { name: string, unit: string, about: string, check: RowCheck }
+
+/// A language's own words to build one benchmark.
+type OwnBuild = { language: string, words: List<string> }
 
 /// A benchmark's `spec.toml`.
 type Spec = {
@@ -91,6 +101,11 @@ type Spec = {
     workload: List<Said>,
     analogues: List<Said>,
     rows: List<RowSpec>,
+    parts: List<Said>,
+    samples: int,
+    builds: List<OwnBuild>,
+    against: string?,
+    owed: List<OwedRow>,
     margin: float?,
     margins: List<Factor>,
 }
@@ -163,6 +178,7 @@ fn toml_said(v: TomlValue) -> string {
         .Float(x) -> repr(x),
         .Bool(b) -> if b { "True" } else { "False" },
         .Strs(items) -> "[${[quoted_said(s) for s in items].join(", ")}]",
+        .Ints(items) -> "[${["${n}" for n in items].join(", ")}]",
         .Table(pairs) -> "{${[quoted_said(p.key) + ": " + toml_quoted(p.value) for p in pairs].join(", ")}}",
     }
 }
@@ -206,10 +222,28 @@ fn registry_at(path: string) -> Result<Registry, string> {
     Registry {
         languages: [language_of(doc, n) for n in subsections(doc, "languages")],
         margin: number_at(doc, "gate", "margin") ?? DEFAULT_MARGIN,
+        counted: number_at(doc, "gate", "counted") ?? DEFAULT_MARGIN,
+        spread: factors(doc, "gate.spread"),
         floor: toml_text(doc, "gate", "floor") ?? "c",
-        target: number_at(doc, "gate.target", "default") ?? DEFAULT_MARGIN,
-        targets: factors(doc, "gate.target.rows"),
+        against: toml_text(doc, "gate", "against") ?? "go",
+        targets: [peer_target_of(doc, n) for n in subsections(doc, "gate.target")],
         missing: saids(doc, "gate.missing"),
+        counters: EventCounters {
+            run: words_at(doc, "counters", "run") ?? [],
+            present: words_at(doc, "counters", "present") ?? [],
+            rows: saids(doc, "counters.rows"),
+        },
+    }
+}
+
+fn peer_target_of(doc: TomlDoc, name: string) -> PeerTarget {
+    let at = "gate.target.${name}"
+    PeerTarget {
+        language: name,
+        default: number_at(doc, at, "default") ?? DEFAULT_MARGIN,
+        rows: factors(doc, "${at}.rows"),
+        slack: factors(doc, "${at}.slack"),
+        least: factors(doc, "${at}.least"),
     }
 }
 
@@ -219,12 +253,27 @@ fn row_spec_of(doc: TomlDoc, name: string) -> RowSpec {
         name: name,
         unit: toml_text(doc, at, "unit") ?? "",
         about: toml_text(doc, at, "about") ?? "",
-        exact: toml_text(doc, at, "check") == "exact",
+        check: if toml_text(doc, at, "check") == "exact" { RowCheck.Exact } else { RowCheck.Ratio },
     }
+}
+
+/// The rows a spec's `[owed]` holds, each `<row> = { at = <ratio>, task = "<id>" }`.
+fn owed_rows(doc: TomlDoc, rows: List<RowSpec>) -> Result<List<OwedRow>, string> {
+    [owed_row(e, rows)? for e in doc.entries_of("owed")]
+}
+
+fn owed_row(e: TomlEntry, rows: List<RowSpec>) -> Result<OwedRow, string> {
+    if !rows.any(it.name == e.key) { fail "[owed] ${e.key}: the benchmark has no such row" }
+    let at = toml_field(e.value, "at")
+    let task = toml_field(e.value, "task")
+    if at == null || task == null { fail "[owed] ${e.key}: write `{ at = <the ratio it stands at>, task = \"<who pays it>\" }`" }
+    OwedRow { row: e.key, at: toml_number(at!) ?? 0.0, task: toml_said(task!) }
 }
 
 fn spec_at(path: string) -> Result<Spec, string> {
     let doc = toml_at(path)?
+    let parts = saids(doc, "parts")
+    let rows = [row_spec_of(doc, n) for n in subsections(doc, "rows")].concat(rows_of_parts(parts))
     Spec {
         title: toml_text(doc, "benchmark", "title"),
         invariant: toml_text(doc, "benchmark", "invariant") ?? "",
@@ -232,7 +281,12 @@ fn spec_at(path: string) -> Result<Spec, string> {
         languages: words_at(doc, "", "languages") ?? [],
         workload: saids(doc, "workload"),
         analogues: saids(doc, "analogues"),
-        rows: [row_spec_of(doc, n) for n in subsections(doc, "rows")],
+        rows: rows,
+        parts: parts,
+        samples: (number_at(doc, "benchmark", "samples") ?? 1.0).trunc() catch 1,
+        builds: [OwnBuild { language: e.key, words: words_at(doc, "build", e.key) ?? [] } for e in doc.entries_of("build")],
+        against: toml_text(doc, "benchmark", "against"),
+        owed: owed_rows(doc, rows)?,
         margin: number_at(doc, "gate", "margin"),
         margins: factors(doc, "gate.rows"),
     }
@@ -248,12 +302,12 @@ fn is_family(name: string) -> bool {
         is_dir(joined_path(bench_root(), name))
 }
 
-/// Every `family/benchmark` holding a spec, in name order; `only` names the keys wanted, or
-/// none for all.
+/// Every `family/benchmark` holding a spec, in name order; `only` names the keys wanted, or the
+/// families, or none for all.
 fn benches_under(only: List<string>?) -> Result<List<Bench>, string> {
     let root = bench_root()
     let found = ["${fam}/${name}" for fam in names_sorted(root) if is_family(fam) for name in names_sorted(joined_path(root, fam)) if is_file(joined_path(root, "${fam}/${name}/spec.toml"))]
-    let wanted = [k for k in found if only == null || only!.contains(k)]
+    let wanted = [k for k in found if only == null || only!.any((o) -> k == o || k.starts_with(o + "/"))]
     [bench_at(joined_path(root, k), k)? for k in wanted]
 }
 
@@ -294,10 +348,12 @@ fn machine_desc(system: string) -> string {
 }
 
 fn cpu_model() -> string {
-    let info? = text_at("/proc/cpuinfo") else { return "unknown CPU" }
-    let line? = info.split("\n").find(it.starts_with("model name")) else {
-        return "unknown CPU"
-    }
+    model_named(text_at("/proc/cpuinfo") ?? "") ?? model_named(printed_by(["lscpu"])) ?? "unknown CPU"
+}
+
+/// The processor a listing names: `/proc/cpuinfo` names no Arm one, `lscpu` does.
+fn model_named(listing: string) -> string? {
+    let line? = listing.split("\n").find(ascii_lower(it).starts_with("model name")) else { return null }
     line.substring(line.index_of(":") + 1, line.length).trim()
 }
 
@@ -337,8 +393,8 @@ fn spawned(argv: List<string>, cwd: string?, extra: List<EnvPair>, limit_s: int)
     }
 }
 
-/// The places a language's words name.
-type Places = { dir: string, src: string, out: string }
+/// The places a language's words name: `built` is where its build said the program stands.
+type Places = { dir: string, src: string, out: string, avra: string, built: string }
 
 /// Every placeholder a word holds, so a path may compose one (`{dir}/src/main`).
 fn placed_word(w: string, p: Places) -> string {
@@ -346,8 +402,16 @@ fn placed_word(w: string, p: Places) -> string {
         .replace("{dir}", p.dir)
         .replace("{src}", p.src)
         .replace("{out}", p.out)
-        .replace("{avra}", joined_path(tree_root(), "build/avra"))
+        .replace("{avra}", p.avra)
+        .replace("{built}", p.built)
         .replace("{root}", tree_root())
+}
+
+/// The compiler that builds the Avra twins: the one asked for, else this tree's avra3, else the one on the PATH.
+fn bench_compiler(asked: string) -> string {
+    if asked != "" { return if asked.contains("/") { joined_path(tree_root(), asked) } else { asked } }
+    let own = joined_path(tree_root(), "packages/avra3/build/avra3")
+    if is_file(own) { own } else { "avra3" }
 }
 
 fn placed_words(ws: List<string>, p: Places) -> List<string> { [placed_word(w, p) for w in ws] }
@@ -386,11 +450,11 @@ fn right_trimmed(s: string) -> string {
 fn is_blank_code(c: int) -> bool { c == 32 || c == 9 || c == 10 || c == 13 || c == 11 || c == 12 }
 
 /// What a program printed under the row contract: its rows, and its `#` notes.
-type Printed = { rows: List<Measure>, notes: List<string> }
+type PrintedRows = { rows: List<Measure>, notes: List<string> }
 
 /// The row contract: `name<TAB>value<TAB>unit<TAB>samples`. A `#` line is a note, an empty line is
 /// nothing, and anything else is refused, so a drifting program never silently loses a row.
-export fn parse_rows(text: string) -> Result<Printed, string> {
+export fn parse_rows(text: string) -> Result<PrintedRows, string> {
     mut rows: List<Measure> = []
     mut notes: List<string> = []
     for raw in lines_in(text) {
@@ -413,7 +477,7 @@ export fn parse_rows(text: string) -> Result<Printed, string> {
             Measure { name: parts[0], unit: parts[2], value: value, samples: samples },
         )
     }
-    Printed { rows: rows, notes: notes }
+    PrintedRows { rows: rows, notes: notes }
 }
 
 fn left_hashless(s: string) -> string {
@@ -427,9 +491,9 @@ fn placed_measure(rows: List<Measure>, m: Measure) -> List<Measure> {
     [if r.name == m.name { m } else { r } for r in rows]
 }
 
-/// A twin that cannot run here, with the reason; or one that ran and broke the contract.
-enum Outcome {
-    Measured(version: string, printed: Printed)
+/// A twin built and ready to run; one that cannot run here, with the reason; or one whose build broke.
+enum TwinMade {
+    Ready(t: Twin)
     Skipped(why: string)
     Failed(why: string)
 }
@@ -441,53 +505,43 @@ fn upper(s: string) -> string {
     from_codepoints([if c >= 97 && c <= 122 { c - 32 } else { c } for c in codepoints(s)])
 }
 
-/// One language's twin for one benchmark, built and run.
-fn run_language(b: Bench, lang: Language) -> Outcome {
+/// One language's twin for one benchmark, built.
+fn twin_made(b: Bench, lang: Language, compiler: string) -> TwinMade {
     let d = joined_path(b.dir, lang.name)
-    if !is_dir(d) { return Outcome.Skipped("no ${lang.name}/ directory in ${b.key}") }
+    if !is_dir(d) { return TwinMade.Skipped("no ${lang.name}/ directory in ${b.key}") }
     let out = joined_path(bench_root(), "build/${b.key.replace("/", "-")}-${lang.name}")
     let _ = make_dirs(dir_of(out))
     let p = Places {
         dir: d,
         src: if lang.source.is_empty() { "" } else { joined_path(d, lang.source) },
         out: out,
+        avra: compiler,
+        built: "",
     }
     if !is_present(lang, p) {
-        return Outcome
+        return TwinMade
             .Skipped("${lang.name} toolchain absent: ${placed_words(lang.present ?? [], p).join(" ")}")
     }
-    let version = version_of(lang, p)
     let cwd = placed_word(lang.cwd, p)
     let extra = [EnvPair { name: "BENCH_${upper(w.key)}", value: w.text } for w in b.declared.workload]
-    if !lang.build.is_empty() {
-        let broke? = stage_broke(
-            lang.name,
-            "build",
-            spawned(placed_words(lang.build, p), cwd, extra, run_limit()),
-        ) else {
-            return ran_twin(lang, p, cwd, extra, version)
-        }
-        return Outcome.Failed(broke)
+    let unbuilt = Twin {
+        lang: lang,
+        places: p,
+        cwd: cwd,
+        extra: extra,
+        version: version_of(lang, p),
     }
-    ran_twin(lang, p, cwd, extra, version)
+    let build = b.declared.builds.find(it.language == lang.name)?.words ?? lang.build
+    if build.is_empty() { return TwinMade.Ready(unbuilt) }
+    let done = spawned(placed_words(build, p), cwd, extra, run_limit())
+    let broke = stage_broke(lang.name, "build", done)
+    if broke != null { return TwinMade.Failed(broke!) }
+    TwinMade.Ready(unbuilt with { places: p with { built: last_line_of(done) } })
 }
 
-fn ran_twin(lang: Language, p: Places, cwd: string, extra: List<EnvPair>, version: string) -> Outcome {
-    let done = spawned(placed_words(lang.run, p), cwd, extra, run_limit())
-    let broke? = stage_broke(lang.name, "run", done) else { return printed_rows(lang.name, done, version) }
-    Outcome.Failed(broke)
-}
-
-fn printed_rows(lang: string, done: Spawned, version: string) -> Outcome {
-    let out = match done { .Done(r) -> r.out, rest -> "" }
-    match parse_rows(out) {
-        .Err(why) -> Outcome.Failed(why),
-        .Ok(printed) -> if printed.rows.is_empty() {
-            Outcome.Failed("${lang} printed no rows")
-        } else {
-            Outcome.Measured(version, printed)
-        },
-    }
+/// The last line a finished child printed, or "".
+fn last_line_of(done: Spawned) -> string {
+    match done { .Done(r) -> lines_in(r.out.trim()).last() ?? "", rest -> "" }
 }
 
 /// Why a build or run stage broke, or null when it exited 0.
@@ -500,7 +554,7 @@ fn stage_broke(lang: string, stage: string, s: Spawned) -> string? {
 }
 
 /// The fixed schema: one row per (benchmark, language, machine).
-fn run_of(key: string, lang: string, version: string, machine: string, at: string, p: Printed) -> Run {
+fn run_of(key: string, lang: string, version: string, machine: string, at: string, p: PrintedRows) -> Run {
     Run {
         benchmark: key,
         language: lang,
@@ -513,7 +567,7 @@ fn run_of(key: string, lang: string, version: string, machine: string, at: strin
 }
 
 fn skipped_run(key: string, lang: string, machine: string, at: string, why: string) -> Run {
-    run_of(key, lang, "unknown", machine, at, Printed { rows: [], notes: ["SKIPPED: ${why}"] })
+    run_of(key, lang, "unknown", machine, at, PrintedRows { rows: [], notes: ["SKIPPED: ${why}"] })
 }
 
 // ── rows as JSON ─────────────────────────────────────────────────
@@ -527,7 +581,8 @@ fn measure_json(m: Measure) -> Field {
                     field("samples", Json.Int(m.samples)),
                     field("unit", Json.Str(m.unit)),
                     field("value", Json.Float(m.value)),
-                ],
+                ]
+                    .concat(if m.most == null { [] } else { [field("most", Json.Float(m.most!))] }),
             ),
     )
 }
@@ -553,6 +608,7 @@ fn measure_of(f: Field) -> Measure {
         unit: f.value.member("unit").text() ?? "",
         value: number_of(f.value.get("value")) ?? 0.0,
         samples: f.value.member("samples").int() ?? 0,
+        most: number_of(f.value.get("most")),
     }
 }
 
@@ -603,50 +659,100 @@ fn store_text(runs: List<Run>) -> string {
 /// What a suite run measured, and the defects it found.
 type Swept = { runs: List<Run>, failures: List<string> }
 
-/// Every selected (benchmark, language): a skip is a row saying why, a failure a loud defect.
-fn run_suite(
-    reg: Registry,
-    benches: List<Bench>,
-    requested: List<string>?,
+/// What a run is asked: the languages by name (none for each benchmark's own), the runs of each part (none for the
+/// spec's), whether it is judged; and what it is on.
+type RunAsked = {
+    languages: List<string>?,
+    samples: int?,
+    judged: bool,
     machine: string,
     at: string,
-) -> Swept {
-    mut runs: List<Run> = []
-    mut failures: List<string> = []
-    for b in benches {
-        let listed = listed_languages(reg, b.declared)
-        for name in requested ?? listed {
-            let lang? = reg.languages.find(it.name == name) else {
-                failures.push("${b.key}: no language `${name}` in bench.toml")
-                continue
-            }
-            if !listed.contains(name) {
-                runs
-                    .push(skipped_run(b.key, name, machine, at, "not listed in this benchmark's spec"))
-                continue
-            }
-            match run_language(b, lang) {
-                .Measured(version, printed) -> runs.push(run_of(b.key, name, version, machine, at, printed)),
-                .Skipped(why) -> runs.push(skipped_run(b.key, name, machine, at, why)),
-                .Failed(why) -> failures.push("${b.key} ${name}: ${why}"),
-            }
-        }
-    }
-    Swept { runs: runs, failures: failures }
+    compiler: string,
+    counters: EventCounters?,
 }
 
-/// The gate each spec gives its rows: `exact` for a witness count, else a margin.
+/// The languages a benchmark runs: those asked for; of a judged run the floor, Avra and the peer Avra is held to,
+/// where the spec lists them; else every one it lists.
+fn languages_run(reg: Registry, s: Spec, asked: RunAsked) -> List<string> {
+    if asked.languages != null { return asked.languages! }
+    let listed = listed_languages(reg, s)
+    if asked.judged {
+        distinct_words([reg.floor, OURS, s.against ?? reg.against])
+            .filter((l) -> listed.contains(l))
+    } else {
+        listed
+    }
+}
+
+/// Every selected (benchmark, language): a skip is a row saying why, a failure a loud defect.
+fn run_suite(reg: Registry, benches: List<Bench>, asked: RunAsked) -> Swept {
+    let swept = [run_bench(reg, b, asked) for b in benches]
+    Swept { runs: swept.flat_map(it.runs), failures: swept.flat_map(it.failures) }
+}
+
+/// One benchmark: its twins built, then run turn about. Where two languages answer a witness differently, one did
+/// other work, so none of its rows is kept.
+fn run_bench(reg: Registry, b: Bench, asked: RunAsked) -> Swept {
+    let listed = listed_languages(reg, b.declared)
+    mut runs: List<Run> = []
+    mut failures: List<string> = []
+    mut twins: List<Twin> = []
+    for name in languages_run(reg, b.declared, asked) {
+        let lang? = reg.languages.find(it.name == name) else {
+            failures.push("${b.key}: no language `${name}` in bench.toml")
+            continue
+        }
+        if !listed.contains(name) {
+            runs
+                .push(
+                    skipped_run(
+                        b.key,
+                        name,
+                        asked.machine,
+                        asked.at,
+                        "not listed in this benchmark's spec",
+                    ),
+                )
+            continue
+        }
+        match twin_made(b, lang, asked.compiler) {
+            .Ready(t) -> twins.push(t),
+            .Skipped(why) -> runs.push(skipped_run(b.key, name, asked.machine, asked.at, why)),
+            .Failed(why) -> failures.push("${b.key} ${name}: ${why}"),
+        }
+    }
+    let witnesses = [r.name for r in b.declared.rows if r.check is .Exact]
+    for s in sampled(b, twins, asked.samples ?? b.declared.samples, asked.counters) {
+        match measured_twin(s, witnesses) {
+            .Ok(p) -> runs.push(run_of(b.key, s.twin.lang.name, s.twin.version, asked.machine, asked.at, p)),
+            .Err(why) -> failures.push("${b.key} ${s.twin.lang.name}: ${why}"),
+        }
+    }
+    let differ = disagreements(runs, witnesses)
+    if differ.is_empty() { return Swept { runs: runs, failures: failures } }
+    Swept { runs: [], failures: failures.concat(["${b.key}: ${d}: one did other work, so nothing is kept" for d in differ]) }
+}
+
+fn measured_twin(s: TwinSaid, witnesses: List<string>) -> Result<PrintedRows, string> {
+    if s.broke != null { fail s.broke! }
+    PrintedRows { rows: least_rows(s.rows, witnesses)?, notes: distinct_words(s.notes) }
+}
+
+/// The gate each spec gives its rows.
 fn spec_gates(reg: Registry, benches: List<Bench>) -> List<RowGate> {
     [row_gate(reg, b, r) for b in benches for r in b.declared.rows]
 }
 
 fn row_gate(reg: Registry, b: Bench, r: RowSpec) -> RowGate {
     let own = b.declared.margins.find(it.row == r.name)?.factor
+    let in_part = !b.declared.parts.is_empty()
     RowGate {
         bench: b.key,
         row: r.name,
-        exact: r.exact,
-        margin: if r.exact { null } else { own ?? b.declared.margin ?? reg.margin },
+        check: r.check,
+        margin: if r.check is .Exact { null } else { own ?? b.declared.margin ?? if in_part { reg.counted } else { reg.margin } },
+        spread: if in_part { reg.spread.find(it.row == r.unit)?.factor ?? 0.0 } else { 0.0 },
+        anywhere: in_part,
     }
 }
 
@@ -717,12 +823,27 @@ fn suite_loaded(only: string) -> Result<BenchSuite, string> {
 }
 
 fn measured_suite(args: CliResult, reg: Registry, benches: List<Bench>) -> int {
-    let judged = args.has_flag("gate") || args.has_flag("g1")
-    let named = csv(args.option("lang"))
-    let requested = if named == null && judged { [reg.floor, "avra", "go"] } else { named }
     let machine = machine_id()
-    let chosen = if requested == null { null } else { distinct_words(requested!) }
-    let swept = run_suite(reg, benches, chosen, machine, stamped_now())
+    let named = csv(args.option("lang"))
+    let counters = counters_here(reg.counters)
+    if counters == null && benches.any(!it.declared.parts.is_empty()) {
+        eprintln(
+            "bench: nothing counts instructions here, so no part has those rows: ${reg.counters.present.join(" ")}",
+        )
+    }
+    let swept = run_suite(
+        reg,
+        benches,
+        RunAsked {
+            languages: if named == null { null } else { distinct_words(named!) },
+            samples: parse_int(args.option("samples")),
+            judged: args.has_flag("gate") || args.has_flag("g1"),
+            machine: machine,
+            at: stamped_now(),
+            compiler: bench_compiler(args.option("compiler")),
+            counters: counters,
+        },
+    )
     if !args.has_flag("quiet") {
         for r in swept.runs { println(dumped(run_json(r), SPACED)) }
     }
@@ -730,15 +851,13 @@ fn measured_suite(args: CliResult, reg: Registry, benches: List<Bench>) -> int {
     let recorded = if args.has_flag("record") { spoken(record(swept.runs, machine, reg, benches, args.has_flag("quiet"))) } else { 0 }
     if args.has_flag("g1") {
         println("")
-        said_all(g1_table(swept.runs, reg, baseline_or_empty()).said)
+        said_all(g1_table(swept.runs, reg, benches).said)
         println("")
     }
-    let gated = if args.has_flag("gate") { spoken(gated_suite(swept.runs, machine, reg, args.has_flag("require"))) } else { 0 }
+    let gated = if args.has_flag("gate") { spoken(gated_suite(swept.runs, machine, reg, benches, args.has_flag("require"))) } else { 0 }
     let code = if recorded != 0 { recorded } else { gated }
     if code == 0 && !swept.failures.is_empty() { 1 } else { code }
 }
-
-fn baseline_or_empty() -> Json { load_baseline(baseline_path()) catch empty_baseline() }
 
 /// Store the runs, accept them into the baseline, and project the report again.
 fn record(runs: List<Run>, machine: string, reg: Registry, benches: List<Bench>, quiet: bool) -> Result<
@@ -765,26 +884,27 @@ fn record(runs: List<Run>, machine: string, reg: Registry, benches: List<Bench>,
     0
 }
 
-fn gated_suite(runs: List<Run>, machine: string, reg: Registry, require: bool) -> Result<
+fn gated_suite(runs: List<Run>, machine: string, reg: Registry, benches: List<Bench>, require: bool) -> Result<
     int,
     string,
 > {
     let doc = load_baseline(baseline_path())?
-    let floor = baseline_checked(
+    let own = baseline_checked(
         runs.filter(!it.rows.is_empty()),
         machine,
         doc,
+        spec_gates(reg, benches),
         reg.margin,
         require,
     )
-    said_all(floor.said)
-    let floor_end = gate_report(floor, reg.margin, require)
-    said_all(floor_end.said)
-    let go = checked_against_go(runs, machine, reg, doc, require)
-    said_all(go.said)
-    let go_end = go_report(go, require)
-    said_all(go_end.said)
-    if go_end.code != 0 { go_end.code } else { floor_end.code }
+    said_all(own.said)
+    let own_end = gate_report(own, require)
+    said_all(own_end.said)
+    let peers = checked_against_peers(runs, machine, reg, benches, doc, require)
+    said_all(peers.said)
+    let peers_end = peers_report(peers, require)
+    said_all(peers_end.said)
+    if peers_end.code != 0 { peers_end.code } else { own_end.code }
 }
 
 // ── the command ──────────────────────────────────────────────────
@@ -814,8 +934,8 @@ export command bench {
     description: "The benchmark suite: run, record, report and gate its rows"
     flag record { description: "store the rows, accept a baseline, project the report" }
     flag report { description: "project benchmarks/report from the stored rows" }
-    flag gate { description: "the C floor against the baseline, each Avra row against Go" }
-    flag g1 { description: "each Avra row beside Go's, with the target verdict" }
+    flag gate { description: "each row against the baseline, each Avra row against its peer's (Go, or the spec's own)" }
+    flag g1 { description: "each Avra row beside its peer's, with the target verdict" }
     flag require { description: "a machine with no row refuses instead of noting" }
     flag list { description: "benchmarks and languages" }
     flag self_test { description: "the gate's rules, the row contract, the report" }
@@ -823,9 +943,10 @@ export command bench {
     flag build { description: "build every bench package under benchmarks/, running none" }
     flag gates { description: "flow-table: the G1 rows, Avra against Go" }
     flag enforce { description: "flow-table --gates: a FAILed row fails the run" }
-    option compiler { description: "--build: the compiler that builds them (default build/avra)" }
+    option compiler { description: "the compiler of the Avra twins (default this tree's avra3, else the PATH's)" }
     option lang { description: "the languages, comma-separated" }
-    option bench { description: "the benchmarks, family/name, comma-separated" }
+    option bench { description: "the benchmarks, a family or family/name, comma-separated" }
+    option samples { description: "how many times each runs, its languages turn about (default the spec's)" }
     option baseline { description: "flow-gate: the baseline file" }
     option ratio { description: "flow-gate: the margin" }
     arg words { description: "a table to read: flow-gate, flow-table or collections-table, then its raw file", variadic: true }
@@ -847,7 +968,7 @@ const SCHEMA_KEYS: List<string> = [
 /// The row contract's own rules: each claim that did not hold.
 export fn contract_failures() -> List<string> {
     let printed = parse_rows("spawn_one\t186.6\tns\t5\n# least of 5\n")
-    let rows = printed catch Printed { rows: [], notes: [] }
+    let rows = printed catch PrintedRows { rows: [], notes: [] }
     let run = run_json(
         run_of("tasks/spawn", "c", "cc 1", FIXTURE_MACHINE, "2026-01-01T00:00:00+00:00", rows),
     )
@@ -886,10 +1007,12 @@ export fn contract_failures() -> List<string> {
 }
 
 fn suite_self_test() -> int {
-    let refused = go_fixture_refused()
-    let fixtures = contract_failures().concat(gate_fixture_failures()).concat(go_fixture_failures())
-    if refused > 0 && go_fixture_failures().is_empty() {
-        println("self-test: go gate REFUSED ${refused} row(s) past target, as designed")
+    let refused = peer_fixture_refused()
+    let fixtures = contract_failures()
+        .concat(gate_fixture_failures())
+        .concat(peer_fixture_failures())
+    if refused > 0 && peer_fixture_failures().is_empty() {
+        println("self-test: the target gate REFUSED ${refused} row(s) past target, as designed")
     }
     let drift = report_drift() catch why -> ["the report could not be projected: ${why}"]
     for name in drift { eprintln("report: ${name} DIFFERS from the committed report") }

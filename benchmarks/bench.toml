@@ -18,24 +18,51 @@ description = "A multi-language concurrency and tasks benchmark suite with a gen
 # A row is refused past this ratio of its accepted baseline. A spec may
 # override a row or the whole benchmark.
 margin = 2.0
+# What a part counts (its instructions, the most memory it held) repeats from run to run and from machine to machine of
+# one platform, so its margin is close: a small step back is refused.
+counted = 1.05
 floor = "c"
+# The language each Avra row is held to, where a benchmark's spec names no other (`against` in `[benchmark]`).
+against = "go"
 
-# ── the G1 target against Go ─────────────────────────────────────────
+# By unit, how far past its margin a row of a part may stand: runs of ONE program differ by it. Peak memory moves by up to
+# 2 MB whatever its size (2032 KB measured on 35 MB, 1220 on 9 MB), so a margin alone refuses a small program by chance.
+[gate.spread]
+KB = 2048
+
+# ── the targets, by the language Avra is held to ─────────────────────
 #
-# THE WORLD-CLASS TARGET, as data: the factor Avra's row may sit past
-# Go's on the SAME machine. `run.sh --gate` compares each Avra row to
-# Go's RECORDED row for this machine (never a fresh Go run, never
-# across machines); a machine with no Go row is a SKIP named, and
-# `--require` makes it a refusal. A witness count (a `check = "exact"`
-# row) is not a cost and carries no target.
+# THE WORLD-CLASS TARGET, as data: `[gate.target.<language>]` holds the factor Avra's row may stand at beside that
+# language's, `default` and by row under `rows`. The peer's row is the SAME run's; where the peer did not run, its
+# recorded row for this machine, but never for a benchmark in parts. A witness count (a `check = "exact"` row) is not a
+# cost and carries no target. By unit, `slack` is the noise a row is given before it is refused, and under `least`
+# Avra's number is the process's own and is not judged. A row known to stand far past its target is `[owed]` in its
+# spec, with the most it was measured at and the task that pays it: it is refused past that and the slack, and once it is
+# at its target the line itself is refused, so what is owed only shrinks.
+#
+# RUST: as fast as Rust and as small (P4), a fifth more at most. A time is given as much again: a runner is one of two
+# Arm processors, and one program's ratio reads 3.6 on the one and 6.3 on the other, where it waits on memory. The
+# count of instructions is what refuses a small step back. Memory repeats, so it is given a tenth. The Avra process
+# starts at about 4 MB.
+[gate.target.rust]
+default = 1.2
+
+[gate.target.rust.slack]
+ms = 2.0
+KB = 1.1
+
+[gate.target.rust.least]
+KB = 16384
+
+# GO, the tasks:
 #
 # The ticket's numbers (avra-8sb5.34.53.21): within 2x on the time rows
 # — ping-pong, fan-in, select over N, the deadline row — and within 3x
 # on bytes per parked task. It is a row's own target, not prose.
-[gate.target]
+[gate.target.go]
 default = 2.0
 
-[gate.target.rows]
+[gate.target.go.rows]
 parked_bytes = 3.0
 
 # ── the ticket's rows with no Avra twin ──────────────────────────────
@@ -51,6 +78,19 @@ parked_bytes = 3.0
 "a deadline around a wait" = "no benchmark; the Go twin is benchmarks/tasks/flow/go/deadline (FLOW 03, avra-8sb5.34.53.3)"
 "cancel a tree of 10k tasks" = "no benchmark; the Go twin is benchmarks/tasks/flow/go/canceltree (FLOW 03, avra-8sb5.34.53.3)"
 
+# ── what counts for a part ───────────────────────────────────────────
+#
+# The program run around each part of a benchmark in parts, and the row each event it counts is. Where `present`
+# refuses, a part has its other rows alone, and the run says so: a Linux runner lets a user count only once told to
+# (`sysctl kernel.perf_event_paranoid=-1`). Only the program's own work is counted (`:u`), never the kernel's.
+[counters]
+present = ["perf", "stat", "-e", "instructions:u,cache-misses:u", "true"]
+run = ["perf", "stat", "-x", ",", "-o", "{counts}", "-e", "instructions:u,cache-misses:u", "--"]
+
+[counters.rows]
+"instructions:u" = "instructions"
+"cache-misses:u" = "misses"
+
 # ── languages ────────────────────────────────────────────────────────
 #
 # `version` prints the toolchain's version (first line is kept).
@@ -59,7 +99,8 @@ parked_bytes = 3.0
 # `source` names the program file inside the language's directory when it
 # is not `main.<ext>`; `build` when present compiles it; `run` runs it.
 # `cwd` overrides the working directory (default: the language dir).
-# Placeholders: {src} {out} {dir} {avra}.
+# Placeholders: {src} {out} {dir} {root}, {avra} (`--compiler`, else this tree's avra3, else the one on the PATH) and
+# {built}, the last line the build printed.
 # A program prints one row per line: `<name>\t<value>\t<unit>\t<samples>`.
 
 [languages.c]
@@ -96,9 +137,9 @@ run = ["python3", "{src}"]
 [languages.avra]
 title = "Avra"
 version = ["{avra}", "--version"]
-present = ["test", "-x", "{avra}"]
+present = ["{avra}", "--version"]
 # THE BENCH MEASURES WHAT SHIPS: a release build, as a program is shipped. A dev build is linked in
 # layers, and its loops ran at one of two speeds from one process to the next on a shared VM (a
 # map walk read 3.1 and 6.3 ns from the same binary; release read 2.3 every time).
-build = ["{avra}", "build", "--release", "{dir}"]
-run = ["{dir}/src/main"]
+build = ["env", "AVRA_STD={root}/packages", "{avra}", "build", "--release", "{dir}"]
+run = ["{built}"]

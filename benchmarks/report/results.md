@@ -14,6 +14,141 @@ number is a claim, so every row carries its toolchain and machine.
 See `benchmarks/README.md` for the JSON schema, the row contract, and how
 to add a benchmark or a language.
 
+## Machine `linux-aarch64: Neoverse-N2, 4 cores, Linux 7.0.0-1024-azure`
+
+| language | version |
+|---|---|
+| Rust | `rustc 1.93.1 (01f6ddf75 2026-02-11) (built from a source tarball)` |
+| Avra | `avra3 0.0.1` |
+
+### `values/calls` — Calls
+
+**Invariant.** fib(42) by its two calls, and a list of shapes, half squares and half oblongs, each asked its area through the trait
+
+**Row.** each part runs in a process of its own: the milliseconds its work took once its input stood, the instructions and the cache misses of the whole process, the most memory it held, and its answer
+
+**Workload.** `fib=42`, `shapes=1000000`, `shapes_rounds=50`
+
+**Analogues.** **Rust** — a fn; `Box<dyn Shape>`; **Avra** — a fn; `dyn Shape`
+
+| part | Rust, ms | Avra, ms | time | instructions | memory | cache misses | owed |
+|---|---|---|---|---|---|---|---|
+| `recursion` | 601.4 to 605.0 | 1265.0 to 1295.5 | 2.10x | 2.19x | 2.52x | 0.0 M, 0.0 M | ms 2.24x, avra-35ol.215.1 |
+| `dispatch` | 89.9 to 89.9 | 202.4 to 205.3 | 2.25x | 2.45x | 1.99x | 0.4 M, 2.5 M | ms 3.44x, avra-35ol.215.1; KB 2.04x, avra-35ol.215.4 |
+
+_Rows:_ a time is the least of 3 runs, turn about, to the most; the ratios are Avra's number over its peer's; the misses are the peer's, then Avra's; `recursion` — a small fn calling itself; `dispatch` — a method called through `dyn` on each of a list.
+
+### `values/closures` — Closures and the lists they make
+
+**Invariant.** each round triples and shifts every number, keeps the even ones and adds them; `chain` may do it in one pass, `comprehensions` makes both lists whole
+
+**Row.** each part runs in a process of its own: the milliseconds its work took once its input stood, the instructions and the cache misses of the whole process, the most memory it held, and its answer
+
+**Workload.** `n=4000000`, `rounds=40`
+
+**Analogues.** **Rust** — iterators, which make no list and are one loop once compiled; `collect` where a list is asked; **Avra** — `map`, `filter` and `fold` with lambdas; two comprehensions
+
+| part | Rust, ms | Avra, ms | time | instructions | memory | cache misses | owed |
+|---|---|---|---|---|---|---|---|
+| `chain` | 89.4 to 90.0 | 881.7 to 886.6 | 9.86x | 12.12x | 2.59x | 0.0 M, 23.9 M | ms 12.48x, avra-8sb5.65.3; KB 2.60x, avra-8sb5.65.3 |
+| `comprehensions` | 166.3 to 167.9 | 673.1 to 681.6 | 4.05x | 3.09x | 1.02x | 3.7 M, 3.8 M | ms 4.02x, avra-8sb5.65.4.1 |
+
+_Rows:_ a time is the least of 3 runs, turn about, to the most; the ratios are Avra's number over its peer's; the misses are the peer's, then Avra's; `chain` — a map, a filter and a fold, each given a closure; `comprehensions` — the same as two comprehensions and a sum.
+
+### `values/lists` — Lists
+
+**Invariant.** the lists hold the same numbers in the same order; a sort is stable and answers the same order, told by each key times its place; the matrix is a thousand rows of a thousand, multiplied by itself by the plain three loops
+
+**Row.** each part runs in a process of its own: the milliseconds its work took once its input stood, the instructions and the cache misses of the whole process, the most memory it held, and its answer
+
+**Workload.** `ints=4000000`, `ints_rounds=200`, `sorted=1000000`, `matrix=1000`
+
+**Analogues.** **Rust** — `Vec`; `sort_by` and `sort_by_key`, stable, in place; `Vec<Vec<f64>>`; **Avra** — `List`; `sorted_by` and `sorted_by_key`, stable, a new list; `List<List<float>>`
+
+| part | Rust, ms | Avra, ms | time | instructions | memory | cache misses | owed |
+|---|---|---|---|---|---|---|---|
+| `sum_ints` | 136.4 to 137.2 | 139.2 to 143.9 | 1.02x | 1.02x | 1.08x | 1.6 M, 2.8 M |  |
+| `sort_ints` | 27.3 to 27.8 | 184.1 to 185.3 | 6.76x | 7.18x | 2.52x | 1.0 M, 1.8 M | ms 6.79x, avra-8sb5.65.4.5; KB 2.79x, avra-8sb5.65.4.5 |
+| `sort_texts` | 39.9 to 40.7 | 1190.7 to 1484.2 | 29.85x | 4.38x | 1.78x | 9.4 M, 54.5 M | ms 31.58x, avra-8sb5.65.4.5; KB 1.79x, avra-35ol.215.2 |
+| `sort_by_key` | 39.6 to 41.1 | 282.9 to 308.2 | 7.15x | 1.10x | 1.91x | 9.2 M, 20.0 M | ms 8.72x, avra-8sb5.65.4.5; KB 1.92x, avra-35ol.215.2 |
+| `matrix` | 590.6 to 590.9 | 724.3 to 726.0 | 1.23x | 3.69x | 1.11x | 1.7 M, 2.4 M |  |
+
+_Rows:_ a time is the least of 3 runs, turn about, to the most; the ratios are Avra's number over its peer's; the misses are the peer's, then Avra's; `sum_ints` — whole numbers read from a list and added; `sort_ints` — records of two whole numbers, sorted by a comparison; `sort_texts` — records of a whole number and a text, sorted by a comparison; `sort_by_key` — records of a whole number and a text, sorted by their key; `matrix` — two matrices of floats multiplied, each a list of lists.
+
+### `values/maps` — A map keyed by whole numbers
+
+**Invariant.** a hundred thousand counters added to ten million times, by a read and a write of one key
+
+**Row.** each part runs in a process of its own: the milliseconds its work took once its input stood, the instructions and the cache misses of the whole process, the most memory it held, and its answer
+
+**Workload.** `counted=10000000`
+
+**Analogues.** **Rust** — `HashMap` with its default hasher, SipHash-1-3, as a Rust program gets it; **Avra** — `Map`, insertion-ordered
+
+| part | Rust, ms | Avra, ms | time | instructions | memory | cache misses | owed |
+|---|---|---|---|---|---|---|---|
+| `int_keys` | 224.2 to 259.8 | 360.9 to 392.6 | 1.61x | 2.64x | 1.45x | 18.4 M, 10.2 M |  |
+
+_Rows:_ a time is the least of 3 runs, turn about, to the most; the ratios are Avra's number over its peer's; the misses are the peer's, then Avra's; `int_keys` — counters under whole numbers.
+
+### `values/records` — Records
+
+**Invariant.** each part makes the same records of the same sizes and does the same reads, writes or copies, and answers one whole number of all it did, whose two halves folded together are the part's `sum` row
+
+**Row.** each part runs in a process of its own: the milliseconds its work took once its input stood, the instructions and the cache misses of the whole process, the most memory it held, and its answer
+
+**Workload.** `pairs=2000000`, `pairs_rounds=100`, `users=1000000`, `users_rounds=50`, `orders=1000000`, `orders_rounds=10`, `bodies=1000000`, `bodies_rounds=50`, `with_ints_turns=300000000`, `with_text_turns=100000000`, `set_fields_turns=200000000`
+
+**Analogues.** **Rust** — a struct, flat in a `Vec`; `..p` for the rest of a struct; `Rc<str>` where a text is shared, `String` where it is not; **Avra** — a record, flat in a list where every field is a whole number, else a counted box; `with` for the rest of a record; `string`, counted and shared
+
+| part | Rust, ms | Avra, ms | time | instructions | memory | cache misses | owed |
+|---|---|---|---|---|---|---|---|
+| `read_ints` | 74.4 to 75.0 | 75.1 to 75.3 | 1.01x | 1.07x | 1.55x | 0.1 M, 0.5 M | KB 1.55x, avra-8sb5.65.4.2 |
+| `read_floats` | 120.2 to 120.6 | 120.4 to 121.9 | 1.00x | 1.05x | 1.55x | 0.0 M, 0.3 M | KB 1.55x, avra-35ol.215.2 |
+| `read_texts` | 55.9 to 56.4 | 227.0 to 231.9 | 4.06x | 1.78x | 1.89x | 1.3 M, 24.8 M | ms 3.23x, avra-35ol.215.2; KB 1.87x, avra-35ol.215.2 |
+| `build` | 54.7 to 57.1 | 594.3 to 600.4 | 10.87x | 12.14x | 2.59x | 16.0 M, 4.3 M | ms 10.12x, avra-35ol.215.2; KB 2.58x, avra-35ol.215.2 |
+| `write_ints` | 34.3 to 35.0 | 35.3 to 35.3 | 1.03x | 1.12x | 1.44x | 0.2 M, 0.8 M | KB 1.45x, avra-8sb5.65.4.2 |
+| `write_floats` | 32.4 to 32.8 | 46.9 to 48.2 | 1.45x | 0.85x | 1.44x | 0.3 M, 0.2 M | ms 1.44x, avra-8sb5.65.4.1; KB 1.45x, avra-35ol.215.2 |
+| `with_ints` | 354.7 to 354.8 | 354.9 to 355.2 | 1.00x | 1.67x | 2.53x | 0.0 M, 0.0 M |  |
+| `with_text` | 102.9 to 103.2 | 2212.6 to 2217.2 | 21.51x | 37.29x | 2.51x | 0.0 M, 0.0 M | ms 15.26x, avra-35ol.215.3 |
+| `set_fields` | 177.3 to 177.4 | 702.4 to 708.4 | 3.96x | 8.14x | 2.50x | 0.0 M, 0.0 M | ms 2.86x, avra-35ol.215.3 |
+
+_Rows:_ a time is the least of 3 runs, turn about, to the most; the ratios are Avra's number over its peer's; the misses are the peer's, then Avra's; `read_ints` — records of two whole numbers, read from a list; `read_floats` — records of two floats, read from a list; `read_texts` — records of a text and a whole number, read from a list; `build` — lists of records of a text, two whole numbers and a truth, made and dropped; `write_ints` — one field written in each record of a list, records of three whole numbers; `write_floats` — one field written in each record of a list, records of three floats; `with_ints` — a record of four whole numbers made again by `with`, each turn from the last; `with_text` — a record holding a text made again by `with`, each turn from the last; `set_fields` — two fields of one record holding a text, written each turn.
+
+### `values/text` — Text, and a map keyed by it
+
+**Invariant.** a million words made, joined by commas and split again, each word a text of its own; those ending in 7 cut and read as numbers; a million texts filed in a map, then each read three times
+
+**Row.** each part runs in a process of its own: the milliseconds its work took once its input stood, the instructions and the cache misses of the whole process, the most memory it held, and its answer
+
+**Workload.** `words=1000000`, `rounds=5`, `keys=1000000`
+
+**Analogues.** **Rust** — `format!`, `join`, `split`, `String`, `parse`; `HashMap` with its default hasher; **Avra** — interpolation, `join`, `split`, `substring`, `parse_int`; `Map`
+
+| part | Rust, ms | Avra, ms | time | instructions | memory | cache misses | owed |
+|---|---|---|---|---|---|---|---|
+| `words` | 523.0 to 526.5 | 412.0 to 416.4 | 0.79x | 0.60x | 0.87x | 12.0 M, 8.3 M |  |
+| `text_keys` | 538.8 to 571.2 | 248.1 to 284.0 | 0.46x | 0.59x | 0.43x | 20.3 M, 5.4 M |  |
+
+_Rows:_ a time is the least of 3 runs, turn about, to the most; the ratios are Avra's number over its peer's; the misses are the peer's, then Avra's; `words` — text joined, split, cut and parsed; `text_keys` — numbers under texts, filed and read.
+
+### `values/trees` — Trees of enums
+
+**Invariant.** a full binary tree is made anew whole each round, one added to every leaf, and its leaves added; the JSON text is read an octet at a time into an enum that owns every text it holds, and weighed
+
+**Row.** each part runs in a process of its own: the milliseconds its work took once its input stood, the instructions and the cache misses of the whole process, the most memory it held, and its answer
+
+**Workload.** `depth=20`, `depth_rounds=10`, `json_rows=600000`
+
+**Analogues.** **Rust** — an enum of `Box`es; `Vec` and `String` in an enum; **Avra** — an enum that holds itself; `List` and `string` in an enum
+
+| part | Rust, ms | Avra, ms | time | instructions | memory | cache misses | owed |
+|---|---|---|---|---|---|---|---|
+| `rebuild` | 888.9 to 1036.5 | 1648.8 to 1940.0 | 1.85x | 0.72x | 2.74x | 23.1 M, 45.7 M | ms 1.87x, avra-35ol.215.4; KB 2.74x, avra-35ol.215.4 |
+| `json` | 162.7 to 323.7 | 733.1 to 967.0 | 4.51x | 2.27x | 1.70x | 10.6 M, 23.3 M | ms 4.12x, avra-35ol.215.4; KB 1.71x, avra-35ol.215.4 |
+
+_Rows:_ a time is the least of 3 runs, turn about, to the most; the ratios are Avra's number over its peer's; the misses are the peer's, then Avra's; `rebuild` — a tree of two million nodes rebuilt and summed; `json` — about 47 MB of JSON read by hand and weighed.
+
 ## Machine `linux-x86_64: AMD EPYC, 8 cores, Linux 6.12.105-fly`
 
 | language | version |
@@ -23,38 +158,6 @@ to add a benchmark or a language.
 | Go | `go version go1.25.1 linux/amd64` |
 | Python (threads, GIL-bound) | `Python 3.13.7` |
 | Avra | `avra 0.0.1` |
-
-### `maps/strings` — String-keyed map
-
-**Invariant.** n keys `key<i>` map to i; every hit answers its own i, so one pass of hits sums to n(n-1)/2; no `nokey<i>` is found; a walk visits n entries; removing every key leaves the map empty
-
-**Row.** wall-clock nanoseconds per operation for build (per key inserted), hit, miss, walk (per entry) and remove (per key), at 8, 1000 and 100000 keys; small maps repeat until each round covers about 100000 operations
-
-**Workload.** `sizes=[8, 1000, 100000]`, `ops_per_round=100000`, `rounds=5`
-
-**Analogues.** **C (the floor)** — a plain open-addressing table over a text hash (wyhash's mix), linear probing at most half full, tombstones on remove — the floor; **Rust** — std::collections::HashMap<String, u64> with its default hasher (SipHash-1-3), as a Rust program gets it; **Go** — map[string]int (Swiss tables since Go 1.24); **Python (threads, GIL-bound)** — dict, insertion-ordered as Avra's map is; **Avra** — Map<string, int>: insertion-ordered, a chunked index over dense entries
-
-| row (unit) | C (the floor) | Rust | Go | Python (threads, GIL-bound) | Avra |
-|---|---|---|---|---|---|
-| `maps_build_8_ns_per_op` (ns) | — | — | — | — | — |
-| `maps_hit_8_ns_per_op` (ns) | — | — | — | — | — |
-| `maps_miss_8_ns_per_op` (ns) | — | — | — | — | — |
-| `maps_walk_8_ns_per_op` (ns) | — | — | — | — | — |
-| `maps_remove_8_ns_per_op` (ns) | — | — | — | — | — |
-| `maps_build_1k_ns_per_op` (ns) | — | — | — | — | — |
-| `maps_hit_1k_ns_per_op` (ns) | — | — | — | — | — |
-| `maps_miss_1k_ns_per_op` (ns) | — | — | — | — | — |
-| `maps_walk_1k_ns_per_op` (ns) | — | — | — | — | — |
-| `maps_remove_1k_ns_per_op` (ns) | — | — | — | — | — |
-| `maps_build_100k_ns_per_op` (ns) | — | — | — | — | — |
-| `maps_hit_100k_ns_per_op` (ns) | — | — | — | — | — |
-| `maps_miss_100k_ns_per_op` (ns) | — | — | — | — | — |
-| `maps_walk_100k_ns_per_op` (ns) | — | — | — | — | — |
-| `maps_remove_100k_ns_per_op` (ns) | — | — | — | — | — |
-| `maps_hit_sum` (ops) | — | — | — | — | — |
-| `maps_left` (ops) | — | — | — | — | — |
-
-_Rows:_ `maps_build_8_ns_per_op` (ns) — nanoseconds per key building a map of 8 keys, the map made fresh each time; `maps_hit_8_ns_per_op` (ns) — nanoseconds per lookup of a present key in a map of 8; `maps_miss_8_ns_per_op` (ns) — nanoseconds per lookup of an absent key in a map of 8; `maps_walk_8_ns_per_op` (ns) — nanoseconds per entry walking a map of 8, key and value; `maps_remove_8_ns_per_op` (ns) — nanoseconds per key removing every key of a map of 8, in insertion order; `maps_build_1k_ns_per_op` (ns) — nanoseconds per key building a map of 1000 keys; `maps_hit_1k_ns_per_op` (ns) — nanoseconds per lookup of a present key in a map of 1000; `maps_miss_1k_ns_per_op` (ns) — nanoseconds per lookup of an absent key in a map of 1000; `maps_walk_1k_ns_per_op` (ns) — nanoseconds per entry walking a map of 1000; `maps_remove_1k_ns_per_op` (ns) — nanoseconds per key removing every key of a map of 1000 — a remove that shifts and rebuilds costs microseconds here; `maps_build_100k_ns_per_op` (ns) — nanoseconds per key building a map of 100000 keys; `maps_hit_100k_ns_per_op` (ns) — nanoseconds per lookup of a present key in a map of 100000; `maps_miss_100k_ns_per_op` (ns) — nanoseconds per lookup of an absent key in a map of 100000; `maps_walk_100k_ns_per_op` (ns) — nanoseconds per entry walking a map of 100000; `maps_remove_100k_ns_per_op` (ns) — nanoseconds per key removing every key of a map of 100000 — the row an O(n) remove cannot hide; `maps_hit_sum` (ops) — the sum of every hit's value in one pass over 100000 keys — a witness each key answers its own value; `maps_left` (ops) — the entries left after every key of the 100000 was removed — a witness the remove removes.
 
 ### `tasks/drain` — Channel drain
 
@@ -206,102 +309,6 @@ _Rows:_ `spawn_thread` (ns) — create and join one OS thread at a time, n times
 
 _Rows:_ `maps_build_8_ns_per_op` (ns) — nanoseconds per key building a map of 8 keys, the map made fresh each time; `maps_hit_8_ns_per_op` (ns) — nanoseconds per lookup of a present key in a map of 8; `maps_miss_8_ns_per_op` (ns) — nanoseconds per lookup of an absent key in a map of 8; `maps_walk_8_ns_per_op` (ns) — nanoseconds per entry walking a map of 8, key and value; `maps_remove_8_ns_per_op` (ns) — nanoseconds per key removing every key of a map of 8, in insertion order; `maps_build_1k_ns_per_op` (ns) — nanoseconds per key building a map of 1000 keys; `maps_hit_1k_ns_per_op` (ns) — nanoseconds per lookup of a present key in a map of 1000; `maps_miss_1k_ns_per_op` (ns) — nanoseconds per lookup of an absent key in a map of 1000; `maps_walk_1k_ns_per_op` (ns) — nanoseconds per entry walking a map of 1000; `maps_remove_1k_ns_per_op` (ns) — nanoseconds per key removing every key of a map of 1000 — a remove that shifts and rebuilds costs microseconds here; `maps_build_100k_ns_per_op` (ns) — nanoseconds per key building a map of 100000 keys; `maps_hit_100k_ns_per_op` (ns) — nanoseconds per lookup of a present key in a map of 100000; `maps_miss_100k_ns_per_op` (ns) — nanoseconds per lookup of an absent key in a map of 100000; `maps_walk_100k_ns_per_op` (ns) — nanoseconds per entry walking a map of 100000; `maps_remove_100k_ns_per_op` (ns) — nanoseconds per key removing every key of a map of 100000 — the row an O(n) remove cannot hide; `maps_hit_sum` (ops) — the sum of every hit's value in one pass over 100000 keys — a witness each key answers its own value; `maps_left` (ops) — the entries left after every key of the 100000 was removed — a witness the remove removes.
 
-### `tasks/drain` — Channel drain
-
-**Invariant.** a producer pushes n items into a channel of capacity cap while one consumer drains it; every item arrives exactly once, in FIFO order, so the sum is n(n-1)/2 and none is dropped. cap = 64 is the bounded row; cap = -1 is the unbounded row, and both must hold the same invariant
-
-**Row.** wall-clock nanoseconds per item for the bounded and the unbounded drain, at two sizes, plus the ratio of the large per-item cost to the small one for each
-
-**Workload.** `small=1000`, `n=10000`, `cap=64`, `rounds=5`
-
-**Analogues.** **C (the floor)** — an OS thread producer (pthread) pushing into a ring buffer; **Rust** — an OS thread producer (std::thread) pushing into a sync_channel; **Python (threads, GIL-bound)** — an OS thread producer (threading.Thread) pushing into a queue.Queue; **Go** — a goroutine producer pushing into a buffered channel; **Avra** — a user-space task producer (`produce<T>(cap)`) drained with `for x in source`
-
-| row (unit) | C (the floor) | Rust | Go | Python (threads, GIL-bound) | Avra |
-|---|---|---|---|---|---|
-| `drain_1k_ns_per_op` (ns) | — | — | — | — | — |
-| `drain_10k_ns_per_op` (ns) | — | — | — | — | — |
-| `drain_scale` (x) | — | — | — | — | — |
-| `drain_unbounded_1k_ns_per_op` (ns) | — | — | — | — | — |
-| `drain_unbounded_10k_ns_per_op` (ns) | — | — | — | — | — |
-| `drain_unbounded_scale` (x) | — | — | — | — | — |
-| `drain_ops_per_s` (ops) | — | — | — | — | — |
-| `drain_bytes` (bytes) | — | — | — | — | — |
-| `drain_sum` (ops) | — | — | — | — | — |
-
-_Rows:_ `drain_1k_ns_per_op` (ns) — nanoseconds per item draining 1000 items through a capacity-64 channel; `drain_10k_ns_per_op` (ns) — nanoseconds per item draining 10000 items through a capacity-64 channel; `drain_scale` (x) — the bounded large per-item cost over the small one — a linear drain reports about 1, an O(n^2) drain about (n/small); `drain_unbounded_1k_ns_per_op` (ns) — nanoseconds per item draining 1000 items through an unbounded channel; `drain_unbounded_10k_ns_per_op` (ns) — nanoseconds per item draining 10000 items through an unbounded channel; `drain_unbounded_scale` (x) — the unbounded large per-item cost over the small one — a linear drain reports about 1, an O(n^2) drain about (n/small); this is the row a small fixed cap cannot hide; `drain_ops_per_s` (ops) — items drained per second at 10000 items — the throughput; `drain_bytes` (bytes) — payload bytes moved at 10000 items (8 per item); `drain_sum` (ops) — the sum of every drained item — a witness every item arrived exactly once.
-
-### `tasks/fanin` — Fan-in over N producers
-
-**Invariant.** each of n_producers tasks sends n_per values to one consumer; every value sent arrives exactly once, none is dropped or duplicated, so the received count is n_producers*n_per
-
-**Row.** wall-clock nanoseconds per value received
-
-**Workload.** `producers=8`, `per=6250`, `cap=64`, `rounds=5`
-
-**Analogues.** **C (the floor)** — OS threads (one producer per pthread), one bounded channel; **Rust** — OS threads (one producer per std::thread), one bounded sync_channel; **Python (threads, GIL-bound)** — OS threads (one producer per threading.Thread), one bounded queue; **Go** — goroutines (one producer each), one buffered channel; **Avra** — user-space tasks (one channel each), a single `select` over 8 sources
-
-| row (unit) | C (the floor) | Rust | Go | Python (threads, GIL-bound) | Avra |
-|---|---|---|---|---|---|
-| `fanin_ns_per_op` (ns) | — | — | — | — | — |
-| `fanin_received` (ops) | — | — | — | — | — |
-| `fanin_dropped` (ops) | — | — | — | — | — |
-
-_Rows:_ `fanin_ns_per_op` (ns) — nanoseconds per value, from the first send to the last receive; `fanin_received` (ops) — values the consumer received — must equal n_producers*per; `fanin_dropped` (ops) — sent minus received — must be 0.
-
-### `tasks/parked` — Memory per parked task
-
-**Invariant.** n tasks are spawned and blocked on a channel, then released; every one runs and its answer is joined, so the sum is 0+1+...+(n-1)
-
-**Row.** resident bytes the process holds per parked task (read from the process's own status before and after)
-
-**Workload.** `n=10000`, `rounds=3`
-
-**Analogues.** **C (the floor)** — OS threads blocked on one condition variable; **Rust** — OS threads blocked on a rendezvous sync_channel; **Go** — goroutines blocked on one channel; **Avra** — user-space tasks blocked on a rendezvous channel
-
-| row (unit) | C (the floor) | Rust | Go | Avra |
-|---|---|---|---|---|
-| `parked_bytes` (bytes) | — | — | — | — |
-| `parked_n` (ops) | — | — | — | — |
-
-_Rows:_ `parked_bytes` (bytes) — resident bytes per parked task, the process's growth over the parked run; `parked_n` (ops) — tasks parked — a witness the whole set was alive.
-
-### `tasks/pingpong` — Ping-pong latency
-
-**Invariant.** two tasks alternate n round trips over a rendezvous; every send is received exactly once and in order, so the exchange count is 2n at the end
-
-**Row.** wall-clock nanoseconds per round trip: one task signals, the other answers
-
-**Workload.** `n=100000`, `rounds=5`
-
-**Analogues.** **C (the floor)** — OS threads, a mutex and condition variable rendezvous on both legs; **Rust** — OS threads, two rendezvous sync_channels; **Python (threads, GIL-bound)** — OS threads, two one-slot queues; **Go** — goroutines, two unbuffered channels; **Avra** — user-space tasks, two rendezvous channels (`open_channel<int>(0)`)
-
-| row (unit) | C (the floor) | Rust | Go | Python (threads, GIL-bound) | Avra |
-|---|---|---|---|---|---|
-| `pingpong_ns` (ns) | — | — | — | — | — |
-| `pingpong_rounds` (ops) | — | — | — | — | — |
-
-_Rows:_ `pingpong_ns` (ns) — nanoseconds per round trip, the least of `rounds` rallies; `pingpong_rounds` (ops) — the round trips run — a witness the rally was not cut short.
-
-### `tasks/spawn` — Spawn cost
-
-**Invariant.** every spawned task runs to completion and its answer is joined exactly once, so the sum of answers equals 0^2+1^2+...+(n-1)^2
-
-**Row.** wall-clock nanoseconds per task to create and join, for the thread analogue and the fiber analogue, one at a time and all alive at once
-
-**Workload.** `n=10000`, `rounds=5`
-
-**Analogues.** **C (the floor)** — both analogues: OS threads (pthread) and user-space fibers (ucontext/makecontext); **Rust** — OS threads (std::thread) — Rust's std has no fiber runtime; **Go** — user-space fibers (goroutines); **Python (threads, GIL-bound)** — OS threads (threading.Thread) — GIL-bound; **Avra** — user-space tasks (the scheduler's `spawn`)
-
-| row (unit) | C (the floor) | Rust | Go | Python (threads, GIL-bound) | Avra |
-|---|---|---|---|---|---|
-| `spawn_thread` (ns) | — | — | — | — | — |
-| `spawn_thread_alive` (ns) | — | — | — | — | — |
-| `spawn_fiber` (ns) | — | — | — | — | — |
-| `spawn_fiber_alive` (ns) | — | — | — | — | — |
-| `spawn_sum` (ops) | — | — | — | — | — |
-
-_Rows:_ `spawn_thread` (ns) — create and join one OS thread at a time, n times (pthread / std::thread / threading.Thread); `spawn_thread_alive` (ns) — create n OS threads alive at once, then join every one; `spawn_fiber` (ns) — create and join one user-space task at a time, n times (ucontext / goroutine / Avra task); `spawn_fiber_alive` (ns) — create n user-space tasks alive at once, then join every one; `spawn_sum` (ops) — the sum of the joined answers — a witness every task ran and was joined once.
-
 ## Machine `linux-x86_64: Intel(R) Xeon(R) Processor @ 2.30GHz, 4 cores, Linux 6.18.44-fc-v819`
 
 | language | version |
@@ -344,100 +351,4 @@ _Rows:_ `spawn_thread` (ns) — create and join one OS thread at a time, n times
 
 _Rows:_ `maps_build_8_ns_per_op` (ns) — nanoseconds per key building a map of 8 keys, the map made fresh each time; `maps_hit_8_ns_per_op` (ns) — nanoseconds per lookup of a present key in a map of 8; `maps_miss_8_ns_per_op` (ns) — nanoseconds per lookup of an absent key in a map of 8; `maps_walk_8_ns_per_op` (ns) — nanoseconds per entry walking a map of 8, key and value; `maps_remove_8_ns_per_op` (ns) — nanoseconds per key removing every key of a map of 8, in insertion order; `maps_build_1k_ns_per_op` (ns) — nanoseconds per key building a map of 1000 keys; `maps_hit_1k_ns_per_op` (ns) — nanoseconds per lookup of a present key in a map of 1000; `maps_miss_1k_ns_per_op` (ns) — nanoseconds per lookup of an absent key in a map of 1000; `maps_walk_1k_ns_per_op` (ns) — nanoseconds per entry walking a map of 1000; `maps_remove_1k_ns_per_op` (ns) — nanoseconds per key removing every key of a map of 1000 — a remove that shifts and rebuilds costs microseconds here; `maps_build_100k_ns_per_op` (ns) — nanoseconds per key building a map of 100000 keys; `maps_hit_100k_ns_per_op` (ns) — nanoseconds per lookup of a present key in a map of 100000; `maps_miss_100k_ns_per_op` (ns) — nanoseconds per lookup of an absent key in a map of 100000; `maps_walk_100k_ns_per_op` (ns) — nanoseconds per entry walking a map of 100000; `maps_remove_100k_ns_per_op` (ns) — nanoseconds per key removing every key of a map of 100000 — the row an O(n) remove cannot hide; `maps_hit_sum` (ops) — the sum of every hit's value in one pass over 100000 keys — a witness each key answers its own value; `maps_left` (ops) — the entries left after every key of the 100000 was removed — a witness the remove removes.
 
-### `tasks/drain` — Channel drain
-
-**Invariant.** a producer pushes n items into a channel of capacity cap while one consumer drains it; every item arrives exactly once, in FIFO order, so the sum is n(n-1)/2 and none is dropped. cap = 64 is the bounded row; cap = -1 is the unbounded row, and both must hold the same invariant
-
-**Row.** wall-clock nanoseconds per item for the bounded and the unbounded drain, at two sizes, plus the ratio of the large per-item cost to the small one for each
-
-**Workload.** `small=1000`, `n=10000`, `cap=64`, `rounds=5`
-
-**Analogues.** **C (the floor)** — an OS thread producer (pthread) pushing into a ring buffer; **Rust** — an OS thread producer (std::thread) pushing into a sync_channel; **Python (threads, GIL-bound)** — an OS thread producer (threading.Thread) pushing into a queue.Queue; **Go** — a goroutine producer pushing into a buffered channel; **Avra** — a user-space task producer (`produce<T>(cap)`) drained with `for x in source`
-
-| row (unit) | C (the floor) | Rust | Go | Python (threads, GIL-bound) | Avra |
-|---|---|---|---|---|---|
-| `drain_1k_ns_per_op` (ns) | — | — | — | — | — |
-| `drain_10k_ns_per_op` (ns) | — | — | — | — | — |
-| `drain_scale` (x) | — | — | — | — | — |
-| `drain_unbounded_1k_ns_per_op` (ns) | — | — | — | — | — |
-| `drain_unbounded_10k_ns_per_op` (ns) | — | — | — | — | — |
-| `drain_unbounded_scale` (x) | — | — | — | — | — |
-| `drain_ops_per_s` (ops) | — | — | — | — | — |
-| `drain_bytes` (bytes) | — | — | — | — | — |
-| `drain_sum` (ops) | — | — | — | — | — |
-
-_Rows:_ `drain_1k_ns_per_op` (ns) — nanoseconds per item draining 1000 items through a capacity-64 channel; `drain_10k_ns_per_op` (ns) — nanoseconds per item draining 10000 items through a capacity-64 channel; `drain_scale` (x) — the bounded large per-item cost over the small one — a linear drain reports about 1, an O(n^2) drain about (n/small); `drain_unbounded_1k_ns_per_op` (ns) — nanoseconds per item draining 1000 items through an unbounded channel; `drain_unbounded_10k_ns_per_op` (ns) — nanoseconds per item draining 10000 items through an unbounded channel; `drain_unbounded_scale` (x) — the unbounded large per-item cost over the small one — a linear drain reports about 1, an O(n^2) drain about (n/small); this is the row a small fixed cap cannot hide; `drain_ops_per_s` (ops) — items drained per second at 10000 items — the throughput; `drain_bytes` (bytes) — payload bytes moved at 10000 items (8 per item); `drain_sum` (ops) — the sum of every drained item — a witness every item arrived exactly once.
-
-### `tasks/fanin` — Fan-in over N producers
-
-**Invariant.** each of n_producers tasks sends n_per values to one consumer; every value sent arrives exactly once, none is dropped or duplicated, so the received count is n_producers*n_per
-
-**Row.** wall-clock nanoseconds per value received
-
-**Workload.** `producers=8`, `per=6250`, `cap=64`, `rounds=5`
-
-**Analogues.** **C (the floor)** — OS threads (one producer per pthread), one bounded channel; **Rust** — OS threads (one producer per std::thread), one bounded sync_channel; **Python (threads, GIL-bound)** — OS threads (one producer per threading.Thread), one bounded queue; **Go** — goroutines (one producer each), one buffered channel; **Avra** — user-space tasks (one channel each), a single `select` over 8 sources
-
-| row (unit) | C (the floor) | Rust | Go | Python (threads, GIL-bound) | Avra |
-|---|---|---|---|---|---|
-| `fanin_ns_per_op` (ns) | — | — | — | — | — |
-| `fanin_received` (ops) | — | — | — | — | — |
-| `fanin_dropped` (ops) | — | — | — | — | — |
-
-_Rows:_ `fanin_ns_per_op` (ns) — nanoseconds per value, from the first send to the last receive; `fanin_received` (ops) — values the consumer received — must equal n_producers*per; `fanin_dropped` (ops) — sent minus received — must be 0.
-
-### `tasks/parked` — Memory per parked task
-
-**Invariant.** n tasks are spawned and blocked on a channel, then released; every one runs and its answer is joined, so the sum is 0+1+...+(n-1)
-
-**Row.** resident bytes the process holds per parked task (read from the process's own status before and after)
-
-**Workload.** `n=10000`, `rounds=3`
-
-**Analogues.** **C (the floor)** — OS threads blocked on one condition variable; **Rust** — OS threads blocked on a rendezvous sync_channel; **Go** — goroutines blocked on one channel; **Avra** — user-space tasks blocked on a rendezvous channel
-
-| row (unit) | C (the floor) | Rust | Go | Avra |
-|---|---|---|---|---|
-| `parked_bytes` (bytes) | — | — | — | — |
-| `parked_n` (ops) | — | — | — | — |
-
-_Rows:_ `parked_bytes` (bytes) — resident bytes per parked task, the process's growth over the parked run; `parked_n` (ops) — tasks parked — a witness the whole set was alive.
-
-### `tasks/pingpong` — Ping-pong latency
-
-**Invariant.** two tasks alternate n round trips over a rendezvous; every send is received exactly once and in order, so the exchange count is 2n at the end
-
-**Row.** wall-clock nanoseconds per round trip: one task signals, the other answers
-
-**Workload.** `n=100000`, `rounds=5`
-
-**Analogues.** **C (the floor)** — OS threads, a mutex and condition variable rendezvous on both legs; **Rust** — OS threads, two rendezvous sync_channels; **Python (threads, GIL-bound)** — OS threads, two one-slot queues; **Go** — goroutines, two unbuffered channels; **Avra** — user-space tasks, two rendezvous channels (`open_channel<int>(0)`)
-
-| row (unit) | C (the floor) | Rust | Go | Python (threads, GIL-bound) | Avra |
-|---|---|---|---|---|---|
-| `pingpong_ns` (ns) | — | — | — | — | — |
-| `pingpong_rounds` (ops) | — | — | — | — | — |
-
-_Rows:_ `pingpong_ns` (ns) — nanoseconds per round trip, the least of `rounds` rallies; `pingpong_rounds` (ops) — the round trips run — a witness the rally was not cut short.
-
-### `tasks/spawn` — Spawn cost
-
-**Invariant.** every spawned task runs to completion and its answer is joined exactly once, so the sum of answers equals 0^2+1^2+...+(n-1)^2
-
-**Row.** wall-clock nanoseconds per task to create and join, for the thread analogue and the fiber analogue, one at a time and all alive at once
-
-**Workload.** `n=10000`, `rounds=5`
-
-**Analogues.** **C (the floor)** — both analogues: OS threads (pthread) and user-space fibers (ucontext/makecontext); **Rust** — OS threads (std::thread) — Rust's std has no fiber runtime; **Go** — user-space fibers (goroutines); **Python (threads, GIL-bound)** — OS threads (threading.Thread) — GIL-bound; **Avra** — user-space tasks (the scheduler's `spawn`)
-
-| row (unit) | C (the floor) | Rust | Go | Python (threads, GIL-bound) | Avra |
-|---|---|---|---|---|---|
-| `spawn_thread` (ns) | — | — | — | — | — |
-| `spawn_thread_alive` (ns) | — | — | — | — | — |
-| `spawn_fiber` (ns) | — | — | — | — | — |
-| `spawn_fiber_alive` (ns) | — | — | — | — | — |
-| `spawn_sum` (ops) | — | — | — | — | — |
-
-_Rows:_ `spawn_thread` (ns) — create and join one OS thread at a time, n times (pthread / std::thread / threading.Thread); `spawn_thread_alive` (ns) — create n OS threads alive at once, then join every one; `spawn_fiber` (ns) — create and join one user-space task at a time, n times (ucontext / goroutine / Avra task); `spawn_fiber_alive` (ns) — create n user-space tasks alive at once, then join every one; `spawn_sum` (ops) — the sum of the joined answers — a witness every task ran and was joined once.
-
-_Projected from 35 stored row(s)._
+_Projected from 49 stored row(s)._

@@ -1,0 +1,41 @@
+// A row that is a few instructions is laid where it is called: the module calls no such row and declares none.
+use @std.c.{BuildTarget}
+use @std.io.{env_or, read_text, remove, this_process}
+use @std.ir.{BoxKind, Ins, Layout, Reg}
+use @std.path.{joined_path}
+use @std.test.{same}
+use llvm.{emit_ll}
+use native.{Body, Lowered}
+
+fn r(i: int) -> Reg { Reg { index: i } }
+
+/// Whether the text of a module that reads a cell's presence and a fraction's bits names the row `name`.
+fn names(name: string) -> string {
+    let path = joined_path(env_or("TMPDIR", "/tmp"), "avra-rows-laid-${this_process()}.ll")
+    let f = Body {
+        name: "f",
+        gives: null,
+        ins: [
+            Ins.CallRt(r(3), "avra_slot_present", [r(0), r(1)]),
+            Ins.CallRt(r(4), "avra_f64_bits", [r(2)]),
+            Ins.CallRt(r(5), "avra_slot_get", [r(0), r(4)]),
+            Ins.RetVal(r(5)),
+        ],
+        layouts: [Layout.Boxed(BoxKind.List), Layout.Word, Layout.Real, Layout.Truth, Layout.Word, Layout.Word],
+        seats: [Layout.Boxed(BoxKind.List), Layout.Word, Layout.Real],
+        answer: Layout.Word,
+    }
+    let entry = Body { name: "main", gives: null, ins: [Ins.Ret(0)], answer: Layout.Void }
+    let failure = emit_ll(Lowered { fns: [f], entry: entry, externs: [], statics: [] }, path, BuildTarget.Host)
+    if failure != null { return "FAILED: ${failure!}" }
+    let text = read_text(path) catch { "" }
+    let _ = remove(path)
+    "${text.contains("@${name}(")}"
+}
+
+spec "a row that is a few instructions" {
+    then "is no call: whether a cell holds something, and a fraction's bits" {
+        same("${names("avra_slot_present")} ${names("avra_f64_bits")}", "false false")
+    }
+    then "leaves the others called" { same(names("avra_slot_get"), "true") }
+}

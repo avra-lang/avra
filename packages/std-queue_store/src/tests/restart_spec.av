@@ -6,7 +6,7 @@ use @std.queue.{Delivery, HomeError, Order, Terms, key}
 use @std.sqlite.{Db, OpenConfig, sql}
 use @std.time.{Time, ms, sleep, stamp}
 use fault.{homed}
-use queue_store.{Store, Sync, open_logged, store_home_with}
+use queue_store.{Store, Sync, eased, open_logged, store_home_with}
 use @std.queue.laws.{terms}
 use tests.support.wires.{int_wire}
 
@@ -190,6 +190,24 @@ fn log_syncs_sends_and_eases_takes(path: string) -> Result<bool, HomeError> {
     levels_through(open_logged(path)?)? == "2 2 1 2"
 }
 
+/// Whether an eased verb that leaves a transaction standing, where no level can be raised, says so.
+fn unraised_level_is_heard(path: string) -> Result<bool, HomeError> {
+    let db = open_logged(path)?
+    let _ = store_home_with<int>(db, "jobs", terms(60000, Order.fifo), int_wire())?
+    eased(db, true, () -> homed(db.begin())) is .Err
+}
+
+/// The sync level a send commits at once the transaction that kept a level from being raised is over.
+fn send_after_unraised_level(path: string) -> Result<bool, HomeError> {
+    let db = open_logged(path)?
+    let q = store_home_with<int>(db, "jobs", terms(60000, Order.fifo), int_wire())?
+    let _ = eased(db, true, () -> homed(db.begin())) catch { _ -> 0 }
+    let _ = homed(db.rollback())?
+    let left = sync_of(db)?
+    let _ = q.send(1, key("a"))?
+    left == 1 && sync_of(db)? == 2
+}
+
 fn journal_syncs_every_commit(path: string) -> Result<bool, HomeError> {
     levels_through(homed(Db.open(path))?)? == "2 2 2 2"
 }
@@ -224,6 +242,12 @@ spec "std/queue_store — a file" {
         }
         then "syncs a send's commit at level 2, a take's at 1, and rests at 2" {
             scratched(log_syncs_sends_and_eases_takes)
+        }
+        then "a level an eased verb could not raise again is that verb's failure" {
+            scratched(unraised_level_is_heard)
+        }
+        then "a send after such a level is synced all the same" {
+            scratched(send_after_unraised_level)
         }
         then "syncs at level 1 under on_checkpoint, and still sends" {
             scratched(on_checkpoint_syncs_the_log_less)

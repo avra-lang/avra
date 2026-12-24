@@ -321,16 +321,25 @@ fn undone(db: Db, opened: bool) {
 /// `work`, a verb that files no item, committed without a sync of its
 /// own where the home `eases`: the durability is lowered for this one
 /// commit and raised again before the verb answers, no other task's
-/// statement between. A transaction this task holds commits at the level
-/// it left.
+/// statement between, and a level that could not be raised is the verb's
+/// failure, whatever it kept. A transaction this task holds commits at the
+/// level it left.
 fn eased<V>(db: Db, eases: bool, work: fn() -> Result<V, HomeError>) -> Result<V, HomeError> {
     if !eases || db.holds() { return work() }
     defer db.end_turn()
     let _ = homed(db.keep_turn())?
     let rested = db.durability()
     let _ = homed(db.commit_as(Durability.Eased))?
-    defer { let _ = db.commit_as_now(rested) }
-    work()
+    defer { if db.durability() != rested { let _ = db.commit_as_now(rested) } }
+    let done = work()
+    let _ = raised(db, rested)?
+    done
+}
+
+/// The connection committing as `d` from here on, where it does not yet.
+fn raised(db: Db, d: Durability) -> Result<bool, HomeError> {
+    if db.durability() != d { let _ = homed(db.commit_as(d))? }
+    true
 }
 
 /// One row a take leased, as its columns.
@@ -446,6 +455,7 @@ impl Store<T> {
     /// turn, and a failure keeps none.
     fn send_all(batch: List<Parcel<T>>) -> Result<List<string?>, HomeError> {
         let bodies = [(self.wire.encode)(p.item) for p in batch]
+        let _ = self.at_rest()?
         let _ = self.kept_shape()?
         transacted(self.db, () -> self.filed_all(batch, bodies))
     }
@@ -529,8 +539,16 @@ impl Store<T> {
 
     fn sent(item: T, k: Key, name: string?, ready: Time?) -> Result<string?, HomeError> {
         let body = (self.wire.encode)(item)
+        let _ = self.at_rest()?
         let _ = self.kept_shape()?
         transacted(self.db, () -> self.filed(body, k, name, ready))
+    }
+
+    /// The connection syncing each commit again where an eased verb had
+    /// to leave it eased: no send is answered before its commit is synced.
+    fn at_rest() -> Result<bool, HomeError> {
+        if !self.eases || self.db.durability() != Durability.Eased { return true }
+        raised(self.db, Durability.Synced)
     }
 
     /// The item shape's row written again where a home opened inside a

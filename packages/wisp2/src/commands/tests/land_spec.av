@@ -17,6 +17,7 @@ use commands.land_put.{
     put_line,
     put_tried,
     soon_line,
+    trunk_left,
 }
 use commands.land_debt.{
     LandDebt,
@@ -29,14 +30,20 @@ use commands.land_debt.{
     lock_taken,
 }
 use commands.land_kept.{
+    COMPILERS_MADE,
+    PROVEN_BY,
+    TABLE_ROWS,
     LandRows,
     LandStore,
     compiler_said,
     kept_as,
+    land_kept,
     makes_other_code,
+    proof_cleared,
     proof_key,
     rows_said,
     table_by,
+    table_cleared,
     table_wanted,
 }
 use runs.cost.{WispRow}
@@ -59,6 +66,7 @@ use commands.land.{
     LandHalf,
     ReadyRef,
     cap_ms,
+    code_told,
     compose_one,
     conflict_words,
     driver_base_error,
@@ -82,7 +90,7 @@ use runs.landing.{NEW_TEST, landing_judged, WispLanded, WispSide}
 use remote.github.{RemoteName}
 use remote.spec_key.{KeptBy, LLVM_SAID, VERDICTS}
 use remote.trunk.{TRUNK}
-use runs.peak.{BUILD_CEILING}
+use runs.peak.{BUILD_CEILING, PEAKS}
 
 /// `script` run in `at`, its trimmed output or the error it refused with.
 fn sh_at(at: string, script: string) -> Result<string, string> {
@@ -573,6 +581,24 @@ spec "the compiler's proof in a landing" {
             !makes_other_code("a\n") &&
             !makes_other_code("")
     }
+    then "and says it is not known where the proof left no word of them" {
+        let at = "${env("PWD") ?? "."}/build/land-made/${now_ns()}"
+        compiler_said(at, WispTree("a"), "k1")
+        let kept = kept_as(at, WispTree("a"), WispTree("t"))
+        let left = "${at}/${COMPILERS_MADE}"
+        let _ = make_dirs(dir_of(left))
+        let told = (text: string?) -> {
+            if text != null { let _ = write_text(left, text!) }
+            kept.made_from(at)
+            code_told(kept.other_code()).split(":").first() ?? ""
+        }
+        let said = [told(t) for t in [null, "a\na\n", "a\nb\n"]].join("|")
+        let _ = removed_tree(at)
+        same(
+            said,
+            "!! WHETHER THIS TREE CHANGES THE CODE A COMPILER MAKES IS NOT KNOWN||THIS TREE CHANGES THE CODE A COMPILER MAKES",
+        )
+    }
     then "and where nothing is to land it is put apart from the real pool, by the same words" {
         let dry = proof_line("abc", true)
         dry.starts_with("export WARM_POOL=\"\$TMPDIR/pool\"") &&
@@ -762,6 +788,37 @@ fn owed_through(at: string) -> string {
     said.join("; ")
 }
 
+/// Whether the table of a library's change at `at` beside the trunk there is found by the same change with one of this tool in it, by
+/// that beside a trunk moved by this tool alone, and by one with the test it builds changed.
+fn table_shared(at: string) -> string {
+    let first = trunk_begun(at)
+    let _ = said_at(at, "echo build/ >> .git/info/exclude")
+    let change = (path: string) -> said_at(
+        at,
+        "echo more >> ${path} && git add -A && git commit -q -m x && git rev-parse HEAD",
+    )
+    let kept = (base: string) -> land_kept(at, WispCommit(base))
+    let _ = kept(first)
+    let moved = change(TOOL)
+    let _ = kept(first)
+    let _ = said_at(at, "git checkout -q ${first}")
+    let _ = change(LIBRARY)
+    let alone? = kept(first) else { return "none is kept" }
+    let _ = make_dirs(alone.at)
+    let _ = write_text(
+        "${alone.at}/table.rows",
+        LandRows { rows: [row("one", true, false)] }.json_text(),
+    )
+    let found = (base: string) -> kept(base)?.rows()?.length ?? 0
+    let same_trunk = {
+        let _ = change(TOOL)
+        found(first)
+    }
+    let tool_moved = found(moved)
+    let _ = change(NEW_TEST)
+    "${same_trunk} ${tool_moved} ${found(first)}"
+}
+
 /// How many tables are made at `at` by a library's landing and two of this tool alone after it, each with a clock past its limit, then
 /// once one is asked for again.
 fn tables_made(at: string) -> string {
@@ -854,6 +911,9 @@ spec "a landing that moved nothing a table measures" {
             "judged-other",
             (at) -> judged_of(at, [LIBRARY, "packages/std-other/src/lib.av"]) == "0..1 to 2",
         )
+    }
+    then "finds the table of the same compilers, and of the same test, whatever else is in the two trees" {
+        with_repo("table-shared", (at) -> table_shared(at) == "1 1 0")
     }
     then "reads the one table that is kept, though a clock of it is past its limit, and another is made only where one is asked for" {
         with_repo("judged-once", (at) -> tables_made(at) == "1, 2")
@@ -1086,10 +1146,32 @@ spec "what a landing proved, put once the trunk stands there" {
         }
         let asked = (times: int) -> {
             tries.set(0)
-            let came = put_tried([failing(times, "p1"), failing(times, "p2")])
+            let came = put_tried([failing(times, "p1"), failing(times, "p2")], () -> "")
             "[${came}] ${tries.get()}"
         }
         same([asked(n) for n in 0..3].join("; "), "[] 1; [] 2; [part 0 did not go up from p2] 2")
+    }
+    then "is asked of no other runner once the trunk has left the commit, and says so" {
+        let tries: Cell<int> = Cell.new(0)
+        let put = () -> {
+            tries.set(tries.get() + 1)
+            "p35 was not free"
+        }
+        let came = put_tried(
+            [put, put],
+            () -> if tries.get() == 0 { "" } else { "the trunk left it" },
+        )
+        "${came} ${tries.get()}" == "the trunk left it 1" &&
+            with_repo(
+                "trunk-left",
+                (at) -> {
+                    let first = trunk_begun(at)
+                    let next = landed(at, TOOL, "one")
+                    trunk_left(at, WispCommit(next)).is_empty() &&
+                        trunk_left(at, WispCommit(first))
+                            .starts_with("the trunk stands at ${WispCommit(next).short()}")
+                },
+            )
     }
     then "is refused by another runner where the pool answers other octets, before anything is built there" {
         let line = put_anew_line("k1", "5e1f", "c2")
@@ -1165,6 +1247,35 @@ spec "what a proof is kept by" {
     then "a note no source names asks for none, and one that an embed names does" { same("${read_me == first} ${noted == named}", "true false") }
     then "another claim asks for another" { another_claim != first }
     then "and so does a change in a package the compiler is built from, in the runtime, and in the compiler" { package_moved != first && runtime_moved != package_moved && compiler_moved != runtime_moved }
+}
+
+/// What clearing by `clears` comes to where the folder of what it clears is shut to it, then where it is open again, and what stands there after.
+fn cleared_shut(left: string, clears: fn(string) -> Result<bool, string>) -> string {
+    let at = "${env("PWD") ?? "."}/build/land-cleared/${now_ns()}"
+    let file = "${at}/${left}"
+    let _ = make_dirs(dir_of(file))
+    let _ = write_text(file, "an older run's")
+    let shut = sh_at(dir_of(file), "chmod 555 .") is .Ok && clears(at) is .Err
+    let open = sh_at(dir_of(file), "chmod 755 .") is .Ok && clears(at) is .Ok
+    let nothing = clears(at) is .Ok
+    let stands = exists(file)
+    let _ = removed_tree(at)
+    "refused ${shut}, cleared ${open}, nothing there ${nothing}, stands ${stands}"
+}
+
+spec "what an older run left in the tree" {
+    then "is cleared before a table, or the landing is refused" {
+        same(
+            cleared_shut(TABLE_ROWS, table_cleared),
+            "refused true, cleared true, nothing there true, stands false",
+        )
+    }
+    then "is cleared before a proof, its peaks as its compilers" {
+        same(
+            [cleared_shut(f, proof_cleared) for f in [PEAKS, COMPILERS_MADE, PROVEN_BY]].join("; "),
+            "refused true, cleared true, nothing there true, stands false; refused true, cleared true, nothing there true, stands false; refused true, cleared true, nothing there true, stands false",
+        )
+    }
 }
 
 spec "the locks a landing leaves" {

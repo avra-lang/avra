@@ -61,6 +61,8 @@ use c.{
 export type Stmt = {
     raw: Cell<ptr?>,
     done: Cell<bool> = Cell.new(false),
+    /// Whether someone reads it row by row: from `prepared` to the reset its reader keeps the connection's turn.
+    read: Cell<bool> = Cell.new(false),
     name_cache: Cell<List<string>?> = Cell.new(null),
     conn: Cell<ptr?> = Cell.new(null),
     /// Its connection's turn: a step is a statement like any other.
@@ -201,8 +203,25 @@ impl Stmt {
     /// The statement rewound, its bindings kept — and the DONE mark
     /// cleared, because rewinding is exactly the caller saying they mean to
     /// run it again.
+    ///
+    /// It ends the read `prepared` began, and with it the turn.
     fn reset() -> int {
-        if self.dead() { return 0 }
+        let gone = self.dead()
+        let said = if gone { 0 } else { self.rewound() }
+        self.read_ended(gone)
+        said
+    }
+
+    /// The turn a read kept, let go; nothing where `prepared` began none. `gone` is whether the statement is, and its
+    /// connection may be with it.
+    fn read_ended(gone: bool) {
+        if !self.read.get() { return }
+        self.read.set(false)
+        self.turn.ended(if gone { null } else { self.conn.get() })
+    }
+
+    /// The handle rewound, by who knows that it stands.
+    fn rewound() -> int {
         self.done.set(false)
         sqlite3_reset(self.h())
     }
@@ -213,6 +232,7 @@ impl Stmt {
     fn finalize() -> int {
         let handle: ptr? = self.raw.get()
         if handle == null { return 0 }
+        self.read_ended(self.parked())
         self.raw.set(null)
         if self.parked() { return 0 }
         sqlite3_finalize(handle)

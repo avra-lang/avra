@@ -10,6 +10,7 @@ use avra.{parsed}
 use declarations.{AvraRefusal}
 use items.{AvraSurface, AvraSymbol, avra_head}
 use package.{AvraPackage, AvraSources, structural_fingerprint}
+use reached.{fall_said}
 
 fn file(path: string) -> EngineLocation { EnginePlace.Package("p").at(path) }
 
@@ -704,6 +705,67 @@ spec "package — a program over the prelude" {
                 "fn h(x: int) -> int { x }\n\nfn apply(x: int, f: fn(int) -> int) -> int { f(x) }\n\nlet r = apply(8, h)\n",
             )
         all_of([beside, same(program_of("src/b.av"), "h@p/~value apply@p/ h@p/ — ")])
+    }
+}
+
+/// The program `calls` over a prelude of the type `Kept` and the verbs of a list `verbs` declares.
+fn verbs_over(verbs: string, calls: string) -> string {
+    prelude_listed("export type Kept = { n: int, s: string }\n", {"verbs/List.av": verbs})
+    ctx.engine.buffered(file("src/a.av"), "")
+    ctx.engine.buffered(file("src/b.av"), calls)
+    P.list(SOURCES)
+    program_of("src/b.av")
+}
+
+spec "package — verbs of one name, each for a list of its own" {
+    then "each is a symbol of its own, and a call reaches the one for its receiver: numbers, texts and a named type" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        same(
+            verbs_over(
+                "use @std.prelude.{Kept}\nfn told(xs: List<int>) -> int { 1 }\nfn told(xs: List<string>) -> int { 2 }\nfn told(xs: List<Kept>) -> int { 3 }\n",
+                "let a = [\"x\"].told()\nlet b = [Kept { n: 1, s: \"\" }].told()\nlet c = [1].told()\n",
+            ),
+            "List::told~on<string> List::told~on<Kept> List::told~on<int> — ",
+        )
+    }
+    then "one for lists of lists names its own parameter, and stands beside one for numbers" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        same(
+            verbs_over(
+                "fn told<T>(xs: List<List<T>>) -> int { 1 }\nfn told(xs: List<int>) -> int { 2 }\n",
+                "let a = [[\"x\"]].told()\nlet b = [1].told()\n",
+            ),
+            "List::told<string>~on<List<'a>> List::told~on<int> — ",
+        )
+    }
+    then "a program's own type of a prelude type's name is another type, which no verb of the prelude's serves" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        same(
+            verbs_over(
+                "use @std.prelude.{Kept}\nfn told(xs: List<int>) -> int { 1 }\nfn told(xs: List<Kept>) -> int { 3 }\n",
+                "type Kept = { b: bool }\nlet a = [Kept { b: true }].told()\n",
+            ),
+            " — this is `List<Kept>`, and `List<int>` is wanted here — the two cannot be one",
+        )
+    }
+    then "one for every list names no instance" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        same(
+            verbs_over("fn told<T>(xs: List<T>) -> int { 1 }\n", "let a = [\"x\"].told()\n"),
+            "List::told<string> — ",
+        )
+    }
+    then "two of one name for one list are refused, and neither runs" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let _ = verbs_over(
+            "fn told(xs: List<int>) -> int { 1 }\nfn told(xs: List<int>) -> int { 2 }\n",
+            "let a = [1].told()\n",
+        )
+        let met = P.reached("src/b.av")
+        same(
+            "${met.stands} ${met.falls.map(fall_said(it).kind?.word ?? "-").join(" ")}",
+            "false reached.answered",
+        )
     }
 }
 

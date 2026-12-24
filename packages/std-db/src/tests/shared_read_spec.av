@@ -1,0 +1,79 @@
+// Two tasks reading one model over one connection: each is told every row of its own read, once, and never a row of the
+// other's scope, however the two are turned away between rows.
+use @std.db.{model}
+use @std.db.scope.{Op, Where}
+use @std.sqlite.{Db, SqlValue}
+use @std.sqlite.error.{SqlError}
+use @std.test.{same}
+
+@model
+type Sheet = {
+    id: int = 0,
+    n: int,
+    team: int,
+}
+
+/// A memory database of `rows` sheets, every other one of team 1.
+fn filled(rows: int) -> Result<Db, SqlError> {
+    let db = Db.memory()?
+    let _ = Sheet.create_table(db)?
+    let _ = db.begin()?
+    for i in 0..rows { let _ = (Sheet { n: i, team: i % 2 }).insert(db) }
+    let _ = db.commit()?
+    db
+}
+
+/// How many rows a read answered, what they add up to, and how many are not of `team`; the failure's words where it
+/// failed.
+fn told(r: Result<List<Sheet>, SqlError>, team: int? = null) -> string {
+    match r {
+        .Ok(rows) -> {
+            let foreign = [x for x in rows if team != null && x.team != team].length
+            "${rows.length} rows, sum ${rows.fold(0, (sum, x) -> sum + x.n)}, ${foreign} foreign"
+        },
+        .Err(e) -> "failed: ${e.message}",
+    }
+}
+
+fn of(team: int) -> Where { Where { column: "team", op: Op.Eq, value: SqlValue.Int(team) } }
+
+fn two_reads(rows: int) -> Result<string, SqlError> {
+    let db = filled(rows)?
+    let a = spawn Sheet.all(db)
+    let b = spawn Sheet.all(db)
+    "${told(a.await)} | ${told(b.await)}"
+}
+
+fn two_teams(rows: int) -> Result<string, SqlError> {
+    let db = filled(rows)?
+    let a = spawn Sheet.all(db, scope: of(0))
+    let b = spawn Sheet.all(db, scope: of(1))
+    "${told(a.await, 0)} | ${told(b.await, 1)}"
+}
+
+spec "two tasks reading one model over one connection" {
+    then "are each told every row, once, of 2,000" {
+        same(
+            two_reads(2000) catch "failed",
+            "2000 rows, sum 1999000, 0 foreign | 2000 rows, sum 1999000, 0 foreign",
+        )
+    }
+    then "are each told every row, once, of 20,000" {
+        same(
+            two_reads(20000) catch "failed",
+            "20000 rows, sum 199990000, 0 foreign | 20000 rows, sum 199990000, 0 foreign",
+        )
+    }
+    then "are each told their own team's rows alone, of 2,000" {
+        same(
+            two_teams(2000) catch "failed",
+            "1000 rows, sum 999000, 0 foreign | 1000 rows, sum 1000000, 0 foreign",
+        )
+    }
+    then "are each told their own team's rows alone, of 20,000" {
+        same(
+            two_teams(20000) catch "failed",
+            "10000 rows, sum 99990000, 0 foreign | 10000 rows, sum 100000000, 0 foreign",
+        )
+    }
+}

@@ -136,52 +136,151 @@ fn sorted(xs: List<int>) -> List<int> {
     }
     keys.map(it ^ flip)
 }
-/// `xs` ascending by `key`, equal keys in the order they came: a radix sort of their places, a byte at a time, a byte
-/// every key shares skipped — linear, never a comparison.
+/// `xs` ascending by `key`, equal keys in the order they came: each key asked once, and `xs` itself where they rise already.
+/// What a key is past the least and the place it stands at ride in one word: few are put in by insertion, else by a radix
+/// sort (Knuth TAOCP 3 §5.2.5), a byte at a time and no more bytes than the keys lie apart. Keys too far apart for a word
+/// ride by their leading bits, twice what tells so many apart, and what those leave out of order is merged.
 fn sorted_by_key<T>(xs: List<T>, key: fn(T) -> int) -> List<T> {
-    if xs.length < 2 { return xs }
-    let flip = 1 << 63
-    let keys = xs.map((x) -> key(x) ^ flip)
-    mut order = [i for i, _x in xs]
-    for shift in [0, 8, 16, 24, 32, 40, 48, 56] {
-        mut places = [0 for _d in 0..257]
-        for i in order { places[((keys[i] >> shift) & 255) + 1] = places[((keys[i] >> shift) & 255) + 1] + 1 }
-        if places.any(it == order.length) { continue }
-        for d in 1..257 { places[d] = places[d] + places[d - 1] }
-        mut out = [0 for _i in order]
-        for i in order {
-            let d = (keys[i] >> shift) & 255
-            out[places[d]] = i
-            places[d] = places[d] + 1
-        }
-        order = out
+    let n = xs.length
+    if n < 2 { return xs }
+    let keys = xs.map(key)
+    mut least = keys[0]
+    mut most = keys[0]
+    mut last = keys[0]
+    mut rises = true
+    for k in keys {
+        if k < least { least = k }
+        if k > most { most = k }
+        if k < last { rises = false }
+        last = k
     }
-    [xs[i] for i in order]
-}
-/// `xs` in the order `before` says, those it cannot tell apart in the order they came: a stable bottom-up merge sort
-/// (Knuth TAOCP 3 §5.2.4), runs of doubling width merged pairwise — O(n log n) calls of `before`.
-fn sorted_by<T>(xs: List<T>, before: fn(T, T) -> bool) -> List<T> {
-    mut sorted = xs
-    mut width = 1
-    while width < xs.length {
-        mut merged: List<T> = []
-        mut start = 0
-        while start < xs.length {
-            let middle = if start + width < xs.length { start + width } else { xs.length }
-            let end = if start + 2 * width < xs.length { start + 2 * width } else { xs.length }
-            mut first = start
-            mut second = middle
-            while first < middle || second < end {
-                let takes_first = second >= end || first < middle && !before(sorted[second], sorted[first])
-                merged.push(if takes_first { sorted[first] } else { sorted[second] })
-                if takes_first { first = first + 1 } else { second = second + 1 }
+    if rises { return xs }
+    // the bits a place takes, the bits the keys lie apart in, and how many of those ride
+    mut low = 1
+    while (1 << low) < n { low = low + 1 }
+    let apart = most - least
+    mut wide = if apart < 0 { 64 } else { 0 }
+    while wide < 63 && (apart >> wide) != 0 { wide = wide + 1 }
+    let room = 62 - low
+    let telling = (2 * low + 7) / 8 * 8
+    let kept = if wide <= room { wide } else if n < 32 || telling > room { room } else { telling }
+    let off = wide - kept
+    let bits = (1 << kept) - 1
+    let place = (1 << low) - 1
+    mut from = [((((k - least) >> off) & bits) << low) | i for i, k in keys]
+    if n < 32 {
+        from = from.sorted()
+    } else {
+        mut into = from
+        mut shift = low
+        while shift < low + kept {
+            mut places = [0 for _d in 0..257]
+            for w in from { places[((w >> shift) & 255) + 1] = places[((w >> shift) & 255) + 1] + 1 }
+            for d in 1..257 { places[d] = places[d] + places[d - 1] }
+            for w in from {
+                let d = (w >> shift) & 255
+                into[places[d]] = w
+                places[d] = places[d] + 1
             }
-            start = start + 2 * width
+            let filled = into
+            into = from
+            from = filled
+            shift = shift + 8
         }
-        sorted = merged
-        width = width * 2
     }
-    sorted
+    if off == 0 || (1..n).all((i) -> keys[from[i - 1] & place] <= keys[from[i] & place]) { return [xs[w & place] for w in from] }
+    [xs[w & place] for w in from.sorted_by((a, b) -> keys[a & place] < keys[b & place])]
+}
+/// `xs` in the order `before` says, those it cannot tell apart in the order they came: a stable natural merge sort
+/// (Knuth TAOCP 3 §5.2.4). A run already in order is taken whole, one that falls is turned round, one under 16 filled by
+/// insertion; two runs joined equally often are joined at once, while the cache holds them, from one list into another of
+/// its size. O(n log r) calls of `before` for r runs, and `xs` itself where it is in order; a join picks with no branch.
+fn sorted_by<T>(xs: List<T>, before: fn(T, T) -> bool) -> List<T> {
+    let n = xs.length
+    if n < 2 { return xs }
+    // the list the run in hand stands in, and the one it is joined into
+    mut from = xs
+    mut into = xs
+    mut waiting: List<WaitingRun> = []
+    mut hi = 0
+    while hi < n {
+        mut lo = hi
+        mut joins = 0
+        hi = lo + 1
+        if hi < n && before(from[hi], from[lo]) {
+            while hi < n && before(from[hi], from[hi - 1]) { hi = hi + 1 }
+            mut i = lo
+            mut j = hi - 1
+            while i < j {
+                let x = from[i]
+                from[i] = from[j]
+                from[j] = x
+                i = i + 1
+                j = j - 1
+            }
+        } else {
+            while hi < n && !before(from[hi], from[hi - 1]) { hi = hi + 1 }
+        }
+        let least = if lo + 16 < n { lo + 16 } else { n }
+        while hi < least {
+            let x = from[hi]
+            mut j = hi
+            while j > lo && before(x, from[j - 1]) {
+                from[j] = from[j - 1]
+                j = j - 1
+            }
+            from[j] = x
+            hi = hi + 1
+        }
+        while waiting.length > 0 && (hi == n || waiting[waiting.length - 1].joins == joins) {
+            let fellow = waiting.pop()
+            if (fellow.joins - joins) & 1 == 1 {
+                for i in lo..hi { into[i] = from[i] }
+                let moved = into
+                into = from
+                from = moved
+            }
+            mut i = fellow.lo
+            mut j = lo
+            mut at = i
+            let runs = from
+            if before(runs[lo], runs[lo - 1]) {
+                while i < lo && j < hi {
+                    let a = runs[i]
+                    let b = runs[j]
+                    let second = before(b, a)
+                    into[at] = if second { b } else { a }
+                    j = j + if second { 1 } else { 0 }
+                    i = i + if second { 0 } else { 1 }
+                    at = at + 1
+                }
+            }
+            while i < lo {
+                into[at] = runs[i]
+                i = i + 1
+                at = at + 1
+            }
+            while j < hi {
+                into[at] = runs[j]
+                j = j + 1
+                at = at + 1
+            }
+            let joined = into
+            into = from
+            from = joined
+            lo = fellow.lo
+            joins = fellow.joins + 1
+        }
+        if hi < n {
+            waiting.push(WaitingRun { lo: lo, joins: joins })
+            if joins & 1 == 1 {
+                let first = into
+                into = from
+                from = first
+            }
+        }
+    }
+    from
 }
 @row("avra_array_push")
 fn push<T>(mut xs: List<T>, x: T) {}

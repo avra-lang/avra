@@ -239,9 +239,8 @@ use types.{
     layered,
     unaliased,
     prelude_layer,
-    verb_owner,
-    verbs_of,
 }
+use verbs.{AvraVerbFile, verbs_of}
 
 /// A package, by its name.
 @Encoded
@@ -2331,7 +2330,7 @@ impl AvraPackage {
             gathered: g,
             face: if g.faced() { self.declaration_value(p, f.declared.name ?? "") } else { null },
             kind: f.declared.kind,
-        } for p in files if self.file_faces(p).wears(mark) for placed in [self.placed(p)] for f in placed.faces if f.marks.has(mark) for g in [gathered_of(f.declared.kind)] for s in gathered_symbols(g, f, placed, self.owner(p), self.name)]
+        } for p in files if self.file_faces(p).wears(mark) for placed in [self.placed(p)] for f in placed.faces if f.marks.has(mark) for g in [gathered_of(f.declared.kind)] for s in gathered_symbols(g, f, placed, self.verb_file_of(p), self.name)]
     }
 
     /// The mark argument `a`, written in a file `placed` reads, as a value: a name of a const the constant that const folds
@@ -2459,15 +2458,10 @@ impl AvraPackage {
         named_by(self.with_companions(self.homed_in(module)).filter(it.made_by() != null), (f) -> self.surface(f).faces.filter(it.declared.kind.homed()).filter_map((d) -> d.declared.name))
     }
 
-    /// The names the written file `file` keeps private.
+    /// The names the written file `file` keeps private: of its own items alone, so a template may ask it.
     @question
     fn private(file: AvraSourceFile) -> List<string> {
-        [f.declared.name! for f in self.surface(file).faces if !f.exported && f.declared.name != null && f.declared.kind.homed()]
-    }
-
-    /// The type the fns of the file `file` belong to, where it is a file of verbs; none for any other file.
-    fn owner(file: AvraSourceFile) -> SyntaxHead? {
-        if self.verbs_listed().contains(file.path()) { head_named(verb_owner(file.path(), "")) } else { null }
+        [f.declared.name! for f in self.faces(file) if !f.exported && f.declared.name != null && f.declared.kind.homed()]
     }
 
     /// Whether a definition of the file `file` may read the name `name` from beyond it: one its module declares, one the
@@ -2529,7 +2523,7 @@ impl AvraPackage {
         let s = self.placed(file)
         [AvraStateNamed {
             name: name!,
-            symbol: declared_symbols(f, s, self.owner(file), self.name).first() ?? AvraSymbol {
+            symbol: declared_symbols(f, s, self.verb_file_of(file), self.name).first() ?? AvraSymbol {
                 head: s.head(name!),
                 package: self.name,
             },
@@ -3193,26 +3187,29 @@ fn gathered_symbols(
     g: AvraGathered,
     f: AvraFace,
     placed: AvraSurface,
-    owner: SyntaxHead?,
+    verbs: AvraVerbFile?,
     package: string,
 ) -> List<AvraSymbol> {
-    if !g.by_head() { return declared_symbols(f, placed, owner, package) }
+    if !g.by_head() { return declared_symbols(f, placed, verbs, package) }
     let name? = f.declared.name else { return [] }
     [AvraSymbol { head: placed.head(name), package: package }]
 }
 
-/// The symbols the face `f` of a file of `package` declares, read as `placed`: a fn's or a const's head, after `owner`'s
-/// in a file of verbs; each method after its type's; a type's defaults under its own; each fn of a trait that is static,
+/// The symbols the face `f` of a file of `package` declares, read as `placed`: a fn's or a const's head, a
+/// verb's after its type's with the instance it is for; each method after its type's; a type's defaults under its own; each fn of a trait that is static,
 /// has a body or writes a default after the trait's. An impl's head reads each type `placed` names as one.
-export fn declared_symbols(face: AvraFace, placed: AvraSurface, owner: SyntaxHead?, package: string) -> List<
-    AvraSymbol,
-> {
+export fn declared_symbols(
+    face: AvraFace,
+    placed: AvraSurface,
+    verbs: AvraVerbFile?,
+    package: string,
+) -> List<AvraSymbol> {
     let f = face.seeing(placed.renamed.has)
     let name? = f.declared.name else { return [] }
     let declared = (head: SyntaxHead) -> AvraSymbol { head: head, package: package }
     match f.declared.kind {
         .Fn or .Const or .Context or .Instance or .Collect or .State -> [
-            if owner != null { declared(owner!) with { member: name } } else { declared(placed.head(name)) },
+            if verbs != null { declared(verbs!.owner) with { member: name, on: verbs!.member(f)?.instance() ?? [] } } else { declared(placed.head(name)) },
         ],
         .Impl -> f
             .members
@@ -3289,8 +3286,8 @@ export type AvraAsking = {
 }
 
 impl AvraAsking {
-    /// A definition answering it from another file: the declarations law refuses it, and the first answers.
-    fn other() -> AvraDefiner? { self.definers.find((o) -> o.file != self.ask.definer.file) }
+    /// Another definition answering it, wherever it stands: a program that asks it is refused, for one body alone could run.
+    fn other() -> AvraDefiner? { self.definers.find((o) -> o != self.ask.definer) }
 }
 
 /// WHICH DEFINITION ANSWERS `symbol`, AND OVER WHICH INSTANCE, where the program of `package` whose entry reads its parts
@@ -3987,9 +3984,9 @@ fn lent_face(i: AvraImport) -> AvraFace {
 /// written.
 export fn keyed_import(from: AvraImport, keyed: Map<string, string>) -> AvraImport { from with { names: keyed.values().distinct(), renamed: keyed } }
 
-/// A name a template reads from where it was written: the import its module reads it by, the name the template's text
-/// spells it by, its own name where it is declared, and whether its file brings it by a `use` of its own.
-export type AvraScoped = { from: AvraImport, local: string, name: string, brought: bool = false }
+/// A name a template reads from where it was written: the import its module reads it by, how the template spells it, its own
+/// name, whether its file brings it by a `use` of its own, and whether that file keeps it apart from its module's others.
+export type AvraScoped = { from: AvraImport, local: string, name: string, brought: bool = false, apart: bool = false }
 
 /// One import of each module the names `scoped` are read from, each name taken by the key `key` gives it.
 export fn keyed_imports(scoped: List<AvraScoped>, key: fn(AvraScoped) -> string) -> List<AvraImport> {

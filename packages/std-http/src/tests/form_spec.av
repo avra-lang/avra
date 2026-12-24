@@ -6,8 +6,10 @@ use @std.http.body.{Body, whole, measured}
 use @std.http.wire.{Transport, WireError}
 use @std.http.http.{Request, Unrouted, Response}
 use @std.http.form.{Form, Filled, Part, Sink, FormLimits, Posted, form_of}
+use @std.io.{opened_for_append, read_text, remove, this_process, write_text}
 use @std.meta.{derive}
 use @std.validate.{Decode}
+use form.{closed_file, saved_to}
 
 @derive(Decode)
 type Signup = {
@@ -105,16 +107,10 @@ fn kept(log: Cell<List<string>>) -> fn(Part) -> Sink { (p: Part) -> held(log, p,
 fn held(log: Cell<List<string>>, p: Part, got: Cell<Bytes>) -> Sink {
     Sink {
         take: (b: Bytes) -> joined(got, b),
-        ended: (whole: bool) -> log
-            .set(
-                log
-                    .get()
-                    .concat(
-                        [
-                            "${p.name}<${got.get().text() ?? "?"}:${if whole { "whole" } else { "cut" }}",
-                        ],
-                    ),
-            ),
+        ended: (whole: bool) -> {
+            log.push("${p.name}<${got.get().text() ?? "?"}:${if whole { "whole" } else { "cut" }}")
+            whole
+        },
     }
 }
 
@@ -126,7 +122,28 @@ fn joined(got: Cell<Bytes>, b: Bytes) -> bool {
 /// A sink that stops taking after its first piece.
 fn stubborn(_p: Part) -> Sink { Sink { take: (_b: Bytes) -> false, ended: nothing_held } }
 
-fn nothing_held(_whole: bool) {}
+fn nothing_held(_whole: bool) -> bool { false }
+
+/// The status `two_parts` with its file's text `file` is answered where its sink is `sink`; 0 where it is taken.
+fn status_into(file: string, sink: fn(Part) -> Sink) -> int {
+    let body = two_parts().replace("line one\r\nline two", file)
+    match posted_as(mp(), body.bytes(), 99).multipart(sink) { .Ok(_) -> 0, .Err(r) -> r.status }
+}
+
+/// What `asked` answers of a path no other case names, gone after.
+fn over_a_path(asked: fn(string) -> string) -> string {
+    let path = "/tmp/avra-form-spec-${this_process()}"
+    let said = asked(path)
+    let _ = remove(path) catch { _ -> path }
+    said
+}
+
+/// How a whole part ends whose file does not close: whether it is kept, and whether its file stands.
+fn unclosed_part(path: string) -> string {
+    let f = opened_for_append(path) catch { return "not opened" }
+    let _ = f.closed() catch { return "not closed" }
+    "${closed_file(f, true, path)} ${read_text(path) is .Ok}"
+}
 
 /// What reading `body` as multipart under `boundary` answered, `k`
 /// octets per read: the fields, each file's size, and the sink's log.
@@ -368,6 +385,25 @@ spec "std/http — multipart forms" {
                 .Ok(_) -> false,
                 .Err(r) -> r.status == 500,
             }
+        }
+        then "an empty file with no place to stand is refused too" {
+            status_into("", (_p) -> saved_to("/dev/null/upload")) == 500
+        }
+        then "a file kept nowhere at its end is refused" {
+            status_into("x", (_p) -> Sink { take: (_b: Bytes) -> true, ended: nothing_held }) == 500
+        }
+        then "a file whose close fails is not kept" { over_a_path(unclosed_part) == "false false" }
+        then "a path that held a file holds the upload alone" {
+            over_a_path(
+                (path) -> {
+                    let _ = write_text(path, "what stood there") catch { return "not written" }
+                    "${status_into("new", (_p) -> saved_to(path))} ${read_text(path) catch "unread"}"
+                },
+            ) == "0 new"
+        }
+        then "a file field nobody filled is no refusal of a form read without files" {
+            match posted_as(mp(), two_parts().replace("line one\r\nline two", "").bytes(), 99)
+                .form_body() { .Ok(f) -> f.value("title") == "hello", .Err(_) -> false }
         }
     }
 }

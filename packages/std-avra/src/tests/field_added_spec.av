@@ -1,0 +1,63 @@
+// A field added to a record after its others lowers again what makes, copies or compares the record whole; what names the
+// type, calls it, or reads another field of it stands as it was.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.test.{same}
+use package.{AvraSources}
+
+const FIELD_ADDED_LIB: string = "export type Node = { name: string, rank: int, kids: List<Node> }\n\nexport impl Node {\n    static fn none() -> Node { Node { name: \"\", rank: 0, kids: [] } }\n    fn high() -> int { self.rank }\n}\n\nexport enum Said {\n    Here(at: Node)\n    None\n}\n\nexport fn node(n: string) -> Node { Node { name: n, rank: 1, kids: [] } }\n\nexport fn said(b: bool) -> Said { if b { Said.Here(node(\"a\")) } else { Said.None } }\n"
+
+/// Uses of a record from beside it, each by the name of the file that holds it alone.
+fn field_added_uses() -> Map<string, string> {
+    {
+        "static_call": "Node.none().rank",
+        "call": "node(\"a\").high()",
+        "read": "node(\"a\").kids[0].rank",
+        "pattern": "match node(\"a\") { Node { rank, .. } -> rank }",
+        "payload": "match said(true) { .Here(at) -> at.rank, .None -> 0 }",
+        "tested": "if said(true) is .None { 1 } else { 0 }",
+        "copied": "(node(\"a\") with { name: \"b\" }).rank",
+        "compared": "if node(\"a\") == node(\"b\") { 1 } else { 0 }",
+    }
+}
+
+fn field_added_built(lib: string) -> List<string> {
+    let uses = field_added_uses()
+    mut files: Map<string, string> = { "src/lib.av": lib }
+    for name, body in uses {
+        files
+            .set(
+                "src/${name}.av",
+                "use lib.{Node, node, said}\n\nexport fn ${name}() -> int { ${body} }\n",
+            )
+    }
+    let imports = uses.keys().map((n) -> "use ${n}.{${n}}\n").join("")
+    files
+        .set("src/main.av", "${imports}\nlet v = ${uses.keys().map((n) -> "${n}()").join(" + ")}\n")
+    for path, text in files { ctx.engine.buffered(EnginePlace.Package("app").at(path), text) }
+    APP.list(AvraSources { root: "src", paths: files.keys() })
+    APP.program("src/main.av").refused.map(it.voice.said)
+}
+
+spec "a field added to a record after its others" {
+    then "lowers again what copies or compares it whole, and no other use" {
+        ctx engine = Engine.opened(memory_store(), definitions())
+        let first = field_added_built(FIELD_ADDED_LIB)
+        let standing = ctx.engine.done.get().length
+        let after = field_added_built(
+            FIELD_ADDED_LIB.replace("kids: List<Node> }", "kids: List<Node>, more: int = 0 }"),
+        )
+        let pieces = ctx.engine
+            .done
+            .get()
+            .drop(standing)
+            .filter(it.question.query.ends_with(".piece"))
+            .map((q) -> ctx.engine.named(q))
+        let lowered = field_added_uses()
+            .keys()
+            .filter((n) -> pieces.any((p) -> p.contains("\"src/${n}.av\"")))
+        same("${first.concat(after).join(" / ")}|${lowered.join(", ")}", "|copied, compared")
+    }
+}

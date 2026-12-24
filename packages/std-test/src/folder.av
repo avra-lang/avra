@@ -1,0 +1,87 @@
+//! THE FOLDER OF A CASE'S OWN: what a case lays, it lays there, and nobody else reads or clears it. What a group sets up
+//! lies in one of the group's, which every case under it reads and none writes: once the setup ended the disk refuses a
+//! write there, and a case that has to write asks for a copy of its own. Whoever runs them lets each go when it ends, so a
+//! test names no folder, clears none before it begins, and leaves none.
+use @std.io.{env_or, exists, make_dirs, removed_tree, this_process}
+use @std.path.{file_name, joined_path}
+use @std.process.{cmd, tool_at}
+
+extern fn avra_trap(message: string)
+
+/// The folder of the case or the group this process runs; none where it runs neither.
+export once fn own_folder() -> Cell<string> { Cell.new("") }
+
+/// The folder of the case this is asked in, or, asked in what a group sets up, of the group: empty when it begins, gone
+/// when it ends.
+export fn case_dir() -> string {
+    let at = own_folder().get()
+    if at == "" { avra_trap(asked_outside()) }
+    match make_dirs(at) {
+        .Ok(_) -> at,
+        .Err(e) -> {
+            avra_trap(folder_unmade(at, e.describe().message))
+            at
+        },
+    }
+}
+
+/// `at`, which a group laid, as its setup left it, copied into the folder of the case this is asked in, which may write
+/// there. What was written there of where it lay still says the group's.
+export fn own_copy(at: string) -> string {
+    let to = joined_path(case_dir(), file_name(at))
+    if exists(to) { avra_trap(copied_twice(at)) }
+    done_by("cp", ["-a", at, to])
+    done_by("chmod", ["-R", "u+w", to])
+    to
+}
+
+/// This process runs a case: its folder is the scratch it was made with.
+export fn case_begun() { own_folder().set(env_or("TMPDIR", "")) }
+
+/// This process runs a group whose folder is `at`, laid once something asks for it.
+export fn group_begun(at: string) { own_folder().set(at) }
+
+/// The group whose folder is `at` has set up: what it laid, nobody writes.
+export fn group_laid(at: string) { if exists(at) { opened_to(at, "a-w") } }
+
+/// The groups this process has begun.
+once fn groups_begun() -> Cell<int> { Cell.new(0) }
+
+/// A folder for a group about to run, which nothing stands at. Its name is short: what a group lays may be a socket, and a
+/// system allows that a path of some hundred characters.
+export fn group_folder() -> string {
+    let n = groups_begun().get() + 1
+    groups_begun().set(n)
+    let at = joined_path(env_or("TMPDIR", "/tmp"), "avra-group-${this_process()}-${n}")
+    if exists(at) { group_folder() } else { at }
+}
+
+/// The folder at `at`, whose group ended, is let go.
+export fn group_ended(at: string) {
+    if !exists(at) { return }
+    opened_to(at, "u+rwX")
+    let _ = removed_tree(at)
+}
+
+/// `mode` for `at` and all below it. What this process may not enter keeps its own: no case of it may enter there either.
+fn opened_to(at: string, mode: string) {
+    let _ = cmd(tool_at("chmod", "/bin/chmod"), ["-R", mode, at]).outcome()
+}
+
+/// The system's own `tool` run on `words`, which has to do it.
+fn done_by(tool: string, words: List<string>) {
+    match cmd(tool_at(tool, "/bin/${tool}"), words).run() {
+        .Ok(_) -> {},
+        .Err(e) -> avra_trap(not_done(tool, words, e.describe().message)),
+    }
+}
+
+// voices
+
+fn asked_outside() -> string { "`case_dir()` is a case's folder, or that of the `given` it is asked in: outside both there is none" }
+
+fn folder_unmade(at: string, why: string) -> string { "a group lays what it sets up in a folder of its own, and none could be made at ${at}: ${why}" }
+
+fn copied_twice(at: string) -> string { "a case has one copy of its own of what a group laid, and asked again for ${at}: bind the first" }
+
+fn not_done(tool: string, words: List<string>, why: string) -> string { "a test's folder asks `${tool} ${words.join(" ")}`, which did not end well: ${why}" }

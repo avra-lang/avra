@@ -1,11 +1,120 @@
-// Where a case writes what it keeps for a while: its TMPDIR, a directory of its own.
-use @std.io.{env, list_dir}
+// Where a case writes what it keeps for a while: a folder of its own, its TMPDIR and what `case_dir` answers; and where a
+// group lays what its cases share.
+use @std.io.{env, exists, list_dir, make_dirs, read_text, write_text}
+use @std.path.{file_name, joined_path}
+use @std.process.{cmd, tool_at}
+use answer.{Verdict}
+use child.{Child}
+use folder.{case_dir, own_copy, own_folder}
+use part.{Part}
+use run.{Run}
+use says.{same}
 
-/// What the case running this lists in its TMPDIR, or none where it lists nothing there.
-fn scratch_listed() -> List<string>? {
-    match list_dir(env("TMPDIR") ?? "") { .Ok(names) -> names, .Err(_) -> null }
+/// What stands in the folder of whoever asks, or none where nothing can be listed there.
+fn listed() -> List<string>? {
+    match list_dir(case_dir()) { .Ok(names) -> names, .Err(_) -> null }
 }
 
-spec "std/test — a case's scratch" {
-    then "its TMPDIR is a directory begun empty" { scratch_listed()?.is_empty() ?? false }
+/// A case that holds nothing, saying `words`.
+fn says(words: List<string>) -> Part { Part.Case("a", () -> Verdict.Failed(words)) }
+
+/// What the first case of a run of `parts` said.
+fn first_said(parts: List<Part>) -> List<string> {
+    match Run {}.all(parts)[0].verdict { .Failed(why) -> why, .Held or .Elsewhere -> [] }
+}
+
+/// The path a setup wrote at `note` before it ended.
+fn noted(note: string) -> string { match read_text(note) { .Ok(at) -> at, .Err(_) -> "none" } }
+
+spec "std/test — a case's folder" {
+    then "is its TMPDIR, begun empty" { case_dir() == env("TMPDIR") && (listed()?.is_empty() ?? false) }
+    then "is one, however often it is asked for" {
+        let _ = write_text(joined_path(case_dir(), "a"), "")
+        listed()?.join(" ") == "a"
+    }
+    then "is none outside a case and a group" {
+        let asked = () -> {
+            own_folder().set("")
+            println(case_dir())
+        }
+        Child.forked(asked).ended().said.contains("outside both there is none")
+    }
+    given "what a group lays" {
+        let laid = case_dir()
+        let _ = write_text(joined_path(laid, "shared"), "by the group")
+        then "is read by its case" { (read_text(joined_path(laid, "shared")) catch "gone") == "by the group" }
+        then "and by the one beside it, in no folder of either" {
+            exists(joined_path(laid, "shared")) &&
+                laid != case_dir() &&
+                (listed()?.is_empty() ?? false)
+        }
+        then "is written by none of its cases" {
+            let again = write_text(joined_path(laid, "shared"), "by a case") is .Err(_)
+            let beside = write_text(joined_path(laid, "new"), "by a case") is .Err(_)
+            again && beside && (list_dir(laid) catch []) == ["shared"]
+        }
+        then "is written in a copy of a case's own, and stands as it was" {
+            let mine = own_copy(laid)
+            let _ = write_text(joined_path(mine, "shared"), "by a case")
+            let both = [read_text(joined_path(at, "shared")) catch "gone" for at in [mine, laid]]
+            same(both.join(", "), "by a case, by the group")
+        }
+        then "is copied once by a case" {
+            let twice = () -> {
+                let _ = own_copy(laid)
+                println(own_copy(laid))
+            }
+            Child.forked(twice).ended().said.contains("bind the first")
+        }
+        given "a group in it" {
+            let inner = case_dir()
+            then "has one of its own" { inner != laid && (list_dir(inner) catch ["none"]) == [] }
+        }
+    }
+    given "a group whose setup leaves a folder that may not be entered" {
+        let laid = case_dir()
+        let shut = joined_path(laid, "shut")
+        let _ = make_dirs(joined_path(shut, "in"))
+        let _ = write_text(joined_path(laid, "a"), "")
+        let _ = cmd(tool_at("chmod", "/bin/chmod"), ["000", shut]).outcome()
+        then "runs, and nobody writes the rest" { write_text(joined_path(laid, "a"), "by a case") is .Err(_) }
+        then "is named within what a socket's path may take" { file_name(laid).length <= 24 }
+    }
+    given "a group that ended" {
+        then "took its folder along, with all in it" {
+            let part = Part
+                .Group(
+                    "g",
+                    () -> {
+                        let at = case_dir()
+                        let _ = write_text(joined_path(at, "x"), "")
+                        [
+                            Part
+                                .Case("a", () -> Verdict.Failed([at, "${exists(joined_path(at, "x"))}"])),
+                        ]
+                    },
+                )
+            let said = first_said([part])
+            same("${said[1]} ${exists(said[0])}", "true false")
+        }
+        then "took it along where its setup crashed" {
+            let note = joined_path(case_dir(), "note")
+            let part = Part
+                .Group(
+                    "g",
+                    () -> {
+                        let at = case_dir()
+                        let _ = write_text(note, at)
+                        [says([[at][at.length]])]
+                    },
+                )
+            let _ = Run {}.all([part])
+            noted(note) != "none" && !exists(noted(note))
+        }
+        then "that asked for none left none" {
+            let before = listed()
+            let _ = Run {}.all([Part.Group("g", () -> [says([])])])
+            before == listed()
+        }
+    }
 }

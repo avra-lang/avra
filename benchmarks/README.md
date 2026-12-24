@@ -9,8 +9,8 @@ deliberately **not** `@std`.
 ```
 benchmarks/
   bench.toml            the registry: families, languages, toolchain pins, the gate
-  run.sh                the one door (below): the tools program's `bench` command
-                        (tools/src/commands/bench*.av) — runner, reporter, gate, self-test
+  run.sh                the one door (below): wisp's `bench` command
+                        (packages/wisp/src/commands/bench*.av) — runner, reporter, gate, self-test
   README.md             this file
   results/runs.jsonl    the stored rows, one JSON object per line (checked in)
   baseline.json         the accepted gate baseline (checked in)
@@ -19,6 +19,8 @@ benchmarks/
       spec.toml         the workload, the invariant, the rows, which languages
       c/ rust/ go/ python/ ...   one directory per language, whose program prints
                                  the row contract
+  values/<benchmark>/   one program's values beside Rust's: records, lists, closures,
+                        calls, trees, maps, text; in parts (below)
 ```
 
 ## Quick start
@@ -26,16 +28,27 @@ benchmarks/
 ```
 sh benchmarks/run.sh                       every registered language, every benchmark
 sh benchmarks/run.sh --lang c,rust,go      the named languages
-sh benchmarks/run.sh --bench tasks/drain   the named benchmarks (family/name)
+sh benchmarks/run.sh --bench tasks/drain   the named benchmarks (family/name, or a whole family)
+sh benchmarks/run.sh --samples 5           each run so many times, its languages turn about
 sh benchmarks/run.sh --record              run, store the rows, accept a baseline, regenerate the report
 sh benchmarks/run.sh --report              regenerate report/ from results/runs.jsonl
-sh benchmarks/run.sh --gate                the C floor and each Avra row's target against Go, refusing past it
-sh benchmarks/run.sh --gate --require      a machine with no row, C or Go, refuses instead of noting
-sh benchmarks/run.sh --g1                  each Avra row printed beside Go's, with the target verdict
+sh benchmarks/run.sh --gate                the recorded rows, and each Avra row's target against its peer, refusing past it
+sh benchmarks/run.sh --gate --require      a machine with no row, its own or the peer's, refuses instead of noting
+sh benchmarks/run.sh --g1                  each Avra row printed beside its peer's, with the target verdict
 sh benchmarks/run.sh --list                benchmarks and languages
 sh benchmarks/run.sh --self-test           the gate's rules, the row contract, the report
-sh benchmarks/run.sh --build               every bench package built, none run (`make bench-build`, a gate keeper)
+sh benchmarks/run.sh --build               every bench package built, none run
 ```
+
+The Avra twins are built by `--compiler`, else by this tree's avra3, else by the one
+on the PATH, as a program is shipped (`--release`), over this tree's std. On a runner:
+
+```
+./wisp2 remote --wait run <task> "sh wisp bench --bench values --record --gate"
+```
+
+with Rust there (`sudo -n apt-get install -y rustc`) and the counters let
+(`sudo -n sysctl -qw kernel.perf_event_paranoid=-1`); what it records comes back.
 
 A plain run prints one JSON row per `(benchmark, language)` to stdout.
 `--record` also appends them to `results/runs.jsonl` (one row per
@@ -66,7 +79,8 @@ Every run emits ONE object with exactly these keys:
 - `benchmark` is `<family>/<name>`; `language` is a `bench.toml` key.
 - `version` is the toolchain's own first version line; `machine` names the
   platform AND the machine, so two machines are never compared.
-- `rows` maps each row name to its `{unit, value, samples}`.
+- `rows` maps each row name to its `{unit, value, samples}`; one read more than once holds
+  its least, and the `most` beside it.
 - `notes` is the program's `#` lines; a language that could not run says
   `SKIPPED: <reason>` here, with an empty `rows` (never a silent cap).
 - A run that fails is a loud `bench: FAIL …` on stderr and a nonzero exit.
@@ -100,6 +114,31 @@ drain_bytes	80000	bytes	5
 
 The harness wraps those into the JSON envelope. A line that is not the
 contract is refused, so a twin that drifts is never silently dropped.
+
+## A benchmark in parts
+
+A spec with `[parts]` (`<part> = "what it does"`) runs each part in a process of its own,
+`samples` times, its languages turn about, so the time, the memory and the counts are that
+part's alone. The twin finds the part's name in `BENCH_PART` and each size in
+`BENCH_<SIZE>`, and prints three rows a part; the runner counts two more (`bench.toml`'s
+`[counters]`). `values/part` is the twins' shared half, once for Avra and once for Rust.
+
+| row | what | judged against |
+|---|---|---|
+| `<part>_ms` | the time its work took, its input standing | the peer's of the SAME run, never a recorded one |
+| `<part>_kb` | the most memory its process held | the peer's of the same run, and Avra's recorded one |
+| `<part>_instructions` | what its process ran | Avra's recorded one, within 5% |
+| `<part>_misses` | the reads no cache held | nothing: it is shown |
+| `<part>_sum` | its answer | the peer's, every run's and the recorded one: equal |
+
+Two languages that answer differently did different work: the run fails and keeps nothing of
+that benchmark. Avra's counts, memory and answers are recorded for the PLATFORM
+(`linux-aarch64`), since they repeat on any machine of it; the peer's are not recorded, and
+no time is.
+
+`[build]` in a spec gives a language its own words for that benchmark. `values` builds Rust
+with fat LTO over one codegen unit, as Avra's release build optimizes the whole program as
+one; every other benchmark's Rust is the registry's `rustc -O`.
 
 ## Adding a benchmark
 
@@ -145,6 +184,7 @@ away; none is set up here.
 (the registry's `[gate].margin`, overridable per benchmark or row in
 `spec.toml`). `--gate` runs the floor (C) and refuses a row past its
 margin (`>`, never `>=`), and states how many rows it examined and gated.
+A part's memory is given `[gate.spread]` as well: runs of one program differ by up to 2 MB.
 A machine with no accepted row prints the rows and does not gate;
 `--require` refuses instead. The `drain_scale` row carries its own 3.0x
 margin because a scaling ratio is noisier than a fixed cost.
@@ -159,18 +199,36 @@ floor a `runtime/*.c` change answers (no compiler, no Go) and
 different questions, not a second door; its Avra-beside-Go view is the
 design this suite now carries.
 
+### The targets, by language
+
+A benchmark is held to the language its spec names (`against = "rust"`), else to the
+registry's (`[gate].against`, Go). `[gate.target.<language>]` holds the factor Avra's row
+may stand at, `rows` a row's own, `slack` the noise a unit is given before it is refused,
+and `least` the value under which a number is the process's own.
+
+A row far past its target is OWED in its spec, with the task that pays it:
+
+```toml
+[owed]
+read_floats_ms = { at = 3.56, task = "avra-35ol.215.2" }
+```
+
+`at` is the most it was measured at. It is refused past that and the slack, so it cannot get worse; once it
+is at its target the line itself is refused, so what is owed only shrinks. Never raise a
+target or an `at` to fit.
+
 ### The G1 target against Go
 
-A `--gate` keeps the C floor AND judges each Avra row against **Go's row
+A `--gate` keeps the C floor AND judges each Avra row of the tasks against **Go's row
 from the SAME run** — never across machines, and never a fresh Avra
 against a stale Go baseline, which would charge Avra for the machine's
 own drift. Where the machine has no Go, Go's recorded row for this
 machine is the fallback. The factors are data in `bench.toml`:
 
 ```toml
-[gate.target]
+[gate.target.go]
 default = 2.0
-[gate.target.rows]
+[gate.target.go.rows]
 parked_bytes = 3.0
 ```
 

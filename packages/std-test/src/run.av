@@ -3,6 +3,7 @@ use @std.text.{from_codepoint}
 use @std.process.at_once.{processes_at_once}
 use answer.{Verdict}
 use child.{Child, End, Ended}
+use folder.{case_begun, group_begun, group_ended, group_folder, group_laid, own_folder}
 use outcome.{Outcome}
 use part.{Part}
 
@@ -16,8 +17,8 @@ const SETUP: int = 4 * LIMIT
 /// microseconds.
 export type Run = { only: List<List<string>> = [], limit: int = LIMIT, setup: int = SETUP }
 
-/// A part under way: its path, and the child that runs it.
-type Running = { path: List<string>, child: Child }
+/// A part under way: its path, the child that runs it, and a group's folder.
+type Running = { path: List<string>, child: Child, folder: string? = null }
 
 impl Run {
     /// What every case under `parts` came to; `at`, the path to them.
@@ -25,6 +26,7 @@ impl Run {
         Child.seats(processes_at_once())
         let running = [self.started(p, at) for p in parts if self.takes(at.concat([p.name()]))]
         let ended = [e! for _r in running for e in [Child.next()] if e != null]
+        for at in [r.folder! for r in running if r.folder != null] { group_ended(at) }
         [o for r in running for o in outcomes_of(r.path, ended.find(it.child.id == r.child.id)!)]
     }
 
@@ -36,17 +38,22 @@ impl Run {
     /// What a group's own process does: its parts are told to be known, then each is run and told.
     fn group(parts: fn() -> List<Part>, at: List<string>) {
         let known = parts()
+        group_laid(own_folder().get())
         Child.tell(Outcome.none())
         Child.tell([o.told() for o in self.all(known, at)].join(""))
     }
 
     fn started(part: Part, at: List<string>) -> Running {
         let path = at.concat([part.name()])
-        Running {
-            path: path,
-            child: match part {
-                .Case(_name, run) -> Child.case(self.limit, () -> Child.tell(told_of(run()))),
-                .Group(_name, parts) -> Child.forked(() -> self.group(parts, path), self.setup),
+        match part {
+            .Case(_name, run) -> Running { path: path, child: Child.case(self.limit, () -> case_told(run)) },
+            .Group(_name, parts) -> {
+                let folder = group_folder()
+                let work = () -> {
+                    group_begun(folder)
+                    self.group(parts, path)
+                }
+                Running { path: path, child: Child.forked(work, self.setup), folder: folder }
             },
         }
     }
@@ -56,6 +63,12 @@ impl Run {
 fn all_along(a: List<string>, b: List<string>) -> bool {
     let n = if a.length < b.length { a.length } else { b.length }
     a.take(n) == b.take(n)
+}
+
+/// What a case's own process does: it runs, and tells what it came to.
+fn case_told(run: fn() -> Verdict) {
+    case_begun()
+    Child.tell(told_of(run()))
 }
 
 /// A case's verdict as its process tells it: an outcome with no path.

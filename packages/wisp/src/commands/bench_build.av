@@ -1,10 +1,11 @@
 //! `bench --build`: EVERY BENCH PACKAGE BUILDS, so none rots between runs. A package under
 //! `benchmarks/` whose manifest declares a `[bin]`, or which holds the default entry
 //! `src/main.av`, is a program and is built; any other is a library its programs import, and is
-//! named as skipped. Nothing is run. One compiler builds them all: `--compiler`, else
-//! `build/avra`.
+//! named as skipped. Nothing is run. One compiler builds them all: `--compiler`, else this
+//! tree's avra3, else the one on the PATH.
 use @std.io.{text_at, list_dir, is_dir, is_file}
 use @std.path.{joined_path}
+use @std.process.{EnvPair}
 use @std.text.{text_before}
 
 /// What a bench package is: a program to build, or a library its programs import.
@@ -45,7 +46,12 @@ fn built_package(compiler: string, p: BenchPackage, root: string) -> Built {
             failed: false,
             skipped: true,
         },
-        .Program(dir) -> match spawned([compiler, "build", dir], null, [], 600) {
+        .Program(dir) -> match spawned(
+            [compiler, "build", dir],
+            null,
+            [EnvPair { name: "AVRA_STD", value: joined_path(root, "packages") }],
+            600,
+        ) {
             .Done(r) -> if r.code == 0 {
                 Built {
                     line: "bench-build: ok   ${shown_dir(dir, root)}",
@@ -84,9 +90,9 @@ export fn build_tally(built: int, failed: int, skipped: int) -> string {
 
 fn build_benches(asked: string) -> int {
     let root = tree_root()
-    let compiler = if asked == "" { joined_path(root, "build/avra") } else { asked }
-    if !is_file(compiler) {
-        eprintln("bench-build: no compiler at ${compiler} — the benches examined nothing")
+    let compiler = bench_compiler(asked)
+    if printed_by([compiler, "--version"]) == "" {
+        eprintln("bench-build: no compiler answers as ${compiler} — the benches examined nothing")
         return 1
     }
     let found = packages_under(bench_root())

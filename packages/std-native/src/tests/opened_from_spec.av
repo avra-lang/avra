@@ -1,0 +1,100 @@
+// A list made only to be joined to another is that other opened, and stays where it is filled or read in any other way.
+use @std.ir.{BoxKind, Ins, Layout, Reg, dst_of, reads_of}
+use @std.test.{same}
+use native.{Body}
+use opened_from.{lists_opened}
+
+fn r(i: int) -> Reg { Reg { index: i } }
+
+const LIST: Layout = Layout.Boxed(BoxKind.List)
+const WORD: Layout = Layout.Word
+
+/// The seats every shape reads, a list and a value; the room a list is made with, the list made, and the first register
+/// past them.
+const XS: int = 0
+const X: int = 1
+const ROOM: int = 2
+const MADE: int = 3
+const NEXT: int = 4
+
+/// A fn that makes a list with room for one, does `then`, and answers the register `last`.
+fn made_then(rows: List<Ins>, last: int, made: List<Layout> = []) -> Body {
+    Body {
+        name: "f",
+        gives: null,
+        ins: [
+            Ins.ConstInt(r(ROOM), 1),
+            Ins.CallRt(r(MADE), "avra_array_sized_words", [r(ROOM)]),
+            ..rows,
+            Ins.RetVal(r(last)),
+        ],
+        layouts: [LIST, WORD, WORD, LIST, ..made],
+        seats: [LIST, WORD],
+    }
+}
+
+/// The rows `b` is laid out in, each with the registers it reads, and `out of order` where a register is not numbered
+/// where it is defined.
+fn told(b: Body) -> string {
+    let out = lists_opened(b)
+    let defined = [d!.index for i in out.ins for d in [dst_of(i)] if d != null]
+    if defined != [i for i in b.seats.length..out.layouts.length] { return "out of order" }
+    [row(i) for i in out.ins if row(i) != ""].join(", ")
+}
+
+fn row(i: Ins) -> string {
+    let read = reads_of(i).map("${it.index}").join(" ")
+    match i {
+        .CallRt(_, callee, _) or .CallRtVoid(callee, _) -> "${callee.replace("avra_array_", "")} ${read}",
+        .RetVal(_) -> "answers ${read}",
+        rest -> "",
+    }
+}
+
+fn pushed(list: int) -> Ins { Ins.CallRtVoid("avra_array_push", [r(list), r(X)]) }
+
+fn spread(list: int) -> Ins { Ins.CallRtVoid("avra_array_extend", [r(list), r(XS)]) }
+
+fn joined(d: int) -> Ins { Ins.CallRt(r(d), "avra_array_concat", [r(XS), r(MADE)]) }
+
+spec "a list made only to be joined to another" {
+    then "that another is added to first is that one opened" {
+        same(told(made_then([spread(MADE), pushed(MADE)], MADE)), "opened 0 2, push 3 1, answers 3")
+    }
+    then "that is added to another is that one opened, and filled there" {
+        same(
+            told(made_then([pushed(MADE), joined(NEXT)], NEXT, [LIST])),
+            "opened 0 2, push 3 1, answers 3",
+        )
+    }
+    then "stands where it holds something before the other is added" {
+        same(
+            told(made_then([pushed(MADE), spread(MADE)], MADE)),
+            "sized_words 2, push 3 1, extend 3 0, answers 3",
+        )
+    }
+    then "stands where it holds nothing, as the other is then the answer" {
+        same(told(made_then([joined(NEXT)], NEXT, [LIST])), "sized_words 2, concat 0 3, answers 4")
+    }
+    then "stands where it is read after" {
+        same(
+            told(made_then([pushed(MADE), joined(NEXT)], MADE, [LIST])),
+            "sized_words 2, push 3 1, concat 0 3, answers 3",
+        )
+    }
+    then "stands where a loop fills it" {
+        let turns = [Ins.LoopStart, Ins.LoopCond(r(X)), pushed(MADE), Ins.LoopEnd, joined(NEXT)]
+        same(told(made_then(turns, NEXT, [LIST])), "sized_words 2, push 3 1, concat 0 3, answers 4")
+    }
+    then "stands where the join is in an arm it is not made in" {
+        let arm = [Ins.IfStart(r(X)), spread(MADE), Ins.ArmEnd(r(X)), Ins.RegionEnd(r(NEXT), r(X))]
+        same(told(made_then(arm, MADE, [WORD])), "sized_words 2, extend 3 0, answers 3")
+    }
+    then "stands where its room is given back" {
+        let fit = Ins.CallRtVoid("avra_array_fit", [r(MADE)])
+        same(
+            told(made_then([spread(MADE), fit], MADE)),
+            "sized_words 2, extend 3 0, fit 3, answers 3",
+        )
+    }
+}

@@ -3,7 +3,7 @@
 use @std.meta.{contained}
 use @std.sqlite.error.{SqlError}
 use @std.sqlite.open.{Db, OpenConfig}
-use @std.sqlite.sql.{sql}
+use @std.sqlite.sql.{prepared, sql}
 use @std.test.{same}
 use @std.time.{ms, sleep}
 
@@ -71,6 +71,45 @@ fn stepped_when_gone() -> Result<string, SqlError> {
     sleep(ms(5))
     let _ = db.rollback()?
     "${said} holds ${held} ${other.await} | ${rows(db)?}"
+}
+
+/// A read by hand, row by row, while another task asks the same text and then writes.
+fn read_by_rows() -> Result<string, SqlError> {
+    let db = made(5000)?
+    for w in ["a", "b", "c"] { let _ = put(db, w) }
+    let every = sql("SELECT who FROM t ORDER BY rowid")
+    let s = prepared(db, every)?
+    let first = if s.step()? { s.text_at(0)? } else { "none" }
+    let others = spawn rows(db)
+    let write = spawn put(db, "late")
+    sleep(ms(5))
+    mut told = first
+    while s.step()? { told = "${told} ${s.text_at(0)?}" }
+    let _ = s.reset()
+    "${told} | ${others.await catch "failed"} | ${write.await}"
+}
+
+fn read_finalized() -> Result<string, SqlError> {
+    let db = made(5000)?
+    let _ = put(db, "a")
+    let s = prepared(db, sql("SELECT count(*) FROM t"))?
+    let _ = s.step()?
+    let write = spawn put(db, "late")
+    sleep(ms(5))
+    let _ = s.finalize()
+    "${write.await} | ${rows(db)?}"
+}
+
+/// One text read again inside its own read.
+fn read_within_a_read() -> Result<string, SqlError> {
+    let db = made(5000)?
+    for w in ["a", "b"] { let _ = put(db, w) }
+    let every = sql("SELECT who FROM t ORDER BY rowid")
+    let s = prepared(db, every)?
+    defer s.reset()
+    mut told: List<string> = []
+    while s.step()? { told.push("${s.text_at(0)?}(${rows(db)?})") }
+    told.join(" ")
 }
 
 fn in_order() -> Result<string, SqlError> {
@@ -207,6 +246,15 @@ spec "a transaction is its task's" {
     }
     then "and so does a step of a statement prepared by hand" {
         same(stepped_beside_a_rollback() catch "failed", "stepped | stepped")
+    }
+    then "a read by rows keeps its statement to the last one, and the others are told theirs whole" {
+        same(read_by_rows() catch "failed", "a b c | a b c | put")
+    }
+    then "a read ended by finalizing its statement lets the connection go" {
+        same(read_finalized() catch "failed", "put | a late")
+    }
+    then "a read inside a read of the same text is given a statement of its own" {
+        same(read_within_a_read() catch "failed", "a(a b) b(a b)")
     }
     then "a step of a finalized statement is refused and leaves the transaction its task's" {
         same(stepped_when_gone() catch "failed", "sqlite.finalized holds true put | other")

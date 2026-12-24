@@ -114,8 +114,8 @@ impl Request {
     }
 }
 
-/// The sink a form read as a record gives a file: none.
-fn no_files(_p: Part) -> Sink { refusing() }
+/// The sink a form read as a record gives a file: none, though a file field nobody filled is sent empty and is no refusal.
+fn no_files(_p: Part) -> Sink { refusing() with { ended: (whole: bool) -> whole } }
 
 /// Why a form body could not be read as one.
 export enum FormFault {
@@ -145,16 +145,17 @@ export type Part = { name: string, filename: string?, content_type: string? }
 
 /// Where a file part's octets go as they arrive: `take` each piece in
 /// order — answering false stops the upload — then `ended` once,
-/// told whether the part arrived whole. A sink that kept a partial
-/// file removes it when told false.
-export type Sink = { take: fn(Bytes) -> bool, ended: fn(bool) -> void }
+/// told whether the part arrived whole, answering whether it is kept:
+/// a whole part that is not refuses the upload. A sink that kept a
+/// partial file removes it when told false.
+export type Sink = { take: fn(Bytes) -> bool, ended: fn(bool) -> bool }
 
 /// A sink keeping a file part at `path` — a name the server chose,
 /// never the browser's — written as it arrives, and removed when the
-/// part does not arrive whole. A path that cannot be opened takes
-/// nothing, and the upload is refused.
+/// part does not arrive whole. A path that cannot be emptied or opened
+/// takes nothing, and the upload is refused.
 export fn saved_to(path: string) -> Sink {
-    let _ = write_bytes(path, "".bytes())
+    if write_bytes(path, "".bytes()) is .Err { return refusing() }
     let f = match opened_for_append(path) { .Ok(f) -> f, .Err(_) -> { return refusing() } }
     Sink {
         take: (b: Bytes) -> match f.write(b) { .Ok(_) -> true, .Err(_) -> false },
@@ -163,17 +164,18 @@ export fn saved_to(path: string) -> Sink {
 }
 
 /// A file part's end: the file closed, and removed unless it arrived
-/// whole.
-fn closed_file(f: AppendFile, whole: bool, path: string) {
-    let _ = f.closed()
-    if !whole { let _ = remove(path) }
+/// whole and its close kept what was written; whether it stands.
+fn closed_file(f: AppendFile, whole: bool, path: string) -> bool {
+    let kept = f.closed() is .Ok && whole
+    if !kept { let _ = remove(path) catch { _ -> path } }
+    kept
 }
 
-/// A sink that takes nothing.
+/// A sink that takes nothing, and keeps no part, an empty one neither.
 fn refusing() -> Sink { Sink { take: (_b: Bytes) -> false, ended: unheld_part } }
 
 /// The end of a sink that holds nothing.
-fn unheld_part(_whole: bool) {}
+fn unheld_part(_whole: bool) -> bool { false }
 
 /// The bounds a multipart body is read under: how many parts, the
 /// longest part head, the longest field and all fields together, and
@@ -198,8 +200,8 @@ impl Request {
     /// field's text kept under `bounds`, every file part's octets handed
     /// to the sink `sink` answers for it. Or the response refusing it —
     /// 415 for another media type, 400 for a body that breaks the
-    /// grammar, 413 past a bound, 500 when a sink stops taking — and
-    /// every sink already begun is ended, told false.
+    /// grammar, 413 past a bound, 500 when a sink stops taking or does not
+    /// keep what it took — and every sink already begun is ended, told false.
     fn multipart(sink: fn(Part) -> Sink, bounds: FormLimits = FormLimits {}) -> Result<
         Posted,
         Response,
@@ -315,12 +317,12 @@ impl Reader {
         let s = (self.sink)(part)
         match self.fed(s) {
             .Ok(n) -> {
-                (s.ended)(true)
+                if !(s.ended)(true) { fail sink_stopped() }
                 self.files = self.files.concat([Uploaded { part: part, size: n }])
                 .Ok(n)
             },
             .Err(refusal) -> {
-                (s.ended)(false)
+                let _ = (s.ended)(false)
                 .Err(refusal)
             },
         }

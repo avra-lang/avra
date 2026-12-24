@@ -1,8 +1,23 @@
 // The long-lived worker under handlers that stand at once, on the
 // suite's virtual clock. Compiled only: the cases park several handlers
 // at a time.
-use @std.queue.{queue, worker, run, key, Dead, Delivery, DrainError, Order}
-use @std.time.{ms, now_ms, secs, sleep}
+use @std.queue.{
+    queue,
+    worker,
+    run,
+    key,
+    open_memory,
+    Dead,
+    Delivery,
+    DrainError,
+    Home,
+    HomeError,
+    Order,
+    Overflow,
+    Terms,
+}
+use @std.test.{same}
+use @std.time.{Duration, ms, now_ms, secs, sleep}
 
 /// How many handlers stand at once, and the most that ever did.
 type Stood = { now: Cell<int>, most: Cell<int> }
@@ -135,7 +150,41 @@ fn stopped_anywhere() -> string {
     "sent ${sent} | ran ${ran.get().length} | acked once ${exactly(acks, 1)} | buried ${if holds_letter(letters) { 1 } else { 0 }} | depth ${jobs.home().depth() catch 0 - 1} | ${wrong.get().join("; ")}"
 }
 
+/// A home of its own whose acks and releases it refuses.
+fn unsettling() -> Home<int>? {
+    let terms = Terms {
+        capacity: 8,
+        lease: ms(60000),
+        retries: 2,
+        dead: "jobs/dead",
+        overflow: Overflow.park,
+        order: Order.by_key,
+    }
+    let made = open_memory<int>(terms) catch { return null }
+    made.home() with { ack: (_d: Delivery<int>) -> .Err(HomeError.Denied), release: (_d: Delivery<int>, _after: Duration) -> .Err(HomeError.Denied) }
+}
+
+/// What a run answers that is stopped while its handler works, over a home that will not settle what it answers.
+fn stopped_unsettled() -> string {
+    let s = stood()
+    queue<Dead<int>> letters {}
+    queue<int> jobs { homed: unsettling(), order: Order.by_key }
+    worker one {
+        reads: jobs
+        each: (d: Delivery<int>) -> slow(s, d)
+        dead: letters
+    }
+    let sent = jobs.home().send(1, key("k")) is .Ok
+    let r = spawn run(one)
+    sleep(ms(5))
+    one.stop()
+    "sent ${sent}, ran ${s.most.get()}, ${match r.await { .Err(.Home(.Denied)) -> "denied", rest -> said(rest) }}"
+}
+
 spec "std/queue run" {
+    given "a home that will not settle what a stopped run's handler answered" {
+        then "is the run's failure, never a good end" { same(stopped_unsettled(), "sent true, ran 1, denied") }
+    }
     given "a worker of three handlers" {
         then "stands three at once over keys apart, one over a fifo queue, and a stop answers what it settled" {
             at_once() == "by_key most 3 left 3 settled 9 | fifo most 1 settled 9 | 120 ms"

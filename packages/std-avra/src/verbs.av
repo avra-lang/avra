@@ -1,0 +1,98 @@
+//! FILES OF VERBS: the prelude's fns over the language's own types, each file named for the type its fns belong to and
+//! standing in the directory that says how they are called. Two fns of one name in a file are two verbs, each for the
+//! receiver it writes.
+use @std.syntax.{SyntaxHead, head_named}
+use avra.{AvraFn_, parse_avra_rule_id_fn_}
+use imports.{modules_of}
+use items.{
+    AvraFace,
+    AvraItemKind,
+    AvraSourceFile,
+    AvraSurface,
+    AvraSymbol,
+    AvraTypeMember,
+    fn_term,
+    params_of,
+    written_scheme,
+}
+use layouts.{LANGUAGE_TYPES}
+use lowers.{AvraLowering}
+use package.{AvraPackage}
+use receivers.{instance_on}
+use types.{AvraTypeMembers, filed}
+
+/// The module the prelude's properties stand in: each a fn of the receiver alone, read as its answer.
+const PROPS: string = "props"
+
+/// The module the prelude's statics stand in: called on no value.
+const STATICS: string = "statics"
+
+/// A file of verbs: the type its fns belong to, and the directory of verbs it stands in.
+export type AvraVerbFile = { owner: SyntaxHead, kind: string }
+
+/// The file of verbs at `path`, the type it is named for its owner; its directory `PROPS`, `STATICS` or the methods'.
+export fn verb_file(path: string, root: string) -> AvraVerbFile {
+    let module = modules_of(path, root)[0].split(".")
+    AvraVerbFile { owner: head_named(module.last()!), kind: module.get(module.length - 2) ?? "" }
+}
+
+/// Whether each fn of the verb file at `path` writes its receiver as its first seat: one of `statics` is called on no value.
+export fn verb_received(path: string, root: string) -> bool { verb_file(path, root).kind != STATICS }
+
+export impl AvraVerbFile {
+    /// The member the fn read as `f` gives its type: a property where the file stands in `props`; one in `statics` is called
+    /// on the type's name, so the type alone is its receiver. None where `f` signs nothing.
+    fn member(f: AvraFace) -> AvraTypeMember? {
+        let sig? = f.signature else { return null }
+        let on_type = self.kind == STATICS
+        AvraTypeMember {
+            name: f.declared.name ?? "",
+            scheme: if on_type { sig.received(self.owner) } else { sig },
+            property: self.kind == PROPS,
+            on_type: on_type,
+            writes: f.writes,
+            marks: f.marks,
+            verb: f.declared.kind == AvraItemKind.Fn,
+        }
+    }
+}
+
+export impl AvraLowering {
+    /// The symbol what is written at `e` under the name `word` is declared as: a verb's with the instance it is for, as its
+    /// member's face says it, each name it writes read as this file reads it.
+    fn declared_at(e: int, word: string) -> AvraSymbol {
+        let s = self.symbol(word)
+        let t = self.file.meant.tree
+        if !self.writes_its_receiver() || t.rule_of(e) != parse_avra_rule_id_fn_ { return s }
+        let f = AvraFn_ { tree: t, at: e }
+        let params = params_of(f.tparams())
+        let seats = written_scheme(fn_term(f, [], params).respelled((n) -> self.head(n)), params)
+            .ty
+            .args()
+        s with { on: instance_on(seats.first()) }
+    }
+}
+
+/// The members the prelude's verb files give the language's own types, each of them among these whether a file is its own
+/// or none, so a type's first verb is a member come and no news of the type; no file at all is no prelude, which says
+/// nothing of any. Each file's fns, as the file reads them.
+export fn verbs_of(files: Map<string, AvraSurface>, root: string) -> AvraTypeMembers {
+    mut verbs: AvraTypeMembers = {}
+    for t in if files.is_empty() { [] } else { LANGUAGE_TYPES.keys() } { verbs.set(head_named(t), {}) }
+    for path, s in files {
+        let file = verb_file(path, root)
+        let found = [m! for f in s.faces for m in [file.member(f)] if m != null]
+        verbs.set(file.owner, filed(verbs.get(file.owner) ?? {}, found))
+    }
+    verbs
+}
+
+export impl AvraPackage {
+    /// The file of verbs the file `file` is; none for any other file.
+    fn verb_file_of(file: AvraSourceFile) -> AvraVerbFile? {
+        if self.verbs_listed().contains(file.path()) { verb_file(file.path(), "") } else { null }
+    }
+
+    /// The type the fns of the file `file` belong to, where it is a file of verbs; none for any other file.
+    fn owner(file: AvraSourceFile) -> SyntaxHead? { self.verb_file_of(file)?.owner }
+}

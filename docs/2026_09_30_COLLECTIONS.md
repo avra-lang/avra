@@ -514,8 +514,10 @@ D6 needs no `sort()`.
 **E6. Sort.** Stable by contract. Stability is unobservable for `int`,
 `bool` and payload-free enum words (equal ones are identical), so those
 take **pdqsort**; text, records and every `sorted_by`/`sorted_with`
-take a **stable run-adaptive merge** (driftsort-shaped: run detection,
-n/2 scratch). The body is Avra and generic, so mono inlines the key or
+take a **stable run-adaptive merge**: a run in order is taken whole, one
+that falls is turned round, a short one is filled by insertion; two runs
+joined equally often are joined at once, from one list into another of
+its size, and a join picks with no branch, so a list in order is itself. The body is Avra and generic, so mono inlines the key or
 comparator (Rust's `sort_by` advantage over C's `qsort`). `sorted_by`
 computes a non-trivial key once per element (keys as words beside a
 permutation). Text compares by header length and 8-byte words
@@ -607,9 +609,9 @@ What each row spells today (each program's header names its target):
 
 - C1: a comprehension, then a `for` sum. C2/C3: a comprehension; C3's
   source dies at it. C4: a nested comprehension over a list literal.
-- C5–C7: the prelude's `sorted_by` (a stable merge sort of doubling runs)
+- C5–C7: the prelude's `sorted_by` (a stable natural merge sort)
   with a comparator; C6 compares with `@std/text`'s `text_before`. The Rust twins: `sort_unstable`, `sort`, `sort_by_key`.
-  No sort is cheaper on sorted or reversed input today (C5s/C5v).
+  The rows above were taken before it found runs (C5s/C5v).
 - C8: the fastest spelling found, a `Map<string, int>` to a slot in a
   `List<List<int>>`; C8m is the obvious one, `m.set(k, (m.get(k) ??
   []).concat([x]))`, which copies every group on every insert. Keys are

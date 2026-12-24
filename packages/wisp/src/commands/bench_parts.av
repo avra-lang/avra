@@ -1,0 +1,148 @@
+//! A BENCHMARK IN PARTS: its spec names each under `[parts]`, and a part runs in a process of its own, so the time, the
+//! instructions, the memory and the answer are that part's alone. A part's rows are the same five for every one
+//! (`PART_ROWS`), so a spec writes none. Every benchmark runs `samples` times, its languages turn about, so what else
+//! the machine does falls on each alike; a row keeps its least, and the most beside it.
+use @std.io.{text_at}
+use @std.process.{EnvPair}
+use @std.text.{parse_int}
+
+/// What a part prints or is counted for: the row `<part>_<tail>`.
+type PartRow = { tail: string, unit: string, check: RowCheck, about: string }
+
+const PART_ROWS: List<PartRow> = [
+    PartRow { tail: "ms", unit: "ms", check: RowCheck.Beside, about: "the time its work took" },
+    PartRow {
+        tail: "instructions",
+        unit: "instructions",
+        check: RowCheck.Counted,
+        about: "the instructions its process ran",
+    },
+    PartRow {
+        tail: "misses",
+        unit: "misses",
+        check: RowCheck.Told,
+        about: "the reads no cache held",
+    },
+    PartRow {
+        tail: "kb",
+        unit: "KB",
+        check: RowCheck.Ratio,
+        about: "the most memory its process held",
+    },
+    PartRow { tail: "sum", unit: "answer", check: RowCheck.Exact, about: "its answer" },
+]
+
+/// The rows the parts of a spec have.
+fn rows_of_parts(parts: List<Said>) -> List<RowSpec> {
+    [RowSpec {
+        name: "${p.key}_${r.tail}",
+        unit: r.unit,
+        about: "${p.text}: ${r.about}",
+        check: r.check,
+    } for p in parts for r in PART_ROWS]
+}
+
+// ── the system's counters ────────────────────────────────────────
+
+/// The program that counts for a part (`bench.toml`'s `[counters]`): its words before the part's own, whether it
+/// counts here, and the row each of its events is.
+type EventCounters = { run: List<string>, present: List<string>, rows: List<Said> }
+
+/// The counters where they count here, else none: a part's other rows need none.
+fn counters_here(c: EventCounters) -> EventCounters? {
+    if c.run.is_empty() { return null }
+    match spawned(c.present, null, [], 30) {
+        .Done(r) -> if r.code == 0 { c } else { null },
+        rest -> null,
+    }
+}
+
+/// The rows of `part` in what the counters wrote: `count,unit,event,…` a line, an event not counted left out.
+export fn counted_rows(text: string, part: string, rows: List<Said>) -> List<Measure> {
+    [Measure { name: "${part}_${named!.text}", unit: named!.text, value: n!.float(), samples: 1 } for l in lines_in(text) for cells in [l.split(",")] if cells.length > 2 for named in [rows.find(it.key == cells[2])] for n in [parse_int(cells[0])] if named != null && n != null]
+}
+
+// ── the runs ─────────────────────────────────────────────────────
+
+/// A language's program for a benchmark, built.
+type Twin = { lang: Language, places: Places, cwd: string, extra: List<EnvPair>, version: string }
+
+/// What one twin said over all its runs: every row of every run, the notes, and why it broke.
+type TwinSaid = { twin: Twin, rows: List<Measure>, notes: List<string>, broke: string? }
+
+/// Every part of `b` run `samples` times, the twins turn about; a twin that broke runs no more.
+fn sampled(b: Bench, twins: List<Twin>, samples: int, counters: EventCounters?) -> List<TwinSaid> {
+    let parts = if b.declared.parts.is_empty() { [""] } else { b.declared.parts.map(it.key) }
+    mut said = [TwinSaid { twin: t, rows: [], notes: [], broke: null } for t in twins]
+    for part in parts {
+        for _s in 0..samples {
+            said = [if s.broke == null { heard_again(s, part, counters) } else { s } for s in said]
+        }
+    }
+    said
+}
+
+fn heard_again(s: TwinSaid, part: string, counters: EventCounters?) -> TwinSaid {
+    match ran_twin(s.twin, part, counters) {
+        .Ok(p) -> s with { rows: s.rows.concat(p.rows), notes: s.notes.concat(p.notes) },
+        .Err(why) -> s with { broke: if part == "" { why } else { "${part}: ${why}" } },
+    }
+}
+
+/// One run of a twin, of one part where it has them.
+fn ran_twin(t: Twin, part: string, counters: EventCounters?) -> Result<PrintedRows, string> {
+    let own = placed_words(t.lang.run, t.places)
+    let c? = counters else { return printed_rows(t, spawned(own, t.cwd, asked_part(t, part), run_limit())) }
+    if part == "" { return printed_rows(t, spawned(own, t.cwd, t.extra, run_limit())) }
+    let counts = "${t.places.out}.counts"
+    let printed = printed_rows(
+        t,
+        spawned(
+            [w.replace("{counts}", counts) for w in c.run].concat(own),
+            t.cwd,
+            asked_part(t, part),
+            run_limit(),
+        ),
+    )?
+    PrintedRows { rows: printed.rows.concat(counted_rows(text_at(counts) ?? "", part, c.rows)), notes: printed.notes }
+}
+
+fn asked_part(t: Twin, part: string) -> List<EnvPair> {
+    if part == "" { t.extra } else { t.extra.concat([EnvPair { name: "BENCH_PART", value: part }]) }
+}
+
+/// The rows a run printed, or why it answers none.
+fn printed_rows(t: Twin, done: Spawned) -> Result<PrintedRows, string> {
+    let broke = stage_broke(t.lang.name, "run", done)
+    if broke != null { fail broke! }
+    let printed = parse_rows(match done { .Done(r) -> r.out, rest -> "" })?
+    if printed.rows.is_empty() { fail "${t.lang.name} printed no rows" }
+    printed
+}
+
+// ── many runs as one ─────────────────────────────────────────────
+
+/// The rows of every run as one each: the least, and the most where there were more runs than one. A row that is a
+/// witness and changed from one run to the next is refused.
+export fn least_rows(rows: List<Measure>, witnesses: List<string>) -> Result<List<Measure>, string> {
+    [least_row(rows.filter(it.name == name), witnesses.contains(name))? for name in distinct_words(rows.map(it.name))]
+}
+
+fn least_row(same: List<Measure>, witness: bool) -> Result<Measure, string> {
+    let values = same.map(it.value)
+    let most = values.fold(values[0], (a, v) -> if v > a { v } else { a })
+    if witness && least_of(values) != most { fail "row ${same[0].name}: its answer changed from one run to the next" }
+    if same.length == 1 { return same[0] }
+    same[0] with { value: least_of(values), samples: same.map(it.samples).sum(), most: most }
+}
+
+/// The witnesses two languages of a benchmark answer differently: each named with both answers.
+export fn disagreements(runs: List<Run>, witnesses: List<string>) -> List<string> {
+    [answers_said(w, runs) for w in witnesses if distinct_words(answers_to(w, runs)).length > 1]
+}
+
+fn answers_said(row: string, runs: List<Run>) -> string {
+    "row ${row}: ${["${r.language} answers ${thousands_grouped(m.value)}" for r in runs for m in r.rows if m.name == row].join(", ")}"
+}
+
+fn answers_to(row: string, runs: List<Run>) -> List<string> { [repr(m.value) for r in runs for m in r.rows if m.name == row] }

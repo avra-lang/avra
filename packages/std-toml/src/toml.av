@@ -1,7 +1,7 @@
 //! @std.toml — a minimal TOML reader: the subset an `avra.toml`
 //! speaks. Comments, `[a.b]` headers, and `key = value` lines whose
-//! values are strings, integers, floats, booleans, string arrays, and
-//! one-level inline tables. Reading never aborts: a bad line is one
+//! values are strings, integers, floats, booleans, arrays of strings or
+//! of whole numbers, and one-level inline tables. Reading never aborts: a bad line is one
 //! refusal, and the reader continues at the next line.
 use @std.text.{builder, parse_int, parse_float}
 
@@ -12,6 +12,7 @@ export enum TomlValue {
     Float(x: float)
     Bool(b: bool)
     Strs(items: List<string>)
+    Ints(items: List<int>)
     Table(pairs: List<TomlPair>)
 }
 
@@ -342,20 +343,24 @@ fn scan_word(text: string, n: int, i: int) -> ValueScan {
     }
 }
 
-/// `[ "a", "b", ]`: strings, commas between, a trailing comma
-/// allowed, lines and comments free inside. A non-string element
-/// refuses the array, but the scan still reads to its `]` so the
-/// reader resumes past it.
+/// `[ "a", "b", ]` or `[1, 2]`: strings or whole numbers, one kind an
+/// array, commas between, a trailing comma allowed, lines and comments
+/// free inside. An element of another kind refuses the array, but the
+/// scan still reads to its `]` so the reader resumes past it.
 fn scan_array(text: string, n: int, i: int) -> ValueScan {
-    mut items: List<string> = []
+    mut words: List<string> = []
+    mut ints: List<int> = []
     mut bad: int? = null
     mut j = skip_layout(text, n, i + 1)
     while array_open(text, n, j) {
         j = match scan_value(text, n, j) {
             .Refused(r) -> { return ValueScan.Refused(r) },
             .Value(v, next) -> {
-                let s: string? = toml_text(v)
-                if s == null { bad = bad ?? j } else { items.push(s!) }
+                match v {
+                    .Str(s) -> if ints.is_empty() { words.push(s) } else { bad = bad ?? j },
+                    .Int(k) -> if words.is_empty() { ints.push(k) } else { bad = bad ?? j },
+                    rest -> { bad = bad ?? j },
+                }
                 skip_layout(text, n, next)
             },
         }
@@ -366,7 +371,7 @@ fn scan_array(text: string, n: int, i: int) -> ValueScan {
         }
     }
     if j >= n { return ValueScan.Refused(unterminated(i, "array")) }
-    closed_array(items, bad, j + 1)
+    closed_array(words, ints, bad, j + 1)
 }
 
 /// Whether an array is still open at `j`: bytes left, and not `]`.
@@ -374,11 +379,13 @@ fn array_open(text: string, n: int, j: int) -> bool {
     j < n && !at(text, n, j, 93)
 }
 
-/// The array once its `]` is read: its strings, or the refusal of
-/// its first non-string element, resuming past the bracket.
-fn closed_array(items: List<string>, bad: int?, next: int) -> ValueScan {
-    if bad == null { return ValueScan.Value(TomlValue.Strs(items), next) }
-    ValueScan.Refused(not_strings(bad!, next))
+/// The array once its `]` is read: its strings or its whole numbers, an
+/// empty one holding no strings; or the refusal of its first element of
+/// another kind, resuming past the bracket.
+fn closed_array(words: List<string>, ints: List<int>, bad: int?, next: int) -> ValueScan {
+    if bad != null { return ValueScan.Refused(mixed_array(bad!, next)) }
+    ValueScan
+        .Value(if ints.is_empty() { TomlValue.Strs(words) } else { TomlValue.Ints(ints) }, next)
 }
 
 /// `{ path = "../x", rev = "abc" }`: pairs on one line, commas
@@ -540,6 +547,6 @@ fn bad_header(name: string, at: int) -> Refusal {
 }
 
 /// The one refusal that resumes past what it refused.
-fn not_strings(at: int, resume: int) -> Refusal {
-    Refusal { message: "an array holds strings", at: at, resume: resume }
+fn mixed_array(at: int, resume: int) -> Refusal {
+    Refusal { message: "an array holds strings, or whole numbers, one kind alone", at: at, resume: resume }
 }

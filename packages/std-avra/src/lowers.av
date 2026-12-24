@@ -212,8 +212,8 @@ use types.{
     AvraTypedRead,
     typed_in,
     written_at,
-    verb_received,
 }
+use verbs.{verb_received}
 use package.{AvraPackage}
 use calls.{AvraCallSite, AvraCallee, AvraOn, AvraResolution, AvraResolved}
 
@@ -2874,11 +2874,12 @@ fn argument_settled(
     if cx.pronouns.has(e) { null } else { cx.data_slot(n, want, boxes) }
 }
 
-/// Whether a list of `elem` is packed: its element is one word.
+/// Whether a list of `elem` is packed: its element is scalars alone, one or a flat record of them.
 fn packs(elem: Layout) -> bool {
     match elem {
         .Word or .Truth or .Real -> true,
-        .Void or .Boxed(_) or .Bare or .Fields(_) or .Tagged(_) or .Maybe(_) -> false,
+        .Fields(fields) -> fields.all(packs(it)),
+        .Void or .Boxed(_) or .Bare or .Tagged(_) or .Maybe(_) -> false,
     }
 }
 
@@ -3121,7 +3122,7 @@ fn unit(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
             .on_call
             .generics
             .put(
-                cx.symbol(cx.text(args[0])),
+                cx.declared_at(e, cx.text(args[0])),
                 AvraGenericFn { at: e, impl_at: cx.impl_at, impl_head: cx.impl_head, home: cx.home },
             )
         return null
@@ -3454,13 +3455,6 @@ impl AvraLowering {
         self.minted(self.held_layout(cell), (r) -> Ins.Load(r, cell))
     }
 
-    fn variant_names(head: SyntaxHead) -> List<string>? {
-        let laid = self.laying.laid(head)
-        if laid != null { return match laid! { .Enum(_, _, names) -> names, .Record(_, _, _, _) -> null } }
-        let marked = self.variants_marked(head).map(it.name)
-        if marked.is_empty() { null } else { marked }
-    }
-
     /// The variants of the language's own type `head`, each the fn the prelude marks one, in the order it declares them.
     fn variants_marked(head: SyntaxHead) -> List<AvraTypeMember> {
         [m for by in self.declared.memberships(head) for _n, ms in by for m in ms.filter(it.marks.has(VARIANT_MARK)).take(1)]
@@ -3552,13 +3546,6 @@ impl AvraLowering {
                 (c) -> c.row_same("avra_shape_same", c.boxed_payload(a), c.boxed_payload(b)),
                 (c) -> c.minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Eq, here, there)),
             )
-    }
-
-    /// Whether the parts of `a` and `b` from `i` on are each one value, each asked only where the ones before agree.
-    fn parts_same(e: int, a: Reg, b: Reg, i: int) -> Reg? {
-        if i >= self.held_layout(a).parts().length { return self.truth(true) }
-        let alike? = self.same_value(e, self.part(a, i), self.part(b, i)) else { return null }
-        self.chosen(Layout.Truth, alike, (c) -> c.parts_same(e, a, b, i + 1), (c) -> c.truth(false))
     }
 
     /// Each member `name` the language gives its own type `head`, every layer's, nearest first — where the program
@@ -4696,7 +4683,7 @@ impl AvraLowering {
     /// The sites under a body written as `word`: its own, filed under the symbol its unit is, moved aside where it is — this
     /// resolution's instance where it is the generic being instanced.
     fn sites_of_body(n: int, word: string, at: AvraSiting) -> List<AvraCallSite> {
-        let named = self.symbol(self.filed_as(word))
+        let named = self.declared_at(n, self.filed_as(word))
         let mine = self.instancing?.name == named
         self
             .sites_within(

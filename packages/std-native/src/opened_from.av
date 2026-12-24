@@ -1,0 +1,116 @@
+//! A LIST MADE ONLY TO BE JOINED TO ANOTHER IS NEVER MADE. `[..xs, x]` makes a box and copies `xs` into it; `xs.concat([x])`
+//! makes a box for `x` and then one for both. Each is `xs` opened with room for what follows, and what follows pushed onto
+//! it: the copy is then the memory pass's to drop, as where `xs` ends there and nothing else holds it, the row takes its box
+//! (`avra_array_opened_reusing`).
+//!
+//! It is a law of the instructions, before the memory pass, and names no feature: a literal's spread, a component's and a
+//! rest seat's are one shape.
+use @std.ir.{Ins, Reg, RtSig, closes_region, opens_region, reads_of, remapped, rt_sig_of}
+use native.{Body}
+use numbered.{numbered}
+use viewed.{made_places}
+
+/// A list opened at `at` in place of one made at `maker`: `from` is the list that is opened, `made` the one that stands
+/// for it from there on, and `fills` the rows that had filled the box no longer made.
+type Opening = { at: int, maker: int, from: Reg, made: Reg, fills: List<int> }
+
+/// `b`, each list made only to be joined to another opened from that one.
+export fn lists_opened(b: Body) -> Body {
+    if !b.ins.any(joins(it)) { return b }
+    let made = made_places(b)
+    let read = times_read(b)
+    let openings = [o! for at, i in b.ins if joins(i) for o in [opening_at(b.ins, made, read, at)] if o != null]
+    if openings.is_empty() { return b }
+    mut gone: Map<int, bool> = {}
+    mut opened: Map<int, Opening> = {}
+    for o in openings {
+        opened.set(o.at, o)
+        gone.set(o.maker, true)
+        for f in o.fills { gone.set(f, true) }
+    }
+    numbered(
+        b with { ins: [n for at, i in b.ins if !gone.has(at) for n in match opened.get(at) { o? -> laid(b.ins, o), null -> [i] }] },
+    )
+}
+
+/// How often `b` reads each register, what it gives among them.
+fn times_read(b: Body) -> List<int> {
+    mut out = [0 for _l in b.layouts]
+    for i in b.ins { for r in reads_of(i) { out[r.index] = out[r.index] + 1 } }
+    if b.gives != null { out[b.gives!.index] = out[b.gives!.index] + 1 }
+    out
+}
+
+/// The row `i` calls, by what the runtime does there.
+fn row_of(i: Ins) -> RtSig? {
+    match i { .CallRt(_, callee, _) or .CallRtVoid(callee, _) -> rt_sig_of(callee), rest -> null }
+}
+
+/// Whether `i` joins one list to another, asked of every instruction and so by the row's name alone.
+fn joins(i: Ins) -> bool {
+    match i {
+        .CallRtVoid(callee, _) -> callee == "avra_array_extend",
+        .CallRt(_, callee, _) -> callee == "avra_array_concat",
+        rest -> false,
+    }
+}
+
+/// The list the join at `at` opens instead: the one that is added first to a list just made, or the one a list made for
+/// this alone is added to.
+fn opening_at(ins: List<Ins>, made: List<int>, read: List<int>, at: int) -> Opening? {
+    match ins[at] {
+        .CallRtVoid(_, args) -> {
+            let maker? = maker_of(ins, made, args[0]) else { return null }
+            let fills? = fills_between(ins, maker, at, args[0]) else { return null }
+            if !fills.is_empty() || args[0] == args[1] || gives_back(ins, args[0]) { return null }
+            Opening { at: at, maker: maker, from: args[1], made: args[0], fills: [] }
+        },
+        .CallRt(dst, _, args) -> {
+            let maker? = maker_of(ins, made, args[1]) else { return null }
+            let fills? = fills_between(ins, maker, at, args[1]) else { return null }
+            if fills.is_empty() || read[args[1].index] != fills.length + 1 { return null }
+            Opening { at: at, maker: maker, from: args[0], made: dst, fills: fills }
+        },
+        rest -> null,
+    }
+}
+
+/// Where `list` is made empty, with room for so many elements.
+fn maker_of(ins: List<Ins>, made: List<int>, list: Reg) -> int? {
+    let at = made[list.index]
+    if at < 0 || !(row_of(ins[at])?.host is .ArrayNew) || reads_of(ins[at]).length != 1 { null } else { at }
+}
+
+/// The rows from `maker` to `at` that fill `list`, each reached whenever `at` is; none where anything else reads it, or
+/// where `at` is not reached from `maker` in every way.
+fn fills_between(ins: List<Ins>, maker: int, at: int, list: Reg) -> List<int>? {
+    mut depth = 0
+    mut out: List<int> = []
+    for here in maker + 1..at {
+        let i = ins[here]
+        if closes(i) { depth = depth - 1 }
+        if depth < 0 || depth == 0 && (i is .ArmEnd || i is .LoopCond) { return null }
+        if reads_of(i).contains(list) {
+            if depth > 0 || !(row_of(i)?.host is .ArrayPush) || reads_of(i).drop(1).contains(list) { return null }
+            out.push(here)
+        }
+        if opens(i) { depth = depth + 1 }
+    }
+    if depth == 0 { out } else { null }
+}
+
+/// Whether a row gives back the room `list` was made with past what it came to hold.
+fn gives_back(ins: List<Ins>, list: Reg) -> bool {
+    ins.any((i) -> row_of(i)?.host is .ArrayFit && reads_of(i).contains(list))
+}
+
+/// What stands where `o` opens its list: the opening with the room the other was made with, then what had filled that one.
+fn laid(ins: List<Ins>, o: Opening) -> List<Ins> {
+    let filled = if o.fills.is_empty() { o.made } else { reads_of(ins[o.fills[0]])[0] }
+    [Ins.CallRt(o.made, "avra_array_opened", [o.from, reads_of(ins[o.maker])[0]])]
+        .concat([remapped(ins[f], (r) -> if r == filled { o.made } else { r }) for f in o.fills])
+}
+
+fn opens(i: Ins) -> bool { opens_region(i) || i is .LoopStart || i is .ScopeEnter || i is .Cleanup }
+
+fn closes(i: Ins) -> bool { closes_region(i) || i is .LoopEnd || i is .ScopeExit }

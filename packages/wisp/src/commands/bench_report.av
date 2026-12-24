@@ -79,12 +79,103 @@ fn machines_of(runs: List<Run>) -> List<string> {
     ordered_by(distinct_words(runs.map(it.machine)), text_before)
 }
 
+/// The benchmarks a machine has a stored run of.
+fn measured_on(runs: List<Run>, benches: List<Bench>, machine: string) -> List<Bench> {
+    benches.filter((b) -> runs.any(it.benchmark == b.key && it.machine == machine))
+}
+
 /// The languages a benchmark measures that were skipped here, with their notes.
 fn skipped_here(runs: List<Run>, b: Bench, langs: List<string>, machine: string) -> List<Said> {
     [Said { key: l, text: r!.notes } for l in langs for r in [run_at(runs, b.key, l, machine)] if r != null && r!.notes.starts_with("SKIPPED")]
 }
 
+// ── a benchmark's table ──────────────────────────────────────────
+
+/// A line of a table: what it is of, the unit where all its cells share one, and the cells.
+type GridRow = { name: string, unit: string, cells: List<string> }
+
+/// A benchmark's table, as both pages show it.
+type Grid = { head: List<string>, rows: List<GridRow> }
+
+fn bench_grid(runs: List<Run>, reg: Registry, b: Bench, langs: List<string>, machine: string) -> Grid {
+    if !b.declared.parts.is_empty() { return parts_grid(runs, reg, b, machine) }
+    Grid {
+        head: ["row (unit)"].concat([title_of(reg, l) for l in langs]),
+        rows: [GridRow {
+            name: r.name,
+            unit: r.unit,
+            cells: [shown_cell(runs, b.key, l, machine, r) for l in langs],
+        } for r in b.declared.rows],
+    }
+}
+
+/// A part a line: its peer's time and Avra's, then Avra's number over its peer's for each thing measured.
+fn parts_grid(runs: List<Run>, reg: Registry, b: Bench, machine: string) -> Grid {
+    let peer = b.declared.against ?? reg.against
+    let theirs = run_at(runs, b.key, peer, machine)
+    let ours = run_at(runs, b.key, OURS, machine)
+    Grid {
+        head: [
+            "part",
+            "${title_of(reg, peer)}, ms",
+            "${title_of(reg, OURS)}, ms",
+            "time",
+            "instructions",
+            "memory",
+            "cache misses",
+            "owed",
+        ],
+        rows: [GridRow { name: p.key, unit: "", cells: part_cells(b.declared.owed, p.key, theirs, ours) } for p in b.declared.parts],
+    }
+}
+
+fn part_cells(owed: List<OwedRow>, part: string, theirs: Run?, ours: Run?) -> List<string> {
+    let their = (tail: string) -> row_in(theirs, "${part}_${tail}")
+    let our = (tail: string) -> row_in(ours, "${part}_${tail}")
+    let one_run = theirs?.at == ours?.at
+    let owes = ["${r.unit} ${fixed(o.at, 2)}x, ${o.task}" for r in PART_ROWS for o in owed if o.row == "${part}_${r.tail}"]
+    [spread_said(their("ms")), spread_said(our("ms"))]
+        .concat(
+            [if one_run { times_said(their(t), our(t)) } else { "—" } for t in ["ms", "instructions", "kb"]],
+        )
+        .concat([misses_said(their("misses"), our("misses")), owes.join("; ")])
+}
+
+fn row_in(run: Run?, name: string) -> Measure? {
+    let r? = run else { return null }
+    r.rows.find(it.name == name)
+}
+
+/// A number and the most it read, where it was read more than once.
+fn spread_said(m: Measure?) -> string {
+    let read? = m else { return "—" }
+    if read.most == null { fixed(read.value, 1) } else { "${fixed(read.value, 1)} to ${fixed(read.most!, 1)}" }
+}
+
+/// Avra's number over its peer's.
+fn times_said(theirs: Measure?, ours: Measure?) -> string {
+    if theirs == null || ours == null || theirs!.value == 0.0 { "—" } else { "${fixed(ours!.value / theirs!.value, 2)}x" }
+}
+
+/// Cache misses as they are, in millions: a ratio of two numbers near none says nothing.
+fn misses_said(theirs: Measure?, ours: Measure?) -> string {
+    if theirs == null || ours == null { "—" } else { "${fixed(theirs!.value / 1000000.0, 1)} M, ${fixed(ours!.value / 1000000.0, 1)} M" }
+}
+
+/// What each line of a benchmark's table is.
+fn legend_of(s: Spec) -> List<string> {
+    if s.parts.is_empty() { return ["`${r.name}` (${r.unit}) — ${r.about}" for r in s.rows if !r.about.is_empty()] }
+    [
+        "a time is the least of ${s.samples} runs, turn about, to the most; the ratios are Avra's number over its peer's; the misses are the peer's, then Avra's",
+    ]
+        .concat(["`${p.key}` — ${p.text}" for p in s.parts])
+}
+
 // ── markdown ─────────────────────────────────────────────────────
+
+fn row_md(r: GridRow) -> string {
+    "| `${r.name}`${if r.unit.is_empty() { "" } else { " (${r.unit})" }} | ${r.cells.join(" | ")} |"
+}
 
 fn markdown(runs: List<Run>, reg: Registry, benches: List<Bench>) -> string {
     let sections = machines_of(runs).flat_map((m) -> machine_md(runs, reg, benches, m))
@@ -99,7 +190,7 @@ fn machine_md(runs: List<Run>, reg: Registry, benches: List<Bench>, machine: str
     ["## Machine `${machine}`\n", "| language | version |", "|---|---|"]
         .concat(versions)
         .concat([""])
-        .concat(benches.flat_map((b) -> bench_md(runs, reg, b, machine)))
+        .concat(measured_on(runs, benches, machine).flat_map((b) -> bench_md(runs, reg, b, machine)))
 }
 
 fn bench_md(runs: List<Run>, reg: Registry, b: Bench, machine: string) -> List<string> {
@@ -120,15 +211,11 @@ fn bench_md(runs: List<Run>, reg: Registry, b: Bench, machine: string) -> List<s
                 "**Analogues.** ${["**${title_of(reg, a.key)}** — ${a.text}" for a in s.analogues].join("; ")}\n",
             ),
         )
-    let grid = [
-        "| row (unit) | ${[title_of(reg, l) for l in langs].join(" | ")} |",
-        "|---|${repeat("---|", langs.length)}",
-    ]
-        .concat(
-            ["| `${r.name}` (${r.unit}) | ${[shown_cell(runs, b.key, l, machine, r) for l in langs].join(" | ")} |" for r in s.rows],
-        )
+    let shown = bench_grid(runs, reg, b, langs, machine)
+    let grid = ["| ${shown.head.join(" | ")} |", "|${repeat("---|", shown.head.length)}"]
+        .concat([row_md(r) for r in shown.rows])
         .concat([""])
-    let legend = ["`${r.name}` (${r.unit}) — ${r.about}" for r in s.rows if !r.about.is_empty()]
+    let legend = legend_of(s)
     let legend_lines = if legend.is_empty() { [] } else { ["_Rows:_ ${legend.join("; ")}.", ""] }
     let skipped = skipped_here(runs, b, langs, machine)
     let skipped_lines = if skipped.is_empty() {
@@ -146,6 +233,10 @@ fn present_when(shown: bool, line: string) -> List<string> { if shown { [line] }
 // ── html ─────────────────────────────────────────────────────────
 
 fn esc(text: string) -> string { text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") }
+
+fn row_html(r: GridRow) -> string {
+    "<tr><td><code>${esc(r.name)}</code>${if r.unit.is_empty() { "" } else { " (${esc(r.unit)})" }}</td>${["<td>${esc(c)}</td>" for c in r.cells].join("")}</tr>"
+}
 
 fn html(runs: List<Run>, reg: Registry, benches: List<Bench>) -> string {
     let head = [
@@ -173,7 +264,7 @@ fn machine_html(runs: List<Run>, reg: Registry, benches: List<Bench>, machine: s
     ]
         .concat(versions)
         .concat(["</table>"])
-        .concat(benches.flat_map((b) -> bench_html(runs, reg, b, machine)))
+        .concat(measured_on(runs, benches, machine).flat_map((b) -> bench_html(runs, reg, b, machine)))
 }
 
 fn bench_html(runs: List<Run>, reg: Registry, b: Bench, machine: string) -> List<string> {
@@ -194,12 +285,9 @@ fn bench_html(runs: List<Run>, reg: Registry, b: Bench, machine: string) -> List
                 "<p><b>Analogues.</b> ${["<b>${esc(title_of(reg, a.key))}</b> — ${esc(a.text)}" for a in s.analogues].join("; ")}</p>",
             ),
         )
-    let grid = [
-        "<table><tr><th>row (unit)</th>${["<th>${esc(title_of(reg, l))}</th>" for l in langs].join("")}</tr>",
-    ]
-        .concat(
-            ["<tr><td><code>${esc(r.name)}</code> (${esc(r.unit)})</td>${["<td>${esc(shown_cell(runs, b.key, l, machine, r))}</td>" for l in langs].join("")}</tr>" for r in s.rows],
-        )
+    let shown = bench_grid(runs, reg, b, langs, machine)
+    let grid = ["<table><tr>${["<th>${esc(h)}</th>" for h in shown.head].join("")}</tr>"]
+        .concat([row_html(r) for r in shown.rows])
         .concat(["</table>"])
     let skipped = skipped_here(runs, b, langs, machine)
     let skipped_lines = if skipped.is_empty() {

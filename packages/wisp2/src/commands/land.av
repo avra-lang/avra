@@ -11,7 +11,7 @@
 //! it, which holds the next landing a table measures (`commands/land_debt.av`), as does a file that was green and is looked at again
 //! (`commands/land_looks.av`).
 use @std.cli.{CliResult, Runnable, arg, command, flag, option}
-use @std.io.{env, is_file, make_dirs, remove, text_at}
+use @std.io.{env, is_file, make_dirs, text_at}
 use @std.path.{dir_of, joined_path}
 use @std.process.{Streams, cmd, inherited, this_program}
 use commands.backup.{backup_begun, last_backup}
@@ -28,13 +28,13 @@ use commands.land_debt.{
 }
 use commands.land_apart.{discard_scratch, ran_apart, runs_ended}
 use commands.land_kept.{
-    COMPILERS_MADE,
     PROVEN_BY,
-    TABLE_ROWS,
     LandKept,
     LandStore,
     land_kept,
+    proof_cleared,
     table_by,
+    table_cleared,
     table_wanted,
 }
 use commands.land_looks.{
@@ -102,7 +102,7 @@ use remote.wait.{detach}
 use remote.wire.{RemoteToken}
 use runs.commit.{WispCommit}
 use runs.unkept.{added_or_told}
-use runs.peak.{BUILD_CEILING, PEAKS}
+use runs.peak.{BUILD_CEILING}
 use runs.verdict.{SpecRun, SpecVerdict, counted}
 use runs.way.{PACKAGE}
 
@@ -161,7 +161,12 @@ impl Runnable for LandCmd {
             return told(
                 "land --table",
                 "the landing table, kept for the landing that asks for it",
-                () -> if args.option("base").is_empty() && on_trunk() { table_of_last(!args.has_flag("unmade")) } else { table_alone(args.option("base")) },
+                () -> {
+                    if !args.option("base").is_empty() || !on_trunk() { return table_alone(args.option("base")) }
+                    let begun = args.has_flag("unmade")
+                    if begun { println("    ${put_of_last(tree_root()?) catch why -> "!! ${why}"}") }
+                    table_of_last(!begun)
+                },
             )
         }
         if args.has_flag("looks") {
@@ -247,7 +252,7 @@ export flag land_table {
 
 export flag land_unmade {
     name: "unmade"
-    description: "internal: with --table on the trunk checkout, only where none is kept"
+    description: "internal: with --table on the trunk checkout, what the last landing proved put, then its table made only where none is kept"
 }
 
 export flag land_looks {
@@ -721,14 +726,13 @@ fn looks_here() -> Result<string, string> {
     if suites.refused.is_empty() { .Ok(suites.said) } else { .Err(suites.refused) }
 }
 
-/// The table of the last landing on the trunk, from a tree of its own: made here, or waited for where another makes it. It is made
-/// over what the pool holds of both compilers, so what that landing proved is put first. One that is kept stands, unless it is
-/// asked for `again`.
+/// The table of the last landing on the trunk, from a tree of its own: made here, or waited for where another makes it. One that is
+/// made is made over what the pool holds of both compilers, so what that landing proved is put first; one that is kept stands, unless
+/// it is asked for `again`, and has nothing put.
 fn table_of_last(again: bool) -> Result<string, string> {
     let tree = tree_root()?
     let last? = last_judged(tree) else { fail "no landing on ${TRUNK} is known, so none owes a table" }
     if !last.stands_told().is_empty() { println(last.stands_told()) }
-    println("    ${put_of_last(tree) catch why -> "!! ${why}"}")
     let kept = last.kept(tree)?
     let lock = "${kept.at}/table.lock"
     let _ = make_dirs(kept.at) catch { fail "${kept.at} could not be made" }
@@ -742,6 +746,7 @@ fn table_of_last(again: bool) -> Result<string, string> {
             sleep(secs(10))
             continue
         }
+        println("    ${put_of_last(tree) catch why -> "!! ${why}"}")
         let said = ran_apart(
             tree,
             "table",
@@ -807,13 +812,14 @@ fn land_row(args: CliResult) -> Result<string, string> {
     let again = begun_again([proof_at.kept_half(), proof_at.empty_half()])
     let refused = every_refusal([proof_refused.get(), suites.refused])
     if !refused.is_empty() { fail "${refused}${again}" }
-    .Ok(
-        "${suites.said}${if kept?.other_code() ?? false { "; ${first_judged()}" } else { "" }}${again}",
-    )
+    .Ok("${[suites.said, code_told(kept?.other_code())].filter(!it.is_empty()).join("; ")}${again}")
 }
 
-/// What a landing says where its tree changes the code a compiler makes.
-fn first_judged() -> string { "THIS TREE CHANGES THE CODE A COMPILER MAKES: the suites were judged by the first compiler of it, which is code of the trunk's, and ${SETTLED_SPECS.length} specs by the last, which is code of its own" }
+/// What a landing says of whether its tree changes the code a compiler makes, `other`: nothing where it does not.
+export fn code_told(other: bool?) -> string {
+    let changes? = other else { return "!! WHETHER THIS TREE CHANGES THE CODE A COMPILER MAKES IS NOT KNOWN: its proof left no word of the compilers it made" }
+    if changes { "THIS TREE CHANGES THE CODE A COMPILER MAKES: the suites were judged by the first compiler of it, which is code of the trunk's, and ${SETTLED_SPECS.length} specs by the last, which is code of its own" } else { "" }
+}
 
 /// The suites that the commit here owes beside the trunk's `asked`, alone: a batch asks for them once it is joined, and hears of
 /// every red one long before it lands. A landing of the same files takes what is green and runs the others again.
@@ -1114,8 +1120,7 @@ fn compiler_proof_run(tip: string, dry: bool, kept: LandKept?, at: LandProofAt) 
     if before.stands() { return .Ok(true) }
     let line = proof_line(tip, dry)
     let first = kept_line(tip)
-    // what an earlier proof left is never taken for this one's
-    for left in [PEAKS, COMPILERS_MADE, PROVEN_BY] { let _ = remove(left) }
+    proof_cleared(".")?
     println(
         "    the compiler's proof: it builds itself, over the trunk's store and over nothing, on two runners at once, and a third judges ${SETTLED_SPECS.length} specs by it as soon as it stands${if dry { ", and what it answered is put in a pool that stands in for the real one" } else { "" }}",
     )
@@ -1390,8 +1395,7 @@ fn landing_table_run(base: string, cause: string, kept: LandKept) -> Result<bool
     println(
         "    the landing table: the before and the after compilers side by side on one runner${if tip.is_empty() { "" } else { ", each over what it answered as it was proven" }}",
     )
-    // the rows of an earlier table are never taken for this one's
-    let _ = remove(TABLE_ROWS)
+    table_cleared(".")?
     let asked = RemoteAsked {
         on: null,
         room: RemoteRoom.Whole,

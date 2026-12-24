@@ -335,9 +335,16 @@ export fn refusal_fatal(only: RemoteName?, name: RemoteName) -> bool { only != n
 /// may follow one another there for as long as a whole landing.
 export const BUSY_WAIT_MS = 20000
 
-/// Whether a Busy answer is waited out: always on the one runner named, else for a while.
-export fn busy_wait(only: RemoteName?, name: RemoteName, waited_ms: int) -> bool {
-    refusal_fatal(only, name) || waited_ms < BUSY_WAIT_MS
+/// How long the one runner a run was told is waited for, in milliseconds: who told it may ask another by then.
+export const ONLY_WAIT_MS = 600000
+
+/// Whether a Busy answer is waited out: on the one runner named for as long as that is waited for, else for a while.
+export fn busy_wait(only: RemoteName?, name: RemoteName, waited_ms: int) -> bool { waited_ms < if refusal_fatal(only, name) { ONLY_WAIT_MS } else { BUSY_WAIT_MS } }
+
+/// Why the one runner `only` is waited for no longer, after `waited_ms`; nothing where it still is, or none was named.
+export fn only_given_up(only: RemoteName?, waited_ms: int) -> string {
+    if only == null || waited_ms < ONLY_WAIT_MS { return "" }
+    "${only!.of} was not free within ${ONLY_WAIT_MS / 60000} min, and is waited for no longer"
 }
 
 /// How long a runner that could not take a run as it stood is passed over, in milliseconds: its disk may be cleared, its lane
@@ -1029,7 +1036,12 @@ impl RemoteSeeker {
     fn waited() -> Result<RemoteSeat, string> {
         let began = now_ms()
         while true {
-            let over = if self.left() == 0 { NOTHING_LEFT } else { self.follow.refused.get() }
+            let over = [
+                if self.left() == 0 { NOTHING_LEFT } else { "" },
+                self.follow.refused.get(),
+                only_given_up(self.only, now_ms() - began),
+            ]
+                .find(!it.is_empty()) ?? ""
             if !over.is_empty() {
                 self.unasks_beside(null)
                 fail over
@@ -1373,6 +1385,8 @@ impl RemoteSeeker {
         mut full_since: int? = null
         mut busy_since: int? = null
         while true {
+            // what this one was to do may be done by the others while it waits here
+            if self.left() == 0 { return .Ok(null) }
             let got = runner.place(self.lane.id, self.token, self.room)
             let placed = match got {
                 .Ok(p) -> p,

@@ -1,0 +1,52 @@
+//! A ROW THAT IS A FEW INSTRUCTIONS IS LAID WHERE IT IS CALLED, never the runtime's fn.
+use @std.ir.{Reg}
+
+/// The bit of a cell's mark that says nothing stands in it (runtime/avra_box.h's `MARK_ABSENT`).
+const MARK_ABSENT: int = 2
+
+/// LLVM's integer comparison for `==` (llvm-c/Core.h).
+const INT_EQ: int = 32
+
+impl Emit {
+    /// The row `callee` laid here, where it is one that is; whether it was.
+    mut fn laid_row(dst: Reg, callee: string, args: List<Reg>) -> bool {
+        when {
+            callee == "avra_f64_bits" -> {
+                let word = avra_llvm_int64_type(self.lc)
+                self.define(avra_llvm_build_bitcast(self.b, self.vals[args[0].index], word, "bits"))
+            }
+            callee == "avra_slot_present" -> {
+                let seats = self.rt_args(callee, args)
+                self.define(self.answered_as(dst, self.present_at(seats[0], seats[1])))
+            }
+            _ -> { return false }
+        }
+        true
+    }
+
+    /// Whether something stands in the cell `i` of `box`, one its reader has found or its type proves is there: a box that
+    /// keeps no marks holds something in each, as a `List<int>` does where a `List<int?>` is read.
+    fn present_at(box: ptr, i: ptr) -> ptr {
+        let i64t = avra_llvm_int64_type(self.lc)
+        let i8t = avra_llvm_int8_type(self.lc)
+        let p = avra_llvm_pointer_type(self.lc)
+        let marks = avra_llvm_build_load(self.b, p, self.list_part(box, LIST_MARKS), "marks")
+        let before = avra_llvm_get_insert_block(self.b)
+        let marked = avra_llvm_append_basic_block(self.lc, self.fn_val, "marked")
+        let met = avra_llvm_append_basic_block(self.lc, self.fn_val, "present")
+        let _ = avra_llvm_build_cond_br(
+            self.b,
+            avra_llvm_build_icmp(self.b, INT_EQ, marks, avra_llvm_const_pointer_null(p), "unmarked"),
+            met,
+            marked,
+        )
+        avra_llvm_position_at_end(self.b, marked)
+        let mark = avra_llvm_build_load(self.b, i8t, self.stepped_to(i8t, marks, [i]), "mark")
+        let absent = avra_llvm_build_and(self.b, mark, avra_llvm_const_int(i8t, MARK_ABSENT, 0), "absent")
+        let stands = avra_llvm_build_icmp(self.b, INT_EQ, absent, avra_llvm_const_int(i8t, 0, 0), "stands")
+        let there = avra_llvm_build_zext(self.b, stands, i64t, "there")
+        let _ = avra_llvm_build_br(self.b, met)
+        avra_llvm_position_at_end(self.b, met)
+        self.merged([self.word(1), there], [before, marked])
+    }
+}

@@ -1464,8 +1464,9 @@ type Ended<T, R, E> = { d: Delivery<T>, out: Start<R, E> }
 /// handlers and the ones they are done with, how many are out, how
 /// many the handlers settled, and whether it was asked to end. `heard`
 /// holds a delivery a wait took from `done` until a turn settles it,
-/// so a cancel between the two loses none. Held by copy: every copy is
-/// the same run.
+/// so a cancel between the two loses none. `refused` is the first
+/// failure of the home while the run wound down. Held by copy: every
+/// copy is the same run.
 type Shift<T, R, E> = {
     w: worker<T, R, E>,
     qspec: queue<T>,
@@ -1477,6 +1478,7 @@ type Shift<T, R, E> = {
     busy: Cell<int>,
     settled: Cell<int>,
     halted: Cell<bool>,
+    refused: Cell<HomeError?>,
 }
 
 /// Run a worker for as long as its scope stands: keep up to `at_once`
@@ -1492,7 +1494,8 @@ type Shift<T, R, E> = {
 /// cancelled, or when the home fails. A stop takes nothing more,
 /// releases what no handler started, lets the running handlers finish
 /// inside their leases, and answers how many items the handlers
-/// settled. A cancelled run answers nobody and winds down the same way
+/// settled, or the failure of a home that would not settle one or take
+/// one back. A cancelled run answers nobody and winds down the same way
 /// as far as its unwinding lets it: whatever it could not release or
 /// settle is still held, and the home hands it out again when the
 /// lease is over.
@@ -1510,6 +1513,7 @@ export fn run<T, R, E>(w: worker<T, R, E>) -> Result<int, DrainError> {
         busy: Cell.new(0),
         settled: Cell.new(0),
         halted: Cell.new(false),
+        refused: Cell.new(null),
     }
     match shift.manned() { .Ok(n) -> .Ok(n), .Err(e) -> .Err(DrainError.Home(e)) }
 }
@@ -1519,6 +1523,8 @@ impl Shift<T, R, E> {
     fn manned() -> Result<int, HomeError> {
         let _crew = [spawn self.lane() for _i in 0..self.w.at_once]
         let _ = self.turned()?
+        let refused = self.refused.get()
+        if refused != null { fail refused! }
         self.settled.get()
     }
 
@@ -1694,7 +1700,7 @@ impl Shift<T, R, E> {
         mut d = self.jobs.source.taken()
         while d != null {
             self.busy.set(self.busy.get() - 1)
-            let _ = self.q.release(d!, ms(0))
+            self.wound(self.q.release(d!, ms(0)))
             d = self.jobs.source.taken()
         }
         self.jobs.sink.close()
@@ -1704,9 +1710,16 @@ impl Shift<T, R, E> {
     fn finished() -> int {
         while self.busy.get() > 0 {
             let e? = self.next_done() ?? self.awaited() else { return self.busy.get() }
-            let _ = self.closed(e)
+            self.wound(self.closed(e))
         }
         0
+    }
+
+    /// What the home answered as the run wound down: its first failure
+    /// is the run's, and the rest is wound down all the same.
+    fn wound(said: Result<bool, HomeError>) {
+        if self.refused.get() != null { return }
+        if said is .Err(why) { self.refused.set(why) }
     }
 
     /// Park until a handler is done with a delivery, and take it.
