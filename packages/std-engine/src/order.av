@@ -60,6 +60,8 @@ export type EnginePending = {
     left: Cell<int> = Cell.new(0),
     /// How many reads and readers were looked at to say what rests on what.
     looks: Cell<int> = Cell.new(0),
+    /// How many of them were for the place asked now alone.
+    own: EngineShare = EngineShare {},
     /// Each place that may read one after another of a later turn: learned out of the columns, or over one put later than it was.
     mixed: EnginePlaces = EnginePlaces {},
     /// How far the reads of a place were looked at, while what is trusted is.
@@ -452,6 +454,7 @@ impl EngineGraph {
     /// `count` more looked at: past `looks_most` the walk is left to say it all. Whether the order still says.
     fn looked(count: int) -> bool {
         self.owed.looks.set(self.owed.looks.get() + count)
+        self.owed.own.looks.set(self.owed.own.looks.get() + count)
         if self.owed.looks.get() > self.looks_most() { self.given_up() }
         !self.owed.given_up.get()
     }
@@ -801,45 +804,6 @@ const READS_MOST: int = 300
 const MOST_TURN: int = 1 << 60
 
 impl Engine {
-    /// Whether the order alone says `place` stands: what is owed at or before it asked, each where asking `place` is sure to,
-    /// and nothing it rests on left in doubt.
-    fn trusted_in_order(place: int) -> bool {
-        let graph = self.graph.get()
-        let owed = graph.owed
-        if !owed.deciding() { return false }
-        if owed.told(place) {
-            self.begun_again(place)
-            return false
-        }
-        if !graph.stands(place) || !graph.answered(place) { return false }
-        if graph.around.has(place) && !owed.clear_to(MOST_TURN - 1) {
-            graph.given_up()
-            return false
-        }
-        mut seen: List<int> = []
-        while true {
-            self.worked_in_order(place)
-            let turn = graph.turn_of(place)
-            if owed.least_aside.get() > turn || !owed.over_aside.get().has(place) { break }
-            let under = graph.owed_under(place, owed.least_aside.get())
-            let left = if under.whole { under.owed } else { owed.aside_by(turn) }
-            if left.is_empty() {
-                seen = under.seen
-                break
-            }
-            for p in left { graph.left_in_doubt(p) }
-        }
-        if owed.given_up.get() || owed.told(place) { return false }
-        if graph.rests_on_open(place) {
-            graph.told_of_open(graph.turn_of(place))
-            return false
-        }
-        // what it rests on rests on nothing owed either, and is not looked under again
-        for p in seen { if graph.stands(p) && graph.sure_at(p) && !owed.told(p) { owed.trust(p) } }
-        owed.trust(place)
-        true
-    }
-
     /// What is owed before `place` asked in its turn, each where asking `place` is sure to. What is asked may come to read what
     /// stood after it, and `place` be later for it: where that is now is looked at each time.
     fn worked_in_order(place: int) {
@@ -857,7 +821,7 @@ impl Engine {
                     // what runs now may rest on them, or come to
                     graph.owed_again(elsewhere)
                     elsewhere = []
-                    self.turn_taken(p, place)
+                    owed.own.apart(() -> self.turn_taken(p, place))
                     sought.set(null)
                 },
                 .Aside(under) -> {
@@ -867,15 +831,16 @@ impl Engine {
                 .After(first) -> {
                     graph.owed_again(elsewhere.concat([p]))
                     elsewhere = []
-                    self.asked_whole(graph.key_at(first))
+                    owed.own.apart(() -> self.asked_whole(graph.key_at(first)))
                     sought.set(null)
                     // on a cycle it is never trusted
                     if !owed.trusted.has(first) && graph.turn_under(p, place) is .After(_) { graph.left_in_doubt(p) }
                 },
                 .Doubted -> { elsewhere = elsewhere.concat(graph.parted(place, p, sought)) },
             }
-            // it rests on nothing that is owed: each other is left where it is, and waits for none, which nobody may ask now
-            if sought.get()?.clear() ?? false {
+            // it rests on nothing that is owed, or its reads are to say so: each other is left where it is, and waits for none,
+            // which nobody may ask now
+            if graph.past_share(place) || (sought.get()?.clear() ?? false) {
                 graph.none_aside()
                 break
             }

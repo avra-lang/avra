@@ -1,6 +1,7 @@
 // A draft: grown by appends, read by its path while open, published whole under a name chosen at
 // the end or removed unpublished, and named as abandoned only once its process is gone.
-use @std.test.{case_dir, write_file}
+use @std.test.{Part, Run, Verdict, case_dir, same, write_file}
+use @std.text.{repeat}
 use @std.io.{
     Draft,
     abandoned_drafts,
@@ -23,9 +24,37 @@ fn opened(near: string) -> Draft {
     }
 }
 
+/// Why `text` was not written whole at `path`; empty where it was.
+fn wrote(path: string, text: string) -> string {
+    match write_bytes(path, text.bytes()) { .Ok(_) -> "", .Err(e) -> e.describe().message }
+}
+
+/// Whether each of several that write one file whole at once was told so, one of them stands there whole, and nothing beside it.
+fn several_whole() -> Verdict {
+    let dir = case_dir()
+    let path = "${dir}/out"
+    let texts = [repeat("${n} ", 1000) for n in 1..9]
+    let all = [spawn wrote(path, t) for t in texts]
+    let refused = [t.await catch _c -> "cancelled" for t in all].filter(it != "")
+    let left = (list_dir(dir) catch []).join(", ")
+    if refused.is_empty() && texts.contains(read_text_at(path)) && left == "out" { return .Held }
+    .Failed(refused.concat(["${read_text_at(path).length} octets stand; there: ${left}"]))
+}
+
 fn read_text_at(path: string) -> string { (read_bytes(path) catch "".bytes()).text_lossy() }
 
 spec "std/io draft" {
+    then "one file several write whole at once is told whole by each, and stands as one of them wrote it, in every order they go on in" {
+        let told = Run { orders: 64 }.all([Part.Case("several", several_whole)])[0]
+        same(
+            match told.verdict {
+                .Held -> "held",
+                .Failed(why) -> why.join("; "),
+                .Elsewhere -> "elsewhere",
+            },
+            "held",
+        )
+    }
     given "a draft with nothing written" {
         then "published, it is an empty file" {
             let dir = case_dir()

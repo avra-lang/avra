@@ -1,8 +1,9 @@
 //! LAYING A GRAPH ANEW: what the runs since learned over a frontier's columns is played back by each run after them, so once that is
 //! dear the columns are laid anew with it in them. A job beside the runs does it, and names what it laid where the frontier it
 //! laid was named; the runs that keep meanwhile and it give way to each other by how much each learned. A run lays them itself
-//! only where no such job came to its end.
-use @std.engine.graph.{EngineOver, EngineOverMoved}
+//! only where no such job came to its end. One such job is at work at a time, and it lays what was kept last: one overtaken by a run
+//! that moved much ends before it writes anything, and whoever ran it begins again from there.
+use @std.engine.graph.{EngineFolded, EngineLaid, EngineOver, EngineOverMoved}
 use @std.engine.hash.{EngineHash, hash}
 
 /// How laying a frontier anew stands: owed to a job beside the runs, or such a job is at work, and then no run lays one itself,
@@ -13,15 +14,26 @@ export enum EngineLaying {
     Beside
 }
 
-/// A frontier laid anew beside the runs: the name it is kept under, the blob it was laid from and that taken up whole, how many
-/// places the columns under it hold, and the blob it is kept as now.
-export type EngineLaidAside = { name: string, from: EngineHash, taken: EngineTakenWhole, laid: int, now: EngineHash }
+/// What a frontier is laid anew from beside the runs: the name it is kept under, its blob, and that taken up whole.
+export type EngineLaidFrom = { name: string, from: EngineHash, taken: EngineTakenWhole }
+
+/// How laying one aside went: none is owed, the machine has no room for it, a run kept much meanwhile, or it is laid and kept as
+/// `now`, not yet named.
+export enum EngineLaidAside {
+    NotOwed
+    NoRoom
+    Overtaken
+    Laid(at: EngineLaidFrom, now: EngineHash)
+}
+
+/// What taking an over up costs a run, in reads looked at: all of it, and the most that places last found to stand by one run come to.
+type EnginePlayed = { all: int, widest: int }
 
 impl Engine {
     /// What this engine knows over the columns it resumed, as a frontier resting on them. None where it resumed none, where
     /// what it learned beyond what it resumed has outgrown a share of them, where all it knows over them has outgrown
-    /// them, or where playing that back run after run has cost `LAID_HERE` times what laying them does. Once one run plays
-    /// back much of them, laying them is owed: a job beside the runs does it (`laid_aside`), and the run that keeps does it only
+    /// them, or where playing that back run after run has cost `LAID_HERE` times what laying them does. Once playing it
+    /// back is dear, laying them is owed: a job beside the runs does it (`laid_aside`), and the run that keeps does it only
     /// where no such job came to its end, and none is at work.
     fn over_resumed() -> EngineFrontier? {
         let laid? = self.graph.get().laid else { return null }
@@ -31,7 +43,7 @@ impl Engine {
         if (over.size() - self.graph.get().resumed) * OVER_SHARE > laid.count ||
             over.size() > laid.count ||
             !beside && played_out(over, now, laid.count) { return null }
-        if !beside { self.laying.set(if dear(over.learned.length, laid.count) { .Owed } else { .None }) }
+        if !beside { self.laying.set(if over.played_back(laid).dear(laid.count) { .Owed } else { .None }) }
         self.frontier_of(laid.blob, over)
     }
 
@@ -47,16 +59,17 @@ impl Engine {
         let little = f.columns == up.frontier.columns &&
             f.places == up.frontier.places &&
             up.image == self.running_image()?.print &&
-            self.little_moved(f, up.frontier, self.graph.get().laid_count())
+            self.little_moved(f, up.frontier)
         if little { self.laying.set(.None) }
         little
     }
 
-    /// Whether `now` is `was`, over the same columns, but for less than a run may play back over `count` places, and no input
-    /// nothing stamps answers otherwise in it: who asks what was built last hears of such a one from the graph alone.
-    fn little_moved(now: EngineFrontier, was: EngineFrontier, count: int) -> bool {
+    /// Whether `now` is `was`, over the columns of the graph here, but for less than is dear to play back, and no input nothing
+    /// stamps answers otherwise in it: who asks what was built last hears of such a one from the graph alone.
+    fn little_moved(now: EngineFrontier, was: EngineFrontier) -> bool {
+        let laid? = self.graph.get().laid else { return false }
         let moved? = now.over.since(was.over) else { return false }
-        !dear(moved.size(), count) && !self.answers_anew(moved, now, was)
+        !moved.played_back(laid).dear(laid.count) && !self.answers_anew(moved, now, was)
     }
 
     /// Whether an input nothing stamps is among what `moved` from `was` to `now`, frontiers over the columns of the graph here,
@@ -84,29 +97,35 @@ impl Engine {
     }
 
     /// The frontier `name` of the program at `root` laid in columns anew as it stands kept, asked nothing and nothing of it
-    /// settled, and not yet named. None where none stands, or a run plays back little of it. To be asked of an engine that
-    /// resumed nothing.
-    fn laid_aside(name: string, root: string? = null) -> EngineLaidAside? {
+    /// settled, and not yet named; `room` says whether the machine has room to lay so many places. Overtaken, it ends with nothing
+    /// written. To be asked of an engine that resumed nothing.
+    fn laid_aside(name: string, root: string? = null, room: fn(int) -> bool = (_places) -> true) -> EngineLaidAside {
         let named = frontier_named(name, root)
-        let from? = self.begun_at(named, root) else { return null }
-        let taken? = self.taken_whole(from) else { return null }
-        let graph? = self.graph_of(taken.frontier) else { return null }
-        let count = graph.laid_count()
-        if !dear(taken.frontier.over.learned.length, count) { return null }
+        let from? = self.begun_at(named, root) else { return .NotOwed }
+        let taken? = self.taken_whole(from) else { return .NotOwed }
+        let graph? = self.graph_of(taken.frontier) else { return .NotOwed }
+        let under? = graph.laid else { return .NotOwed }
+        if !taken.frontier.over.played_back(under).dear(under.count) { return .NotOwed }
+        if !room(under.count) { return .NoRoom }
         graph.owed.outside_before.set(taken.outside)
         self.revision.set(taken.revision)
         self.graph.set(graph)
         self.besides_up.set(from)
-        let laid = self.laid_anew() with { inputs: taken.frontier.inputs, places: taken.frontier.places }
+        let at = EngineLaidFrom { name: named, from: from, taken: taken }
+        let folded = self.folded_now()
+        self.store.refreshed()
+        let last = self.store.named(frontier_key(named))
+        if last != null && !self.little_since(at, last!) { return .Overtaken }
+        let laid = self.laid_as(folded) with { inputs: taken.frontier.inputs, places: taken.frontier.places }
         let now = self.taken_kept(taken with { frontier: laid })
         self.besides_untold(now, laid.columns)
-        EngineLaidAside { name: named, from: from, taken: taken, laid: count, now: now }
+        .Laid(at, now)
     }
 
-    /// The frontier laid aside named wherever the one it was laid from is named still, or one the runs since kept that is little
-    /// over it, which the next run has from its traces: whether it was anywhere. A run that keeps while this looks is looked at
-    /// anew. The one kept before stays the one before.
-    fn aside_named(laid: EngineLaidAside) -> bool {
+    /// The frontier laid from `laid` and kept as `now` named wherever the one it was laid from is named still, or one the runs
+    /// since kept that is little over it, which the next run has from its traces: whether it was anywhere. A run that keeps while
+    /// this looks is looked at anew. The one kept before stays the one before.
+    fn aside_named(laid: EngineLaidFrom, now: EngineHash) -> bool {
         for _look in 0..OUTRUN_LOOKS {
             let last = self.store.named(frontier_key(laid.name))
             let stands = if last != null && self.little_since(laid, last!) { last! } else { laid.from }
@@ -117,7 +136,7 @@ impl Engine {
                 .in_turn(
                     () -> {
                         outrun.set(self.store.named(frontier_key(laid.name)) != last)
-                        if !outrun.get() { done.set(self.aside_put(laid, [laid.from, stands])) }
+                        if !outrun.get() { done.set(self.aside_put(laid, now, [laid.from, stands])) }
                     },
                 )
             if !outrun.get() { return done.get() }
@@ -125,32 +144,36 @@ impl Engine {
         false
     }
 
-    /// The frontier laid aside named wherever one of `stood` is, and told as laid anew from the columns it was laid from:
-    /// whether it was anywhere. To be asked in turn.
-    fn aside_put(laid: EngineLaidAside, stood: List<EngineHash>) -> bool {
+    /// The frontier laid from `laid` and kept as `now` named wherever one of `stood` is, and told as laid anew from the columns it
+    /// was laid from: whether it was anywhere. To be asked in turn.
+    fn aside_put(laid: EngineLaidFrom, now: EngineHash, stood: List<EngineHash>) -> bool {
         let at = self
             .frontier_names()
             .flat_map((n) -> [frontier_key(n), ..other_keys(n)])
             .filter((k) -> stood.any((h) -> self.store.named(k) == h))
-        self.store.name(laid_anew_key(laid.taken.frontier.columns), laid.now)
-        self
-            .named_anew(self.frontier_names(), () -> { for k in at { self.store.name(k, laid.now) } })
+        self.store.name(laid_anew_key(laid.taken.frontier.columns), now)
+        self.named_anew(self.frontier_names(), () -> { for k in at { self.store.name(k, now) } })
         !at.is_empty()
     }
 
     /// Whether the frontier kept as `h` is the one `laid` was laid from but for little, and by the same image.
-    fn little_since(laid: EngineLaidAside, h: EngineHash) -> bool {
+    fn little_since(laid: EngineLaidFrom, h: EngineHash) -> bool {
         if h == laid.from { return true }
         let taken? = self.taken_whole(h) else { return false }
         taken.image == laid.taken.image &&
             taken.frontier.columns == laid.taken.frontier.columns &&
             taken.frontier.places == laid.taken.frontier.places &&
-            self.little_moved(taken.frontier, laid.taken.frontier, laid.laid)
+            self.little_moved(taken.frontier, laid.taken.frontier)
     }
 
     /// Everything this engine holds laid in columns anew, and what its answers kept beside them told by those columns.
-    fn laid_anew() -> EngineFrontier {
-        let folded = self.graph.get().folded(self.keeps, self.revision.get())
+    fn laid_anew() -> EngineFrontier { self.laid_as(self.folded_now()) }
+
+    /// Everything this engine holds as columns, nothing of it written.
+    fn folded_now() -> EngineFolded { self.graph.get().folded(self.keeps, self.revision.get()) }
+
+    /// What this engine holds kept as `folded` lays it.
+    fn laid_as(folded: EngineFolded) -> EngineFrontier {
         let columns = self.store.kept(folded.columns.saved())
         let before = self.graph.get().laid
         self
@@ -163,13 +186,49 @@ impl Engine {
     }
 }
 
+impl EngineLaid {
+    /// How many reads the columns say `place` made; none of one that is not theirs.
+    fn read_count(place: int) -> int {
+        if place < self.count { self.read_starts.at(place + 1) - self.read_starts.at(place) } else { 0 }
+    }
+}
+
+impl EngineOver {
+    /// What taking this up over `laid` costs a run: each place learned is played back, and every read of it looked at to give it
+    /// its turn, those the columns hold too.
+    fn played_back(laid: EngineLaid) -> EnginePlayed {
+        mut by_run: Map<int, int> = {}
+        for n in self.learned {
+            by_run
+                .set(
+                    n.verified_at,
+                    (by_run.get(n.verified_at) ?? 0) +
+                        PLACE_LOOKS +
+                        (n.reads?.length ?? laid.read_count(n.place)),
+                )
+        }
+        EnginePlayed { all: by_run.values().sum(), widest: by_run.values().max() ?? 0 }
+    }
+}
+
 impl EngineOverMoved {
-    /// How much moved.
-    fn size() -> int {
-        self.added.size() +
+    /// What a run pays that takes up what moved over `laid`: a place that left is looked at as one played back is.
+    fn played_back(laid: EngineLaid) -> EnginePlayed {
+        let added = self.added.played_back(laid)
+        let others = self.added.size() - self.added.learned.length +
             self.left.learned.length +
             self.left.suspects.length +
             self.left.gone.length
+        added with { all: added.all + others * PLACE_LOOKS }
+    }
+}
+
+impl EnginePlayed {
+    /// Whether it is more than each run is to pay over columns of `count` places: what many runs left there may be more than what
+    /// one did, since the run after a wide one is the one a person waits for.
+    fn dear(count: int) -> bool {
+        self.all * DEAR_SHARE > count ||
+            self.widest > WIDE_LEAST && self.widest * WIDE_SHARE > count
     }
 }
 
@@ -182,12 +241,18 @@ fn played_out(over: EngineOver, now: int, count: int) -> bool {
     over.played(now) * PLAYED_COST > count * LAID_COST * LAID_HERE
 }
 
-/// Whether playing `places` back over columns of `count` costs a run more than it is to pay each time.
-fn dear(places: int, count: int) -> bool { places * PLAYED_SHARE > count }
+/// What playing one place back costs, in reads looked at: 37,000 instructions of the compiler's own graph, where one read is 1,450.
+const PLACE_LOOKS: int = 25
 
-/// The share of what is laid that a run may play back each time before laying it anew is owed: one place in this many. Of the
-/// compiler's own graph of 1.9 million places that is 9,400, and some 30 milliseconds.
-const PLAYED_SHARE: int = 200
+/// The share of the places laid that the reads a run looks at may come to before laying them anew is owed: one in this many. Of the
+/// compiler's own graph of 1.9 million places that is 240,000; past ten times as many the order gives up, and every run walks it all.
+const DEAR_SHARE: int = 8
+
+/// The same of what one run moved: 64,000 there, a tenth of what an edit of one body takes.
+const WIDE_SHARE: int = 30
+
+/// What one run may move whatever is laid: a small graph is played back sooner than a process starts that lays it.
+const WIDE_LEAST: int = 1000
 
 /// How many times what laying a graph costs playing it back has cost before the run that keeps it lays it itself.
 const LAID_HERE: int = 2

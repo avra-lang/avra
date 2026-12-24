@@ -1,6 +1,7 @@
-//! A SETTLED CONST'S VALUE READ BACK: one reader over the parser's tree, the inverse of `AvraMetaValue.spoken`.
+//! A CONST'S VALUE READ: the literal it is written as, over the parser's tree; and the one its tool wrote, which `@std.meta`
+//! reads as it reads an ask.
 use @std.engine.encoding.{Encoded}
-use @std.meta.{source}
+use @std.meta.{Literal, literal_beneath, literal_held, source}
 use @std.syntax.{SyntaxTree}
 use @std.text.{parse_float}
 use avra.{
@@ -31,9 +32,65 @@ use names.{avra_resolved}
 
 extern fn avra_float_bits(text: string) -> int
 
-/// The value `text` spells, as a meta value: a record, list, text, number, truth, null or enum variant; none for any
-/// other expression.
-export fn meta_read(text: string) -> AvraMetaValue? { const_literal("const _v = ${text}") }
+/// The value of the type whose print is `print` that a tool wrote as `text`; none where it is another type's, cut short, or
+/// no value.
+export fn meta_read(print: string, text: string) -> AvraMetaValue? {
+    let l? = literal_held(print, text) else { return null }
+    literal_value(l)
+}
+
+/// What is said of an answer `text` that reads back as no value.
+export fn value_unread(text: string) -> string { "its value does not read back: ${literal_beneath(text)}" }
+
+/// The value the literal `l` spells; none where a word in it is no number, truth or absence.
+fn literal_value(l: Literal) -> AvraMetaValue? {
+    match l {
+        .Word(w) -> word_value(w),
+        .Text(t) -> AvraMetaValue.Text(t),
+        .Octets(b) -> AvraMetaValue.Bytes(b),
+        .Run(items) -> {
+            let read? = literal_values(items) else { return null }
+            AvraMetaValue.List(read)
+        },
+        .Map(entries) -> {
+            let keys? = literal_values(entries.map(it.key)) else { return null }
+            let values? = literal_values(entries.map(it.value)) else { return null }
+            AvraMetaValue.Map([AvraMetaEntry { key: k, value: values[i] } for i, k in keys])
+        },
+        .Record(name, fields) -> {
+            let values? = literal_values(fields.values()) else { return null }
+            AvraMetaValue
+                .Record(name, [AvraMetaField { name: f, value: values[i] } for i, f in fields.keys()])
+        },
+        .Variant(head, name, args) -> {
+            let read? = literal_values(args) else { return null }
+            AvraMetaValue.Variant(head, name, read)
+        },
+    }
+}
+
+/// The value of each of `items`; none where one spells none.
+fn literal_values(items: List<Literal>) -> List<AvraMetaValue>? {
+    mut out: List<AvraMetaValue> = []
+    for l in items {
+        let v? = literal_value(l) else { return null }
+        out.push(v)
+    }
+    out
+}
+
+/// The number, truth or absence the word `w` spells.
+fn word_value(w: string) -> AvraMetaValue? {
+    let n = whole_of(w)
+    if n != null { return AvraMetaValue.Int(n!) }
+    if parse_float(w) != null { return AvraMetaValue.Float(avra_float_bits(w)) }
+    match w {
+        "true" -> AvraMetaValue.Bool(true),
+        "false" -> AvraMetaValue.Bool(false),
+        "null" -> AvraMetaValue.Absent,
+        _ -> null,
+    }
+}
 
 /// The value the const declared as `text` is written as, as a meta value; none where it is no literal of one.
 export fn const_literal(text: string) -> AvraMetaValue? {

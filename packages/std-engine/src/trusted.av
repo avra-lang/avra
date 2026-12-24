@@ -1,0 +1,110 @@
+//! WHETHER ONE PLACE STANDS BY THE ORDER, AND WHEN ITS READS SAY SO INSTEAD. Clearing a place of all that is owed before it
+//! may look at more than the walk down its own reads would. So each place asked has a share of looks: one that spends it is
+//! trusted once each of its reads is, asked in the order it made them and each by its own in turn, and the order goes on deciding for
+//! all the others.
+use @std.engine.engine.{Engine}
+
+/// How many reads and readers may be looked at to clear one place before its own reads are asked.
+const SHARE_LOOKS: int = 15000
+
+/// What the place asked now has looked at, and may.
+export type EngineShare = {
+    looks: Cell<int> = Cell.new(0),
+    most: Cell<int> = Cell.new(SHARE_LOOKS),
+    /// How many places were left to their reads.
+    by_reads: Cell<int> = Cell.new(0),
+}
+
+impl EngineShare {
+    /// What `ask` looks at counted to what it asks, and none of it to the place it is asked for.
+    fn apart(ask: fn()) {
+        let was = self.looks.get()
+        ask()
+        self.looks.set(was)
+    }
+}
+
+impl EngineGraph {
+    /// Whether the place asked now, `place`, spent its share, and its reads may say that it stands.
+    fn past_share(place: int) -> bool { self.owed.own.looks.get() > self.owed.own.most.get() && self.said_by_reads(place) }
+
+    /// Whether `place`, asked now, has no share of its own, and its reads may say that it stands.
+    fn shareless(place: int) -> bool { self.owed.own.most.get() == 0 && self.said_by_reads(place) }
+
+    /// Whether the reads of `place` alone may say that it stands: on a cycle they may not.
+    fn said_by_reads(place: int) -> bool { self.sure_at(place) && !self.around.has(place) }
+}
+
+impl Engine {
+    /// Whether the order alone says `place` stands: what is owed at or before it asked, each where asking `place` is sure to,
+    /// and nothing it rests on left in doubt.
+    fn trusted_in_order(place: int) -> bool {
+        let graph = self.graph.get()
+        let owed = graph.owed
+        if !owed.deciding() { return false }
+        if owed.told(place) {
+            self.begun_again(place)
+            return false
+        }
+        if !graph.stands(place) || !graph.answered(place) { return false }
+        if graph.around.has(place) && !owed.clear_to(MOST_TURN - 1) {
+            graph.given_up()
+            return false
+        }
+        // cleared one after another, each beneath a place left to its reads would look over the same again
+        if graph.shareless(place) && !owed.clear_to(graph.turn_of(place)) { return self.trusted_by_reads(place) }
+        owed.own.looks.set(0)
+        mut seen: List<int> = []
+        while true {
+            self.worked_in_order(place)
+            if graph.past_share(place) { break }
+            let turn = graph.turn_of(place)
+            if owed.least_aside.get() > turn || !owed.over_aside.get().has(place) { break }
+            let under = graph.owed_under(place, owed.least_aside.get())
+            let left = if under.whole { under.owed } else { owed.aside_by(turn) }
+            if left.is_empty() {
+                seen = under.seen
+                break
+            }
+            for p in left { graph.left_in_doubt(p) }
+        }
+        if owed.given_up.get() || owed.told(place) { return false }
+        if graph.rests_on_open(place) {
+            graph.told_of_open(graph.turn_of(place))
+            return false
+        }
+        if graph.past_share(place) { return self.trusted_by_reads(place) }
+        // what it rests on rests on nothing owed either, and is not looked under again
+        for p in seen { if graph.stands(p) && graph.sure_at(p) && !owed.told(p) { owed.trust(p) } }
+        owed.trust(place)
+        true
+    }
+
+    /// Whether each read of `place` stands, asked in the order it made them: then `place` does, and is trusted. One that does
+    /// not leaves it in doubt, for its reads to settle.
+    fn trusted_by_reads(place: int) -> bool {
+        let graph = self.graph.get()
+        let owed = graph.owed
+        owed.own.by_reads.set(owed.own.by_reads.get() + 1)
+        // else each of them may spend as much again
+        let was = owed.own.most.get()
+        owed.own.most.set(0)
+        defer owed.own.most.set(was)
+        let learned = graph.stretch_of(place)
+        for i in 0..graph.read_count(place) {
+            let read = graph.read_at(place, i)
+            if owed.trusted.has(read) { continue }
+            let held = self.held_now(graph.key_at(read))
+            if owed.given_up.get() || owed.told(place) || !graph.stands(place) { return false }
+            // on a cycle, what it asks may work it out anew: it reads another list now
+            if graph.stretch_of(place) != learned || !graph.sure_at(place) { return self.trusted_in_order(place) }
+            if held == null || !graph.stands_now(read) {
+                graph.put_owed(place)
+                graph.left_in_doubt(place)
+                return false
+            }
+        }
+        owed.trust(place)
+        true
+    }
+}

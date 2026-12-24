@@ -610,8 +610,9 @@ fn grown(dir: EnginePath, from: int, to: int, beside: bool = false) -> string {
     "${if anew { "anew" } else { told }} ${worked}"
 }
 
-/// How many questions the first run lays: two of them are the share a run may play back each time.
-const GROWN: int = 400
+/// How many questions the first run lays: two of them, each with the code it ran for its one read, are
+/// what a run may play back each time.
+const GROWN: int = 420
 
 /// The run `k`: the first asks `GROWN`, each after it the next one. The run `k` plays back the k - 1 learned since those were
 /// laid, each once a run, k (k - 1) / 2 in all: 5 for each, against 3 for each laid.
@@ -621,11 +622,14 @@ fn grown_run(dir: EnginePath, k: int) -> string { grown(dir, if k == 0 { 0 } els
 fn aside(dir: EnginePath, meanwhile: fn() -> bool) -> string {
     let store = disk_store(dir)
     let e = alone_engine(store)
-    let laid = e.laid_aside("w")
+    let aside = e.laid_aside("w")
     let _ = meanwhile()
-    let named = laid != null && e.aside_named(laid!)
+    let named = match aside {
+        .Laid(at, now) -> e.aside_named(at, now),
+        .NotOwed or .NoRoom or .Overtaken -> false,
+    }
     store.closed()
-    "${laid != null} ${named}"
+    "${aside is .Laid} ${named}"
 }
 
 fn runs_told(runs: List<string>, word: string) -> string {
@@ -635,17 +639,17 @@ fn runs_told(runs: List<string>, word: string) -> string {
 spec "a frontier whose graph is played back run after run" {
     then "is owed laying once a run plays back more than a share of it, and laid by a run only where no job laid it" {
         let dir = EnginePath("${case_dir()}/grown")
-        let runs = [grown_run(dir, k) for k in 0..34]
+        let runs = [grown_run(dir, k) for k in 0..35]
         same(
             "anew ${runs_told(runs, "anew")}, played ${runs_told(runs, "played")}, owed ${runs.filter(it.starts_with("owed")).length}",
-            "anew 0 32, played 1 2 33, owed 29",
+            "anew 0 33, played 1 2 34, owed 30",
         )
     }
     then "is laid by no run while another process lays it" {
         let dir = EnginePath("${case_dir()}/beside")
-        let _ = [grown_run(dir, k) for k in 0..32]
-        let beside = grown(dir, GROWN + 31, GROWN + 32, beside: true)
-        let alone = grown(dir, GROWN + 32, GROWN + 33)
+        let _ = [grown_run(dir, k) for k in 0..33]
+        let beside = grown(dir, GROWN + 32, GROWN + 33, beside: true)
+        let alone = grown(dir, GROWN + 33, GROWN + 34)
         same("${beside} | ${alone}", "beside 1 | anew 1")
     }
     then "is laid aside only once owed, and what it held stands in the next run, played back no more" {
@@ -698,6 +702,107 @@ spec "a frontier whose graph is played back run after run" {
                 },
             )
         same(told.join(" | "), "true true, owed false, played 0 | true true, owed true, owed 0")
+    }
+}
+
+/// Question `i` of those that read each `alone` up to `width`.
+fn wide(i: int, width: int) -> EngineAsk { EngineQuestion { query: "wide", arguments: "${i} ${width}".bytes() }.keyed() }
+
+/// An engine over `store` that asks those beside the ones that read nothing.
+fn wide_engine(store: EngineDiskStore) -> Engine {
+    let e = alone_engine(store)
+    e
+        .defined(
+            EngineDefinition {
+                query: "wide",
+                body_print: code_print("1"),
+                input: false,
+                run: (e, a) -> {
+                    let width = parse_int((a.text() ?? "").split(" ").last() ?? "")!
+                    let read = [Words.from_saved(e.asked(alone(i)))!.words.length for i in 0..width]
+                        .sum()
+                    Words { words: "${read}" }.saved()
+                },
+            },
+        )
+    e
+}
+
+/// One process that resumes, asks the first `alone` of them that read nothing and each of `wides`, that reads the first `width`, and
+/// keeps: whether laying its graph is owed.
+fn wide_run(dir: EnginePath, alones: int, wides: List<int>, width: int) -> string {
+    let store = disk_store(dir)
+    let e = wide_engine(store)
+    e.resumed("w")
+    for i in 0..alones { let _ = e.asked(alone(i)) }
+    for i in wides { let _ = e.asked(wide(i, width)) }
+    e.kept_frontier("w")
+    let told = match e.laying.get() { .None -> "played", .Owed -> "owed", .Beside -> "beside" }
+    store.closed()
+    told
+}
+
+/// The frontier laid aside in a process of its own, `meanwhile` done once it was taken up, which answers whether there is room.
+fn aside_told(dir: EnginePath, meanwhile: fn() -> bool) -> string {
+    let store = disk_store(dir)
+    let e = wide_engine(store)
+    let told = match e.laid_aside("w", room: (_places) -> meanwhile()) {
+        .NotOwed -> "not owed",
+        .NoRoom -> "no room",
+        .Overtaken -> "overtaken",
+        .Laid(at, now) -> "laid, named ${e.aside_named(at, now)}",
+    }
+    store.closed()
+    told
+}
+
+/// How many questions the first run of these lays: a share of thirty of them is more than one run may move of any graph.
+const BROAD: int = 36000
+
+spec "what a run pays to take a graph up again" {
+    then "is the reads of what it learned too: one question that read most of the graph has it laid anew" {
+        let dir = EnginePath("${case_dir()}/reads")
+        let runs = [
+            wide_run(dir, 2 * GROWN, [], 0),
+            wide_run(dir, 0, [0], 2),
+            wide_run(dir, 0, [1], 2 * GROWN),
+        ]
+        same(
+            "${runs.join(" ")}, ${aside_told(dir, () -> true)}, ${wide_run(dir, 0, [1], 2 * GROWN)}",
+            "played played owed, laid, named true, played",
+        )
+    }
+    then "is owed laying sooner where one run moved it than where many did, and is still owed after a run that moved little" {
+        let laid = (name: string, runs: List<List<int>>) -> {
+            let dir = EnginePath("${case_dir()}/${name}")
+            let _ = wide_run(dir, BROAD, [], 0)
+            runs.map((wides) -> wide_run(dir, 0, wides, 600)).join(" ")
+        }
+        same(
+            "${laid("one", [[0, 1, 2], [0]])} | ${laid("many", [[0], [1], [2]])}",
+            "owed owed | played played played",
+        )
+    }
+}
+
+spec "a graph laid aside while runs go on" {
+    then "ends with nothing written where a run moved much meanwhile, and the next lays what that run kept" {
+        let dir = EnginePath("${case_dir()}/overtaken")
+        let _ = [wide_run(dir, GROWN, [], 0), wide_run(dir, 0, [0], GROWN)]
+        let first = aside_told(dir, () -> wide_run(dir, 0, [1, 2, 3], GROWN) == "owed")
+        let next = aside_told(dir, () -> true)
+        same(
+            "${first} | ${next} | ${wide_run(dir, 0, [0, 1, 2, 3], GROWN)}",
+            "overtaken | laid, named true | played",
+        )
+    }
+    then "is let be where the machine has no room for it, and is owed still by the next run" {
+        let dir = EnginePath("${case_dir()}/room")
+        let _ = [wide_run(dir, GROWN, [], 0), wide_run(dir, 0, [0], GROWN)]
+        same(
+            "${aside_told(dir, () -> false)} | ${wide_run(dir, 0, [0], GROWN)} | ${aside_told(dir, () -> true)}",
+            "no room | owed | laid, named true",
+        )
     }
 }
 

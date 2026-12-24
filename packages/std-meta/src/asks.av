@@ -73,13 +73,37 @@ export fn asks_in(text: string) -> Asks { Asks { text: text, at: Cell.new(0) } }
 /// The runs a tool wrote beside the text it made, as `Woven.runs_written` writes them.
 export fn runs_read(text: string) -> List<TemplateRun> { asks_in(text).literal().run().map((l) -> l.template_run()) }
 
-/// A literal as read: a word (`true`, `null`, a number), a text, a list, a record by its name, or a variant by its name.
-enum Literal {
+/// A literal as read: a word (`true`, `null`, a number), a text, octets, a list, a map, a record by its name, or a variant
+/// by its enum's name and its own.
+export enum Literal {
     Word(of: string)
     Text(of: string)
+    Octets(of: Bytes)
     Run(of: List<Literal>)
+    Map(of: List<LiteralEntry>)
     Record(name: string, fields: Map<string, Literal>)
-    Variant(name: string, args: List<Literal>)
+    Variant(head: string, name: string, args: List<Literal>)
+}
+
+/// One entry of a map as read.
+export type LiteralEntry = { key: Literal, value: Literal }
+
+/// `text`, a literal of the type whose print is `print`, under a head that says both the type and how long the literal is.
+export fn literal_headed(print: string, text: string) -> string { "${print} ${text.length}\n${text}" }
+
+/// What `written` holds under its head.
+export fn literal_beneath(written: string) -> string { written.substring(written.index_of("\n") + 1, written.length) }
+
+/// The literal of the type whose print is `print` that `written` holds under its head; none where it is of another type,
+/// is cut short or runs over, or is no literal.
+export fn literal_held(print: string, written: string) -> Literal? {
+    let text = literal_beneath(written)
+    if literal_headed(print, text) != written { return null }
+    let asks = asks_in(text)
+    match contained(() -> asks.literal()) {
+        .Ok(l) -> if asks.more() { null } else { l },
+        .Err(_) -> null,
+    }
 }
 
 impl Asks {
@@ -108,22 +132,57 @@ impl Asks {
 
     /// The literal standing next.
     fn literal() -> Literal {
+        self.spaced()
+        if numeric(self.octet()) { return Literal.Word(self.number()) }
         if self.took(QUOTE) { return Literal.Text(self.quoted()) }
-        if self.took(LIST_OPENS) { return Literal.Run(self.items(LIST_CLOSES)) }
+        if self.took(LIST_OPENS) { return self.listed(self.items(LIST_CLOSES)) }
+        if self.took(RECORD_OPENS) { return Literal.Map(self.entries()) }
         let word = self.word()
         if self.took(RECORD_OPENS) { return Literal.Record(word, self.fields()) }
-        if self.took(DOT) { return self.variant() }
+        if self.took(DOT) { return self.variant(word) }
         Literal.Word(word)
     }
 
-    /// The variant whose enum's name and dot were read, or the words it spells where `.spelled()` follows it.
-    fn variant() -> Literal {
+    /// The number standing next, its sign, fraction and exponent with it.
+    fn number() -> string {
+        let from = self.at.get()
+        while in_number(self.octet()) { self.stepped(1) }
+        self.text.substring(from, self.at.get())
+    }
+
+    /// The list of `items`, or the octets they spell where `.bytes()` follows it.
+    fn listed(items: List<Literal>) -> Literal {
+        if !self.took(DOT) { return Literal.Run(items) }
+        self.verb("bytes")
+        let octets = items.map((l) -> l.int()).bytes()
+        if octets == null { avra_trap(self.unread("a list of octets")) }
+        Literal.Octets(octets!)
+    }
+
+    /// The call `name()` read past.
+    fn verb(name: string) {
+        if self.word() != name || !self.took(ARGS_OPEN) || !self.took(ARGS_CLOSE) { avra_trap(self.unread("`${name}()`")) }
+    }
+
+    /// The entries of a map whose `{` was read.
+    fn entries() -> List<LiteralEntry> {
+        mut out: List<LiteralEntry> = []
+        while !self.took(RECORD_CLOSES) {
+            let key = self.literal()
+            if !self.took(COLON) { avra_trap(self.unread("`:`")) }
+            out.push(LiteralEntry { key: key, value: self.literal() })
+            self.parted(RECORD_CLOSES)
+        }
+        out
+    }
+
+    /// The variant of `head`, whose dot was read, or the words it spells where `.spelled()` follows it.
+    fn variant(head: string) -> Literal {
         let name = self.word()
         let made = Literal
-            .Variant(name, if self.took(ARGS_OPEN) { self.items(ARGS_CLOSE) } else { [] })
+            .Variant(head, name, if self.took(ARGS_OPEN) { self.items(ARGS_CLOSE) } else { [] })
         if !self.took(DOT) { return made }
-        let verb = self.word()
-        if verb != "spelled" || !self.took(ARGS_OPEN) || !self.took(ARGS_CLOSE) { avra_trap(self.unread("`spelled()`")) }
+        self.verb("spelled")
         Literal.Text(made.kind().spelled())
     }
 
@@ -210,7 +269,7 @@ impl Literal {
                 }
                 LiteralFields { record: name, of: fields }
             },
-            .Word(_) or .Text(_) or .Run(_) or .Variant(_, _) -> {
+            .Word(_) or .Text(_) or .Octets(_) or .Run(_) or .Map(_) or .Variant(_, _, _) -> {
                 avra_trap(misplaced(name))
                 LiteralFields { record: name, of: {} }
             },
@@ -220,7 +279,7 @@ impl Literal {
     fn text() -> string {
         match self {
             .Text(t) -> t,
-            .Word(_) or .Run(_) or .Record(_, _) or .Variant(_, _) -> {
+            .Word(_) or .Octets(_) or .Run(_) or .Map(_) or .Record(_, _) or .Variant(_, _, _) -> {
                 avra_trap(misplaced("a text"))
                 ""
             },
@@ -230,7 +289,7 @@ impl Literal {
     fn run() -> List<Literal> {
         match self {
             .Run(items) -> items,
-            .Word(_) or .Text(_) or .Record(_, _) or .Variant(_, _) -> {
+            .Word(_) or .Text(_) or .Octets(_) or .Map(_) or .Record(_, _) or .Variant(_, _, _) -> {
                 avra_trap(misplaced("a list"))
                 []
             },
@@ -240,7 +299,7 @@ impl Literal {
     fn word() -> string {
         match self {
             .Word(w) -> w,
-            .Text(_) or .Run(_) or .Record(_, _) or .Variant(_, _) -> {
+            .Text(_) or .Octets(_) or .Run(_) or .Map(_) or .Record(_, _) or .Variant(_, _, _) -> {
                 avra_trap(misplaced("a word"))
                 ""
             },
@@ -289,7 +348,7 @@ impl Literal {
     fn record() -> string {
         match self {
             .Record(name, _) -> name,
-            .Word(_) or .Text(_) or .Run(_) or .Variant(_, _) -> "",
+            .Word(_) or .Text(_) or .Octets(_) or .Run(_) or .Map(_) or .Variant(_, _, _) -> "",
         }
     }
 
@@ -454,7 +513,7 @@ impl Literal {
     /// The `Node` a literal names, as a generator's site literal writes one.
     fn node() -> Node {
         match self {
-            .Variant(name, args) -> match name {
+            .Variant(_, name, args) -> match name {
                 "Template" -> Node
                     .Template(
                         args[0].text(),
@@ -476,7 +535,7 @@ impl Literal {
                     Node.Name("")
                 },
             },
-            .Word(_) or .Text(_) or .Run(_) or .Record(_, _) -> {
+            .Word(_) or .Text(_) or .Octets(_) or .Run(_) or .Map(_) or .Record(_, _) -> {
                 avra_trap(misplaced("a Node"))
                 Node.Name("")
             },
@@ -486,8 +545,8 @@ impl Literal {
     /// The `Kind` a variant names, over its arguments.
     fn kind() -> Kind {
         match self {
-            .Variant(name, args) -> kind_named(name, args),
-            .Word(_) or .Text(_) or .Run(_) or .Record(_, _) -> kind_named("", []),
+            .Variant(_, name, args) -> kind_named(name, args),
+            .Word(_) or .Text(_) or .Octets(_) or .Run(_) or .Map(_) or .Record(_, _) -> kind_named("", []),
         }
     }
 }
@@ -553,6 +612,12 @@ fn misplaced(wanted: string) -> string { "a generator's asks hold another value 
 /// Whether the octet `c` stands in a word or a number.
 fn worded(c: int) -> bool { digit(c) || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 95 }
 
+/// Whether the octet `c` starts a number: a digit, or the sign before one.
+fn numeric(c: int) -> bool { digit(c) || c == MINUS }
+
+/// Whether the octet `c` stands in a number: a digit, a sign, the dot before a fraction, or an exponent's letter.
+fn in_number(c: int) -> bool { numeric(c) || c == DOT || c == PLUS || c == EXPONENT }
+
 /// Whether the octet `c` is a digit.
 fn digit(c: int) -> bool { c >= ZERO && c <= 57 }
 
@@ -567,7 +632,11 @@ const ARGS_OPEN: int = 40
 
 const ARGS_CLOSE: int = 41
 
+const PLUS: int = 43
+
 const COMMA: int = 44
+
+const MINUS: int = 45
 
 const DOT: int = 46
 
@@ -580,6 +649,8 @@ const LIST_OPENS: int = 91
 const ESCAPE: int = 92
 
 const LIST_CLOSES: int = 93
+
+const EXPONENT: int = 101
 
 const RECORD_OPENS: int = 123
 

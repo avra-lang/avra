@@ -12,21 +12,20 @@
 //! that read through another engine — is UNSURE: touched, it is gone, for its reads alone cannot say it stands.
 use @std.engine.encoding.{EngineBroken, EngineInts, EngineView, Encoded}
 use @std.engine.hash.{EngineHash, hash_of_words}
+use @std.engine.key_slots.{key_slots, place_by_slot, slots_for, words_paired}
 
 /// A graph laid in columns, an item a place: each question's key and answer, what it read, who read it, and how it was
-/// left. `by_key` is every place, ascending by its key's high word.
+/// left. A key and an answer are two words side by side, and `slots` says where each key lies (key_slots.av).
 @Encoded
 export type EngineColumns = {
-    key_highs: List<int>,
-    key_lows: List<int>,
-    answer_highs: List<int>,
-    answer_lows: List<int>,
+    keys: List<int>,
+    answers: List<int>,
     marks: List<int>,
     read_starts: List<int>,
     reads: List<int>,
     reader_starts: List<int>,
     readers: List<int>,
-    by_key: List<int>,
+    slots: List<int>,
     /// Which place asked each first, as they were laid; -1 where none did.
     askers: List<int>,
     /// Each place whose reads alone do not say it stands, ascending: one on a cycle is read by what it read.
@@ -142,29 +141,19 @@ fn placed(places: List<int>) -> EnginePlaces {
 export type EngineLaid = {
     blob: EngineHash,
     count: int,
-    key_highs: EngineInts,
-    key_lows: EngineInts,
-    answer_highs: EngineInts,
-    answer_lows: EngineInts,
+    keys: EngineInts,
+    answers: EngineInts,
     marks: EngineInts,
     read_starts: EngineInts,
     reads: EngineInts,
     reader_starts: EngineInts,
     readers: EngineInts,
-    by_key: EngineInts,
+    slots: EngineInts,
     askers: EngineInts,
     unsure: EngineInts,
     changed_at: EngineInts,
     verified_at: EngineInts,
 }
-
-/// How many looks for a key go by how far off its word says it is, before halves.
-const NEAR_LOOKS: int = 8
-
-/// The least high word a key has, and how many of a word's low bits say too little of where it lies to count.
-const LEAST_WORD: int = 1 << 63
-const SPREAD_SHIFT: int = 33
-const SPREAD_BITS: int = 31
 
 /// The ints of the column at `node`.
 fn column(node: Result<EngineView, EngineBroken>) -> Result<EngineInts, EngineBroken> { (node?).ints()? }
@@ -175,16 +164,14 @@ export fn laid_columns(blob: EngineHash, root: EngineView) -> Result<EngineLaid,
     let laid = EngineLaid {
         blob: blob,
         count: (column(EngineColumns.marks_node(root))?).length,
-        key_highs: column(EngineColumns.key_highs_node(root))?,
-        key_lows: column(EngineColumns.key_lows_node(root))?,
-        answer_highs: column(EngineColumns.answer_highs_node(root))?,
-        answer_lows: column(EngineColumns.answer_lows_node(root))?,
+        keys: column(EngineColumns.keys_node(root))?,
+        answers: column(EngineColumns.answers_node(root))?,
         marks: column(EngineColumns.marks_node(root))?,
         read_starts: column(EngineColumns.read_starts_node(root))?,
         reads: column(EngineColumns.reads_node(root))?,
         reader_starts: column(EngineColumns.reader_starts_node(root))?,
         readers: column(EngineColumns.readers_node(root))?,
-        by_key: column(EngineColumns.by_key_node(root))?,
+        slots: column(EngineColumns.slots_node(root))?,
         askers: column(EngineColumns.askers_node(root))?,
         unsure: column(EngineColumns.unsure_node(root))?,
         changed_at: column(EngineColumns.changed_at_node(root))?,
@@ -198,59 +185,23 @@ impl EngineLaid {
     /// Whether every column is as long as `count` makes it.
     fn fits() -> bool {
         let n = self.count
-        [
-                self.key_highs,
-                self.key_lows,
-                self.answer_highs,
-                self.answer_lows,
-                self.by_key,
-                self.askers,
-                self.changed_at,
-                self.verified_at,
-            ]
-                .all(it.length == n) &&
+        [self.askers, self.changed_at, self.verified_at].all(it.length == n) &&
+            [self.keys, self.answers].all(it.length == n * 2) &&
+            self.slots.length == slots_for(n) &&
             [self.read_starts, self.reader_starts].all(it.length == n + 1) &&
             self.read_starts.at(n) == self.reads.length &&
             self.reader_starts.at(n) == self.readers.length
     }
 
-    fn key_at(place: int) -> EngineHash { hash_of_words(self.key_highs.at(place), self.key_lows.at(place)) }
-
-    /// How many keys lie from the high word `from` to `to`, below none where `to` is the less, as many as evenly spread ones would.
-    fn keys_between(to: int, from: int) -> int { (((to >> SPREAD_SHIFT) - (from >> SPREAD_SHIFT)) * self.count) >> SPREAD_BITS }
+    fn key_at(place: int) -> EngineHash { hash_of_words(self.keys.at(place * 2), self.keys.at(place * 2 + 1)) }
 
     /// What `place` answered; none where it held no answer.
     fn answer_at(place: int) -> EngineHash? {
-        if self.marks.at(place) == UNHELD { null } else { hash_of_words(self.answer_highs.at(place), self.answer_lows.at(place)) }
+        if self.marks.at(place) == UNHELD { null } else { hash_of_words(self.answers.at(place * 2), self.answers.at(place * 2 + 1)) }
     }
 
-    /// Where the question known as `key` stands. A key is a hash, so its high word says near enough how far along every key it
-    /// lies: it is looked for from there, each look saying how far off the next is, and by halves what is left where a few of
-    /// those did not find it. Else the first place in key order whose high word is not below its own, then onward while it
-    /// matches.
-    fn place_of(key: EngineHash) -> int? {
-        mut low = 0
-        mut high = self.count
-        mut near = self.keys_between(key.high, LEAST_WORD)
-        mut looks = 0
-        while low < high {
-            let mid = if looks >= NEAR_LOOKS { (low + high) / 2 } else if near < low { low } else if near >= high { high - 1 } else { near }
-            let place = self.by_key.at(mid)
-            let at = self.key_highs.at(place)
-            if at == key.high && self.key_lows.at(place) == key.low { return place }
-            if at < key.high { low = mid + 1 } else { high = mid }
-            let off = self.keys_between(key.high, at)
-            near = mid + if off == 0 { 1 } else { off }
-            looks = looks + 1
-        }
-        while low < self.count {
-            let place = self.by_key.at(low)
-            if self.key_highs.at(place) != key.high { return null }
-            if self.key_lows.at(place) == key.low { return place }
-            low = low + 1
-        }
-        null
-    }
+    /// Where the question known as `key` stands.
+    fn place_of(key: EngineHash) -> int? { place_by_slot(self.slots, self.keys, key) }
 }
 
 /// A set of places, a bit each, written in place.
@@ -1060,7 +1011,7 @@ impl EngineGraph {
         let order = demand.order
         mut at = [-1 for _p in 0..self.count()]
         for i, place in order { at.set(place, i) }
-        let key_highs = [self.key_at(p).high for p in order]
+        let keys = words_paired(order.length, (i) -> self.key_at(order[i]))
         let down = EngineRuns {
             starts: self.read_starts(order),
             items: [at[self.read_at(p, i)] for p in order for i in 0..self.read_count(p)],
@@ -1068,16 +1019,14 @@ impl EngineGraph {
         let up = runs_turned(down)
         EngineFolded {
             columns: EngineColumns {
-                key_highs: key_highs,
-                key_lows: [self.key_at(p).low for p in order],
-                answer_highs: [self.answered_at(p)?.high ?? 0 for p in order],
-                answer_lows: [self.answered_at(p)?.low ?? 0 for p in order],
+                keys: keys,
+                answers: words_paired(order.length, (i) -> self.answered_at(order[i])),
                 marks: [if !self.answered(p) { UNHELD } else if self.sure_at(p) { SURE } else { UNSURE } for p in order],
                 read_starts: down.starts,
                 reads: down.items,
                 reader_starts: up.starts,
                 readers: up.items,
-                by_key: [i for i in 0..order.length].sorted_by_key(key_highs[it]),
+                slots: key_slots(keys),
                 askers: [if a < 0 { -1 } else { at[a] } for a in demand.askers],
                 unsure: [i for i, p in order if self.answered(p) && !self.sure_at(p)],
                 changed_at: [self.changed_of(p) for p in order],
