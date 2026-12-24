@@ -9,6 +9,10 @@
 //! path, but handing its answer on, so it is no code of the question that calls it. That is read from what it does: one that
 //! does anything before the pause, or once the noting is taken up again, notes itself. No print holds it, so none it calls is
 //! quiet by it. The pause is the engine's own private fn, so only the engine and the code its marks make step aside.
+//!
+//! A copy LAID where its caller's instructions stand (std-native's laid_in.av) is another copy than the one an address names:
+//! a closure's code laid in whoever makes the closure runs there alone. So for what may be laid, making a closure is a call
+//! of its code, and a body that calls a closure it was handed past a level opened is called as written.
 use @std.avra.features.consts.folds.{framing}
 use @std.avra.items.{avra_home_of}
 use @std.avra.lowers.{AvraUnit}
@@ -100,41 +104,49 @@ fn keeps_value(u: AvraUnit) -> bool {
 /// The bodies `u` calls by name.
 export fn called_in(u: AvraUnit) -> List<string> { u.ins.flat_map((i) -> match i { .Call(_, callee, _) -> [callee], rest -> [] }) }
 
-/// The bodies whose addresses `u` takes, in its code or in the data laid out for it.
-fn pointed_in(u: AvraUnit) -> List<string> {
-    u
-        .ins
-        .flat_map((i) -> match i { .FnAddr(_, name) -> [name], rest -> [] })
-        .concat(static_code_syms(u.statics.flat_map(it.boxes)))
-}
+/// The bodies `u` calls by name or makes a closure of.
+export fn reached_in(u: AvraUnit) -> List<string> { called_in(u).concat(closed_in(u)) }
 
-/// Those of `carried`, by name, that `names` and the calls of the ones among them reach, themselves among them.
-export fn carried_from(names: List<string>, carried: Map<string, AvraUnit>) -> List<string> {
+/// The bodies whose addresses the code of `u` takes.
+fn closed_in(u: AvraUnit) -> List<string> { u.ins.flat_map((i) -> match i { .FnAddr(_, name) -> [name], rest -> [] }) }
+
+/// The bodies whose addresses stand in the data laid out for `u`.
+fn listed_in(u: AvraUnit) -> List<string> { static_code_syms(u.statics.flat_map(it.boxes)) }
+
+/// Those of `carried`, by name, that `names` reach by what `next` says of each among them, themselves among them.
+export fn carried_from(
+    names: List<string>,
+    carried: Map<string, AvraUnit>,
+    next: fn(AvraUnit) -> List<string> = called_in,
+) -> List<string> {
     let held = (of: List<string>) -> of.filter((n) -> carried.has(n))
-    walked(held(names), (n) -> held(called_in(carried.get(n)!))).keys()
+    walked(held(names), (n) -> held(next(carried.get(n)!))).keys()
 }
 
-/// Those of `carried` that are not quiet in a module of the bodies `codes`, `carried` among them; `opens` says of a name
-/// whether it opens a level, `aside` whether it steps aside.
+/// Those of `carried` that note themselves in a module of the bodies `codes`, `carried` among them; `opens` says of a name
+/// whether it opens a level, `aside` whether it steps aside. Where they are asked of to be `laid`, those a copy laid in would
+/// have to note.
 export fn loud_among(
     codes: List<AvraUnit>,
     carried: Map<string, AvraUnit>,
     opens: fn(string) -> bool,
     aside: fn(string) -> bool,
+    laid: bool = false,
 ) -> List<string> {
     let roots = codes
         .flat_map(
             (u) -> {
-                let calls = called_in(u)
-                let keeps = keeps_value(u)
-                let apart = aside(u.symbol.spelled())
-                let own = if keeps || apart || !u.calls_c().is_empty() { [u.symbol.spelled()] } else { [] }
-                pointed_in(u)
-                    .concat(own)
-                    .concat(
-                        if keeps || apart || opens(u.symbol.spelled()) || calls.any((n) -> opens(n)) { calls } else { [] },
-                    )
+                let name = u.symbol.spelled()
+                let kept = keeps_value(u) || aside(name)
+                let past = kept || opens(name) || called_in(u).any((n) -> opens(n))
+                let own = kept ||
+                    !u.calls_c().is_empty() ||
+                    laid && past && u.ins.any(it is .CallPtr)
+                listed_in(u)
+                    .concat(if laid { [] } else { closed_in(u) })
+                    .concat(if own { [name] } else { [] })
+                    .concat(if past { if laid { reached_in(u) } else { called_in(u) } } else { [] })
             },
         )
-    carried_from(roots, carried)
+    if laid { carried_from(roots, carried, reached_in) } else { carried_from(roots, carried) }
 }

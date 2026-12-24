@@ -40,6 +40,7 @@ enum { AVRA_SLOT_ASKER = 0, AVRA_SLOT_FLOW = 1, AVRA_SLOT_CTX = 2, AVRA_SLOT_HEA
 typedef struct { void* slot[AVRA_TASK_SLOTS]; int64_t id; int64_t clock_asks; int64_t clock_holds; int64_t landed; } AvraTaskLocal;
 extern AvraTaskLocal avra_main_local __attribute__((visibility("hidden")));
 extern AvraTaskLocal* avra_task_local __attribute__((visibility("hidden")));
+void avra_slots_ended(AvraTaskLocal* own); // what an ended task carried, let go: the program's own run is one
 // THE RUNNING TASK'S UNWIND BIT: set where a cancel meets a cancel
 // point, and read after every call that may reach one. A switch saves
 // it into the task it leaves and loads the next task's.
@@ -79,7 +80,6 @@ void avra_ctx_heard(int64_t key, int64_t kind, void* cell);
 void avra_ctx_listen(void);
 void* avra_ctx_listened(void);
 int64_t avra_ctx_holds(void* heard);
-void avra_ctx_heard_drop(void* heard);
 void avra_ctx_reheard(void* heard);
 void* avra_ctx_heard_of(void** slots);
 extern void* avra_ctx_heard_now;

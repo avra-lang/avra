@@ -48,7 +48,7 @@ export fn key_of(edge: int) -> Key { Key { family: family_of(edge), arg: arg_of(
 /// equal.
 /// `heard` is what its run heard of contexts (runtime/avra_runtime.c), none where it read none: the
 /// answer stands only while each holds what it held.
-type QueryCell = { deps: List<int>, changed_at: int, verified_at: int, value_hash: int?, heard: ptr? = null }
+type QueryCell = { deps: List<int>, changed_at: int, verified_at: int, value_hash: int?, heard: List<int>? = null }
 
 /// A fresh cell for an input: no deps, changed and verified as of
 /// `rev` alike.
@@ -796,23 +796,18 @@ impl Kernel {
 
     fn settle(key: Key, value_hash: int) {
         let heard = avra_ctx_listened()
-        let was = self.cell(key)?.heard
         let began = self.asker.began.get().last() ?? self.rev.get()
         let deps = self.closed_reads(key)
         let kept = kept_since(self.cell(key), value_hash)
         self.why(key.family, if kept != null { "same" } else { "changed" })
         self.settled(key, deps, kept ?? self.rev.get(), value_hash, began)
-        self.heard_kept(key, was, heard)
+        self.heard_kept(key, heard)
     }
 
-    /// What `key`'s run heard of contexts kept on its cell, the record it replaces let go.
-    fn heard_kept(key: Key, was: ptr?, heard: ptr?) {
-        if was != null { avra_ctx_heard_drop(was!) }
-        let held? = heard else { return }
-        let c? = self.cell(key) else {
-            avra_ctx_heard_drop(held)
-            return
-        }
+    /// What `key`'s run heard of contexts, kept on its cell.
+    fn heard_kept(key: Key, heard: List<int>?) {
+        if heard == null { return }
+        let c? = self.cell(key) else { return }
         self.write_cell(key, c with { heard: heard })
     }
 
@@ -833,14 +828,14 @@ impl Kernel {
         let prior? = self.cell(key) else {
             self.settled(key, deps, self.rev.get(), null, began)
             if self.folds_kept.get() { self.folds.put("${edge_of(key)}", fingerprint) }
-            self.heard_kept(key, null, heard)
+            self.heard_kept(key, heard)
             return
         }
         let value_hash = fingerprint()
         let kept = kept_since(prior, value_hash)
         self.why(key.family, if kept != null { "same" } else { "changed" })
         self.settled(key, deps, kept ?? self.rev.get(), value_hash, began)
-        self.heard_kept(key, prior.heard, heard)
+        self.heard_kept(key, heard)
     }
 
     /// Closes `key`'s open frame WITHOUT settling it: nothing is kept for
@@ -848,8 +843,7 @@ impl Kernel {
     /// around it. A query that learns mid-flight it cannot answer whole
     /// answers through its reader instead.
     fn abandon(key: Key) {
-        let left = avra_ctx_listened()
-        if left != null { avra_ctx_heard_drop(left!) }
+        let _ = avra_ctx_listened()
         let innermost = self.asker.open.get().last() ?? edge_of(key)
         if innermost != edge_of(key) { abandoned_out_of_order(key) }
         let deps = self.closed_frame()
@@ -1099,10 +1093,9 @@ extern fn avra_now_ns() -> int
 // an answer stands only while each context it heard holds what it held, and one reused inside a run
 // is heard again by that run.
 extern fn avra_ctx_listen()
-extern fn avra_ctx_listened() -> ptr?
-extern fn avra_ctx_holds(heard: ptr) -> int
-extern fn avra_ctx_heard_drop(heard: ptr)
-extern fn avra_ctx_reheard(heard: ptr)
+extern fn avra_ctx_listened() -> List<int>?
+extern fn avra_ctx_holds(heard: List<int>) -> int
+extern fn avra_ctx_reheard(heard: List<int>)
 
 // ── The voices ──
 

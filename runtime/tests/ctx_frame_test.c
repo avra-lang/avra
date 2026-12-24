@@ -309,11 +309,11 @@ int main(void) {
     void* untold = avra_ctx_listened();
     CHECK(avra_ctx_holds(untold) == 0, "a value told apart by nothing never holds");
     avra_ctx_back();
-    avra_ctx_heard_drop(heard);
-    avra_ctx_heard_drop(inner);
-    avra_ctx_heard_drop(around);
-    avra_ctx_heard_drop(reused);
-    avra_ctx_heard_drop(untold);
+    avra_rc_release(heard);
+    avra_rc_release(inner);
+    avra_rc_release(around);
+    avra_rc_release(reused);
+    avra_rc_release(untold);
     avra_rc_release(ten);
     avra_rc_release(same_ten);
     avra_rc_release(other);

@@ -1,0 +1,103 @@
+//! A CLOSURE LAID HERE IS KNOWN HERE. Its box holds its code first and then what it caught, and no slot of it is written
+//! once it is laid. So where one body lays the box and reads a slot of it, the read is the register that was laid there;
+//! and a call through code whose address was taken here is a call of that fn by its name, which what follows sees into.
+//!
+//! It is a law of the instructions, after the memory pass has said every count: a slot read lends what the box holds, and
+//! what was laid there is held by the box for as long. A box answered anew under another frame is another box, of which
+//! nothing is known.
+use @std.ir.{Ins, Reg, RtHost, rt_sig_of}
+
+/// What a body laid so far tells, by its registers: the fn each address is of, the number each constant is, and what each
+/// box made here holds, a slot apiece — none for a slot whose value no register is.
+export type ClosuresKnown = { codes: Map<int, string> = {}, numbers: Map<int, int> = {}, boxes: Map<int, List<Reg?>> = {} }
+
+/// A body reached by name: `to` the fn it was handed to as a closure's code, or none where it is called.
+export type CodeReached = { code: string, to: string? = null }
+
+/// The code of each closure `ins` lays in its own frame and hands to a fn it calls by name, that fn beside it.
+export fn codes_handed(ins: List<Ins>) -> List<CodeReached> {
+    if !ins.any(it is .FrameBox) { return [] }
+    mut known = ClosuresKnown {}
+    mut out: List<CodeReached> = []
+    for i in ins {
+        if i is .Call(_, callee, args) {
+            for a in args {
+                let code? = known.code_of(a) else { continue }
+                out.push(CodeReached { code: code, to: callee })
+            }
+        }
+        known.learned(i)
+    }
+    out
+}
+
+export impl ClosuresKnown {
+    /// Whether `i`, reading `read`, hands on a closure whose box lies in this body's own frame.
+    fn handed(i: Ins, read: List<Reg>) -> bool { i is .Call && read.any((r) -> self.is_closure(r)) }
+
+    /// `i`, reading `read`: by the name of the fn it calls, where the address it calls through was taken here.
+    fn named(i: Ins, read: List<Reg>) -> Ins {
+        match i {
+            .CallPtr(d, _, args) -> {
+                let callee? = self.codes.get(read[0].index) else { return i }
+                Ins.Call(d, callee, args)
+            },
+            rest -> i,
+        }
+    }
+
+    /// The register holding what `i`, reading `read`, reads: laid here in a slot of a closure.
+    fn held(i: Ins, read: List<Reg>) -> Reg? {
+        if !lends_slot(i) || !self.is_closure(read[0]) { return null }
+        let at? = self.numbers.get(read[1].index) else { return null }
+        let slots = self.boxes.get(read[0].index)!
+        if at < 0 || at >= slots.length { null } else { slots[at] }
+    }
+
+    /// Whether `r` is a closure's box laid here.
+    fn is_closure(r: Reg) -> bool { self.code_of(r) != null }
+
+    /// The fn whose code the closure `r` runs, its box laid here: the one its first slot holds the address of.
+    fn code_of(r: Reg) -> string? {
+        let slots? = self.boxes.get(r.index) else { return null }
+        if slots.is_empty() { return null }
+        let code? = slots[0] else { return null }
+        self.codes.get(code.index)
+    }
+
+    /// `i` laid here, and what it tells.
+    mut fn learned(i: Ins) {
+        match i {
+            .FnAddr(d, sym) -> self.codes.set(d.index, sym),
+            .ConstInt(d, n) -> self.numbers.set(d.index, n),
+            .FrameBox(d, _) -> self.boxes.set(d.index, []),
+            .CallRt(d, callee, args) -> if rt_sig_of(callee)?.host is .ArrayNew { self.boxes.set(d.index, []) } else { self.written(callee, args) },
+            .CallRtVoid(callee, args) -> self.written(callee, args),
+            rest -> {},
+        }
+    }
+
+    /// The row `callee` run on `args`: the slot it lays past those of a box made here, or that box known no more.
+    mut fn written(callee: string, args: List<Reg>) {
+        let sig? = rt_sig_of(callee) else { return }
+        if args.is_empty() || !(sig.writes.first() ?? false) { return }
+        let box = args[0].index
+        let slots? = self.boxes.get(box) else { return }
+        match sig.host {
+            .ArrayPush -> self.boxes.set(box, slots.concat([if args.length == 2 { args[1] } else { null }])),
+            .CtxFramePushed -> self.boxes.set(box, slots.concat([null])),
+            rest -> { let _ = self.boxes.remove(box) },
+        }
+    }
+}
+
+/// Whether `i` reads one cell of a box and leaves it to the box.
+fn lends_slot(i: Ins) -> bool {
+    match i {
+        .CallRt(_, callee, args) -> {
+            let sig? = rt_sig_of(callee) else { return false }
+            sig.host is .ArrayGet && sig.lends && args.length == 2
+        },
+        rest -> false,
+    }
+}

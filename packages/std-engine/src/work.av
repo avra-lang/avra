@@ -5,8 +5,23 @@ use @std.engine.encoding.{Encoded}
 use @std.engine.hash.{EngineHash, hash, hash_of_words}
 use @std.path.{joined_path}
 use @std.process.{children_spent}
-use @std.process.spent.{spent_by_now}
+use @std.process.spent.{ProcessSpent, spent_by_now}
 use @std.engine.wrote.{EngineWrote, EngineWritten}
+
+/// How many reads a question makes, the code it ran among them, before its query's work names it: of the compiler's own, fewer
+/// than one in a thousand makes more.
+export const WIDE_READS: int = 600
+
+/// The question of a query that read the most others: how many, and it as a refusal names it.
+@Encoded
+export type EngineWidest = { reads: int, named: string }
+
+/// The one of the two that read more, the first where they read alike.
+fn wider(a: EngineWidest?, b: EngineWidest?) -> EngineWidest? {
+    let first? = a else { return b }
+    let second? = b else { return first }
+    if second.reads > first.reads { second } else { first }
+}
 
 /// What was done for the questions of one query.
 @Encoded
@@ -29,6 +44,8 @@ export type EngineWork = {
     wall: int = 0,
     /// Under a timed build, what they wrote to the store of their own.
     wrote: EngineWritten = EngineWritten {},
+    /// The one that read the most others, where it read more than `WIDE_READS`.
+    widest: EngineWidest? = null,
 }
 
 impl EngineWork {
@@ -37,7 +54,7 @@ impl EngineWork {
 
     /// This and `other`, done for questions of the same query.
     fn plus(other: EngineWork) -> EngineWork {
-        self with { computed: self.computed + other.computed, recomputed: self.recomputed + other.recomputed, computed_same: self.computed_same + other.computed_same, found: self.found + other.found, micros: self.micros + other.micros, octets: self.octets + other.octets, wall: self.wall + other.wall, wrote: self.wrote.plus(other.wrote) }
+        self with { computed: self.computed + other.computed, recomputed: self.recomputed + other.recomputed, computed_same: self.computed_same + other.computed_same, found: self.found + other.found, micros: self.micros + other.micros, octets: self.octets + other.octets, wall: self.wall + other.wall, wrote: self.wrote.plus(other.wrote), widest: wider(self.widest, other.widest) }
     }
 }
 
@@ -265,6 +282,15 @@ impl EngineWorkDone {
             .sorted_by((a, b) -> a.micros > b.micros)
     }
 
+    /// The queries with a question that read more than `WIDE_READS` others, the most reads first, at most `most`.
+    fn widest(most: int) -> List<EngineWork> {
+        self
+            .work
+            .filter(it.widest != null)
+            .sorted_by((a, b) -> a.widest!.reads > b.widest!.reads)
+            .take(most)
+    }
+
     /// The build's peak memory in octets, none where the system named none (zero or less).
     fn peak() -> int? { if self.peak_octets <= 0 { null } else { self.peak_octets } }
 }
@@ -308,6 +334,23 @@ impl Engine {
     fn work_counted(more: EngineWork) {
         let known? = self.work.get().get(more.of) else { return self.work.put(more.of, Cell.new(more)) }
         known.set(known.get().plus(more))
+    }
+
+    /// `q` worked out once, `again` where this process had: how much it read, spent of its own, and wrote. It is named where it
+    /// read more than `WIDE_READS`.
+    fn run_counted(q: EngineAsk, reads: int, again: bool, spent: ProcessSpent, wrote: EngineWritten) {
+        self
+            .work_counted(
+                EngineWork {
+                    of: q.question.query,
+                    computed: 1,
+                    recomputed: if again { 1 } else { 0 },
+                    micros: spent.micros,
+                    octets: spent.octets,
+                    widest: if reads > WIDE_READS { EngineWidest { reads: reads, named: self.named(q) } } else { null },
+                    wrote: wrote,
+                },
+            )
     }
 
     /// `more` counted for its step.

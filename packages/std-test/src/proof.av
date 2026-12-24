@@ -1,9 +1,11 @@
 //! A PROGRAM TEST'S PROOF: the file beside a program, under the program's name, that says what a run of it must come to —
 //! what it prints (`.expected`), or the end it meets and the voice its standard error carries (`.refuses`, a trap;
-//! `.verdict`, a failed verdict). Whoever runs program tests holds each run to its proof here.
+//! `.verdict`, a failed verdict). Whoever runs program tests holds each run to its proof here. A run that ends by itself
+//! must also end holding no memory: whoever runs one asks it to say so (`MEMORY_TOLD`), and a run that never said fails.
 use answer.{Verdict}
 use child.{End}
 use says.{lines_of}
+use @std.text.{parse_int}
 
 /// What a proof holds a run to.
 export enum ProofKind {
@@ -25,31 +27,99 @@ impl ProofKind {
     fn status() -> int {
         match self { .Expected -> 0, .Refuses -> 2, .Verdict -> 1 }
     }
-}
 
-/// A run of a program, over: how it ended, in words, the status that leaves, what it printed and what it wrote to its
-/// standard error.
-export type ProgramRun = { ended: string, status: int, said: string, errs: string }
-
-impl ProgramRun {
-    /// The run that met `end`, printed `said` and wrote `errs`.
-    static fn over(end: End, said: string, errs: string) -> ProgramRun {
-        ProgramRun { ended: end.how(), status: end.status(), said: said, errs: errs }
+    /// Whether a run held to it lets go of all it holds before it ends: a trap stops where it stands.
+    fn lets_go() -> bool {
+        match self { .Expected or .Verdict -> true, .Refuses -> false }
     }
 }
 
-/// A proof: its kind, and its file's text.
-export type Proof = { kind: ProofKind, text: string }
+/// A run of a program, over: how it ended, what it printed and what it wrote to its standard error.
+export type ProgramRun = { end: End, said: string, errs: string }
+
+/// A proof: its kind, its file's text, and the task its program names for memory it still leaves (`leak_licensed`).
+export type Proof = { kind: ProofKind, text: string, leaks: string? = null }
+
+/// What asks a program, set to `1` as it starts, to say as it ends how much memory it still holds, that one number alone.
+export const MEMORY_TOLD: string = "AVRA_MEM_TOLD"
+
+/// What asks a program, set to `1` as it starts, for the whole account of its memory: which code made what it still holds.
+export const MEMORY_ACCOUNTED: string = "AVRA_MEM_STATS"
+
+/// What tells that account how many of the places that made it to name.
+export const MAKERS_ACCOUNTED: string = "AVRA_MEM_SITES"
+
+/// How a program's source says that it leaves memory yet: a comment of its own line, the task that will mend it after.
+const LEAK_LICENSED = "// LICENSED test.live_memory:"
+
+/// The task the program written as `source` names for memory it still leaves; absent where it leaves none.
+export fn leak_licensed(source: string) -> string? {
+    [task! for line in lines_of(source) for task in [line.trim().strip_prefix(LEAK_LICENSED)] if task != null].first()?.trim()
+}
 
 impl Proof {
-    /// What `run` comes to against it.
+    /// What `run` comes to against it: it ends and says what the proof does, and then leaves no memory held.
     fn held_to(run: ProgramRun) -> Verdict {
-        if run.status != self.kind.status() { return Verdict.Failed([ended_otherwise(run.ended, self.kind.status())]) }
+        let met = self.met_by(run)
+        if met is .Held && self.kind.lets_go() { left(memory_held(run.errs), self.leaks) } else { met }
+    }
+
+    /// Whether `run` fails it by the memory it still holds alone, so that its account is worth asking for.
+    fn left_by(run: ProgramRun) -> bool {
+        self.met_by(run) is .Held && self.kind.lets_go() && self.leaks == null && (memory_held(run.errs) ?? 0) != 0
+    }
+
+    /// What `run` comes to against it, its memory not asked after; one that fails it is told with the last of what it wrote
+    /// to its standard error.
+    fn met_by(run: ProgramRun) -> Verdict {
+        match self.said_by(run) {
+            .Held -> Verdict.Held,
+            .Failed(why) -> Verdict.Failed(why.concat(wrote(run.errs))),
+            .Elsewhere -> Verdict.Elsewhere,
+        }
+    }
+
+    /// Whether `run` ends as it says and says what it does.
+    fn said_by(run: ProgramRun) -> Verdict {
+        if run.end.own_status() != self.kind.status() { return Verdict.Failed([ended_otherwise(run.end.how(), self.kind.status())]) }
         match self.kind {
             .Expected -> printed(line_closed(self.text), line_closed(run.said)),
             .Refuses or .Verdict -> voiced(line_closed(self.text), run.errs),
         }
     }
+}
+
+/// The octets a run that wrote `errs` said it still held as it ended; absent where it never said.
+fn memory_held(errs: string) -> int? {
+    let said = [held! for line in lines_of(errs) for held in [line.strip_prefix("mem: live ")] if held != null]
+    parse_int(said.last()?.split(" ")?.first() ?? "")
+}
+
+/// What a run still holding `octets` as it ended comes to, where its program names the task `leaks` for what it leaves.
+fn left(octets: int?, leaks: string?) -> Verdict {
+    let held? = octets else { return Verdict.Failed([memory_untold()]) }
+    when {
+        held == 0 && leaks != null -> Verdict.Failed([leaves_no_more(leaks!)])
+        held != 0 && leaks == null -> Verdict.Failed([memory_left(held)])
+        _ -> Verdict.Held
+    }
+}
+
+/// How many of the places that made what a run still holds are named.
+const MAKERS_SHOWN = 5
+
+/// Where the memory a run still held was made, by the whole account it wrote to `errs`: a line a place.
+export fn makers_of(errs: string) -> List<string> {
+    lines_of(errs).filter(it.contains("  site 0x") && !it.contains(", 0 live of ")).take(MAKERS_SHOWN).map(made_by(it.trim()))
+}
+
+/// How many lines of its standard error a run that failed is shown by.
+const WROTE_SHOWN = 8
+
+/// The end of what a failed run wrote to its standard error, a line each, the word of its own memory left out.
+fn wrote(errs: string) -> List<string> {
+    let lines = lines_of(errs).filter(!it.trim().is_empty() && !it.starts_with("mem: live "))
+    lines.drop([0, lines.length - WROTE_SHOWN].max() ?? 0).map(wrote_line(it))
 }
 
 /// `text` without the one line end that closes it.
@@ -77,6 +147,18 @@ fn shown(line: string?) -> string { if line == null { "nothing" } else { "`${lin
 fn ended_otherwise(how: string, owed: int) -> string { "ended by ${how}, where its proof says ${owed}" }
 
 fn unvoiced(voice: string) -> string { "never wrote `${voice}` to its standard error, which its proof says it must" }
+
+fn wrote_line(line: string) -> string { "it wrote: ${line}" }
+
+fn memory_left(octets: int) -> string {
+    "ended still holding ${octets} octets, and a program lets go of all it made: `${MEMORY_ACCOUNTED}=1 ${MAKERS_ACCOUNTED}=1000` has a run of it say what made them"
+}
+
+fn made_by(site: string) -> string { "made there: ${site}" }
+
+fn leaves_no_more(task: string) -> string { "ended holding no memory, so its line `${LEAK_LICENSED} ${task}` is owed no more: take it out" }
+
+fn memory_untold() -> string { "never said what memory it still held: whoever runs a program test sets `${MEMORY_TOLD}=1` for it" }
 
 fn printed_otherwise() -> string { "printed otherwise than its `.expected`" }
 

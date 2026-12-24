@@ -12,6 +12,7 @@ use @std.avra.features.unwraps.placed.{AvraForcedIn, place_lines}
 use @std.avra.items.{AvraPackageFile, AvraSourceFile, AvraSymbol}
 use @std.avra.package.{AvraPackage, answered_by, parts_at}
 use @std.avra.reached.{AvraHomeUnits, AvraUnitAt, AvraUnitRead, AvraUnitSpot, UNIT_RUN}
+use @std.avra.walks.{walked}
 use @std.c.{BuildTarget}
 use @std.engine.drafts.{draft_of}
 use @std.engine.encoding.{Encoded}
@@ -22,13 +23,15 @@ use @std.engine.unit_list.{EngineUnitBlobs, EngineUnitChunk, EngineUnitList, Eng
 use @std.engine.marks.{input, question, together, whole}
 use @std.engine.sums.{summed}
 use @std.io.{env}
-use @std.ir.{BoxKind, Ins, Layout, Reg, RtKind, RtSig, Static, StaticBox, extern_row}
+use @std.ir.{BoxKind, Ins, Layout, Reg, RtKind, RtSig, Static, StaticBox, body_symbol, extern_row}
 use @std.link.{LinkKind}
 use @std.link.units.{LinkUnit, LinkedUnits}
 use @std.native.{
     Body,
+    CodeReached,
     Lowered,
     Owned,
+    codes_handed,
     emit_bitcode,
     emit_index,
     emitter,
@@ -44,7 +47,15 @@ use @std.native.{
 }
 use @std.path.{joined_path}
 use @std.process.at_once.{cores_at_once}
-use quiet.{NotingChange, called_in, carried_from, loud_among, noting_changed, steps_aside}
+use quiet.{
+    NotingChange,
+    called_in,
+    carried_from,
+    loud_among,
+    noting_changed,
+    reached_in,
+    steps_aside,
+}
 
 /// WHAT AN OBJECT IS MADE FOR: the image it goes into, and what each body does beside its own code. An argument of every
 /// question that makes one, so no two kinds share an object.
@@ -495,7 +506,14 @@ export fn unit_objects(units: List<ProgramUnit>, kind: ObjectKind) -> Result<
     let held = places.map((i) -> wholes[i]!)
     let quiet = quiet_prints(held, kind)?
     let small = if level(kind) == 0 { quiet } else { small_prints(held, quiet, kind)? }
-    let m = module_made(held, units[0].at == null, kind, quiet, small, if level(kind) == 0 { {} } else { cells_read(places.map((i) -> units[i]), held) })
+    let m = module_made(
+        held,
+        units[0].at == null,
+        kind,
+        quiet,
+        small,
+        if level(kind) == 0 { {} } else { cells_read(places.map((i) -> units[i]), held) },
+    )
     // a process drafts one module at a time, so each unit's own is gone before the module's is written
     let alone = places.length == 1 && m.carried.is_empty() && level(kind) == 0
     let prints = if alone || !kind.noted { null } else { [(body_print(units[i])?)! for i in places] }
@@ -549,12 +567,13 @@ fn quiet_prints(units: List<UnitWhole>, kind: ObjectKind) -> Result<
 }
 
 /// The bodies an optimized module of `units` may lay into a loop: those it carries that are `quiet`, and of its own units each
-/// that another carries, where a copy of it would be quiet; that one notes itself still where it is called.
+/// that another carries, where a copy of it would be quiet; that one notes itself still where it is called, and so does a
+/// closure's code where it is called through its box.
 fn small_prints(units: List<UnitWhole>, quiet: Map<string, CarriedPrint>, kind: ObjectKind) -> Result<
     Map<string, CarriedPrint>,
     string,
 > {
-    mut out = quiet_among(units, carried_in(units), kind)?
+    mut out = quiet_among(units, carried_in(units), kind, laid: true)?
     for name, c in quiet { out.set(name, c) }
     .Ok(out)
 }
@@ -580,11 +599,14 @@ fn aside_in(units: List<UnitWhole>, changes: Map<string, NotingChange>) -> Map<s
     out
 }
 
-/// Those of `carried` whose copies in a module of `units` are quiet: every one where nothing notes, and nobody asks its word.
-fn quiet_among(units: List<UnitWhole>, carried: List<CarriedUnit>, kind: ObjectKind) -> Result<
-    Map<string, CarriedPrint>,
-    string,
-> {
+/// Those of `carried` whose copies in a module of `units` are quiet, or would be `laid` into it: every one where nothing
+/// notes, and nobody asks its word.
+fn quiet_among(
+    units: List<UnitWhole>,
+    carried: List<CarriedUnit>,
+    kind: ObjectKind,
+    laid: bool = false,
+) -> Result<Map<string, CarriedPrint>, string> {
     if carried.is_empty() { return .Ok({}) }
     mut told: Map<string, CarriedPrint> = {}
     if !kind.noted {
@@ -602,7 +624,13 @@ fn quiet_among(units: List<UnitWhole>, carried: List<CarriedUnit>, kind: ObjectK
     for c in carried { held.set(c.code.unit.symbol.spelled(), c.code.unit) }
     let changes = changes_in(units)
     let aside = aside_in(units, changes)
-    let loud = loud_among(own.concat(held.values()), held, (n) -> changes.get(n) == NotingChange.Opened, (n) -> aside.has(n))
+    let loud = loud_among(
+        own.concat(held.values()),
+        held,
+        (n) -> changes.get(n) == NotingChange.Opened,
+        (n) -> aside.has(n),
+        laid: laid,
+    )
     mut untold: List<string> = []
     for c in carried {
         let name = c.code.unit.symbol.spelled()
@@ -622,7 +650,7 @@ fn quiet_among(units: List<UnitWhole>, carried: List<CarriedUnit>, kind: ObjectK
                 )
         }
     }
-    let also = carried_from(untold, held)
+    let also = carried_from(untold, held, if laid { reached_in } else { called_in })
     .Ok(told.filter((e) -> !also.contains(e.key)))
 }
 
@@ -645,7 +673,7 @@ fn laid_into(u: AvraUnit, small: Map<string, CarriedPrint>) -> List<CarriedPrint
     if small.is_empty() { return [] }
     mut held: Map<string, AvraUnit> = {}
     for n, c in small { held.set(n, c.unit) }
-    carried_from(called_in(u), held).map((n) -> small.get(n)!)
+    carried_from(reached_in(u), held, reached_in).map((n) -> small.get(n)!)
 }
 
 /// The print of a unit whose own code's word is `own`: with that of each body `laid` into it.
@@ -754,7 +782,8 @@ fn module_of(
 }
 
 /// The module of `units` as an image of `kind` holds it, the copies `quiet` names noting nothing: an optimized one with each
-/// body of `small` that a loop calls laid into it, each list a loop writes opened once, and its maps met in line.
+/// body of `small` that a loop calls laid into it, each list a loop writes opened once, its maps met in line, and no body
+/// carried that none of it calls any more.
 fn module_made(
     units: List<UnitWhole>,
     entry: bool,
@@ -766,7 +795,21 @@ fn module_made(
     let m = module_of(units, entry, kind, quiet, cells)
     if level(kind) == 0 { return m }
     let laid = loops_laid_in(m.lowered, m.lowered.fns.filter((b) -> small.has(b.name)))
-    m with { lowered: loops_viewed(laid) with { in_line: true } }
+    let l = loops_viewed(laid) with { in_line: true }
+    m with { lowered: l, carried: still_named(l, m) }
+}
+
+/// Those `m` carries that a body it defines names in `l`, itself or by one it carries.
+fn still_named(l: Lowered, m: UnitModule) -> List<int> {
+    let own = match m.owned {
+        .At(at, entry) -> [l.fns[p] for p in at].concat(if entry { [l.entry] } else { [] }),
+        .Whole or .File(_) or .Program or .Bucket(_, _, _) or .Frames(_, _) -> { return m.carried },
+    }
+    mut held: Map<string, Body> = {}
+    for p in m.carried { held.set(l.fns[p].name, l.fns[p]) }
+    let named = (b: Body) -> [n! for i in b.ins for n in [body_symbol(i)] if n != null && held.has(n!)]
+    let reached = walked(own.flat_map(named), (n) -> named(held.get(n)!))
+    m.carried.filter((p) -> reached.has(l.fns[p].name))
 }
 
 /// `l` with the probes a profile asks for: `AVRA_PROFILE=redundancy` brackets every direct call (std-native's redundancy.av).
@@ -881,7 +924,10 @@ export fn places_object(
     kind: ObjectKind,
 ) -> Result<UnitObject, string> {
     let me = AvraPackage { name: package }
-    let own = place_lines(me.in_package(AvraSourceFile.Written(entry)), me.units_forced(entry, [null]))
+    let own = place_lines(
+        me.in_package(AvraSourceFile.Written(entry)),
+        me.units_forced(entry, [null]),
+    )
     text_object(PLACE_TABLE, "${homes_places(package, entry, homes)}${own[0] ?? ""}", kind)
 }
 
@@ -1140,7 +1186,7 @@ fn hash_body(name: string, ins: List<Ins>) -> Body {
 fn no_entry() -> Body { Body { name: ENTRY, gives: null, ins: [] } }
 
 /// A unit as the back end reads a body: its seats the first registers, read by their layouts. Each instruction runs once
-/// where the process runs the unit once and nothing in it turns.
+/// where the process runs the unit once, nothing in it turns and it hands no closure on.
 fn body_of(u: AvraUnit) -> Body {
     Body {
         name: u.symbol.spelled(),
@@ -1152,7 +1198,7 @@ fn body_of(u: AvraUnit) -> Body {
         hosted: u.hosted_fn,
         host: if u.hosted_fn { u.symbol.head?.name() } else { null },
         writes_no_cell: unit_still(u),
-        once: u.once && !u.ins.any(it is .LoopStart),
+        once: u.once && !u.ins.any(it is .LoopStart || it is .FrameBox),
     }
 }
 
@@ -1170,21 +1216,26 @@ fn stub_of(f: UnitFace) -> Body {
 }
 
 /// THE UNITS THE MODULE OF `u`, whose code is `own`, CARRIES TO INLINE, as a link would import them: each small one it
-/// calls, and each small one those call, out to `CARRIED_DEPTH` calls and `CARRIED_MOST` units. Each is still defined in
-/// its own module alone, so an edit of one emits anew what carries it, and the program runs as fast as one module. None
-/// where nothing is optimized: no call is inlined there, and an edit emits its own unit alone; and none where its own
-/// body runs once, which no inlining pays for. No list where one hears what the spot of `u` does not name.
+/// calls, or hands as a closure to one it carries, and each small one those do, out to `CARRIED_DEPTH` calls and
+/// `CARRIED_MOST` units. Each is still defined in its own module alone, so an edit of one emits anew what carries it, and
+/// the program runs as fast as one module. None where nothing is optimized: no call is inlined there, and an edit emits its
+/// own unit alone; and none where its own body runs once, which no inlining pays for. No list where one hears what the spot
+/// of `u` does not name.
 fn carried_by(u: ProgramUnit, own: UnitCode, kind: ObjectKind) -> List<CarriedUnit>? {
     if level(kind) == 0 || body_of(own.unit).once { return [] }
     mut taken: List<CarriedUnit> = []
     mut seen: Map<string, bool> = {}
     seen.set(own.unit.symbol.spelled(), true)
+    mut rides: Map<string, bool> = {}
     mut layer = [own]
     for _depth in 0..CARRIED_DEPTH {
         mut next: List<UnitCode> = []
         for c in layer {
-            for n in called_in(c.unit) {
-                if seen.get(n) ?? false { continue }
+            for r in called_in(c.unit)
+                .map((n) -> CodeReached { code: n })
+                .concat(codes_handed(c.unit.ins)) {
+                let n = r.code
+                if seen.has(n) || r.to != null && !rides.has(r.to!) { continue }
                 seen.set(n, true)
                 let at? = c.named.get(n) else { continue }
                 let called = u.beside(at)
@@ -1193,6 +1244,7 @@ fn carried_by(u: ProgramUnit, own: UnitCode, kind: ObjectKind) -> List<CarriedUn
                 if taken.length >= CARRIED_MOST { return taken }
                 let code? = called.told((c) -> c.heard()) else { return null }
                 taken.push(CarriedUnit { by: called, code: code })
+                rides.set(n, true)
                 next.push(code)
             }
         }

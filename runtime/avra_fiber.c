@@ -2515,12 +2515,7 @@ static void fiber_start(void) {
     retract(self);
     self->claimed = 0;
     waiter_out(&self->due);
-    for (int i = 0; i < AVRA_TASK_SLOTS; i++) {
-        void* held = self->own.slot[i];
-        if (!held) continue;
-        self->own.slot[i] = NULL;
-        avra_rc_release(held);
-    }
+    avra_slots_ended(&self->own);
     if (TRACING) traced_fiber("end", self, 0);
     self->state = FIBER_DONE;
     g_finished = self;
@@ -3547,10 +3542,7 @@ static void deadlock_reported(void) {
 // no `defer` of its runs, and what its frames held is not released.
 // Whoever waited on its end is woken; its task reads as cancelled.
 static void abandoned(Fiber* f) {
-    for (int i = 0; i < AVRA_TASK_SLOTS; i++) {
-        avra_rc_release(f->own.slot[i]);
-        f->own.slot[i] = NULL;
-    }
+    avra_slots_ended(&f->own);
     void* task = f->task;
     Stack own = { f->base, f->guard };
     if (own.base) stack_give(own);

@@ -1,0 +1,71 @@
+// What `avra3 test` makes of a program that ends by a signal, of one that ends holding memory, and what it tells of either.
+use tested.{standing}
+use @std.io.{make_dirs, removed_tree, this_process, write_text}
+use @std.path.{dir_of}
+use @std.process.{cmd, inherited, tool_at}
+use @std.test.{same}
+use @std.time.{now_ms, secs}
+
+let _ = standing()
+
+/// A program that says a trap's words and is then ended by a signal, no trap.
+const DIED: string = "extern fn raise(signal: i32) -> i32\neprintln(\"avra: an absent value\")\nlet _ = raise(6)\n"
+
+/// A program that says a word and traps, where its proof says it prints.
+const TRAPPED: string = "fn absent(n: int) -> int? { if n == 0 { null } else { n } }\nprintln(\"\${absent(0)!}\")\n"
+
+/// A program that ends holding a cell which holds itself.
+const LEFT: string = "type Ring = { next: Cell<Ring?> }\nfn closed() {\n    let r = Ring { next: Cell.new(null) }\n    r.next.set(r)\n}\nclosed()\nprintln(\"ran\")\n"
+
+/// The line a program names its task by, for memory it leaves.
+const NAMED: string = "// LICENSED test.live_memory: avra-1\n"
+
+/// What testing a package of the one program `source`, its proof `text` of the ending `ending`, says: its lines but the count.
+fn said(source: string, ending: string, text: string) -> string {
+    let at = standing()
+    let root = "/tmp/avra3-held-${this_process()}-${now_ms()}"
+    let files = {
+        "avra.toml": "[package]\nname = \"p\"\nversion = \"0.0.1\"\n\n[lib]\nname = \"p\"\npath = \"src/p.av\"\n",
+        "src/p.av": "export fn one() -> int { 1 }\n",
+        "src/tests/a/a.av": source,
+        "src/tests/a/a${ending}": text,
+    }
+    for path, body in files {
+        let _ = make_dirs("${root}/${dir_of(path)}") catch ""
+        let _ = write_text("${root}/${path}", body) catch ""
+    }
+    let run = cmd(tool_at(at.compiler, at.compiler), ["test", root]) with { env: at.told(inherited(), root), timeout: secs(100) }
+    let told = match run.outcome() { .Ok(o) -> o.out.stdout, .Err(e) -> e.describe().message }
+    let _ = removed_tree(root)
+    told.trim()
+}
+
+/// Whether `words` are in what testing the program said.
+fn says(told: string, words: string) -> string { if told.contains(words) { "said" } else { told } }
+
+spec "held — a program's end" {
+    then "a signal is no trap, though the words of its proof were written" {
+        same(
+            says(
+                said(DIED, ".refuses", "an absent value\n"),
+                "ended by signal 6, where its proof says 2",
+            ),
+            "said",
+        )
+    }
+    then "a trap where the proof has it print is told in the trap's words" {
+        same(says(said(TRAPPED, ".expected", "1\n"), "it wrote: avra: "), "said")
+    }
+}
+
+spec "held — a program's memory" {
+    then "one that ends holding some fails, though it printed what it must, and is told what made it" {
+        let told = said(LEFT, ".expected", "ran\n")
+        same(says(told, "ended still holding ") + says(told, "made there: "), "saidsaid")
+    }
+    then "one that names the task for it holds" { same(said(NAMED + LEFT, ".expected", "ran\n"), "0 failed, 1 passed in p") }
+    then "one that names a task and holds nothing fails" {
+        same(says(said("${NAMED}println(\"ran\")\n", ".expected", "ran\n"), "is owed no more: take it out"), "said")
+    }
+    then "one that lets go of all it made holds" { same(said("println(\"ran\")\n", ".expected", "ran\n"), "0 failed, 1 passed in p") }
+}

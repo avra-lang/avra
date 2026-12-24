@@ -2,9 +2,11 @@
 //! of its own, asked where the type is at home, so every file that reads it reads one answer. What holds, passes, copies or
 //! releases a value asks the first; what reads or writes one field asks where that field stands; what builds a value, or
 //! goes through all of it, asks the whole layout. So a field added after the others moves only what builds the type or reads
-//! all of it.
-use @std.engine.marks.{by_key, question}
+//! all of it. A trait's methods are read the same way: a call through a box asks where one stands in its table, and what
+//! lays a table out asks them all.
+use @std.engine.marks.{by_key, question, whole}
 use @std.syntax.{SyntaxHead}
+use features.dyn.lowers.{AvraLayers as DynLayers}
 use homes.{PRELUDE}
 use instance_homes.{home_directory}
 use items.{AvraHome, AvraSourceFile, avra_home_of}
@@ -15,13 +17,16 @@ use layouts.{
     AvraFieldRead,
     AvraLaidReads,
     AvraLaying,
+    AvraMethodRead,
     declared_read,
 }
 use package.{AvraPackage}
 use types.{AvraLayerKey, AvraLayers}
 
 /// Each declared type read one part at a time, where it is at home.
-export fn laid_at_home() -> AvraLaidReads { AvraLaidReads { declares: declared_at_home, field: field_at_home } }
+export fn laid_at_home() -> AvraLaidReads {
+    AvraLaidReads { declares: declared_at_home, field: field_at_home, methods: methods_at_home, method: method_at_home }
+}
 
 export impl AvraPackage {
     /// The laying of the types `file` reads, as a lowering lays them out.
@@ -44,6 +49,17 @@ export impl AvraPackage {
         self.directory_layers(dir).laying(laid_at_home()).places_of(h) ?? {}
     }
 
+    /// Where each method of the trait `h`, declared in the directory `dir`, stands in a table of it, by name, in that order.
+    /// Read by one name at a time by what calls one.
+    @question
+    @by_key
+    @whole("a table of the trait is laid out of every method of it")
+    fn method_places(dir: string, h: SyntaxHead) -> Map<string, int> {
+        mut out: Map<string, int> = {}
+        for i, n in self.directory_layers(dir).trait_methods(h) { out.set(n, i) }
+        out
+    }
+
     /// What the declarations of the directory `dir` see of types: its own, those they reach beyond it, and the floor's.
     fn directory_layers(dir: string) -> AvraLayers {
         self.keyed([AvraLayerKey.Directory(dir), AvraLayerKey.Beyond(dir)].concat(BENEATH))
@@ -61,6 +77,19 @@ fn field_at_home(h: SyntaxHead, n: string) -> AvraFieldRead? {
     if declared_at_home(h) == null { return null }
     let home? = home_read(h) else { return null }
     AvraFieldRead { at: AvraPackage { name: home.package }.field_places_at(home_directory(home), h, n) }
+}
+
+/// The methods of the trait `h` in the order a table of it holds them, read where it is at home; none for one with no home
+/// but the floor's.
+fn methods_at_home(h: SyntaxHead) -> List<string>? {
+    let home? = home_read(h) else { return null }
+    AvraPackage { name: home.package }.method_places_whole(home_directory(home), h).keys()
+}
+
+/// Where the method `n` of the trait `h` stands, read where `h` is at home; none for one with no home but the floor's.
+fn method_at_home(h: SyntaxHead, n: string) -> AvraMethodRead? {
+    let home? = home_read(h) else { return null }
+    AvraMethodRead { at: AvraPackage { name: home.package }.method_places_at(home_directory(home), h, n) }
 }
 
 /// The home the type `h` is read at: none for the language's own, and none for the floor's, which every file holds whole.

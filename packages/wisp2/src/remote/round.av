@@ -17,7 +17,7 @@ use @std.io.{
 }
 use @std.path.{dir_of, file_name, joined_path, relative_path}
 use @std.process.{Exit, cmd, exit, inherited, tool_at}
-use @std.test.{HostKind, PROOF_KINDS, ProgramRun, Proof}
+use @std.test.{End, HostKind, MEMORY_TOLD, PROOF_KINDS, ProgramRun, Proof, leak_licensed}
 use @std.text.{from_base64, pad_right, parse_int}
 use @std.task.{Signals, signals}
 use @std.time.{duration_text, ms, now_ms, now_ns, secs, sleep}
@@ -149,7 +149,7 @@ impl SpecJudge {
     /// The line that runs the test at `entry` from its package's directory, `avra2` the one that judges there. avra2 judges
     /// a file of specs and a program alike. The tree's own avra3 builds the file as a program and prints the image's path
     /// on stdout, and that image is run, never a guessed one: one of specs ends by counting them; any other is held to its
-    /// proofs here, once `MADE` says what ran was it. It is told the compiler it was made by, as `avra3 test`
+    /// proofs here, once `MADE` says what ran was it, and says what memory it ends holding. It is told the compiler it was made by, as `avra3 test`
     /// tells it. `own`, where given, is an avra3 already built of the tree; where none is, the one built in place for the
     /// round builds the file.
     fn line(
@@ -162,7 +162,7 @@ impl SpecJudge {
         let built = if own.is_empty() { "${packages}/avra3/build/avra3" } else { own }
         match self {
             .Avra2 -> "${avra2} test ${entry}",
-            .Avra3 -> "img=\$(\$${HAND_BUILDS} ${built} \$PWD/${entry}) && ${made_mark()} && ${if program { "echo ${MADE} && " } else { "" }}export AVRA_COMPILER=\$(realpath ${built}) && exec \$${HAND_RUNS} \"\$img\"",
+            .Avra3 -> "img=\$(\$${HAND_BUILDS} ${built} \$PWD/${entry}) && ${made_mark()} && ${if program { "echo ${MADE} && export ${MEMORY_TOLD}=1 && " } else { "" }}export AVRA_COMPILER=\$(realpath ${built}) && exec \$${HAND_RUNS} \"\$img\"",
         }
     }
 
@@ -274,7 +274,8 @@ fn program_of(path: string) -> string {
 /// The proofs beside the file at `path` of the tree at `root`.
 fn proofs_of(root: string, path: string) -> List<Proof> {
     let beside = joined_path(root, path.strip_suffix(".av") ?? path)
-    [Proof { kind: k, text: text! } for k in PROOF_KINDS for text in [text_at("${beside}${k.ending()}")] if text != null]
+    let leaks = leak_licensed(text_at(joined_path(root, path)) ?? "")
+    [Proof { kind: k, text: text!, leaks: leaks } for k in PROOF_KINDS for text in [text_at("${beside}${k.ending()}")] if text != null]
 }
 
 /// The directory of the package the file at `path` of the tree at `root` stands in: the nearest above it with a manifest.
@@ -2775,7 +2776,7 @@ impl SpecHeard {
 fn heard_of(file: RemoteTest, status: int, out: string, err: string) -> SpecHeard {
     let printed = out.strip_prefix("${MADE}\n")
     if printed == null || status == TIMED_OUT { return SpecHeard { log: SpecLog("${out}\n${err}"), status: status, judged: false } }
-    let ran = ProgramRun { ended: "status ${status}", status: status, said: printed!, errs: err }
+    let ran = ProgramRun { end: End.Ended(status), said: printed!, errs: err }
     SpecHeard { log: program_log(file.file.of, file.proofs, ran), status: status, judged: true }
 }
 

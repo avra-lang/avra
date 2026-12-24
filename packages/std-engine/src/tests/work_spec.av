@@ -9,6 +9,7 @@ use @std.engine.store.{EnginePath, EngineStore, memory_store}
 use @std.engine.moved.{EngineMoved, FIRST_WORKED, came_to}
 use @std.engine.work.{
     EngineKeyed,
+    EngineWidest,
     EngineWork,
     EngineWorkDone,
     HEAVIEST_NAMED,
@@ -46,6 +47,11 @@ fn definitions() -> List<EngineDefinition> {
         defined("source", (_e, _a) -> ""),
         defined("letter", (e, _a) -> read(e, asking("source", 0)).substring(0, 1)),
         defined("cell", (e, a) -> "${a}${read(e, asking("letter", 0))}"),
+        // reads as many cells as it is asked
+        defined(
+            "wide",
+            (e, a) -> "${[read(e, asking("cell", i)).length for i in 0..parse_int(a)!].sum()}",
+        ),
     ]
 }
 
@@ -106,6 +112,31 @@ spec "the engine counts its work by query" {
         let one = EngineWork { of: "q", computed: 1, computed_same: 1, micros: 4 }
         let both = one.plus(EngineWork { of: "q", computed: 2, recomputed: 1, micros: 3 })
         "${both.of} ${both.computed} ${both.recomputed} ${both.computed_same} ${both.micros}" == "q 3 1 1 7"
+    }
+}
+
+/// The widest question of each query of a process that asked for as many cells at once as each of `asked` says.
+fn widest(asked: List<int>) -> string {
+    let e = Engine.opened(memory_store(), definitions())
+    e.set(asking("source", 0), Words { words: "apple" }.saved())
+    for n in asked { let _ = e.asked(asking("wide", n)) }
+    e.work_here(0).widest(9).map("${it.widest!.reads} ${it.widest!.named}").join(", ")
+}
+
+spec "the question of a query that read the most others is named" {
+    // the code it ran is one more read than the cells it asks
+    then "where it read more than 600, and not where it read as many" { same("${widest([599])}; ${widest([600])}", "; 601 `wide`") }
+    then "the widest of the query's alone, whichever was asked first" { same("${widest([699, 600])}; ${widest([600, 699])}", "700 `wide`; 700 `wide`") }
+    then "of what two processes did, the wider" {
+        let one = EngineWork { of: "q", widest: EngineWidest { reads: 700, named: "a" } }
+        let more = EngineWork { of: "q", widest: EngineWidest { reads: 900, named: "b" } }
+        [
+            one.plus(more),
+            more.plus(one),
+            more.plus(EngineWork { of: "q" }),
+            EngineWork { of: "q" }.plus(more),
+        ]
+            .all(it.widest?.named == "b")
     }
 }
 

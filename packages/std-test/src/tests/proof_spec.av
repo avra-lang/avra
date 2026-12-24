@@ -1,10 +1,22 @@
 // A proof holds a run by its kind: what is printed line for line, or the end met and the voice carried.
 use child.{End}
-use proof.{ProgramRun, Proof, ProofKind}
+use proof.{ProgramRun, Proof, ProofKind, leak_licensed, makers_of}
 
-/// What a run ending by `end`, printing `said` and writing `errs`, comes to against a proof of `kind` saying `text`.
-fn judged_by(kind: ProofKind, text: string, end: End, said: string, errs: string) -> string {
-    match Proof { kind: kind, text: text }.held_to(ProgramRun.over(end, said, errs)) {
+/// What a run says as it ends holding nothing.
+const LET_GO = "\nmem: live 0 bytes at exit\n"
+
+/// What a run ending by `end`, printing `said` and writing `errs`, comes to against a proof of `kind` saying `text`; it says
+/// it ends holding nothing where `told` says nothing else.
+fn judged_by(
+    kind: ProofKind,
+    text: string,
+    end: End,
+    said: string,
+    errs: string,
+    told: string = LET_GO,
+    leaks: string? = null,
+) -> string {
+    match Proof { kind: kind, text: text, leaks: leaks }.held_to(ProgramRun { end: end, said: said, errs: errs + told }) {
         .Held -> "held",
         .Failed(why) -> why.join(" | "),
         .Elsewhere -> "elsewhere",
@@ -45,7 +57,7 @@ spec "proof — the end a program meets" {
     then "a trap in other words does not" {
         same(
             judged_by(.Refuses, "absent\n", .Ended(2), "absent", "avra: bounds"),
-            "never wrote `absent` to its standard error, which its proof says it must",
+            "never wrote `absent` to its standard error, which its proof says it must | it wrote: avra: bounds",
         )
     }
     then "a verdict is status 1, never a trap's 2" {
@@ -54,15 +66,92 @@ spec "proof — the end a program meets" {
                 same(judged_by(.Verdict, "cancelled", .Ended(1), "", "cancelled"), "held"),
                 same(
                     judged_by(.Verdict, "cancelled", .Ended(2), "", "cancelled"),
-                    "ended by status 2, where its proof says 1",
+                    "ended by status 2, where its proof says 1 | it wrote: cancelled",
                 ),
             ],
         )
     }
-    then "a signal is no verdict" {
+    then "a signal is no trap and no verdict, though the words of the proof were written" {
+        all_of(
+            [
+                same(
+                    judged_by(.Refuses, "x", .Stopped(11), "", "x"),
+                    "ended by signal 11, where its proof says 2 | it wrote: x",
+                ),
+                same(
+                    judged_by(.Verdict, "x", .Stopped(11), "", "x"),
+                    "ended by signal 11, where its proof says 1 | it wrote: x",
+                ),
+            ],
+        )
+    }
+    then "a run that fails is told with the last of what it wrote" {
+        let errs = ["line ${i}" for i in 0..12].join("\n")
         same(
-            judged_by(.Refuses, "x", .Stopped(11), "", "x"),
-            "ended by signal 11, where its proof says 2",
+            judged_by(.Expected, "", .Ended(2), "", errs),
+            ["ended by status 2, where its proof says 0"]
+                .concat(["it wrote: line ${i}" for i in 4..12])
+                .join(" | "),
+        )
+    }
+}
+
+/// What a clean run that says `told` of its memory comes to, its program naming `leaks` for what it leaves.
+fn ending(told: string, leaks: string? = null) -> string { judged_by(.Expected, "", .Done, "", "", told, leaks) }
+
+/// Whether a clean run that says `told` is worth asking for its account, its program naming `leaks`.
+fn asked_again(kind: ProofKind, told: string, leaks: string? = null) -> bool {
+    Proof { kind: kind, text: "", leaks: leaks }.left_by(ProgramRun { end: .Done, said: "", errs: told })
+}
+
+spec "proof — the memory a program ends holding" {
+    then "one that says it holds some does not hold" {
+        same(ending("mem: live 166 bytes at exit\n").split(",").first() ?? "", "ended still holding 166 octets")
+    }
+    then "one that never says fails, so no runner leaves the question out" {
+        same(ending("").split(":").first() ?? "", "never said what memory it still held")
+    }
+    then "a program its own ran says its own first, and the last word is the program's" {
+        same(ending("mem: live 9 bytes at exit\nmem: live 0 bytes at exit\n"), "held")
+    }
+    then "one that names the task for what it leaves holds" { same(ending("mem: live 166 bytes at exit\n", "avra-1"), "held") }
+    then "and fails once it leaves nothing, so the line goes" {
+        same(
+            ending(LET_GO, "avra-1"),
+            "ended holding no memory, so its line `// LICENSED test.live_memory: avra-1` is owed no more: take it out",
+        )
+    }
+    then "a verdict lets go of all it holds too" {
+        same(
+            judged_by(.Verdict, "gone", .Ended(1), "", "gone\n", "mem: live 4 bytes at exit\n").split(",").first() ?? "",
+            "ended still holding 4 octets",
+        )
+    }
+    then "a trap stops where it stands, and is asked nothing of what it held" {
+        same(judged_by(.Refuses, "absent", .Ended(2), "", "avra: absent\n", "mem: live 4 bytes at exit\n"), "held")
+    }
+    then "a program names the task on a line of its own" {
+        all_of(
+            [
+                same(
+                    leak_licensed("// proves: x\n// LICENSED test.live_memory: avra-1 a list\nprintln(1)\n") ?? "none",
+                    "avra-1 a list",
+                ),
+                same(leak_licensed("println(\"// LICENSED test.live_memory: avra-1\")\n") ?? "none", "none"),
+            ],
+        )
+    }
+    then "its account is asked for only where what it holds is all that is wrong" {
+        asked_again(.Expected, "mem: live 4 bytes at exit\n") && !asked_again(.Expected, LET_GO) &&
+            !asked_again(.Expected, "mem: live 4 bytes at exit\n", "avra-1") &&
+            !asked_again(.Verdict, "mem: live 4 bytes at exit\n")
+    }
+    then "of that account it is told the places whose boxes still live" {
+        same(
+            makers_of(
+                "mem:   site 0x10 peak      0 MB, now      0 MB, 2 live of 9 made, +0x10 in /a\nmem:   site 0x20 peak      0 MB, now      0 MB, 0 live of 9 made, +0x20 in /a\n",
+            ).join(" | "),
+            "made there: mem:   site 0x10 peak      0 MB, now      0 MB, 2 live of 9 made, +0x10 in /a",
         )
     }
 }

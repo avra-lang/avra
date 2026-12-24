@@ -5,10 +5,23 @@ use @std.avra.features.annotations.generated.{generating, refusal_told}
 use @std.avra.package.{AvraPackage}
 use @std.avra.tested.{AvraHeldTest}
 use @std.engine.engine.{in_force}
+use @std.engine.files.{file_text}
 use @std.link.{LinkKind}
 use @std.path.{joined_path}
 use @std.process.{Command, Env, Exit, exit, inherited, this_program, tool}
-use @std.test.{HostKind, PROOF_KINDS, ProgramRun, Proof, Verdict}
+use @std.test.{
+    End,
+    HostKind,
+    MAKERS_ACCOUNTED,
+    MEMORY_ACCOUNTED,
+    MEMORY_TOLD,
+    PROOF_KINDS,
+    ProgramRun,
+    Proof,
+    Verdict,
+    leak_licensed,
+    makers_of,
+}
 use @std.text.{parse_int}
 use @std.time.{secs}
 use generators.{STD_ROOT, runner}
@@ -21,10 +34,6 @@ const TESTS_C: string = "@std.test"
 
 /// How long one test may run before it is stopped, in seconds.
 const LIMIT_SECS: int = 120
-
-/// What one test's run left: how it ended, in words and as a status, what it printed, and what it wrote to its standard
-/// error.
-type TestRun = { ended: string, status: int, said: string, errs: string }
 
 /// What one test came to: its failed and passed cases, and the lines a failure says.
 type Tally = { failed: int, passed: int, loud: List<string> }
@@ -82,8 +91,11 @@ export fn tests_held(package: AvraPackage, word: string, std: string) -> bool {
 /// What the test `t` came to, its package placed under `std`; one nobody runs fails, since unsaid it reads as one that held.
 fn run_one(t: AvraHeldTest, std: string) -> Tally {
     match t.kind {
-        .Specs -> tally_of(t, std, (run: TestRun) -> spec_tally(t.path, run)),
-        .Program(proof) -> tally_of(t, std, (run: TestRun) -> program_tally(t.path, proof, run)),
+        .Specs -> tally_of(t, std, (image: TestImage) -> spec_run(t.path, image)),
+        .Program(proof) -> {
+            let whole = proof with { leaks: leak_licensed(file_text(t.entry()) ?? "") }
+            tally_of(t, std, (image: TestImage) -> program_run(t.path, whole, image))
+        },
         .Unrun -> failed_one(unrun(t.path)),
     }
 }
@@ -94,8 +106,8 @@ fn unrun(path: string) -> string {
     "${path}: nothing runs it, and it holds a statement: name it `*_spec.av`, or put its proof beside it (${proofs})"
 }
 
-/// The test `t` made and run, its package placed under `std`, and what `told` makes of the run.
-fn tally_of(t: AvraHeldTest, std: string, told: fn(TestRun) -> Tally) -> Tally {
+/// The test `t` made, its package placed under `std`, and what `run` makes of its image.
+fn tally_of(t: AvraHeldTest, std: string, run: fn(TestImage) -> Tally) -> Tally {
     let root? = in_force().on_disk(t.package.file("")) else {
         return failed_one("`${t.package.name}` stands nowhere")
     }
@@ -111,10 +123,7 @@ fn tally_of(t: AvraHeldTest, std: string, told: fn(TestRun) -> Tally) -> Tally {
         },
     }
     let binary? = in_force().on_disk(at) else { return failed_one("no image stood for `${t.path}`") }
-    match ran(binary, root, TestStand { compiler: this_program().path, std: absolute(std) }) {
-        .Ok(run) -> told(run),
-        .Err(why) -> failed_one(unended(t.path, why)),
-    }
+    run(TestImage { binary: binary, root: root, stand: TestStand { compiler: this_program().path, std: absolute(std) } })
 }
 
 /// Why the test at `path` fails where its run gave no end of its own: it did not start, or was stopped at its limit.
@@ -156,38 +165,54 @@ export fn standing() -> TestStand {
     told!
 }
 
-/// The program at `binary` run from `root`, told it stands at `stand`, its standard error kept apart from what it prints.
-fn ran(binary: string, root: string, stand: TestStand) -> Result<TestRun, string> {
-    let program = match tool(binary) {
-        .Ok(p) -> p,
-        .Err(e) -> { return .Err(e.describe().message) },
-    }
-    let command = Command { tool: program, args: [] } with { cwd: root, env: stand.told(inherited(), root), timeout: secs(LIMIT_SECS) }
-    match command.outcome() {
-        .Ok(o) -> .Ok(
-            TestRun {
-                ended: ended_as(o.exit),
-                status: status_as(o.exit),
-                said: o.out.stdout,
-                errs: o.out.stderr,
-            },
-        ),
-        .Err(e) -> .Err(e.describe().message),
+/// A test's image at `binary`, run from `root` and told it stands at `stand`.
+type TestImage = { binary: string, root: string, stand: TestStand }
+
+impl TestImage {
+    /// What a run of it is told: where it stands.
+    fn told() -> Env { self.stand.told(inherited(), self.root) }
+
+    /// A run of it told `told`, its standard error kept apart from what it prints.
+    fn ran(told: Env) -> Result<ProgramRun, string> {
+        let program = match tool(self.binary) {
+            .Ok(p) -> p,
+            .Err(e) -> { return .Err(e.describe().message) },
+        }
+        let command = Command { tool: program, args: [] } with { cwd: self.root, env: told, timeout: secs(LIMIT_SECS) }
+        match command.outcome() {
+            .Ok(o) -> .Ok(ProgramRun { end: end_of(o.exit), said: o.out.stdout, errs: o.out.stderr }),
+            .Err(e) -> .Err(e.describe().message),
+        }
     }
 }
 
-/// How a run ended, in words.
-fn ended_as(e: Exit) -> string {
-    match e { .Clean -> "finishing", .Code(n) -> "status ${n}", .Signal(sig, _) -> "signal ${sig}" }
+/// How a run that left by `e` ended.
+fn end_of(e: Exit) -> End {
+    match e { .Clean -> End.Done, .Code(n) -> End.Ended(n), .Signal(sig, _) -> End.Stopped(sig) }
 }
 
-/// The status a run leaves: its own, 0 where it finished, 2 where a signal stopped it as a trap does.
-fn status_as(e: Exit) -> int {
-    match e { .Clean -> 0, .Code(n) -> n, .Signal(_, _) -> 2 }
+/// What the file of specs at `path` came to, made as `image`.
+fn spec_run(path: string, image: TestImage) -> Tally {
+    match image.ran(image.told()) { .Ok(run) -> spec_tally(path, run), .Err(why) -> failed_one(unended(path, why)) }
+}
+
+/// What the program at `path`, made as `image` and held to `proof`, came to: it says the memory it ends holding, and one
+/// that leaves some is run once more for what made it.
+fn program_run(path: string, proof: Proof, image: TestImage) -> Tally {
+    let run = match image.ran(image.told().with_var(MEMORY_TOLD, "1")) {
+        .Ok(run) -> run,
+        .Err(why) -> { return failed_one(unended(path, why)) },
+    }
+    let makers = if proof.left_by(run) {
+        match image.ran(image.told().with_var(MEMORY_ACCOUNTED, "1").with_var(MAKERS_ACCOUNTED, "1000")) { .Ok(again) -> makers_of(again.errs), .Err(_) -> [] }
+    } else {
+        []
+    }
+    program_tally(path, proof, run, makers)
 }
 
 /// What the file of specs at `path` came to by the count its run `run` printed.
-fn spec_tally(path: string, run: TestRun) -> Tally {
+fn spec_tally(path: string, run: ProgramRun) -> Tally {
     let counts = counted(run.said)
     match counts {
         .Ok(c) -> {
@@ -198,14 +223,12 @@ fn spec_tally(path: string, run: TestRun) -> Tally {
     }
 }
 
-/// What a program held to `proof` came to by `run`.
-fn program_tally(path: string, proof: Proof, run: TestRun) -> Tally {
-    let verdict = proof
-        .held_to(ProgramRun { ended: run.ended, status: run.status, said: run.said, errs: run.errs })
-    match verdict {
+/// What a program held to `proof` came to by `run`, `makers` saying what made the memory it leaves.
+fn program_tally(path: string, proof: Proof, run: ProgramRun, makers: List<string>) -> Tally {
+    match proof.held_to(run) {
         .Held -> Tally { failed: 0, passed: 1, loud: [] },
         .Elsewhere -> not_here(path),
-        .Failed(why) -> Tally { failed: 1, passed: 0, loud: ["FAIL ${path}"].concat(why.map("\n  ${it}")) },
+        .Failed(why) -> Tally { failed: 1, passed: 0, loud: ["FAIL ${path}"].concat(why.concat(makers).map("\n  ${it}")) },
     }
 }
 

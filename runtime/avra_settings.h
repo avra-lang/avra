@@ -178,6 +178,8 @@ void avra_trap(const char* msg) __attribute__((noreturn));
 #define AVRA_SET_RC_LOG_BUDGET "AVRA_RC_LOG_BUDGET"
 // debug.runtime.mem_stats: a switch, off when unset
 #define AVRA_SET_MEM_STATS "AVRA_MEM_STATS"
+// debug.runtime.mem_told: a switch, off when unset
+#define AVRA_SET_MEM_TOLD "AVRA_MEM_TOLD"
 // debug.runtime.mem_sites: a whole number, else unset
 #define AVRA_SET_MEM_SITES "AVRA_MEM_SITES"
 // debug.runtime.mem_site: text, else unset
@@ -268,6 +270,7 @@ static inline int avra_set_query_families(void) { return avra_setting_switch(AVR
 static inline int avra_set_debug(void) { return avra_setting_switch(AVRA_SET_DEBUG, 0); }
 static inline int avra_set_rc_guard(void) { return avra_setting_switch(AVRA_SET_RC_GUARD, 0); }
 static inline int avra_set_mem_stats(void) { return avra_setting_switch(AVRA_SET_MEM_STATS, 0); }
+static inline int avra_set_mem_told(void) { return avra_setting_switch(AVRA_SET_MEM_TOLD, 0); }
 static inline int avra_set_census_sites(void) { return avra_setting_switch(AVRA_SET_CENSUS_SITES, 0); }
 static inline int avra_set_census_deaths(void) { return avra_setting_switch(AVRA_SET_CENSUS_DEATHS, 0); }
 static inline int avra_set_trap_trace(void) { return avra_setting_switch(AVRA_SET_TRAP_TRACE, 0); }

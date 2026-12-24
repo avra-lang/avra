@@ -149,8 +149,15 @@ export type WispProven = { before: WispCommit, after: WispCommit }
 /// What the builds after one edit, or after all, came to: each build that stands, and every row judged of them.
 export type WispRowsMade = { built: List<WispLanded>, rows: List<MeasureJudged> }
 
-/// What a landing made: the two compilers set beside each other, and the table.
-export type WispLandingMade = { before: WispMadeProgram, after: WispMadeProgram, built: List<WispLanded>, rows: List<MeasureJudged> = [] }
+/// What a landing made: the two compilers set beside each other, the table, and whether both began with the answers the pool
+/// holds.
+export type WispLandingMade = {
+    before: WispMadeProgram,
+    after: WispMadeProgram,
+    built: List<WispLanded>,
+    rows: List<MeasureJudged> = [],
+    pooled: bool = false,
+}
 
 impl WispLanding {
     /// Every build of the table: each edit made, built by both, undone, built by both again. Its copies stand after, so what was
@@ -181,7 +188,7 @@ impl WispLanding {
                     () -> self.pooled(tree, named.after, joined_path(at, "after")),
                 )?
             }
-            if before != null && after != null { return .Ok(WispLandingRun { before: before!, after: after! }) }
+            if before != null && after != null { return .Ok(WispLandingRun { before: before!, after: after!, pooled: true }) }
             println("  the pool does not hold both, so both begin with nothing")
             gone(at)?
             let _ = make_dirs(at) catch { fail "${at} could not be made" }
@@ -217,15 +224,16 @@ impl WispLanding {
     /// The builds, with the compilers and the tree copied under `at`.
     fn landed_in(tree: WispPath, at: WispPath) -> Result<WispLandingMade, string> {
         let run = self.both_laid(tree, at)?
-        let _ = run.both(.First)?
         let costs = costs_in(self.because)?
+        let first = refusals_said(profile_rows(run.both(.First)?), costs)
         let made = [run.edited(e, costs)? for e in LANDING_EDITS]
         .Ok(
             WispLandingMade {
                 before: program_at(run.before.compiler)?,
                 after: program_at(run.after.compiler)?,
                 built: made.flat_map(it.built),
-                rows: made.flat_map(it.rows),
+                rows: first.concat(made.flat_map(it.rows)),
+                pooled: run.pooled,
             },
         )
     }
@@ -299,8 +307,8 @@ const THERE: WispPath = "packages/wisp2/src/remote/host/there.sh"
 /// One of the two compilers copied, where the tree it alone builds stands, and the store it alone opens.
 type WispLandingSide = { compiler: WispPath, at: WispPath, store: WispPath }
 
-/// The two sides.
-type WispLandingRun = { before: WispLandingSide, after: WispLandingSide }
+/// The two sides, and whether each began with the answers the pool holds of its compiler.
+type WispLandingRun = { before: WispLandingSide, after: WispLandingSide, pooled: bool = false }
 
 impl WispLandingSide {
     /// It in the folder beside its own, where nothing was built, over its own store.
@@ -559,18 +567,25 @@ export fn landing_judged(built: List<WispLanded>) -> List<MeasureJudged> {
         by: if b.refused == null { b.took } else { null },
         unmatched: if b.refused == null { null } else { "the before built nothing: ${b.refused!}" },
     } for a in afters for b in built.filter(it.side == .Before && it.edit == a.edit).take(1)]
-        .concat(
-            [j for a in afters for b in built.filter(it.side == .Before && it.edit == a.edit).take(1) for j in profile_judged(a.edit, b.done, a.done)],
-        )
+        .concat(profile_rows(built))
+}
+
+/// The profile rows of each edit's after build beside its before build.
+fn profile_rows(built: List<WispLanded>) -> List<MeasureJudged> {
+    [j for a in built.filter(it.side == .After) for b in built.filter(it.side == .Before && it.edit == a.edit).take(1) for j in profile_judged(a.edit, b.done, a.done)]
 }
 
 impl WispLandingMade {
     /// Which two compilers it set beside each other: one on both sides is told, for every row is then noise.
     fn told() -> string {
         let sides = "      before ${self.before.told()}; after ${self.after.told()}"
-        if self.before == self.after { "${sides}: one compiler, so every row is noise" } else { sides }
+        let apart = if self.before == self.after { "${sides}: one compiler, so every row is noise" } else { sides }
+        if self.pooled { "${apart}\n${UNJUDGED}" } else { apart }
     }
 }
+
+/// What a landing over the pool's answers says of the reads its builds could not judge.
+const UNJUDGED: string = "      reads: NOT JUDGED of a question that no edit below works out again. Both sides began with the answers the pool holds, so one that reads too many others there is not seen: only a table begun with nothing refuses it"
 
 /// The table of `built`: an edit a line, each side's time and the most memory it held; then where each edit was
 /// made, since two tables compare only where they edit the same.

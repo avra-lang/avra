@@ -1,0 +1,80 @@
+// A process that names what it worked out after another did, while it waited its turn, keeps the other's beside its own:
+// the core holds the turn until the parent asks for it and names its own in it, and an engine opened after finds both.
+use @std.engine.asks.{EngineAsk}
+use @std.engine.encoding.{Encoded}
+use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion}
+use @std.engine.ran.{code_print}
+use @std.engine.store.{EngineDiskStore, EnginePath, disk_store}
+use @std.io.{env, exists, removed_tree, this_process, write_text}
+use @std.time.{ms, now_ms, sleep}
+
+@Encoded
+type Number = { n: int }
+
+@Encoded
+type Text = { text: string }
+
+/// The word the world holds as this process sees it.
+once fn world() -> Cell<string> { Cell.new("") }
+
+fn asking(query: string) -> EngineAsk { EngineQuestion { query: query, arguments: Number { n: 0 }.saved() }.keyed() }
+
+fn definitions() -> List<EngineDefinition> {
+    [
+        EngineDefinition {
+            query: "word",
+            body_print: code_print("1"),
+            input: true,
+            run: (_e, _arguments) -> Text { text: world().get() }.saved(),
+        },
+        EngineDefinition {
+            query: "length",
+            body_print: code_print("1"),
+            input: false,
+            run: (e, _arguments) -> Number { n: Text.from_saved(e.asked(asking("word")))!.text.length }
+                .saved(),
+        },
+    ]
+}
+
+/// What an engine over `store` answers where the word is `word`, and what it worked out to.
+fn answered(store: EngineDiskStore, word: string) -> string {
+    world().set(word)
+    let e = Engine.opened(store, definitions())
+    "${Number.from_saved(e.asked(asking("length")))!.n}: ${e.worked().join(" ")}"
+}
+
+fn awaited(path: string) { while !exists(path) { sleep(ms(5)) } }
+
+let base = "${env("TMPDIR") ?? "/tmp"}/avra-engine-between-${this_process()}-${now_ms()}"
+let dir = EnginePath("${base}/store")
+let group = avra_cores_group(1)
+let core = avra_cores_fork(group, -1)
+if core == 0 {
+    let store = disk_store(dir)
+    store
+        .in_turn(
+            () -> {
+                let _ = write_text("${base}/held", "")
+                awaited("${base}/asked")
+                // long enough for the parent to read the store and sleep on the turn
+                sleep(ms(300))
+                let _ = answered(store, "kiwi")
+            },
+        )
+    let _ = avra_cores_leave(group, core, 0, 0)
+}
+awaited("${base}/held")
+let store = disk_store(dir)
+let _ = write_text("${base}/asked", "")
+println("worked out beside another: ${answered(store, "fig")}")
+while avra_cores_heard(group, 0) != 0 { let _ = avra_fiber_park_fd(avra_cores_end_fd(group, 0), 0, 50) }
+for word in ["fig", "kiwi"] { println("found after, ${word}: ${answered(disk_store(dir), word)}") }
+let _ = removed_tree(base)
+
+extern fn avra_cores_group(count: int) -> int
+extern fn avra_cores_fork(group: int, serving: int) -> int
+extern fn avra_cores_leave(group: int, core: int, accepted: int, err: int) -> int
+extern fn avra_cores_end_fd(group: int, core: int) -> int
+extern fn avra_cores_heard(group: int, core: int) -> int
+extern fn avra_fiber_park_fd(fd: int, events: int, timeout_ms: int) -> int

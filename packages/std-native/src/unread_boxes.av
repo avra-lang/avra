@@ -1,0 +1,104 @@
+//! A CLOSURE'S BOX NOTHING READS IS NOT MADE. Once the code a closure runs is laid where it was called, and what it caught
+//! is read by the registers it was laid from (closures_known.av), its box is filled and let go and read by nothing. It goes,
+//! and the address of its code with it. What the box held it kept alive, so each value it took a reference to is held here
+//! for as long: from where it was laid in the box to each place the box was let go.
+use @std.ir.{Ins, Reg, dst_of, reads_of, remapped, rt_sig_of}
+
+/// What laying a value in a box does to its count: nothing for a plain word, a reference of the box's own taken, or the one
+/// the fn held handed over.
+enum Laid { Plain, Taken(r: Reg), Given(r: Reg) }
+
+/// A box of this fn's frame: where it is filled last, and the values it holds a reference to.
+type FrameBoxed = { filled: int, holds: List<Reg> = [] }
+
+/// `b` without the boxes of its frame that nothing reads.
+export fn boxes_read(b: Body) -> Body {
+    let unread = unread_boxes(b.ins)
+    if unread.is_empty() { return b }
+    let ins = b.ins.flat_map((i) -> without(i, unread))
+    renumbered(b, ins.filter((i) -> !unread_address(i, ins)))
+}
+
+/// `b` left with `ins` of its own instructions, its registers numbered anew: a body makes each in its turn, none left out.
+fn renumbered(b: Body, ins: List<Ins>) -> Body {
+    let seats = b.seats.length
+    let made = [r!.index for i in ins for r in [dst_of(i)] if r != null]
+    mut now: List<Reg> = [Reg { index: 0 } for _l in b.layouts]
+    for at in 0..seats { now[at] = Reg { index: at } }
+    for at, r in made { now[r] = Reg { index: seats + at } }
+    let gives = b.gives
+    b with { ins: ins.map((i) -> remapped(i, (r) -> now[r.index])), layouts: b.layouts.take(seats).concat([b.layouts[r] for r in made]), gives: if gives == null { null } else { now[gives!.index] } }
+}
+
+/// The boxes of the frame that `ins` fill and let go and do nothing else with, each let go only once it is full.
+fn unread_boxes(ins: List<Ins>) -> Map<int, FrameBoxed> {
+    mut out: Map<int, FrameBoxed> = {}
+    for at, i in ins {
+        if i is .FrameBox(d, _) { out.set(d.index, FrameBoxed { filled: at }) }
+        if out.is_empty() { continue }
+        let filled = filled_by(i)
+        for j, r in reads_of(i) {
+            let box? = out.get(r.index) else { continue }
+            let laid = if j == 0 && filled { laid_by(i) } else { null }
+            if laid != null {
+                out.set(r.index, box with { filled: at, holds: box.holds.concat(held_of(laid!)) })
+            } else if !(i is .Release) {
+                let _ = out.remove(r.index)
+            }
+        }
+    }
+    let early = [r.index for at, i in ins if i is .Release for r in reads_of(i) if out.has(r.index) && at < out.get(r.index)!.filled]
+    out.filter((e) -> !early.contains(e.key))
+}
+
+/// Whether `i` is a row's call that lays a value past those of the box in its first seat.
+fn filled_by(i: Ins) -> bool {
+    match i {
+        .CallRtVoid(callee, _) -> {
+            let host? = rt_sig_of(callee)?.host else { return false }
+            host is .ArrayPush || host is .CtxFramePushed
+        },
+        rest -> false,
+    }
+}
+
+/// What the row's call `i` does to the value it lays in a box; none where only the row itself can say.
+fn laid_by(i: Ins) -> Laid? {
+    match i {
+        .CallRtVoid(callee, args) -> {
+            let sig? = rt_sig_of(callee) else { return null }
+            match sig.takes {
+                .Always(seat) -> Laid.Taken(args[seat]),
+                .Present(_, _) or .Counted(_, _, _) -> null,
+                .Never -> {
+                    let kept = [args[j] for j, k in sig.keeps if k]
+                    if kept.is_empty() { Laid.Plain } else { Laid.Given(kept[0]) }
+                },
+            }
+        },
+        rest -> null,
+    }
+}
+
+fn held_of(l: Laid) -> List<Reg> { match l { .Plain -> [], .Taken(r) or .Given(r) -> [r] } }
+
+/// `i` as it stands without the boxes `unread`: the values one held let go where it was.
+fn without(i: Ins, unread: Map<int, FrameBoxed>) -> List<Ins> {
+    match i {
+        .FrameBox(d, _) -> if unread.has(d.index) { [] } else { [i] },
+        .Release(rs) -> {
+            let left = rs.flat_map((r) -> unread.get(r.index)?.holds ?? [r])
+            if left.is_empty() { [] } else { [Ins.Release(left)] }
+        },
+        .CallRtVoid(_, args) -> {
+            if args.is_empty() || !unread.has(args[0].index) { return [i] }
+            match laid_by(i)! { .Taken(r) -> [Ins.Retain(r)], .Plain or .Given(_) -> [] }
+        },
+        rest -> [i],
+    }
+}
+
+/// Whether `i` takes the address of a fn's code that none of `ins` reads.
+fn unread_address(i: Ins, ins: List<Ins>) -> bool {
+    match i { .FnAddr(d, _) -> !ins.any((x) -> reads_of(x).contains(d)), rest -> false }
+}

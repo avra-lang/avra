@@ -422,7 +422,6 @@ extern const char avra_rt_held_avra_ctx_entry __asm__(AVRA_RT_LABEL(avra_ctx_ent
 extern const char avra_rt_held_avra_ctx_heard __asm__(AVRA_RT_LABEL(avra_ctx_heard));
 extern const char avra_rt_held_avra_ctx_listen __asm__(AVRA_RT_LABEL(avra_ctx_listen));
 extern const char avra_rt_held_avra_ctx_listened __asm__(AVRA_RT_LABEL(avra_ctx_listened));
-extern const char avra_rt_held_avra_ctx_heard_drop __asm__(AVRA_RT_LABEL(avra_ctx_heard_drop));
 extern const char avra_rt_held_avra_ctx_reheard __asm__(AVRA_RT_LABEL(avra_ctx_reheard));
 extern const char avra_rt_held_avra_ctx_holds __asm__(AVRA_RT_LABEL(avra_ctx_holds));
 extern const char avra_rt_held_avra_task_id __asm__(AVRA_RT_LABEL(avra_task_id));
@@ -929,7 +928,6 @@ __attribute__((used)) static const void* const avra_rt_held[] = {
     &avra_rt_held_avra_ctx_heard,
     &avra_rt_held_avra_ctx_listen,
     &avra_rt_held_avra_ctx_listened,
-    &avra_rt_held_avra_ctx_heard_drop,
     &avra_rt_held_avra_ctx_reheard,
     &avra_rt_held_avra_ctx_holds,
     &avra_rt_held_avra_task_id,
@@ -1797,8 +1795,6 @@ _Static_assert(__builtin_types_compatible_p(__typeof__(avra_ctx_listen()), void)
     "avra_ctx_listen: its row answers void, so its C body answers void");
 _Static_assert(__builtin_classify_type(avra_ctx_listened()) == AVRA_RT_POINTER,
     "avra_ctx_listened: its row answers ptr, so its C body answers a pointer");
-_Static_assert(__builtin_types_compatible_p(__typeof__(avra_ctx_heard_drop(AVRA_RT_PTR)), void),
-    "avra_ctx_heard_drop: its row answers void, so its C body answers void");
 _Static_assert(__builtin_types_compatible_p(__typeof__(avra_ctx_reheard(AVRA_RT_PTR)), void),
     "avra_ctx_reheard: its row answers void, so its C body answers void");
 _Static_assert(__builtin_types_compatible_p(__typeof__(avra_ctx_holds(AVRA_RT_PTR)), int64_t),

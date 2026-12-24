@@ -1,0 +1,83 @@
+// Two types of one name declared apart are two types wherever one is asked for the other: an impl of a trait over each,
+// a keyed list whose key is one and whose row's key is the other.
+use @std.test.{all_of, same}
+use tests.prelude_support.{prelude_built}
+
+/// What `main` is refused with, beside `@x/one` and `@x/two`, each declaring its own `Item` and `Id`.
+fn refused_in(main: string) -> string {
+    prelude_built(
+        main,
+        beside: {
+            "@x.one": "export type Item = { wide: int, tall: int }\nexport type Id = int\nexport type Src = { id: Id, label: string }\nexport fn rows() -> List<Src> { [Src { id: 7, label: \"x\" }] }\nexport fn ones() -> List<Item> { [Item { wide: 1, tall: 100 }] }\nexport type Held = { item: Item }\nexport fn held() -> Held { Held { item: Item { wide: 1, tall: 100 } } }\n",
+            "@x.two": "export type Item = { tall: int, wide: int }\nexport type Id = string\n",
+        },
+    )
+        .refused
+        .map(it.voice.said)
+        .join(" / ")
+}
+
+const TAKES: string = "trait Takes<T> { fn sum(t: T) -> int }\ntype Box = { n: int }\n"
+
+spec "two types of one name" {
+    then "a trait filled over each is filled twice, and over one of them twice is refused" {
+        all_of(
+            [
+                same(
+                    refused_in(
+                        "use @x.one.{Item}\nuse @x.two.{Item as Other}\n${TAKES}impl Takes<Item> for Box { fn sum(t: Item) -> int { t.tall } }\nimpl Takes<Other> for Box { fn sum(t: Other) -> int { t.wide } }\nlet n = Box { n: 1 }.n\n",
+                    ),
+                    "",
+                ),
+                same(
+                    refused_in(
+                        "use @x.one.{Item}\n${TAKES}impl Takes<Item> for Box { fn sum(t: Item) -> int { t.tall } }\nimpl Takes<Item> for Box { fn sum(t: Item) -> int { t.wide } }\nlet n = Box { n: 1 }.n\n",
+                    ),
+                    "`Box.sum` is declared twice — this file declares it already; a type's member is one fn for each instance it reaches",
+                ),
+            ],
+        )
+    }
+    then "a bound over each asks for the one its file reads the name as" {
+        same(
+            refused_in(
+                "use @x.one.{Item}\nuse @x.two.{Item as Other}\n${TAKES}fn a<K: Takes<Item>>(k: K, i: Item) -> int { k.sum(i) }\nfn b<K: Takes<Other>>(k: K, o: Other) -> int { k.sum(o) }\n",
+            ),
+            "",
+        )
+    }
+    then "a row's key is not the other's, and each is said by where it is declared" {
+        same(
+            refused_in(
+                "use @x.one.{rows}\nuse @x.two.{Id}\ncomponent row(label: string) { key: Id? = null }\ncomponent box(items: List<row> = []) {}\nlet b = box rows() by it.id { s -> row s.label {} }\n",
+            ),
+            "a keyed list keys each row by `id`, which is `@x.one.Id`, and a `row` row's key is `@x.two.Id`",
+        )
+    }
+    then "a spread gives a field of one to a field of that one alone" {
+        all_of(
+            [
+                same(
+                    refused_in(
+                        "use @x.one.{Item, held}\ntype Made = { item: Item, n: int }\nlet m = Made { ..held(), n: 1 }\nlet w = m.item.wide\n",
+                    ),
+                    "",
+                ),
+                same(
+                    refused_in(
+                        "use @x.one.{held}\nuse @x.two.{Item}\ntype Made = { item: Item, n: int }\nlet m = Made { ..held(), n: 1 }\nlet w = m.item.wide\n",
+                    ),
+                    "this spread is a `Held`, whose `item` is `@x.one.Item`, and the literal makes a `Made`, whose `item` is `@x.two.Item`",
+                ),
+            ],
+        )
+    }
+    then "a list of one gathered into a list of the other is refused" {
+        same(
+            refused_in(
+                "use @x.one.{ones}\nuse @x.two.{Item}\ncomponent board { items: List<Item> = [] }\nlet on = ones().length == 1\nlet b = board {\n    if on { ones() }\n}\n",
+            ),
+            "this is `List<@x.one.Item>`, and `List<@x.two.Item>` is wanted here — the two cannot be one",
+        )
+    }
+}

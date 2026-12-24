@@ -781,6 +781,8 @@ static void site_place(void* site, char* out, size_t room) {
 static void mem_held_said(void);
 #endif
 
+static void live_said(void) { if (g_acc_on || acc_process() == g_acc_pid) avra_say("mem: live %lld bytes at exit\n", (long long)avra_mem_owed()); }
+
 static void acc_report(void) {
     if (acc_process() != g_acc_pid) snprintf(g_say_who, sizeof g_say_who, "core %lld: ", (long long)acc_process());
 #ifdef AVRA_CENSUS
@@ -809,7 +811,7 @@ static void acc_report(void) {
     // holds is credited out (`avra_mem_owed`), so this line is 0 exactly
     // when nothing outstanding would still need freeing — the soundness
     // runner reads this line alone.
-    avra_say("mem: live %lld bytes at exit\n", (long long)avra_mem_owed());
+    live_said();
 #if AVRA_MEASURES_MEMORY
     mem_held_said();
 #endif
@@ -982,6 +984,7 @@ static void acc_settled(void) {
 #endif
     g_acc_pid = acc_process();
     if (g_acc_on) atexit(acc_report);
+    else if (avra_set_mem_told()) { unsetenv(AVRA_SET_MEM_TOLD); atexit(live_said); }
     const char* dump = getenv(AVRA_SET_MEM_DUMP_AT);
     if (g_acc_on && dump && *dump) g_dump_at = (int64_t)avra_number(dump, 10) << 20;
     const char* wide = getenv(AVRA_SET_MEM_WIDE);
@@ -6976,7 +6979,12 @@ static int32_t main_cancelled(void) {
     return 1;
 }
 
+void avra_slots_ended(AvraTaskLocal* own) {
+    for (int i = 0; i < AVRA_TASK_SLOTS; i++) { avra_rc_release(own->slot[i]); own->slot[i] = NULL; }
+}
+
 int32_t avra_main_ended(int32_t code) {
+    avra_slots_ended(&avra_main_local);
     return __builtin_expect(avra_main_asker != 0, 0) ? main_cancelled() : code;
 }
 
@@ -7290,9 +7298,6 @@ void* avra_ctx_listened(void) {
     }
     return heard;
 }
-
-// A recording no cell keeps any longer, let go.
-void avra_ctx_heard_drop(void* heard) { avra_rc_release(heard); }
 
 // An answer reused inside a query body: what it heard is heard again by
 // the query open, which stands on it as it stands on the answer.

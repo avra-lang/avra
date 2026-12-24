@@ -9,10 +9,10 @@ use @std.errors.{Traced}
 use @std.meta.{owns, supply}
 
 extern fn avra_wait_park() -> int
-extern fn avra_wait_gate(gate: ptr, arm: int, member: int)
+extern fn avra_wait_gate(gate: List<int>, arm: int, member: int)
 extern fn avra_wait_sig(sig: int, arm: int, member: int)
-extern fn avra_gate_new() -> ptr
-extern fn avra_gate_claim(gate: ptr) -> int
+extern fn avra_gate_new() -> List<int>
+extern fn avra_gate_claim(gate: List<int>) -> int
 
 /// What a non-parking send found. `Full` says the buffer is at its
 /// bound; `Ended` says the reader has left or the sink was closed.
@@ -110,11 +110,12 @@ export type TrySource<T, E> = {
 
 /// A FIFO ring: `push` writes the next slot in place and `pop`
 /// advances the head, so neither moves the buffer — a queue's head
-/// removal is O(1), never a slice-and-concat copy.
+/// removal is O(1), never a slice-and-concat copy. A slot holds an item
+/// from its push to its pop and nothing outside it: an item that reaches
+/// the ring again would keep both alive for ever.
 ///
-/// `span` is the storage's own length, held beside the list so a push
-/// reads a scalar: a live `get` of the storage would make `set_at`
-/// clone it, which is the copy the ring exists to avoid.
+/// `span` is how many slots the ring turns over: the storage holds that
+/// many, or fewer where it has grown and no push has reached the rest.
 export type Ring<T> = {
     slots: Cell<List<T>>,
     head: Cell<int>,
@@ -136,31 +137,24 @@ impl Ring<T> {
     /// Whether the ring holds nothing.
     fn is_empty() -> bool { self.len.get() == 0 }
 
-    /// Append at the tail. The storage doubles only when it is full,
+    /// Append at the tail. The span doubles only when it is full,
     /// so an unbounded drain stays linear and a bounded one stops
     /// growing at its capacity.
     fn push(v: T) {
-        if self.span.get() == 0 {
-            self.slots.push(v)
-            self.span.set(1)
-            self.len.set(1)
-            return
-        }
         if self.len.get() == self.span.get() {
             self.grow()
         }
-        let span = self.span.get()
-        let at = (self.head.get() + self.len.get()) % span
-        self.slots.set_at(at, v)
+        let at = (self.head.get() + self.len.get()) % self.span.get()
+        if at == self.slots.get().length { self.slots.push(v) } else { self.slots.set_at(at, v) }
         self.len.set(self.len.get() + 1)
     }
 
-    /// Take the head, advancing the cursor. The storage never moves.
+    /// Take the head out of its slot, advancing the cursor. The storage never moves.
     fn pop() -> T? {
         if self.len.get() == 0 {
             return null
         }
-        let v = self.slots.get()[self.head.get()]
+        let v = self.slots.taken_at(self.head.get())
         self.head.set((self.head.get() + 1) % self.span.get())
         self.len.set(self.len.get() - 1)
         v
@@ -174,18 +168,18 @@ impl Ring<T> {
         self.slots.get()[self.head.get()]
     }
 
-    /// Lay the live items from slot zero in a storage twice as wide,
-    /// bounded by `cap`. The slots past `len` are filler a later push
-    /// overwrites; a full storage only grows, so the moves are
-    /// O(log n) many and amortised O(1) per item.
+    /// Twice the span, bounded by `cap`, the live items laid from slot
+    /// zero. Only a full ring grows, so the moves are O(log n) many and
+    /// amortised O(1) per item.
     fn grow() {
         let old = self.span.get()
-        let want = old * 2
-        let next = if self.cap >= 0 && want > self.cap { self.cap } else { want }
-        let grown = [self.slots.get()[(self.head.get() + i % old) % old] for i in 0..next]
-        self.slots.set(grown)
-        self.head.set(0)
-        self.span.set(next)
+        let want = if old == 0 { 1 } else { old * 2 }
+        let head = self.head.get()
+        if head > 0 {
+            self.slots.set([self.slots.get()[(head + i) % old] for i in 0..old])
+            self.head.set(0)
+        }
+        self.span.set(if self.cap > 0 && want > self.cap { self.cap } else { want })
     }
 }
 
@@ -209,8 +203,8 @@ type Ch<T> = {
     pending: Cell<Map<string, Slot<T>>>,
     one: Cell<int>,
     one_val: Ring<Slot<T>>,
-    readers: ptr,
-    writers: ptr,
+    readers: List<int>,
+    writers: List<int>,
     closed: Cell<bool>,
     next_member: Cell<int>,
 }
@@ -576,7 +570,7 @@ fn member_key(m: int) -> string {
     "${m}"
 }
 
-fn wake_all(gate: ptr) {
+fn wake_all(gate: List<int>) {
     mut m = avra_gate_claim(gate)
     while m >= 0 {
         m = avra_gate_claim(gate)

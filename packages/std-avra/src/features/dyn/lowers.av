@@ -1,5 +1,5 @@
 //! DYN'S LOWERING: a `dyn` box holds its type's method table for the trait, then the value itself, and is the one place
-//! that value stands. The table says the code of each method and which type it is; a call reads the code and hands it the
+//! that value stands. The table says which type it is and the code of each method; a call reads the code and hands it the
 //! box, a method that writes its receiver writes the value where the box holds it, and an argument in a box chooses among
 //! members by its table's type.
 use @std.engine.hash.{hash}
@@ -21,6 +21,12 @@ const TABLE_AT: int = 0
 
 /// Where a `dyn` box holds its value, from this cell on.
 const VALUE_AT: int = 1
+
+/// Where a method table says the type it is of: before its methods, so that a method more moves no read of it.
+const TAG_AT: int = 0
+
+/// Where a method table holds the code of the trait's first method.
+const METHODS_AT: int = 1
 
 /// A call one `dyn` argument's own type chooses the member of: the argument's place among those given, and the members.
 type AvraBoxedChoice = { at: int, members: List<AvraTypeMember> }
@@ -85,9 +91,9 @@ export impl AvraLowering {
     /// in every unit and every run.
     fn type_tag(t: SyntaxType) -> int { hash((self.placed(t.head()!) with { args: t.args() }).spelled().bytes()).low }
 
-    /// The static table of `own`'s methods for the trait `of`, over the arguments it is written with: the code a `dyn` box of it calls for
-    /// each method, in the trait's declared order, then `own`'s tag — each code a unit filed once, the table laid out by
-    /// this body.
+    /// The static table of `own`'s methods for the trait `of`, over the arguments it is written with: `own`'s tag, then the code a
+    /// `dyn` box of it calls for each method, in the trait's declared order — each code a unit filed once, the table laid
+    /// out by this body.
     fn method_table(e: int, own: SyntaxType, of: SyntaxType) -> Static? {
         let trait_head? = of.head() else { return null }
         let type_head? = own.head() else {
@@ -100,7 +106,7 @@ export impl AvraLowering {
             name: (self.placed(type_head) with { dispatched: trait_head, on: own.args(), filled: of.args() }).spelled(),
             boxes: [
                 StaticBox
-                    .Slots([Slot.Code(c!) for c in codes].concat([Slot.Int(self.type_tag(own))])),
+                    .Slots([Slot.Int(self.type_tag(own))].concat([Slot.Code(c!) for c in codes])),
             ],
         }
     }
@@ -139,14 +145,23 @@ export impl AvraLowering {
     }
 
     /// The methods the trait `trait_head` declares, in its order: none a static.
-    fn trait_methods(trait_head: SyntaxHead) -> List<string> { self.declared.trait_methods(trait_head) }
+    fn trait_methods(trait_head: SyntaxHead) -> List<string> { (self.laying.reads.methods)(trait_head) ?? self.declared.trait_methods(trait_head) }
 
-    /// What the method `name` of a `dyn` value of the type `t` reaches: the place its trait declares it at.
+    /// Where the method `name` stands among those the trait `trait_head` declares: one name's answer, so a method written
+    /// after it moves no call of it.
+    fn method_place(trait_head: SyntaxHead, name: string) -> int? {
+        let kept = (self.laying.reads.method)(trait_head, name)
+        if kept != null { return kept!.at }
+        self.declared.trait_methods(trait_head).find_index(it == name)
+    }
+
+    /// What the method `name` of a `dyn` value of the type `t` reaches: its trait's method of that name.
     fn dispatch_callee(t: SyntaxType, name: string) -> AvraResolved {
         let trait_head? = t.args().first()?.head() else { return AvraResolved { on: .Value, callee: .Err(unlaid(t)) } }
-        let at = self.trait_methods(trait_head).index_of(name)
-        if at < 0 { return AvraResolved { on: .Value, callee: .Err(self.uncallable(t, name)) } }
-        AvraResolved { on: .Value, callee: .Ok(.Dispatched(trait_head, at)) }
+        if !self.declared.declared_named(trait_head, name).any(!it.on_type) {
+            return AvraResolved { on: .Value, callee: .Err(self.uncallable(t, name)) }
+        }
+        AvraResolved { on: .Value, callee: .Ok(.Dispatched(trait_head, name)) }
     }
 
     /// The method table the `dyn` box `box` holds.
@@ -175,7 +190,7 @@ export impl AvraLowering {
         let takes = choice.members
             .map((m) -> avra_seats(m.scheme.ty)[self.seats_of_args(given, m.scheme.seats.drop(1))[choice.at] + 1])
         let methods? = self.table_of(e, xs[choice.at]) else { return null }
-        let tag? = self.slot(e, methods, self.trait_methods(trait_head).length, Layout.Word) else { return null }
+        let tag? = self.slot(e, methods, TAG_AT, Layout.Word) else { return null }
         self
             .switched(
                 tag,
@@ -218,11 +233,12 @@ export impl AvraLowering {
         null
     }
 
-    /// The method at `at` of the trait the `dyn` box `me` holds a table for, called at `e` with `xs`, answering in
-    /// layout `l`: the code the table names there, handed the box first.
-    fn dispatched(e: int, me: Reg, at: int, xs: List<Reg>, l: Layout) -> Reg? {
+    /// The method `name` of the trait `trait_head` the `dyn` box `me` holds a table for, called at `e` with `xs`,
+    /// answering in layout `l`: the code the table names at the method's place, handed the box first.
+    fn dispatched(e: int, me: Reg, trait_head: SyntaxHead, name: string, xs: List<Reg>, l: Layout) -> Reg? {
+        let at? = self.method_place(trait_head, name) else { return self.refuse(e, unresolved()) }
         let methods? = self.table_of(e, me) else { return null }
-        let code? = self.slot(e, methods, at, Layout.Word) else { return null }
+        let code? = self.slot(e, methods, METHODS_AT + at, Layout.Word) else { return null }
         let v = self.minted(l, (r) -> Ins.CallPtr(r, code, [me].concat(xs)))
         tested_value(self, e, v)
     }

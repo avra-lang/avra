@@ -388,7 +388,7 @@ export type AvraLowering = {
     /// The list a literal is filling, while its elements are lowered.
     listing: AvraListing? = null,
     /// The list a `collect` block, or an instance's one list, gathers what its statements leave into.
-    gathering: AvraGathering? = null,
+    gathering: List<AvraGathering> = [],
     /// Inside a map literal, the map being filled.
     mapping: AvraMapping? = null,
     /// Inside a list comprehension, its parts still to lower and its element.
@@ -1040,8 +1040,7 @@ impl AvraLowering {
     /// carries on success — a value that does not fail, or the very `Result` the seat carries.
     fn lifts(own: SyntaxType, t: SyntaxType) -> bool {
         if t.head() != RESULT_HEAD || own.is_param() { return false }
-        own.head() != RESULT_HEAD ||
-            own.spelled() != t.spelled() && own.spelled() == t.args().first()?.spelled()
+        own.head() != RESULT_HEAD || own != t && own == t.args().first()
     }
 
     /// `v`, a value of `own`, as the ok value of the `Result` seat `t`.
@@ -2618,7 +2617,7 @@ export fn frame_scan(
                     if d != null {
                         if state_of.has(d!) {
                             let s = state_of.get(d!)!
-                            if !states.any((q) -> q.spelled() == s.spelled()) { states.push(s) }
+                            if !states.any(it.same(s)) { states.push(s) }
                         } else if locals.has(d!) && (d! < from || d! > n) {
                             unnamed = true
                         }
@@ -2634,7 +2633,7 @@ export fn frame_scan(
                     if !cells.any((q) -> q.index == box.index) { cells.push(box) }
                 } else if state_of.has(d!) {
                     let s = state_of.get(d!)!
-                    if !states.any((q) -> q.spelled() == s.spelled()) { states.push(s) }
+                    if !states.any(it.same(s)) { states.push(s) }
                 } else if locals.has(d!) || settled {
                     unnamed = true
                 }
@@ -2667,7 +2666,7 @@ export fn frame_scan(
                             unnamed = true
                             continue
                         }
-                        if !callees.any((q) -> q.spelled() == followed!.spelled()) { callees.push(followed!) }
+                        if !callees.any(it.same(followed!)) { callees.push(followed!) }
                     },
                     .Row(_) or .Closure or .Dispatched(_, _) or .Chosen(_) -> { unnamed = true },
                 }
@@ -3239,7 +3238,7 @@ impl AvraLowering {
     /// A body of its own beside this one: every table empty, no instance, the rest — the file, the program — shared.
     fn fresh() -> AvraLowering {
         let none: Map<int, Reg> = {}
-        self with { layouts: list_cell(), ins: list_cell(), spans: list_cell(), refused: list_cell(), untold: list_cell(), asked: list_cell(), hosted: list_cell(), laid_statics: list_cell(), relocations: list_cell(), forced: list_cell(), probes: list_cell(), bound: Cell.new(none), cells: Cell.new(none), shared: Cell.new(none), reaching: Cell.new({}), lending: [], written_seats: Cell.new({}), attempted: Cell.new({}), absences: Cell.new({}), frames: list_cell(), loops: Cell.new(0), repeated: 0, row_key: null, row_key_taken: Cell.new(false), instance: null, cleaning: null, answer: null, exits: null, answering: null, tasking: null, sinking: null, collecting: null, gathering: null, path_reads: null, seats_kept: [], caught_here: [], roots: null }
+        self with { layouts: list_cell(), ins: list_cell(), spans: list_cell(), refused: list_cell(), untold: list_cell(), asked: list_cell(), hosted: list_cell(), laid_statics: list_cell(), relocations: list_cell(), forced: list_cell(), probes: list_cell(), bound: Cell.new(none), cells: Cell.new(none), shared: Cell.new(none), reaching: Cell.new({}), lending: [], written_seats: Cell.new({}), attempted: Cell.new({}), absences: Cell.new({}), frames: list_cell(), loops: Cell.new(0), repeated: 0, row_key: null, row_key_taken: Cell.new(false), instance: null, cleaning: null, answer: null, exits: null, answering: null, tasking: null, sinking: null, collecting: null, gathering: [], path_reads: null, seats_kept: [], caught_here: [], roots: null }
     }
 
     /// Each binding `names` holds, its lowering reached.
@@ -3534,16 +3533,10 @@ impl AvraLowering {
         let here = self.part(a, 1)
         let there = self.part(b, 1)
         if counted == 0 { return self.minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Eq, here, there)) }
-        let bits = self.word(counted)
-        let shifted = self.minted(Layout.Word, (r) -> Ins.Bin(r, Operation.Shr, bits, tag))
-        let one = self.word(1)
-        let bit = self.minted(Layout.Word, (r) -> Ins.Bin(r, Operation.BitAnd, shifted, one))
-        let none = self.word(0)
-        let boxed = self.minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Ne, bit, none))
         self
             .chosen(
                 Layout.Truth,
-                boxed,
+                self.carries_box(tag, counted),
                 (c) -> c.row_same("avra_shape_same", c.boxed_payload(a), c.boxed_payload(b)),
                 (c) -> c.minted(Layout.Truth, (r) -> Ins.Bin(r, Operation.Eq, here, there)),
             )
@@ -4570,7 +4563,7 @@ impl AvraLowering {
                 let all? = self.member_seated_all(e, r, name, xs) else { return null }
                 self.row_verb(e, row, [r.me].concat(all.xs), l)
             },
-            .Dispatched(trait_head, at) -> {
+            .Dispatched(trait_head, method) -> {
                 let all? = self.member_seated_all(e, r, name, xs, dispatched: trait_head) else { return null }
                 self
                     .handing(
@@ -4579,8 +4572,8 @@ impl AvraLowering {
                         all.writes(r.writes),
                         l,
                         (w) -> if self.trait_placed(trait_head) {
-                            placed_entered(self, e, r.me, (c) -> c.dispatched(e, r.me, at, all.xs, w))
-                        } else { self.dispatched(e, r.me, at, all.xs, w) },
+                            placed_entered(self, e, r.me, (c) -> c.dispatched(e, r.me, trait_head, method, all.xs, w))
+                        } else { self.dispatched(e, r.me, trait_head, method, all.xs, w) },
                         (i) -> self.argument_place(r, all.placed.index_of(i)),
                     )
             },
@@ -4934,7 +4927,7 @@ impl AvraLowering {
             let reached = (self.structural)(c)
             if reached.unnamed { unnamed = true }
             for s in reached.states {
-                if !states.any((q) -> q.spelled() == s.spelled()) { states.push(s) }
+                if !states.any(it.same(s)) { states.push(s) }
             }
         }
         AvraFrameReads { states: states, unnamed: unnamed }
@@ -4962,7 +4955,7 @@ impl AvraLowering {
     /// The kept box of the module state `s`, reusing the one this piece already holds where it names it.
     fn state_box_named(e: int, s: AvraSymbol) -> Reg? {
         for d, named in self.state_of {
-            if named.spelled() == s.spelled() { return self.state_shared(e, d) }
+            if named.same(s) { return self.state_shared(e, d) }
         }
         self.kept_answer(e, state_kept(s), s, SHARED)
     }
@@ -6123,7 +6116,7 @@ export type AvraMapping = { map: Reg, keys: MapKeys, value: Layout, held: Syntax
 /// A list being filled: its register, and the layout of its elements.
 export type AvraListing = { list: Reg, element: Layout }
 
-/// What a `collect` block, or an instance's one list, gathers into: its list, the layout of what it holds, the type
+/// What a `collect` block, or one of an instance's lists, gathers into: its list, the layout of what it holds, the type
 /// each value fills, and the nodes whose values it holds.
 export type AvraGathering = { list: Reg, element: Layout, wanted: SyntaxType, leaves: Map<int, bool> = {} }
 

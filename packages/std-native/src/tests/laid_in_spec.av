@@ -1,6 +1,6 @@
 // A small fn called in a loop is laid into it: its instructions stand where the call stood, its parameters are the
 // caller's registers, and what it answers is read by its own.
-use @std.ir.{Ins, Layout, Reg, dst_of}
+use @std.ir.{BoxKind, Ins, Layout, Reg, dst_of}
 use @std.test.{same}
 use laid_in.{loops_laid_in}
 use native.{Body, Lowered}
@@ -164,5 +164,154 @@ spec "a call is left as written" {
     then "of a fn inside itself" {
         let round = small("g", [call(1, "g", 0), Ins.RetVal(r(1))])
         same(told(laid(turned([call(2, "g", 0)]), [round])), "g(0)")
+    }
+}
+
+/// A closure's code: its box, and the word it is called with.
+fn code(name: string, ins: List<Ins>) -> Body {
+    Body { name: name, gives: null, ins: ins, layouts: [CLOSURE, Layout.Word, Layout.Word, Layout.Word], seats: [CLOSURE, Layout.Word], answer: Layout.Word }
+}
+
+const CLOSURE: Layout = Layout.Boxed(BoxKind.Closure)
+
+/// A fn handed a closure and a word, calling the one on the other: `apply(f, x)`.
+fn applying(ins: List<Ins>) -> Body {
+    Body { name: "apply", gives: null, ins: ins, layouts: [CLOSURE, Layout.Word, Layout.Word, Layout.Word, Layout.Word], seats: [CLOSURE, Layout.Word], answer: Layout.Word }
+}
+
+const APPLY: List<Ins> = [
+    Ins.ConstInt(Reg { index: 2 }, 0),
+    Ins.CallRt(Reg { index: 3 }, "avra_slot_get", [Reg { index: 0 }, Reg { index: 2 }]),
+    Ins.CallPtr(Reg { index: 4 }, Reg { index: 3 }, [Reg { index: 0 }, Reg { index: 1 }]),
+    Ins.RetVal(Reg { index: 4 }),
+]
+
+fn push(box: int, v: int) -> Ins { Ins.CallRtVoid("avra_array_push", [r(box), r(v)]) }
+
+/// A fn of one word that lays the closure of `lambda` in its frame, that word caught past its code, then `more`.
+fn making(more: List<Ins>) -> Body {
+    let made = [Ins.FnAddr(r(1), "lambda"), Ins.FrameBox(r(2), 2), push(2, 1), push(2, 0)]
+    small("f", made.concat(more)) with { layouts: [Layout.Word, Layout.Word, CLOSURE, Layout.Word, Layout.Word, Layout.Word] }
+}
+
+/// The calls left in `b`, by name or through a register, and the slots it reads.
+fn reached(b: Body) -> string {
+    [w for i in b.ins for w in match i {
+        .Call(_, name, _) -> [name],
+        .CallPtr(_, _, _) -> ["through its box"],
+        .CallRt(_, callee, _) -> [callee],
+        .Un(_, _, a) -> ["!${a.index}"],
+        rest -> [],
+    }]
+        .join(", ")
+}
+
+spec "a closure handed to a small fn" {
+    let apply = applying(APPLY)
+    let handed = [Ins.Call(r(3), "apply", [r(2), r(0)]), Ins.RetVal(r(3))]
+    let lambda = code("lambda", [Ins.Un(r(2), .Not, r(1)), Ins.RetVal(r(2))])
+    then "has its code laid where the small fn called it, in a loop or out of one" {
+        same(reached(laid(making(handed), [apply, lambda])), "!0")
+    }
+    then "is called by its name where its code is not small" { same(reached(laid(making(handed), [apply])), "lambda") }
+    then "gives what it caught by the register it was laid from" {
+        let caught = code(
+            "lambda",
+            [
+                Ins.ConstInt(r(2), 1),
+                Ins.CallRt(r(3), "avra_slot_get", [r(0), r(2)]),
+                Ins.RetVal(r(3)),
+            ],
+        )
+        let f = laid(
+            making([handed[0], Ins.Un(r(4), .Not, r(3)), Ins.RetVal(r(4))]),
+            [apply, caught],
+        )
+        same(reached(f), "!0")
+    }
+    then "is known where that fn hands it to another" {
+        let on = applying([Ins.Call(r(2), "apply", [r(0), r(1)]), Ins.RetVal(r(2))]) with { name: "on" }
+        same(
+            reached(
+                laid(
+                    making([Ins.Call(r(3), "on", [r(2), r(0)]), Ins.RetVal(r(3))]),
+                    [on, apply, lambda],
+                ),
+            ),
+            "!0",
+        )
+    }
+    then "is called by its name where that fn hands it to itself" {
+        let round = applying(
+            APPLY.take(3).concat([Ins.Call(r(3), "apply", [r(0), r(1)]), Ins.RetVal(r(4))]),
+        )
+        same(reached(laid(making(handed), [round, lambda])), "!0, apply")
+    }
+    then "leaves that fn called as written once a slot of it was written past its making" {
+        let set = Ins.CallRtVoid("avra_slot_set", [r(2), r(0), r(1)])
+        same(reached(laid(making([set].concat(handed)), [apply, lambda])), "apply")
+    }
+    then "leaves that fn called as written where it was laid by another" {
+        let given = small(
+            "f",
+            [Ins.Call(r(3), "apply", [r(2), r(0)]), Ins.LoopStart, Ins.LoopEnd, Ins.RetVal(r(3))],
+        ) with { layouts: [CLOSURE, Layout.Word, Layout.Word, Layout.Word] }
+        same(reached(laid(given, [apply, lambda])), "apply")
+    }
+}
+
+/// What `b` makes of a closure, and each reference it takes and gives back.
+fn kept(b: Body) -> string {
+    [w for i in b.ins for w in match i {
+        .FrameBox(_, _) -> ["box"],
+        .FnAddr(_, _) -> ["address"],
+        .Retain(v) -> ["+${v.index}"],
+        .Release(vs) -> ["-${v.index}" for v in vs],
+        rest -> [],
+    }]
+        .join(", ")
+}
+
+spec "the box of a closure whose code is laid" {
+    let apply = applying(APPLY)
+    let handed = Ins.Call(r(3), "apply", [r(2), r(0)])
+    let lambda = code("lambda", [Ins.Un(r(2), .Not, r(1)), Ins.RetVal(r(2))])
+    let ending = [handed, Ins.Release([r(2)]), Ins.RetVal(r(3))]
+    let caught = (row: string) -> small(
+        "f",
+        [
+            Ins.FnAddr(r(1), "lambda"),
+            Ins.FrameBox(r(2), 2),
+            push(2, 1),
+            Ins.CallRtVoid(row, [r(2), r(0)]),
+        ]
+            .concat(ending),
+    ) with { layouts: [Layout.Boxed(BoxKind.List), Layout.Word, CLOSURE, Layout.Word] }
+    then "is not made, nor the address of the code taken" { same(kept(laid(making(ending), [apply, lambda])), "") }
+    then "leaves each register made in its turn, and what read one reads it still" {
+        let f = laid(making([handed, Ins.Un(r(4), .Not, r(3)), Ins.RetVal(r(4))]), [apply, lambda])
+        let made = [d!.index for i in f.ins for d in [dst_of(i)] if d != null]
+        same(
+            "${told(f)} ${made == [1 + k for k in 0..made.length]} ${f.layouts.length == made.length + 1}",
+            "2 = !0, 3 = !2 true true",
+        )
+    }
+    then "stands where the code is called by its name" { same(kept(laid(making(ending), [apply])), "address, box, -2") }
+    then "stands where it is handed on past that" {
+        same(
+            kept(
+                laid(
+                    making([handed, Ins.Call(r(4), "h", [r(2)])].concat(ending.drop(1))),
+                    [apply, lambda],
+                ),
+            ),
+            "address, box, -2",
+        )
+    }
+    then "gives back what it took a reference of where the box was let go" {
+        same(kept(laid(caught("avra_array_push_owned"), [apply, lambda])), "+0, -0")
+    }
+    then "gives back what was handed over to it there too" {
+        same(kept(laid(caught("avra_array_push_moved"), [apply, lambda])), "-0")
     }
 }
