@@ -1,0 +1,64 @@
+// A `match` over a union takes each of its members: one no arm takes is refused, as an enum's variant is.
+use @std.test.{all_of, same}
+use tests.prelude_support.{prelude_built}
+use types.{mistyped_in}
+
+/// What a check says of `text`, then what a build does.
+fn both(text: string) -> string { "${mistyped_in(text).map(it.voice.said).join(", ")} | ${prelude_built(text).refused.map(it.voice.said).join(", ")}" }
+
+/// What both say of a `match` that leaves out `witness`.
+fn missed(witness: string) -> string { "`match` misses `${witness}` | `match` misses `${witness}`" }
+
+/// A fn matching `x` of the type `t` by `arms`, declared beside `more`.
+fn matched(t: string, arms: string, more: string = "") -> string { both("${more}fn s(x: ${t}) -> string { match x { ${arms} } }") }
+
+/// Two failures, and a fn failing with either.
+const FAILS: string = "enum A { A }\nenum B { B }\nfn either(k: int) -> Result<int, A or B> {\n    if k == 0 { fail A.A }\n    if k == 1 { fail B.B }\n    k\n}\n"
+
+spec "a `match` over a union" {
+    then "that leaves out a member is refused, and names it" {
+        all_of(
+            [
+                same(matched("int or string", ".int(_) -> \"int\""), missed(".string(_)")),
+                same(matched("int or string or bool", ".int(_) -> \"int\", .bool(_) -> \"b\""), missed(".string(_)")),
+                same(matched("P or Q", ".P(_) -> \"p\"", "type P = { n: int }\ntype Q = { m: int }\n"), missed(".Q(_)")),
+                same(matched("int or List<int>", ".int(_) -> \"int\""), missed(".List(_)")),
+            ],
+        )
+    }
+    then "behind a name, or held in an enum, is refused so" {
+        all_of(
+            [
+                same(matched("U", ".int(_) -> \"int\"", "type U = int or string\n"), missed(".string(_)")),
+                same(matched("H", ".held(.int(_)) -> \"int\", .empty -> \"none\"", "enum H { held(int or string), empty }\n"), missed(".held(.string(_))")),
+            ],
+        )
+    }
+    then "under a guard or a literal takes no whole member" {
+        all_of(
+            [
+                same(matched("int or string", ".int(n) if n > 1 -> \"int\", .string(_) -> \"s\""), missed(".int(_)")),
+                same(matched("int or string", ".int(1) -> \"one\", .string(_) -> \"s\""), missed(".int(_)")),
+            ],
+        )
+    }
+    then "that takes each member, or the rest at once, is lawful" {
+        all_of(
+            [
+                same(matched("int or string", ".int(_) -> \"int\", .string(s) -> s"), " | "),
+                same(matched("int or string", ".int(_) -> \"int\", _ -> \"rest\""), " | "),
+                same(matched("int or string", ".int(1) -> \"one\", .int(_) -> \"int\", .string(_) -> \"s\""), " | "),
+                same(matched("A or B", ".A -> \"a\", .B -> \"b\"", "enum A { A }\nenum B { B }\n"), " | "),
+            ],
+        )
+    }
+    then "with an arm under one that takes its member is told so" {
+        same(matched("int or string", ".int(_) -> \"int\", .string(_) -> \"s\", _ -> \"rest\""), "this arm is never reached | this arm is never reached")
+    }
+}
+
+spec "a `catch`'s arms over a union of failures" {
+    then "may leave a member, which the fn fails with" {
+        same(both("${FAILS}fn f(k: int) -> Result<int, B> {\n    let v = either(k) catch { .A -> 1 }\n    v\n}\nf(1) catch -1"), " | ")
+    }
+}

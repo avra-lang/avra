@@ -69,7 +69,7 @@ export fn shape(kind: Kind) -> SavedShape? {
 }
 
 /// A declared type's shape at `args`: its own, or the shape a named type stands over. A generic one takes a shape per
-/// parameter it writes.
+/// parameter it holds (`params_held`).
 fn named_shape(type_name: string, args: List<Kind>) -> SavedShape? {
     let t = type_named(type_name)
     let over? = t?.shape_over() else { return declared_shape(type_name, t, args) }
@@ -82,7 +82,42 @@ fn declared_shape(type_name: string, t: MetaType?, args: List<Kind>) -> SavedSha
     let params = t?.params ?? []
     if params.is_empty() { return SavedShape.Declared(type_name, []) }
     if params.length != args.length { return null }
-    SavedShape.Declared(type_name, [shape(a)? for a in args])
+    let held = params_held(t!)
+    SavedShape.Declared(type_name, [shape(args[i])? for i, p in params if held.contains(p)])
+}
+
+/// A parameter of a declared type.
+type SavedParam = { of: string, name: string }
+
+/// The parameters of `t` a value of it holds a value of: its write and read take what writes and reads each of these, and
+/// nothing for one no field holds, as an id's, which says only what it names.
+fn params_held(t: MetaType) -> List<string> { t.params.filter((p) -> fields_hold(t, SavedParam { of: t.name, name: p }, [])) }
+
+/// Whether a field of `t` holds a value of its parameter `p`; one met again `inside` itself holds no more than the rest.
+fn fields_hold(t: MetaType, p: SavedParam, inside: List<SavedParam>) -> bool {
+    if inside.contains(p) { return false }
+    t
+        .fields
+        .concat(t.variants.flat_map(it.fields))
+        .any((f) -> kind_holds(f.kind, p.name, inside.concat([p])))
+}
+
+/// Whether a value of `kind` holds one of the parameter `p`.
+fn kind_holds(kind: Kind, p: string, inside: List<SavedParam>) -> bool {
+    match kind {
+        .Var(q) -> q == p,
+        .List(of) or .Opt(of) -> kind_holds(of, p, inside),
+        .Map(a, b) or .Result(a, b) -> kind_holds(a, p, inside) || kind_holds(b, p, inside),
+        .Named(type_name, args) -> {
+            let t? = type_named(type_name) else { return false }
+            (0..args.length)
+                .any(
+                    (i) -> kind_holds(args[i], p, inside) &&
+                        fields_hold(t, SavedParam { of: type_name, name: t.params[i] }, inside),
+                )
+        },
+        rest -> false,
+    }
 }
 
 /// The name of the lambda a generic type's `written` takes for parameter `p`.
@@ -185,15 +220,15 @@ impl SavedShape {
 /// A type's write and read, taking what writes and reads each parameter; a type over none is also saved and read
 /// whole, and each field read alone.
 fn methods(t: MetaType) -> Decls {
-    let params = t.params
+    let params = params_held(t)
     let kept = quote {
         fn written(w: EngineWriter, ..${params.map(writer_seat)}) { ${written_body(t)} }
 
-        static fn viewed_as(v: EngineView, ..${params.flat_map(reader_seats)}) -> Result<${spelled(t, params)}, EngineBroken> {
-            ${read_body(t, params)}
+        static fn viewed_as(v: EngineView, ..${params.flat_map(reader_seats)}) -> Result<${spelled(t, t.params)}, EngineBroken> {
+            ${read_body(t)}
         }
     }
-    if !params.is_empty() { return kept }
+    if !t.params.is_empty() { return kept }
     let readers = [quote {
         static fn ${"${f.name}_in"}(v: EngineView) -> Result<${f.ty}, EngineBroken> { ${field_read(f, at)} }
 
@@ -253,14 +288,14 @@ fn variant_written(v: Variant, tag: int) -> Arms {
 }
 
 /// A record reads each field from its slot; an enum reads its tag, then its variant's payload from the slots after.
-fn read_body(t: MetaType, params: List<string>) -> Stmts {
+fn read_body(t: MetaType) -> Stmts {
     if t.variants.is_empty() {
         let inits = [quote { R { ${f.name}: ${field_read(f, at)} } } for at, f in t.fields]
         return statement(quote { ${t} { ..${inits} } })
     }
     let arms: List<Arms> = [variant_read(t, v, tag) for tag, v in t.variants]
     quote {
-        let read: ${spelled(t, params)} = match v.header()? {
+        let read: ${spelled(t, t.params)} = match v.header()? {
             ${arms}
             rest -> { fail EngineBroken { at: v.at } }
         }

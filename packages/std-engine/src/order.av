@@ -10,7 +10,6 @@
 //! before it in the order asked first. One trusted and told of after is a defect, spoken by name.
 //! What it looks at may cost no more than one part in `WALK_SHARE` of what the walk would here: past that it gives up, and the
 //! walk says all.
-use @std.engine.encoding.{Encoded}
 use @std.engine.engine.{Engine, EngineDefinition}
 use @std.engine.hash.{EngineHash}
 
@@ -75,13 +74,6 @@ export type EnginePending = {
     inquiring: Cell<bool> = Cell.new(false),
 }
 
-/// The question known as `key`, asked from outside every question, by a run at revision `at` last.
-@Encoded
-export type EngineComeTo = { key: EngineHash, at: int }
-
-/// Each of `roots`, by when it was last asked.
-export fn come_to(roots: Map<EngineHash, int>) -> List<EngineComeTo> { [EngineComeTo { key: k, at: at } for k, at in roots] }
-
 /// `place`, owed or set aside at the turn `turn`.
 type EngineAside = { place: int, turn: int }
 
@@ -95,6 +87,14 @@ fn taken(from: Cell<Map<int, Cell<List<EngineAside>>>>, place: int) -> List<Engi
 
 /// What is `owed` of what a place rests on, and every place `seen` for that, itself among them, where the `whole` of it was.
 type EngineUnder = { owed: List<int>, seen: List<int>, whole: bool }
+
+/// What is owed `under` a place asked, of a turn no earlier than `least`.
+type EngineSought = { least: int, under: EngineUnder }
+
+impl EngineSought {
+    /// Whether nothing at all is.
+    fn clear() -> bool { self.under.whole && self.under.owed.is_empty() }
+}
 
 /// `to`, of the reads of a place, were looked at, each known to stand but the `undecided`, in order; and the one found that is
 /// asked before.
@@ -356,7 +356,7 @@ impl EngineGraph {
     fn inputs_owed(keys: List<EngineHash>) {
         if self.owed.given_up.get() { return }
         // what is asked after may not be what was: none waits for it, and what rests on them is found anew
-        for under in self.owed.aside.get().keys() { self.owed_again(self.owed.aside_taken(under).map(it.place)) }
+        self.none_aside()
         if self.owed.deciding() && !self.owed.open.get().is_empty() { return self.told_at_once([p! for k in keys for p in [self.place_of(k)] if p != null]) }
         self.owed.none_trusted()
         for k in keys {
@@ -469,27 +469,6 @@ impl EngineGraph {
         if self.owed.decides.get() { let _ = self.told_above(owing) }
     }
 
-    /// What was asked from outside every question, in order: by this run, at `revision`, then by those before it and not by it.
-    /// One no run asked for `ROOT_REVISIONS` is no root any more, and one
-    /// asked again is said anew only once half of that went by.
-    fn roots(revision: int) -> Map<EngineHash, int> {
-        let now = self.owed.outside.get()
-        let before = self.owed.outside_before.get()
-        mut roots: Map<EngineHash, int> = {}
-        for k in now.keys() {
-            let last = before.get(k) ?? revision - ROOT_REVISIONS
-            roots.set(k, if last + ROOT_REVISIONS / 2 > revision { last } else { revision })
-        }
-        for k, at in before { if !now.has(k) && at + ROOT_REVISIONS > revision { roots.set(k, at) } }
-        roots
-    }
-
-    /// Those of them the frontier taken up does not say as they are.
-    fn roots_moved(revision: int) -> List<EngineComeTo> {
-        let before = self.owed.outside_before.get()
-        come_to(self.roots(revision).filter((r) -> before.get(r.key) != r.value))
-    }
-
     /// Every place told of and not answered for, and each being worked out.
     fn owing() -> List<int> {
         self
@@ -567,6 +546,9 @@ impl EngineGraph {
 
     /// `place` set aside till one whose turn is `turn`, and what waits for `place` with it, for as long: all that rests on them noted.
     fn waits_till(place: int, turn: int) { for p in self.owed.with_aside(place) { self.noted_over(p, turn) } }
+
+    /// Each place set aside has its turn again, and waits for no other.
+    fn none_aside() { for under in self.owed.aside.get().keys() { self.owed_again(self.owed.aside_taken(under).map(it.place)) } }
 
     /// Each place that rests on `place`, set aside till one whose turn is `turn`, noted, up to that turn: past it, that one was
     /// asked.
@@ -703,11 +685,18 @@ impl EngineGraph {
         EngineUnder { owed: found, seen: open, whole: true }
     }
 
-    /// Whether `place` may rest on the owed `p`, the first in the order of all that is.
-    fn may_rest_on(place: int, p: int) -> bool {
+    /// Whether `place` may rest on the owed `p`. Looked for once, `sought`, for all that is owed while no more comes to be; and
+    /// for each alone where that is too much to look under.
+    fn may_rest_on(place: int, p: int, sought: Cell<EngineSought?>) -> bool {
         let known = self.owed.clear_of.get().get(p) ?? Cell.new({})
         if known.get().has(place) { return false }
-        let under = self.owed_under(place, self.turn_of(p), known.get())
+        let turn = self.turn_of(p)
+        // one set aside is owed too, and its turn may be before all that is asked now
+        let least = [turn, self.owed.least_aside.get()].min()!
+        if (sought.get()?.least ?? MOST_TURN) > least { sought.set(EngineSought { least: least, under: self.owed_under(place, least) }) }
+        let all = sought.get()!.under
+        if all.whole { return all.owed.contains(p) }
+        let under = self.owed_under(place, turn, known.get())
         if !under.whole || under.owed.contains(p) { return true }
         // `p` asked of itself says nothing for what reads it
         for s in under.seen { if s != p { known.put(s, true) } }
@@ -717,14 +706,21 @@ impl EngineGraph {
 
     /// The owed `p`, that nothing is sure to ask where `place` is asked, and each set aside for what it would ask: in doubt where
     /// `place` may rest on it. Answers those it does not rest on.
-    fn parted(place: int, p: int) -> List<int> {
+    fn parted(place: int, p: int, sought: Cell<EngineSought?>) -> List<int> {
         mut open = [p]
         mut elsewhere: List<int> = []
+        mut doubted = false
         while !open.is_empty() {
             let o = open.pop()
             for a in self.owed.aside_taken(o) { if self.owed.waiting.has(a.place) { open.push(a.place) } }
-            if self.may_rest_on(place, o) { self.left_in_doubt(o) } else { elsewhere.push(o) }
+            if self.may_rest_on(place, o, sought) {
+                self.left_in_doubt(o)
+                doubted = true
+                sought.set(null)
+            } else { elsewhere.push(o) }
         }
+        // what read one in doubt is owed now, and may have its turn before all that was looked for since
+        if doubted { sought.set(null) }
         elsewhere
     }
 
@@ -798,21 +794,12 @@ const LOOKS_LEAST: int = 75000
 /// How many reads are looked at for what an asked place rests on, before it is taken to rest on anything.
 const READS_MOST: int = 300
 
-/// For how many revisions a question is a root after a run last asked it from outside: a build here goes on by two or three.
-const ROOT_REVISIONS: int = 100
-
 /// After every place in the order.
 const MOST_TURN: int = 1 << 60
 
 impl Engine {
     /// The walk decides in this engine, and in what it takes up, whatever `ORDER_DECIDES` says.
     fn by_the_walk() { self.graph.get().owed.decides.set(false) }
-
-    /// The question known as `key` asked, or asked whether it stands, from outside every question: noted.
-    fn outside_noted(key: EngineHash) { if self.asked_outside() { self.graph.get().owed.outside.put(key, true) } }
-
-    /// Whether no question is being worked out: who asks now is the program itself.
-    fn asked_outside() -> bool { self.frames.get().last()?.asking == null && !self.frames.get().any(it.asking != null) }
 
     /// Whether the order alone says `place` stands: what is owed at or before it asked, each where asking `place` is sure to,
     /// and nothing it rests on left in doubt.
@@ -859,6 +846,7 @@ impl Engine {
         let graph = self.graph.get()
         let owed = graph.owed
         mut elsewhere: List<int> = []
+        let sought: Cell<EngineSought?> = Cell.new(null)
         while true {
             let p? = graph.next_owed(graph.turn_of(place)) else { break }
             if !graph.looked(1) { break }
@@ -870,19 +858,26 @@ impl Engine {
                     graph.owed_again(elsewhere)
                     elsewhere = []
                     self.turn_taken(p, place)
+                    sought.set(null)
                 },
                 .Aside(under) -> {
                     // one `place` was found not to rest on is not asked for it: nothing waits for what that one asks
-                    if elsewhere.contains(under) { elsewhere = elsewhere.concat(graph.parted(place, p)) } else { graph.set_aside(p, under) }
+                    if elsewhere.contains(under) { elsewhere = elsewhere.concat(graph.parted(place, p, sought)) } else { graph.set_aside(p, under) }
                 },
                 .After(first) -> {
                     graph.owed_again(elsewhere.concat([p]))
                     elsewhere = []
                     self.asked_whole(graph.key_at(first))
+                    sought.set(null)
                     // on a cycle it is never trusted
                     if !owed.trusted.has(first) && graph.turn_under(p, place) is .After(_) { graph.left_in_doubt(p) }
                 },
-                .Doubted -> { elsewhere = elsewhere.concat(graph.parted(place, p)) },
+                .Doubted -> { elsewhere = elsewhere.concat(graph.parted(place, p, sought)) },
+            }
+            // it rests on nothing that is owed: each other is left where it is, and waits for none, which nobody may ask now
+            if sought.get()?.clear() ?? false {
+                graph.none_aside()
+                break
             }
         }
         graph.owed_again(elsewhere)

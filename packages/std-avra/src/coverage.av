@@ -1,7 +1,8 @@
 //! COVERAGE: whether a match takes every value of what it matches, and which of its arms no value reaches — @std/syntax's
 //! usefulness over the types the file sees known whole: its own enums and those its layers declare whole, `bool`,
-//! `Result`, a nullable, the open scalars, and a list or a record a pattern takes apart (features/destructure). An arm
-//! naming a value of a nullable takes it where it is present. A match over a type none of its layers knows whole, or with
+//! `Result`, a nullable, a union by its members, the open scalars, and a list or a record a pattern takes apart
+//! (features/destructure). An arm naming a value of a nullable takes it where it is present, and what a `catch`'s arms leave
+//! of a union its fn fails with. A match over a type none of its layers knows whole, or with
 //! a pattern it cannot read, is not judged.
 use @std.syntax.{
     CoverArm,
@@ -16,12 +17,13 @@ use @std.syntax.{
     SyntaxTerms,
     SyntaxTree,
     SyntaxType,
+    UNION,
     coverage,
     param_type,
     shown as cover_shown,
     written_type,
 }
-use avra.{AvraArm, AvraArms, AvraPattern, AvraTrail, parse_avra_rule_id_trail}
+use avra.{AvraArm, AvraArms, AvraPattern, AvraTrail, parse_avra_rule_id_catch_, parse_avra_rule_id_trail}
 use features.arms.voices.{ARMS_BLOCK_MISSED, ARMS_MISSED, ARMS_UNREACHED, ARMS_UNREACHED_PAST}
 use features.arms.covers.{AvraTypedFile as ArmsTyped}
 use features.destructure.covers.{
@@ -31,6 +33,7 @@ use features.destructure.covers.{
     list_reach,
     record_patterns,
 }
+use features.unions.covers.{member_ctors}
 use items.{AvraLaid, AvraVoice}
 use layouts.{LIST, MARKS, RESULT_HEAD, avra_answer, avra_payloads, avra_spread_of, language_layout}
 use laws.{AvraFault}
@@ -38,6 +41,9 @@ use types.{AvraLayers, AvraTypedFile}
 
 /// Whether the node `e` of `t` is a block after a call, whose arms are its fn.
 fn blocks_arms(t: SyntaxTree, e: int) -> bool { t.rule_of(e) == parse_avra_rule_id_trail }
+
+/// Whether the arms at `e` of `t` are a `catch`'s, whose fn fails with what they leave.
+fn leaves_rest(t: SyntaxTree, e: int) -> bool { t.rule_of(t.around(e) ?? e) == parse_avra_rule_id_catch_ }
 
 /// The arms the node `e` of `t` holds.
 fn arms_in(t: SyntaxTree, e: int) -> List<AvraArm> { if blocks_arms(t, e) { AvraTrail { tree: t, at: e }.arm() } else { AvraArms { tree: t, at: e }.arm() } }
@@ -64,7 +70,7 @@ export impl AvraTypedFile {
         let arms? = c.arms_of(written, ty) else { return [] }
         let space = CoverSpace { types: c.types.get() }
         let result = coverage(space, ty, arms)
-        [self.missed_at(m, cover_shown(space, ty, w!, "")) for w in [result.missing] if w != null && !(blocks_arms(tree, m) && self.gives_unmatched(m))]
+        [self.missed_at(m, cover_shown(space, ty, w!, "")) for w in [result.missing] if w != null && !(blocks_arms(tree, m) && self.gives_unmatched(m)) && !(c.of_members(ty) && leaves_rest(tree, m))]
             .concat(
                 [AvraFault { at: written[i].at, voice: unreached(taker(written.take(i))) } for i in result.unreachable],
             )
@@ -97,8 +103,14 @@ fn term_at(terms: SyntaxTerms, s: int) -> SyntaxTermWritten {
 }
 
 /// A type's constructors: its name, as a pattern writes it, the types of its fields, how it is written, and the names of
-/// its fields where it is a record.
-export type AvraCtor = { name: string, fields: List<SyntaxTermWritten>, form: CoverForm = CoverForm.Named, named: List<string> = [] }
+/// its fields where it is a record; a `member` is a union's, which a pattern may name alone.
+export type AvraCtor = {
+    name: string,
+    fields: List<SyntaxTermWritten>,
+    form: CoverForm = CoverForm.Named,
+    named: List<string> = [],
+    member: bool = false,
+}
 
 /// The types a match reaches, being placed, a named one as what it stands over: each type's coverage type, its constructors — none where it is not known
 /// whole, no one of them where it is open — and each type's place by the type it is; and what the match takes apart: how
@@ -134,6 +146,9 @@ impl AvraCovering {
     /// Whether the type at `ty` is known whole.
     fn known(ty: int) -> bool { self.made.get()[ty] != null }
 
+    /// Whether the type at `ty` is a union.
+    fn of_members(ty: int) -> bool { self.made_by(ty, it.member) != null }
+
     /// The constructor of the type at `ty` that `test` holds of; none where it has none.
     fn made_by(ty: int, test: fn(AvraCtor) -> bool) -> int? { (self.made.get()[ty] ?? []).find_index(test) }
 
@@ -161,6 +176,7 @@ impl AvraCovering {
                 AvraCtor { name: ".Err", fields: [args[1]] },
             ]
         }
+        if head == UNION { return member_ctors(args) }
         let reach = self.lists
         if head == LIST && args.length == 1 && reach != null { return list_ctors(args[0], reach!) }
         // A language type that is neither is open: no finite list of constructors names its values.
@@ -229,6 +245,7 @@ impl AvraCovering {
         let c? = self.made_by(ty, it.name == name) else { return null }
         let fields = self.fields(ty, c)
         let parts = p.either()
+        if parts.is_empty() && self.of_members(ty) { return CoverPat.Ctor(c, [CoverPat.Any]) }
         if parts.length != fields.length { return null }
         CoverPat.Ctor(c, [self.alternatives(q.pattern(), fields[i])? for i, q in parts])
     }
