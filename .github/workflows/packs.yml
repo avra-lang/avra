@@ -1,0 +1,102 @@
+# A pack of each landing for x86_64 (bootstrap/linux/pack.sh), which a cloud machine starts from (bootstrap/linux/start.sh).
+# TWO JOBS, SO THAT NONE OF THE TREE'S CODE RUNS WHERE THE KEY IS: `fill` builds and holds no secret; `sign` checks what it
+# is handed, signs it and lays it in the release, by the words of this file alone.
+name: packs
+
+on:
+  push:
+    branches: [trunk]
+
+# One at a time. A landing that waits gives way to a newer one, so the newest is what is filled next.
+concurrency:
+  group: packs
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  fill:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - name: room on the disk
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL; df -h /
+      # The clone stands outside the runner's home, whose path no pack may carry. Its depth is how far back a start asks.
+      - name: the landing's clone
+        run: |
+          sudo mkdir -p /w && sudo chown "$(id -u)" /w && mkdir -p /w/tree /w/out && cd /w/tree
+          git init -q && git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          git fetch -q --depth 60 origin "$GITHUB_SHA" && git checkout -q FETCH_HEAD
+      - name: the pack
+        working-directory: /w/tree
+        env:
+          AVRA_MACHINE_STORE_DIR: /w/avra/store
+          AVRA_CACHE_DIR: /w/avra/cache
+        run: bash bootstrap/linux/fill.sh /w/out
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: pack
+          path: /w/out
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
+  sign:
+    needs: fill
+    if: github.ref == 'refs/heads/trunk'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: packs
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RELEASE: packs-x86_64
+    steps:
+      # With no run named it takes the artifact of this run alone.
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: pack
+          path: pack
+      - name: it is this landing's, and whole
+        working-directory: pack
+        run: |
+          set -euo pipefail; export LC_ALL=C; m=$GITHUB_SHA.manifest
+          diff <(sed -n 1,3p "$m") <(printf '%s\n' "avra-pack 1" "commit $GITHUB_SHA" "machine x86_64")
+          sed -n 4p "$m" | grep -xE 'llvm [0-9.]+'
+          sed -n 5p "$m" | grep -xE 'made [0-9]+'
+          sed -n '6,$p' "$m" > ../parts; [ -s ../parts ]
+          if grep -vxE "part $GITHUB_SHA\.[0-9]{3} [0-9]+ [0-9a-f]{64}" ../parts; then echo "a line of the manifest is of no known form"; exit 1; fi
+          awk '{print $4 "  " $2}' ../parts | sha256sum -c --quiet
+          { echo "$m"; awk '{print $2}' ../parts; } | sort > ../named; ls -A | sort | diff ../named -
+      # The key goes to openssl through a pipe and stands in no file; what it signed is held to the public half in the tree.
+      - name: signed
+        working-directory: pack
+        env:
+          PACK_KEY: ${{ secrets.PACK_KEY }}
+        run: |
+          set -euo pipefail; m=$GITHUB_SHA.manifest
+          openssl pkeyutl -sign -rawin -inkey <(printf '%s\n' "$PACK_KEY") -in "$m" -out "$GITHUB_SHA.sig"
+          gh api -H "Accept: application/vnd.github.raw" "repos/$GH_REPO/contents/bootstrap/linux/pack.pub?ref=$GITHUB_SHA" > ../pack.pub
+          openssl pkeyutl -verify -rawin -pubin -inkey ../pack.pub -in "$m" -sigfile "$GITHUB_SHA.sig"
+      # A start reads the manifest first, so it goes up last and is taken down first.
+      - name: laid in the release
+        working-directory: pack
+        run: |
+          set -euo pipefail
+          ls "$GITHUB_SHA".[0-9]* | xargs -P 4 -n 1 gh release upload "$RELEASE" --clobber
+          gh release upload "$RELEASE" "$GITHUB_SHA.sig" --clobber
+          gh release upload "$RELEASE" "$GITHUB_SHA.manifest" --clobber
+      # Kept: the newest three, and the newest of each of the last three days.
+      - name: the old ones taken down
+        run: |
+          set -euo pipefail; id=$(gh api "repos/$GH_REPO/releases/tags/$RELEASE" --jq .id)
+          gh api --paginate "repos/$GH_REPO/releases/$id/assets?per_page=100" --jq '.[] | [.created_at, .id, .name] | @tsv' | sort -r > assets
+          awk -F'\t' '$3 ~ /\.manifest$/ {print $1 "\t" substr($3, 1, 40)}' assets > packs
+          awk -F'\t' '{day = substr($1, 1, 10); new = !(day in seen); if (new) {seen[day] = 1; days++} if (NR <= 3 || (new && days <= 3)) print $2}' packs > kept
+          [ -s kept ]
+          gone() { awk -F'\t' -v only="$1" 'NR == FNR {kept[$1] = 1; next} !(substr($3, 1, 40) in kept) && (($3 ~ /\.manifest$/) == only) {print $2}' kept assets; }
+          for only in 1 0; do gone $only | while read -r a; do gh api -X DELETE "repos/$GH_REPO/releases/assets/$a"; done; done

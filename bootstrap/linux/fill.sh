@@ -1,0 +1,22 @@
+#!/bin/bash
+# fill.sh: this commit's pack, unsigned, from its clone alone: its compiler, shown to build itself to the same file, and a
+# store that holds that build and std-engine's suite. The clone, the store and the cache stand outside every home folder,
+# since pack.sh refuses a pack that names one.
+#   AVRA_MACHINE_STORE_DIR=<store> AVRA_CACHE_DIR=<cache> bash bootstrap/linux/fill.sh <empty directory> [seed.tar.gz]
+set -euo pipefail; HERE=$(cd "$(dirname "$0")" && pwd); OUT=$(realpath "$1")
+: "${AVRA_MACHINE_STORE_DIR:?}" "${AVRA_CACHE_DIR:?}"
+# A store begun from pack after pack keeps what no tree asks for any more: past this many MB it is begun anew.
+MOST=9000
+bash "$HERE/start.sh" "${2:-}"; . "$HERE/env.sh"; OWN=build/cloud/avra3-two
+mb=$(du -sm "$AVRA_MACHINE_STORE_DIR/engine3" | cut -f1)
+[ "$mb" -le $MOST ] || { echo "fill: a store of $mb MB is begun anew"; rm -rf "$AVRA_MACHINE_STORE_DIR/engine3"; }
+# An older pack's compiler wrote this one, so its code may be that one's still: what it builds is this commit's, and builds
+# itself to the same file, or no pack is made.
+own() { "$OWN" packages/avra3 link=whole > build/cloud/fill.log 2>&1 || { tail -n 20 build/cloud/fill.log; exit 1; }; cmp -s packages/avra3/build/avra3 "$OWN"; }
+if ! own; then
+  cp packages/avra3/build/avra3 build/cloud/avra3-own; OWN=build/cloud/avra3-own
+  own || { echo "fill: the compiler does not build itself to the same file" >&2; exit 1; }
+fi
+# The suite is run for what it leaves in the store; whether it passes was the landing's to judge.
+"$OWN" test packages/std-engine > build/cloud/fill.log 2>&1 || true; grep -a "passed in" build/cloud/fill.log | tail -n 1 || true
+bash "$HERE/pack.sh" "$OWN" "$OUT"
