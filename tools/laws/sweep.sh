@@ -6,10 +6,11 @@
 #   sh tools/laws/sweep.sh <out> [pattern]      AVRA3 names the compiler, JOBS how many cases at once (3),
 #                                             LIMIT how many seconds a check or a build may take (60)
 # WHAT A CASE OWES is its own file's word, the old compiler's, unless tools/laws/ruled.tsv rules it: case, owes (prints, warns,
-# traps, refuses, or dropped, which is not judged), what (the print, `|` for a line's end, what a trap says, or the law a warning
-# wears), why.
+# traps, refuses, build, which a build refuses and no check can, or dropped, which is not judged), what (the print, `|` for a
+# line's end, what a trap says, or the law a warning wears), why.
 # A row's columns, a tab between:
-#   1 case   2 owes: refuses, warns, traps, prints, or lacks (the case's own files are not whole)   3 the law owed   4 where, <file>:<line>
+#   1 case   2 owes: refuses, build, warns, traps, prints, or lacks (the case's own files are not whole)   3 the law owed
+#   4 where, <file>:<line>
 #   5 check's status   6 the laws check said   7 build's status   8 the laws build said
 #   9 the print: same, other, died:<status>, or -   10 whether a law was said at the place owed: here or -
 #   11 the first thing said against it

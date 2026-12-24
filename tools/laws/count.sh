@@ -9,6 +9,7 @@ awk -F'\t' '
     $2 == "lacks" { told("lacks"); next }
     $5 == 124 || $7 == 124 { told("late"); next }
     $2 == "refuses" { if ($7 == 0 && $5 == 0) told("through"); else { refused++; if ($5 == 0) told("built") } next }
+    $2 == "build" { if ($7 != 0) byBuild++; else told("unbuilt"); next }
     $2 == "warns" { if ($5 != 0 || $7 != 0) told("stopped"); else if ($6 $8 != "") warned++; else told("unsaid"); next }
     $9 == "same" { right++; next }
     { told("good") }
@@ -16,8 +17,9 @@ awk -F'\t' '
         printf "%d cases\n", NR
         printf "good programs: %d of %d right\n", right, owed["prints"] + owed["traps"]
         printf "programs with a mistake: %d of %d refused, %d let through, %d of the refused by a build alone\n", refused, owed["refuses"], n["through"], n["built"]
+        printf "mistakes only a build can see: %d of %d refused by it\n", byBuild, owed["build"]
         printf "programs a warning is owed: %d of %d say one, %d are refused, %d say nothing\n", warned, owed["warns"], n["stopped"], n["unsaid"]
         printf "out of time: %d; not whole: %d\n", n["late"], n["lacks"]
-        print "\n== GOOD PROGRAMS NOT RIGHT" list["good"] "\n\n== LET THROUGH" list["through"] "\n\n== REFUSED BY A BUILD ALONE" list["built"]
+        print "\n== GOOD PROGRAMS NOT RIGHT" list["good"] "\n\n== LET THROUGH" list["through"] "\n\n== REFUSED BY A BUILD ALONE" list["built"] "\n\n== OWED BY A BUILD, AND LET THROUGH" list["unbuilt"]
         print "\n== A WARNING OWED AND NOT SAID" list["unsaid"] "\n\n== A WARNING OWED AND THE PROGRAM REFUSED" list["stopped"] "\n\n== OUT OF TIME" list["late"] "\n\n== NOT WHOLE" list["lacks"]
     }' "${1:?the rows of a sweep}"
