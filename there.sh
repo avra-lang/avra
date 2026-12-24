@@ -60,6 +60,7 @@
 #                                       runner to lay instead of building: `<MB> MB as <MB> MB in <s> s: <root>`. A runner that
 #                                       builds one puts it by itself; asked again once more is known, it is put anew
 #   trunk-named <commit> <as>           what stands on the pool as <as>'s told as <commit>'s too, and no octet of it sent again: `named`
+#   trunk-headed <commit>               the pool told once that <commit> was the trunk's head: a client asks for the head alone, and a landing says its own
 #   trunk-left <kept>                   what a proof left in the folder <kept>, its compiler as `avra3` and what that answered as `store`, laid as
 #                                       links in <kept>/table, with all a put has its root hold built over it: what a table reads as the
 #                                       pool's, before anything is put
@@ -669,11 +670,11 @@ trunk_put() { # <commit> [<avra3>]
   done < "$TEMP/pool.$$"
   find "$TEMP/pool.$$" "$TEMP/pool.$$.sums" -delete
 }
+headed() { pool_names | cut -d' ' -f2 | grep -qx "trunk-$1.landed" || pool_up <(echo "$1") "trunk-$1.landed"; } # <commit>
 # What the pool holds as <as>'s told as <commit>'s too, whose claim goes: the parts stay under the name they were put by, which it says
 # last. It fails, and names nothing, where one of them is there no more.
 trunk_named() { # <commit> <as>
-  local s n root mb sum as i=0 names
-  pool_there || { echo "trunk-named $1: this runner's boot holds no pool" >&2; return 1; }
+  local s n root mb sum as i=0 names; pool_there || { echo "trunk-named $1: this runner's boot holds no pool" >&2; return 1; }
   read -r s n root mb sum as <<< "$(pool_down "trunk-$2")"; as=${as:-$2}
   [ -n "$sum" ] || { echo "trunk-named $1: the pool holds none of $2" >&2; return 1; }
   names=$(pool_names | cut -d' ' -f2)
@@ -825,8 +826,7 @@ trunk_got() { # <commit> [unasked]
   pool_there || return 1
   read -r s n root mb sum as <<< "$(pool_down "trunk-$c")"
   [ -n "$sum" ] || { [ -z "${2:-}" ] || if pool_names | cut -d" " -f2 | grep -qxF "trunk-$c"; then echo "trunk $c: the pool names it, and what tells of it did not come" >&2; else echo "trunk $c: the pool holds none of it" >&2; fi; return 1; }
-  # a client asks for the trunk's head alone, and the pool is told once that this was one
-  [ -n "${2:-}" ] || [ -f "$t.landed" ] || pool_names | cut -d' ' -f2 | grep -qx "trunk-$c.landed" || pool_up <(echo "$c") "trunk-$c.landed" || :; [ -n "${2:-}" ] || : > "$t.landed"
+  [ -n "${2:-}" ] || [ -f "$t.landed" ] || headed "$c" || :; [ -n "${2:-}" ] || : > "$t.landed"
   [ ! -x "$t/avra3" ] || [ "$(cat "$t/pooled" 2>/dev/null)" != "$s" ] || return 0
   # what a lane may still need stays free: roots no compiler opened within the half hour go for it, and where that is not
   # enough the compiler is laid alone
@@ -1446,7 +1446,7 @@ case $1 in
   trunk) trunk_state "$2"; trunk_topped "$2" ;;
   trunk-put) trunk_held .build.lock "$SELF" trunk_put "$2" ${3:+"$(readlink -f "$3")"} ;;
   trunk_put) trunk_put "$2" "${3:-}" ;;
-  trunk-named) trunk_named "$2" "$3" ;;
+  trunk-named) trunk_named "$2" "$3" ;; trunk-headed) headed "$2" ;;
   trunk-left | trunk_left) trunk_left "$2" ;;
   trunk-soon) trunk_soon "$2" "$3" ;;
   trunk-first) trunk_held .build.lock "$SELF" trunk_first ;;
