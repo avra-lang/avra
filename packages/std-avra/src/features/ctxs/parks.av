@@ -1,12 +1,17 @@
-//! WHAT A BODY REACHES: a definition reaches a row of a kind — one that waits, a context read — where its own body
+//! WHAT A BODY REACHES: a definition reaches a row of a kind — one that waits, a context read, the world — where its own body
 //! calls one, or a value of fn type whose callee no graph names, or calls a definition that reaches one. Asked of each
 //! definition alone, solved least through a cycle (`@least`), so an edit asks again only the definitions whose answer
 //! it moves.
+use @std.engine.marks.{least}
+use @std.ir.{Reach, rt_sig_of}
 use calls.{AvraCallee}
 use @std.syntax.{SyntaxHead}
-use items.{AvraSymbol}
+use items.{AvraItemKind, AvraSymbol}
 use task_rows.{settle_rows}
 use lowers.{avra_member_table, member_key}
+use package.{AvraDefiner, AvraPackage, defining}
+use places.{PLACES}
+use types.{AvraFileRead}
 
 /// Whether the body calling `body` reaches what `hit` holds of its own calls, where `callee_reaches` says whether a
 /// definition it reaches does: its own calls, a callee no definition names, or a definition that reaches one.
@@ -23,6 +28,15 @@ export fn reads_here(b: AvraBodyCalls) -> bool { !b.contexts.is_empty() }
 
 /// Whether a body's own calls read the context `c`.
 export fn reads_it_here(b: AvraBodyCalls, c: SyntaxHead) -> bool { b.contexts.any(it.head == c) }
+
+/// Whether the row `r` reads or writes the world, by its mark: a fn a package's own C answers says nothing of itself, so it
+/// does.
+export fn worldly(r: string) -> bool {
+    match rt_sig_of(r)?.reach ?? Reach.World { .Pure or .Lookup -> false, .Embed or .World -> true }
+}
+
+/// Whether a body's own calls reach past what its fn was handed: the world, or a place whose every copy is one.
+export fn reaches_out_here(b: AvraBodyCalls) -> bool { b.placed || b.rows.any(worldly) }
 
 /// The runtime rows reaching `c` calls itself: a row, or those a verb waits in, by its mark.
 export fn rows_called(c: AvraCallee) -> List<string> {
@@ -43,8 +57,9 @@ impl AvraReach {
 }
 
 /// What one fn's body calls, read from its definition: each fn it reaches, the rows it calls itself — the joins of the
-/// tasks it holds among them — the contexts it reads, and whether it calls a value of fn type.
-export type AvraBodyCalls = { defined: List<AvraReach>, rows: List<string>, contexts: List<AvraSymbol> = [], closure: bool }
+/// tasks it holds among them — the contexts it reads, whether it calls a value of fn type, and whether it calls a member of
+/// a place whose every copy is one.
+export type AvraBodyCalls = { defined: List<AvraReach>, rows: List<string>, contexts: List<AvraSymbol> = [], closure: bool, placed: bool = false }
 
 /// What the call sites `reached` reach, of a definition of `package` whose body holds a task where `holds` says.
 export fn body_calls(reached: List<AvraCallee?>, package: string, holds: bool) -> AvraBodyCalls {
@@ -54,6 +69,7 @@ export fn body_calls(reached: List<AvraCallee?>, package: string, holds: bool) -
             .concat(if holds { settle_rows() } else { [] }),
         contexts: [s! for c in reached for s in [read_in(c)] if s != null],
         closure: reached.any((c) -> c == null || unknown_callee(c!)),
+        placed: reached.any((c) -> c != null && of_place(c!)),
     }
 }
 
@@ -63,6 +79,11 @@ fn read_in(c: AvraCallee?) -> AvraSymbol? {
     match callee { .Context(s) -> s, rest -> null }
 }
 
+/// Whether `c` is a member of a type of the language's own whose every copy is one place.
+fn of_place(c: AvraCallee) -> bool {
+    match c { .Verb(owner, _) -> PLACES.contains(owner), rest -> false }
+}
+
 /// Whether what `c` reaches is decided only as the program runs: a closure a value holds, or a method a `dyn` box's
 /// table names.
 fn unknown_callee(c: AvraCallee) -> bool {
@@ -70,4 +91,54 @@ fn unknown_callee(c: AvraCallee) -> bool {
         .Closure or .Dispatched(_, _) -> true,
         .Defined(_) or .Chosen(_) or .Row(_) or .Verb(_, _) or .Context(_) -> false,
     }
+}
+
+export impl AvraPackage {
+    /// Whether the fn `symbol` names, as this package reads it, may do more than write what it is handed: where its body — or
+    /// a fn it reaches — reaches the world or a place whose every copy is one, touches a module's `state`, or calls what no
+    /// declaration names: a value of fn type, or a trait's method.
+    @least
+    fn reaches_out(symbol: AvraSymbol) -> bool {
+        let d? = defining(symbol, self.name).first() else { return true }
+        if d.item.declared.kind == AvraItemKind.Trait { return true }
+        if !self.frame_direct_of(symbol).states.is_empty() { return true }
+        body_reaches(
+            body_calls_of(AvraReach { symbol: symbol, package: self.name }),
+            reaches_out_here,
+            (r) -> AvraPackage { name: r.package }.reaches_out(r.symbol),
+        )
+    }
+
+    /// Whether a call reaching `c` may, as `reaches_out` says of the fn it runs.
+    fn callee_reaches_out(c: AvraCallee?) -> bool {
+        body_reaches(
+            body_calls([c], self.name, false),
+            reaches_out_here,
+            (r) -> AvraPackage { name: r.package }.reaches_out(r.symbol),
+        )
+    }
+}
+
+/// What the body of the fn `r` reaches calls, read from its definition's call sites — those it makes itself, never a
+/// closure's inside it, a `state`'s those its item makes — and its types: nothing for a fn no package defines.
+export fn body_calls_of(r: AvraReach) -> AvraBodyCalls {
+    let d? = defining(r.symbol, r.package).first() else { return body_calls([], r.package, false) }
+    let owner = AvraPackage { name: d.package }
+    let texts = owner.definition_texts(d)
+    let sites = owner.resolution(d.file, texts, null).sites
+    let own = sites.filter((s) -> (s.caller ?? r.symbol).declaring().same(r.symbol))
+    body_calls(
+        own.map((s) -> s.resolved.reaches()),
+        d.package,
+        held_in(d, owner, r.symbol, owner.typed_file(d.file, texts)),
+    )
+}
+
+/// Whether a node of the fn `symbol` of the item `d` in `read` holds a task: that fn's own nodes alone — never a sibling
+/// method's in its `impl` — and every node where the fn is not read.
+fn held_in(d: AvraDefiner, owner: AvraPackage, symbol: AvraSymbol, read: AvraFileRead) -> bool {
+    let t = read.meant.tree
+    let laying = owner.laying_for(d.file)
+    let f? = owner.fn_of(d, symbol, t) else { return laying.any_holds(read.types.at) }
+    laying.any_holds(read.types.at.slice(f.f.at - t.size(f.f.at) + 1, f.f.at + 1))
 }

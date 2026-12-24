@@ -20,6 +20,12 @@ export enum EngineJobHeld {
     NoStore
 }
 
+/// A disk with no room for what a store was to write: where the store lies, and the octets that stand free there.
+export type EngineDiskFull = { dir: EnginePath, free: int }
+
+/// A disk with fewer octets free than this, beside those of the write it refused, refused it for want of room.
+export const LEAST_FREE: int = 1048576
+
 /// The store in a directory on disk, and `aside`, what it holds in this process where the disk refused a write: answered
 /// here, kept nowhere, and counted in `unkept`. A name of a blob held aside is held aside too: the disk names only what
 /// it holds, so no other process reads a name with nothing behind it. `confirmed` holds each hash this process has seen
@@ -33,16 +39,28 @@ export type EngineDiskStore = {
     aside: EngineMemoryStore = memory_store(),
     unkept: Cell<int> = Cell.new(0),
     confirmed: Cell<Map<EngineHash, bool>> = Cell.new({}),
+    /// What hears of a write there was no room for, held aside by then: never in a forked core, whose asker meets it too.
+    full: fn(EngineDiskFull) = (_f) -> {},
+    least_free: int = LEAST_FREE,
+    /// Whether this process is a core forked over the store.
+    core: Cell<bool> = Cell.new(false),
 }
 
-/// The store in `dir`, made where none stands. One that could not be made keeps nothing, and tells that at each write.
-export fn disk_store(dir: EnginePath) -> EngineDiskStore {
+/// The store in `dir`, made where none stands; `full` hears of each write its disk has no room for. One that could not be
+/// made keeps nothing, and tells that at each write.
+export fn disk_store(
+    dir: EnginePath,
+    full: fn(EngineDiskFull) = (_f) -> {},
+    least_free: int = LEAST_FREE,
+) -> EngineDiskStore {
     let _ = make_dirs(dir.of) catch _ -> dir.of
     EngineDiskStore {
         at: avra_engine_store_open(dir.of),
         dir: dir,
         open: Cell.new(true),
         holds: Cell.new(0),
+        full: full,
+        least_free: least_free,
     }
 }
 
@@ -105,8 +123,9 @@ impl EngineStore for EngineDiskStore {
     fn kept(bytes: Bytes) -> EngineHash {
         let h = hash(bytes)
         if avra_engine_store_put(self.live(), h.high, h.low, bytes, bytes.length, BIG_BLOB) < 0 {
-            self.refused()
-            return self.aside.kept(bytes)
+            let held = self.aside.kept(bytes)
+            self.refused_for(bytes.length)
+            return held
         }
         self.confirmed.put(h, true)
         refreshed_used(self.dir.of)
@@ -123,15 +142,18 @@ impl EngineStore for EngineDiskStore {
             return
         }
         if avra_engine_store_name(self.live(), key.high, key.low, value.high, value.low) < 0 {
-            self.refused()
             self.aside.name(key, value)
+            self.refused_for(NAMED_OCTETS)
         } else if self.aside.named(key) != null {
             self.aside.name(key, value)
         }
         refreshed_used(self.dir.of)
     }
 
-    fn forked() { avra_engine_store_forked(self.live()) }
+    fn forked() {
+        self.core.set(true)
+        avra_engine_store_forked(self.live())
+    }
 
     fn wrote() -> EngineWrote {
         EngineWrote {
@@ -308,6 +330,15 @@ impl EngineDiskStore {
         refused_writes().set(refused_writes().get() + 1)
     }
 
+    /// A write of `octets` the disk refused, counted, and told where the disk has no room for it.
+    fn refused_for(octets: int) {
+        self.refused()
+        let free = self.room()
+        if !self.core.get() && free >= 0 && free < octets + self.least_free {
+            (self.full)(EngineDiskFull { dir: self.dir, free: free })
+        }
+    }
+
     /// The hash `key` names on disk, or none.
     fn named_on_disk(key: EngineHash) -> EngineHash? {
         let at? = avra_engine_store_named(self.live(), key.high, key.low) else { return null }
@@ -396,6 +427,9 @@ export fn closed_store() -> string { "a closed store is asked nothing: what it h
 export fn unkept_writes() -> int { refused_writes().get() }
 
 once fn refused_writes() -> Cell<int> { Cell.new(0) }
+
+/// The octets a name takes in a segment, its header among them.
+const NAMED_OCTETS: int = 64
 
 /// What placing answers where the store holds no such blob.
 const UNHELD: int = -1

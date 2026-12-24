@@ -6,18 +6,15 @@
 //! which by a table of what moved (macho.av); ELF's gives a name to the first library that defines it, and what moved comes
 //! first.
 use @std.c.{CPackage, CWay}
-use @std.c.clang.{Ask, Clang}
 use @std.engine.drafts.{draft_of}
 use @std.engine.encoding.{Encoded}
 use @std.engine.engine.{engine, in_force, not_kept}
 use @std.engine.files.{EngineLocation, EnginePlace, file_text}
 use @std.engine.hash.{EngineHash, hash}
 use @std.engine.marks.{question}
-use @std.engine.wall.{EngineWaited}
 use @std.io.{
     cleared,
     draft_name,
-    exists,
     identity,
     list_dir,
     make_dirs,
@@ -29,12 +26,13 @@ use @std.io.{
 }
 use @std.meta.{code_hash}
 use @std.path.{dir_of, file_name, joined_path}
-use @std.process.{Output, Tool, cmd, tool_at}
+use @std.process.{tool_at}
 use @std.test.{HostKind}
 use @std.text.{bytes_builder}
 use elf.{elf_symbols, is_elf}
 use file.{alone}
 use flags.{LinkFlags}
+use linker.{Linker, clang, linked_by, linker, ran, said}
 use macho.{Replacement, is_macho, macho_symbols, replacing_object}
 use reason.{LaidReason}
 use symbols.{ENTRY, MOVED_SYMBOL, ObjectSymbols, standing_symbol, unit_symbol}
@@ -199,11 +197,10 @@ impl LinkedImage {
                 self.objects()?,
                 (objects) -> linked_over(
                     self.path,
-                    (out) -> clang(
-                        [objects, "-o", out]
-                            .concat(self.ask.alone)
-                            .concat(self.ask.words)
-                            .concat(self.ask.libraries),
+                    (out) -> linked_by(
+                        out,
+                        [objects],
+                        self.ask.alone.concat(self.ask.words).concat(self.ask.libraries),
                     ),
                 ),
             )?
@@ -277,12 +274,10 @@ impl LinkedImage {
                     names_laid([n for u in units for n in u.defined()]).bytes(),
                     (names) -> linked_over(
                         standing,
-                        (out) -> clang(
-                            [objects, "-o", out]
-                                .concat(named_words(names, standing))
-                                .concat(laid_words())
-                                .concat(self.ask.words)
-                                .concat(self.ask.libraries),
+                        (out) -> linked_by(
+                            out,
+                            [objects].concat(named_words(names, standing)),
+                            laid_words().concat(self.ask.words).concat(self.ask.libraries),
                         ),
                     ),
                 ),
@@ -416,15 +411,13 @@ impl LinkedImage {
             ) { .Ok(at) -> { return .Ok(at) }, .Err(why) -> why }
         in_force()
             .step(
-                "the link, by clang: ${why}",
+                "the link, by ld: ${why}",
                 () -> linked_over(
                     to,
-                    (out) -> clang(
-                        ["-shared", "-w", "-Wl,-z,defs", "-o", out]
-                            .concat(first_words(to).map("-Wl,${it}"))
-                            .concat(objects)
-                            .concat([standing])
-                            .concat(self.ask.libraries),
+                    (out) -> linked_by(
+                        out,
+                        first_words(to).concat(objects).concat([standing]),
+                        ["-shared", "-w", "-Wl,-z,defs"].concat(self.ask.libraries),
                     ),
                 ),
             )
@@ -607,8 +600,8 @@ fn names_laid(units: List<string>) -> string {
 /// The words that hand the linker those names, read at `names`, and name the file `standing` as a program loads it.
 fn named_words(names: string, standing: string) -> List<string> {
     match HostKind.here() {
-        .MachO -> ["-Wl,-alias_list,${names}", "-Wl,-install_name,${beside_program(standing)}"],
-        .Elf -> ["-Wl,--dynamic-list=${names}", "-Wl,-soname,${file_name(standing)}"],
+        .MachO -> ["-alias_list", names, "-install_name", beside_program(standing)],
+        .Elf -> ["--dynamic-list=${names}", "-soname=${file_name(standing)}"],
     }
 }
 
@@ -640,7 +633,7 @@ fn start_linked() -> Result<EngineHash, string> {
 
 fn start_made() -> Result<EngineHash, string> {
     let draft = draft_of("start")
-    clang([started("start.c")?, "-o", draft, "-ldl"])?
+    linked_by(draft, [started("start.c")?], ["-ldl"])?
     let kept? = in_force().kept_draft(draft) else { fail "the program an image starts as was not kept" }
     .Ok(kept)
 }
@@ -663,64 +656,19 @@ extern fn avra_link_runnable(path: string) -> int
 /// nothing of.
 const BESIDE: List<string> = ["-dylib", "-w", "-why_load", "-dead_strip_dylibs"]
 
-/// `words` run by clang, linked by `ld.lld` where it stands beside clang — saving the system linker's slow walk over
-/// thousands of unit objects — and by the driver's own linker where none does (Apple's ld64 links its own).
-fn clang(words: List<string>) -> Result<string, string> {
-    let found = match Clang.found(CWay {}) { .Ok(c) -> c, .Err(e) -> { fail e.describe().message } }
-    let fast = if !found.apple && exists(joined_path(dir_of(found.tool.path), "ld.lld")) { ["-fuse-ld=lld"] } else { [] }
-    ran(found.tool, fast.concat(words))
-}
-
-/// The linker clang runs, and the words it always gives it.
-@Encoded
-type Linker = { path: string, words: List<string> }
-
 impl Linker {
     /// What moved, linked: refused where it took a file of an archive, whose state would then be kept twice.
     fn run(words: List<string>) -> Result<string, string> {
-        let o = said(tool_at("ld", self.path), self.words.concat(BESIDE).concat(words))?
+        let o = said(tool_at("ld", self.path), self.standing_words().concat(BESIDE).concat(words))?
         let loads = o.stderr.trim()
         if loads.is_empty() { .Ok(loads) } else { .Err(loads) }
     }
 }
 
-/// THE LINKER, asked of clang by a link it only tells: run straight, it spends no time on clang's own start.
-@question
-fn linker() -> Linker? {
-    let found = Clang.found(CWay {}) catch { return null }
-    let said = found
-        .answer(Ask { words: ["-###", "-dynamiclib", "-o", UNNAMED, "-l${UNNAMED}"] }, UNNAMED) catch { return null }
-    let words = said.err.trim().split("\n").last()!.trim().split("\" \"").map(it.replace("\"", ""))
-    let out = words.index_of(UNNAMED)
-    if out < 1 { return null }
-    Linker {
-        path: words[0],
-        // the kind of file and what it is made of are each link's own to say
-        words: words
-            .take(out - 1)
-            .drop(1)
-            .filter(it != "-dylib")
-            .concat(words.drop(out + 1).filter(it != "-l${UNNAMED}")),
-    }
-}
-
+/// The linker of a library Apple's systems load.
 fn linker_found() -> Result<Linker, string> {
-    let l? = linker() else { fail "clang names no linker it runs" }
+    let l? = linker(["-dynamiclib"]) else { fail "clang names no linker it runs" }
     .Ok(l)
-}
-
-/// What the link clang only tells is made of and makes.
-const UNNAMED: string = "unnamed"
-
-fn ran(tool: Tool, words: List<string>) -> Result<string, string> { .Ok((said(tool, words)?).stdout) }
-
-/// What `tool` said of `words`; where it failed, everything it said of why, since the names a link wants follow its first line.
-fn said(tool: Tool, words: List<string>) -> Result<Output, string> {
-    match in_force().waited(EngineWaited.Tools, () -> cmd(tool, words).run()) {
-        .Ok(o) -> .Ok(o),
-        .Err(.Failed(_, o)) -> .Err(o.stderr.trim()),
-        .Err(e) -> .Err(e.describe().message),
-    }
 }
 
 /// The object of `u` as a file of its own.
@@ -792,10 +740,11 @@ impl LinkedImage {
 impl Linker {
     /// The words this linker is run with that say what it makes for which machine, and none that name what it reads.
     fn own_words() -> List<string>? {
-        let arch = self.words.index_of("-arch")
-        let platform = self.words.index_of("-platform_version")
-        if arch < 0 || platform < 0 || platform + 3 >= self.words.length { return null }
-        ["-dylib", "-arch", self.words[arch + 1]].concat(self.words.drop(platform).take(4))
+        let words = self.standing_words()
+        let arch = words.index_of("-arch")
+        let platform = words.index_of("-platform_version")
+        if arch < 0 || platform < 0 || platform + 3 >= words.length { return null }
+        ["-dylib", "-arch", words[arch + 1]].concat(words.drop(platform).take(4))
     }
 }
 

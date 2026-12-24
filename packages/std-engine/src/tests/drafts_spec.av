@@ -1,0 +1,86 @@
+// Where a tool's draft lies: in a directory this user alone holds, else the run ends, having said so once.
+use @std.engine.asks.{EngineAsk}
+use @std.engine.drafts.{draft_of, drafts_under}
+use @std.engine.encoding.{Encoded}
+use @std.engine.engine.{Engine, EngineDefinition, EngineQuestion}
+use @std.engine.ran.{code_print}
+use @std.engine.store.{memory_store}
+use @std.io.{cleared, env, make_dirs, own_dir, this_process, this_user}
+use @std.path.{dir_of}
+use @std.test.{Child, facts}
+use @std.time.{now_ms}
+
+@Encoded
+type DraftedNumber = { n: int }
+
+/// A question whose answer a tool's draft is made for.
+fn drafting() -> EngineDefinition {
+    EngineDefinition {
+        query: "drafting",
+        body_print: code_print("1"),
+        input: false,
+        run: (_e, arguments) -> {
+            let _ = draft_of("probe")
+            arguments
+        },
+    }
+}
+
+fn drafted_ask(n: int) -> EngineAsk { EngineQuestion { query: "drafting", arguments: DraftedNumber { n: n }.saved() }.keyed() }
+
+/// What `body` answers over a directory in which others may read this user's directory of drafts.
+fn where_others_read<A>(case: string, body: fn(string) -> A) -> A {
+    // LICENSED input.asked: a directory of this case's own
+    let temp = "${env("TMPDIR") ?? "/tmp"}/avra-engine-drafts-${case}-${this_process()}-${now_ms()}"
+    let _ = make_dirs("${temp}/avra-drafts-${this_user()}") catch e -> e.describe().message
+    let answer = body(temp)
+    cleared(temp)
+    answer
+}
+
+spec "engine — where a tool's draft lies" {
+    then "a draft lies in a directory its user alone holds" {
+        let held = own_dir(dir_of(draft_of("probe")))
+        if held is .Ok(d) { d.close() }
+        facts({"this user's alone": held is .Ok})
+    }
+    then "a directory others may read is refused by its name, and nothing is drafted in it" {
+        where_others_read(
+            "refused",
+            (temp) -> {
+                let why = match drafts_under(temp) { .Ok(_) -> "", .Err(why) -> why }
+                facts(
+                    {
+                        "names it": why.contains("${temp}/avra-drafts-${this_user()}"),
+                        "says why": why.contains("may not be accessed"),
+                    },
+                )
+            },
+        )
+    }
+    then "questions asked across cores are told once that nothing can be drafted" {
+        where_others_read(
+            "once",
+            (temp) -> {
+                let ended = Child
+                    .forked(
+                        () -> {
+                            let _ = setenv("TMPDIR", temp, 1)
+                            let e = Engine.opened(memory_store(), [drafting()])
+                            let _ = e.all_asked(drafting(), [drafted_ask(i) for i in 0..8], 4)
+                            println("went on")
+                        },
+                    )
+                    .ended()
+                facts(
+                    {
+                        "said once": ended.said.split("nothing can be built").length == 2,
+                        "ended there": !ended.said.contains("went on"),
+                    },
+                )
+            },
+        )
+    }
+}
+
+extern fn setenv(name: string, value: string, over: i32) -> i32

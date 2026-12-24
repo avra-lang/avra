@@ -8,6 +8,7 @@
 //! again, so a core ends early for one reason alone: it holds more than its room of memory. New ones then go on with what
 //! is left. It ends, and never lets go of values to go on: those it was forked with stand in pages it shares, and letting
 //! go of one writes to its page, so each core would come to hold all of them again.
+use @std.engine.drafts.{drafts_standing}
 use @std.engine.store.{EngineStore}
 use @std.io.{this_process}
 use @std.process.at_once.{jobs_given, jobs_taken}
@@ -30,7 +31,10 @@ impl Engine {
     fn worked_ahead(of: EngineDefinition, questions: List<EngineAsk>, cores: int, room: int = CORE_ROOM) {
         self.defined(of)
         let open = questions.distinct_by(it.key.spelled()).filter((q) -> !self.stands(q))
-        let lent = jobs_taken([cores, open.length].min()! - 1)
+        let wanted = [cores, open.length].min()! - 1
+        // a refused place to draft ends the run here: said once, not by each core, and with none of the machine's budget taken
+        if wanted > 0 { let _ = drafts_standing() }
+        let lent = jobs_taken(wanted)
         if lent > 0 {
             mut left = open
             while !left.is_empty() {
@@ -58,10 +62,13 @@ impl Engine {
             self.work_forked()
             self.step(CORE_SEGMENT, () -> self.store.forked())
             let began = memory_live()
+            let unkept = self.store.unkept()
             mut turn = avra_cores_claimed(group)
             while turn < questions.length {
                 let _ = self.answer_of(questions[turn])
-                turn = if memory_live() - began > room { questions.length } else { avra_cores_claimed(group) }
+                // what the store refused this core no other process reads: it leaves, and works no more in vain
+                let ends = memory_live() - began > room || self.store.unkept() > unkept
+                turn = if ends { questions.length } else { avra_cores_claimed(group) }
             }
             self.traces_told()
             self.work_left(core_work(process, wave, core))
@@ -76,6 +83,7 @@ impl Engine {
                         () -> {
                             for c in 0..cores {
                                 while avra_cores_heard(group, c) != 0 {
+                                    self.beaten("${cores} cores working ahead")
                                     let _ = avra_fiber_park_fd(
                                         avra_cores_end_fd(group, c),
                                         0,

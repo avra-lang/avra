@@ -5,7 +5,9 @@ use @std.ir.{Ins, Reg}
 use @std.syntax.{SyntaxType}
 use avra.{AvraStep, parse_avra_rule_id_step}
 use layouts.{avra_layout}
-use lowers.{AvraLowering, AvraPlace, AvraPrefix, AvraSubject, AvraStepTaken, place_step}
+use lowers.{AvraLowering, AvraPlace, AvraPrefix, AvraSubject, AvraStepTaken}
+use paths.{AvraLowering as PathsLowering, place_step, reaches_place, stands_found}
+use type_reads.{AvraLowering as TypeReadsLowering}
 
 /// The place a step is taken on, reached along `path`, and whether the step writes through it: opened then for its write.
 export type AvraReceiverPlace = { path: AvraPrefix, writes: bool = false }
@@ -36,33 +38,29 @@ export impl AvraLowering {
     fn write_led(root: int, taken: List<AvraStepTaken>) -> int? {
         let i? = taken.find_index(it.member != null) else { return null }
         let before = if i == 0 { self.referred(root) } else { taken[i - 1].node }
-        let led = taken.take(i).all((t) -> self.reaches_place(self.step_at(t.node)))
+        let led = taken.take(i).all((t) -> reaches_place(self.step_at(t.node)))
         if led && self.writes_through(before, taken[i]) { i } else { null }
     }
 
-    /// Whether a written place is reached along the step `s`.
-    fn reaches_place(s: AvraStep) -> bool { place_step(s) || s.forced() != null || s.asked() != null && s.named() != null }
-
     /// Each index the steps `steps` take evaluated in turn and kept for the reads along them: whether every one answered.
     fn indexes_read(steps: List<int>) -> bool {
-        [i! for s in steps for i in [self.step_at(s).expr()] if i != null]
+        [i! for n in steps for s in [self.step_at(n)] if !stands_found(s) for i in [s.expr()] if i != null]
             .all((i) -> self.path_read(i.at) != null)
     }
 
     /// Whether the node `n` is a step of a path.
     fn is_step(n: int) -> bool { self.file.meant.tree.rule_of(n) == parse_avra_rule_id_step }
 
-    /// Where a write past the step `t` starts, once it answered `v`: at `v`, a value no path names, where `t` is a call; else at
-    /// `from`, where one before it did.
+    /// Where a write past the step `t` starts, once it answered `v`: at `v`, a value no path names, where no place is reached
+    /// along `t` — a call; else at `from`, where one before it did.
     fn path_past(from: AvraPathFrom, t: AvraStepTaken, v: Reg) -> AvraPathFrom {
-        let s = self.step_at(t.node)
-        if s.called() == null && s.trail().is_empty() { return from }
+        if reaches_place(self.step_at(t.node)) { return from }
         self.path_reads?.put(t.node, v)
         AvraPathFrom { root: t.node, along: t.from + if t.member != null { 2 } else { 1 } }
     }
 
-    /// Where a write on what the call step `n` answered, of the type `t`, lands: a cell of its own, its box opened there where
-    /// `opening`, for whatever answered it may hold it still.
+    /// Where a write on what the node `n` answered, of the type `t`, a value no binding holds, lands: a cell of its own, its
+    /// box opened there where `opening`, for whatever answered it may hold it still.
     fn answer_opened(n: int, t: SyntaxType, opening: bool) -> AvraPlace? {
         let v? = self.path_read(n) else { return null }
         let cell = self.stood(v)
@@ -70,9 +68,6 @@ export impl AvraLowering {
         if !opening || !l.pointer() { return AvraPlace { cell: cell, t: t } }
         AvraPlace { box: self.minted(l, (r) -> Ins.CallRt(r, "avra_cell_unique", [cell])), t: t }
     }
-
-    /// The step the node `n` is.
-    fn step_at(n: int) -> AvraStep { AvraStep { tree: self.file.meant.tree, at: n } }
 
     /// What the place `p` holds as the step on it begins: its box opened along the path where the step writes it and it
     /// rides one, else its value.
@@ -84,14 +79,15 @@ export impl AvraLowering {
         }
         mut at = AvraSubject { node: self.referred(p.path.root), held: null }
         for s in p.path.steps {
-            let v? = (self with { subject: at, writing_back: null }).lowered(s) else { return null }
+            let v? = if stands_found(self.step_at(s)) { self.found_there(s, self.subject_value(at)) } else { (self with { subject: at, writing_back: null }).lowered(s) } else { return null }
             at = AvraSubject { node: s, held: v }
         }
         self.subject_value(at)
     }
 }
 
-/// Where a write along a path starts: the node of its root, or of the last call among its steps, and how many steps lead there.
+/// Where a write along a path starts: the node of its root, or of the last step past which it names no place, and how many of
+/// its steps lead there.
 export type AvraPathFrom = { root: int, along: int = 0 }
 
 /// What a path starts on, and how many of its steps lead there.

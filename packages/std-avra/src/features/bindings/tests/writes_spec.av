@@ -1,0 +1,207 @@
+// What a write lands in: a place a binding holds, in parentheses or out of them, and never a value computed on its way.
+use @std.test.{same}
+use lowers.{avra_lowered}
+use tests.package_support.{built_from}
+
+/// A record that rides a box, one that rides none, and the fns that answer them.
+const HEAD: string = "type B = { s: string, n: int, xs: List<int> }\nimpl B {\n    mut fn bump() { self.n = self.n + 1 }\n    mut fn up() -> int { self.n }\n}\ntype R = { n: int }\nimpl R { mut fn bump() { self.n = self.n + 1 } }\nfn b() -> B { B { s: \"a\", n: 0, xs: [] } }\nfn all() -> List<B> { [b()] }\nfn on(mut b: B) {}\nfn off(mut n: int) {}\n"
+
+/// What `text`, below them, is refused with.
+fn refusals(text: string) -> string {
+    let l = avra_lowered("${HEAD}${text}")
+    l.refused.concat(l.units.flat_map(it.refused)).map(it.voice.said).join(" | ")
+}
+
+/// The refusal of a write into each of `values`, a line each.
+fn values_refused(values: List<string>) -> string {
+    values
+        .map((v) -> "`${v}` is a value no binding holds, and what is written into it no one reads")
+        .join("\n")
+}
+
+/// What `write` is refused with where a test found `h.at` and `h.b` present, the seat `h` marked `mark`.
+fn found(mark: string, write: string) -> string {
+    refusals(
+        "type H = { at: R?, b: B? }\nfn f(${mark}h: H) {\n    if h.at != null && h.b != null {\n        ${write}\n    }\n}",
+    )
+}
+
+spec "a call that writes its receiver, a value no binding holds" {
+    then "is refused where nothing reads its answer" {
+        same(
+            [
+                refusals("b().up()\nlet k = 1"),
+                refusals("fn f(c: bool) {\n    if c { b().up() } else { 0 }\n    let k = 1\n}"),
+                refusals("for _i in 0..2 { B { s: \"a\", n: 0, xs: [] }.up() }"),
+                refusals("fn f(n: int) {\n    match n { 0 -> b().up(), _ -> 1 }\n    let k = 1\n}"),
+            ]
+                .join("\n"),
+            values_refused(["b()", "b()", "B { s: \"a\", n: 0, xs: [] }", "b()"]),
+        )
+    }
+    then "is taken where its answer is read, whatever made the value" {
+        same(
+            [
+                refusals("let k = b().up()"),
+                refusals("fn f() -> int { b().up() }"),
+                refusals("fn f() -> int { return (b()).up() }"),
+                refusals("fn f(c: bool) -> int { if c { b().up() } else { 0 } }"),
+                refusals("let k = all()[0].up() + 1"),
+                refusals("let k = (if true { b() } else { b() }).up()"),
+                refusals("let f = () -> b().up()"),
+            ]
+                .join(""),
+            "",
+        )
+    }
+    then "is refused where the value may be one a binding holds, though its answer is read" {
+        same(
+            [
+                refusals("let k = b()\nlet n = (if true { k } else { b() }).up()"),
+                refusals("let k: B? = b()\nlet n = (k ?? b()).up()"),
+                refusals("let k = all()\nlet n = (match 1 { 1 -> b(), _ -> k[0] }).up()"),
+                refusals("let k = b()\nlet n = ({\n    let m = 1\n    k\n}).up()"),
+            ]
+                .join("\n"),
+            values_refused(
+                [
+                    "(if true { k } else { b() })",
+                    "(k ?? b())",
+                    "(match 1 { 1 -> b(), _ -> k[0] })",
+                    "({\n    let m = 1\n    k\n})",
+                ],
+            ),
+        )
+    }
+}
+
+/// A program that calls each of these on a value of its own, `by` the method's name, its answer read by nobody.
+const DROPPED: string = "extern fn avra_now_ns() -> int\nextern fn q_poke(n: int)\nstate made: int = 0\nfn now() -> int { avra_now_ns() }\nfn more(n: int) -> int { n + 1 }\nfn by(name: string) -> B { b() }\ntrait Act { fn act() }\ntype One = { n: int }\nimpl Act for One { fn act() {} }\nimpl B {\n    mut fn set(n: int) { self.n = more(n) }\n    mut fn twice() {\n        self.bump()\n        self.bump()\n    }\n    mut fn down(n: int) {\n        self.n = n\n        if n > 0 { self.down(n - 1) }\n    }\n    mut fn deep(n: int) { if n > 0 { by(\"deep inside\").deep(n - 1) } }\n    mut fn clock() { self.n = avra_now_ns() }\n    mut fn clocked() { self.n = now() }\n    mut fn poke() { q_poke(self.n) }\n    mut fn fill(mut o: B) { o.n = self.n }\n    mut fn note() { made = self.n }\n    mut fn each(f: fn(int) -> void) { f(self.n) }\n    mut fn dynamic(d: dyn Act) { d.act() }\n    mut fn bound<T: Act>(t: T) { t.act() }\n}\nmut held = b()\nby(\"set\").set(1)\nby(\"twice\").twice()\nby(\"down\").down(3)\nby(\"deep\").deep(1)\nheld.deep(1)\nby(\"clock\").clock()\nby(\"clocked\").clocked()\nby(\"poke\").poke()\nby(\"fill\").fill(held)\nby(\"note\").note()\nby(\"each\").each((_n) -> {})\nby(\"dynamic\").dynamic(One { n: 1 })\nby(\"bound\").bound(One { n: 1 })\nlet _k = 1\n"
+
+spec "a method that writes its receiver, a value nothing holds, its answer read by nobody" {
+    then "is refused where all it does is write it, itself or by what it calls — and taken where it reaches C, a `mut` seat, a module's `state`, or what no declaration names" {
+        let said = built_from(["src/main.av", "${HEAD}${DROPPED}"]).refused.map(it.voice.said)
+        let named = [
+            "set",
+            "twice",
+            "down",
+            "deep",
+            "deep inside",
+            "clock",
+            "clocked",
+            "poke",
+            "fill",
+            "note",
+            "each",
+            "dynamic",
+            "bound",
+        ]
+        let lost = named.filter((n) -> said.contains(values_refused(["by(\"${n}\")"])))
+        same("${said.length}: ${lost.join(", ")}", "5: set, twice, down, deep, deep inside")
+    }
+}
+
+spec "a write into a value no binding holds" {
+    then "is refused where a call answers it, whatever is read of the answer" {
+        same(
+            [
+                refusals("b().bump()"),
+                refusals("b().n = 2"),
+                refusals("all()[0].bump()"),
+                refusals("all()[0].xs[0] = 2"),
+                refusals("(b()).bump()"),
+                refusals("(all()[0]).bump()"),
+            ]
+                .join("\n"),
+            values_refused(["b()", "b()", "all()", "all()", "(b())", "(all()[0])"]),
+        )
+    }
+    then "is refused where an expression computes it, whether it rides a box or registers" {
+        same(
+            [
+                refusals("let k = b()\n(if true { k } else { b() }).bump()"),
+                refusals("let k = b()\n(match 1 { 1 -> k, _ -> b() }).n = 2"),
+                refusals("let k: B? = b()\n(k ?? b()).xs[0] = 2"),
+                refusals("let k = R { n: 0 }\n(if true { k } else { R { n: 9 } }).bump()"),
+                refusals("let k = b()\n(k with { n: 1 }).xs[0] = 2"),
+                refusals("let k = b()\n[k][0].bump()"),
+                refusals("R { n: 0 }.bump()"),
+            ]
+                .join("\n"),
+            values_refused(
+                [
+                    "(if true { k } else { b() })",
+                    "(match 1 { 1 -> k, _ -> b() })",
+                    "(k ?? b())",
+                    "(if true { k } else { R { n: 9 } })",
+                    "(k with { n: 1 })",
+                    "[k]",
+                    "R { n: 0 }",
+                ],
+            ),
+        )
+    }
+}
+
+spec "a write through parentheses" {
+    then "is refused where the place in them starts at no `mut` binding, as it is without them" {
+        let fixed = "is written, and the binding it starts at is no `mut` one — a write lands only where `mut` says it may"
+        same(
+            [
+                refusals("let k = b()\n(k).bump()"),
+                refusals("let k = all()\n(k[0]).bump()"),
+                refusals("let k = all()\n(k[0]).n = 2"),
+                refusals("for k in all() { ((k)).xs[0] = 2 }"),
+            ]
+                .join("\n"),
+            ["k", "k", "(k[0]).n", "((k)).xs[0]"].map((at) -> "`${at}` ${fixed}").join("\n"),
+        )
+    }
+    then "lands in what a test found there, whatever stands about the place, and is refused where its binding is no `mut` one" {
+        let writes = [
+            "(h.at).bump()",
+            "((h).at).bump()",
+            "(h.b).xs[0] = 1",
+            "(h.at).n = 2",
+            "((h).at).n = 2",
+            "h.at!.n = 2",
+            "on((h.b))",
+        ]
+        let fixed = "is written, and the binding it starts at is no `mut` one — a write lands only where `mut` says it may"
+        same(
+            writes.map((w) -> found("mut ", w)).join("") +
+                found("", "(h.at).n = 2") +
+                found("", "((h).at).bump()"),
+            "`(h.at).n` ${fixed}`h` ${fixed}",
+        )
+    }
+    then "is refused where a test found the place and it was written since, as it is without them" {
+        same(
+            [
+                found("mut ", "(h.at) = null\n        (h.at).bump()"),
+                found("mut ", "h.at = null\n        (h.at).n = 2"),
+            ]
+                .join("\n"),
+            [
+                found("mut ", "h.at = null\n        h.at.bump()"),
+                found("mut ", "h.at = null\n        h.at.n = 2"),
+            ]
+                .join("\n"),
+        )
+    }
+    then "is refused in a seat that writes where the place is no `mut` one, and where an operator computes it" {
+        let seat = "fills a seat that writes through it, and a seat that writes is filled by a `mut` place — a `mut` binding, a `mut` seat, or a path from one"
+        same(
+            [
+                refusals("let k = b()\non((k))"),
+                refusals("let k = all()\non((k[0]))"),
+                refusals("mut k = b()\noff(-k.n)"),
+                refusals("let k = b()\non(if true { k } else { b() })"),
+            ]
+                .join("\n"),
+            ["(k)", "(k[0])", "-k.n", "if true { k } else { b() }"]
+                .map((at) -> "`${at}` ${seat}")
+                .join("\n"),
+        )
+    }
+}

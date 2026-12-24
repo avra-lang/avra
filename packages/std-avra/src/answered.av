@@ -1,0 +1,137 @@
+//! WHERE A VALUE COMES FROM, AND WHETHER ANYTHING READS IT: down from a node, the nodes whose values it answers with, one for
+//! each way it may go; up from it, the first node that reads what it answers, or drops it.
+//!
+//! COST: one walk along the ways a node may go, and one up to where its value is read; asked only of a write into a value.
+use @std.syntax.{SyntaxTree, SyntaxType, void_type}
+use avra.{
+    AVRA,
+    AvraCatch_,
+    AvraFn_,
+    parse_avra_rule_id_arm,
+    parse_avra_rule_id_block,
+    parse_avra_rule_id_catch_,
+    parse_avra_rule_id_coalesced,
+    parse_avra_rule_id_control,
+    parse_avra_rule_id_expr,
+    parse_avra_rule_id_fn_,
+    parse_avra_rule_id_grouped,
+    parse_avra_rule_id_if_,
+    parse_avra_rule_id_match_,
+    parse_avra_rule_id_program,
+    parse_avra_rule_id_sel_arm,
+    parse_avra_rule_id_select_,
+    parse_avra_rule_id_when_,
+    parse_avra_rule_id_when_arm,
+}
+use feature.{ANSWERS_ROLE}
+use items.{avra_typing}
+use lowers.{AvraLowering, enclosing, played}
+
+/// The type no value is of.
+const NEVER: string = "never"
+
+/// Whether a value of the type `t` says nothing, so nobody is told less where it is dropped: `void`, one no value is of, and
+/// a nullable of such — what a method that answers nothing is, called by `?.`.
+export fn nothing(t: SyntaxType) -> bool { t == void_type() || t.head()?.plain() == NEVER || t.nullable() && nothing(t.args()[0]) }
+
+/// The nodes whose values the node `n` of `t` answers with: each arm's of a choice, the last statement's of a block, either
+/// side's of a `??`, a pipe's last stage's, what stands in parentheses — `n` itself where it is no such node.
+export fn value_leaves(t: SyntaxTree, n: int) -> List<int> {
+    let ways = ways_of(t, n)
+    if ways.is_empty() { [n] } else { ways.flat_map((w) -> value_leaves(t, w)) }
+}
+
+/// The nodes one step nearer to where the value of the node `n` of `t` is made; none where `n` makes it.
+fn ways_of(t: SyntaxTree, n: int) -> List<int> {
+    let r? = t.rule_of(n) else { return [] }
+    let held = t.nodes_in(n)
+    when {
+        r == parse_avra_rule_id_block -> held.drop(held.length - 1)
+        r == parse_avra_rule_id_catch_ -> {
+            let c = AvraCatch_ { tree: t, at: n }
+            [(c.arms()?.at ?? c.handled()?.at) ?? c.fallback()?.at].filter(it != null).map(it!)
+        }
+        r == parse_avra_rule_id_expr && held.length > 1 -> held
+        r == parse_avra_rule_id_coalesced && held.length > 1 -> {
+            let glyphs = t.operator_kinds(n)
+            when {
+                glyphs.all(it == AVRA.lexicon.literal_named("??")) -> held
+                glyphs.last() == AVRA.lexicon.literal_named("|>") -> held.drop(held.length - 1)
+                _ -> []
+            }
+        }
+        r == parse_avra_rule_id_grouped || held.length == 1 && t.span_of(held[0]) == t.span_of(n) -> held
+        _ -> {
+            let way = avra_typing().leaving[r]
+            t.along_any(n, way.runs).concat(t.along_any(n, way.among))
+        }
+    }
+}
+
+export impl AvraLowering {
+    /// Whether nothing reads what the node `n` answers: it answers nothing, or every node that stands for it does, up to a
+    /// statement nothing follows from, or a `defer`.
+    fn goes_unread(n: int) -> bool {
+        if nothing(self.type_of(n)) { return true }
+        let t = self.file.meant.tree
+        let up? = t.around(n) else { return false }
+        let r = t.rule_of(up)
+        let ends = t.nodes_in(up).last() == n
+        when {
+            r == parse_avra_rule_id_program -> !ends
+            r == parse_avra_rule_id_block -> !ends || self.block_dropped(up)
+            self.is_fn(up) -> !ends || self.answers_nothing(up)
+            r == parse_avra_rule_id_arm ||
+                r == parse_avra_rule_id_when_arm ||
+                r == parse_avra_rule_id_sel_arm -> ends && self.choice_dropped(up)
+            r == parse_avra_rule_id_catch_ -> self.around_dropped(up)
+            r == parse_avra_rule_id_control -> t.span_of(up) != t.span_of(n) || self.goes_unread(up)
+            r == parse_avra_rule_id_grouped ||
+                r == parse_avra_rule_id_if_ ||
+                t.span_of(up) == t.span_of(n) -> self.goes_unread(up)
+            _ -> false
+        }
+    }
+
+    /// Whether nothing reads the value the block `b` ends in: what its fn, or what holds it, answers.
+    fn block_dropped(b: int) -> bool {
+        let t = self.file.meant.tree
+        let by? = t.around(b) else { return false }
+        when {
+            t.rule_of(by) == parse_avra_rule_id_fn_ -> {
+                let answers = AvraFn_ { tree: t, at: by }.ty()
+                answers == null || nothing(self.type_of(answers!.at))
+            }
+            self.is_fn(by) -> self.answers_nothing(by)
+            _ -> nothing(self.type_of(by)) || self.goes_unread(b)
+        }
+    }
+
+    /// Whether what stands in the node `n` is what a fn answers.
+    fn is_fn(n: int) -> bool { played(self.file.meant.tree, self.lowering, n, ANSWERS_ROLE) }
+
+    /// Whether the fn value the node `f` is answers nothing.
+    fn answers_nothing(f: int) -> bool {
+        let answer? = self.type_of(f).args().last() else { return false }
+        nothing(answer)
+    }
+
+    /// Whether nothing reads what the choice the arm `a` is one of answers: a `match`, a `when`, a `select` or a `catch`.
+    fn choice_dropped(a: int) -> bool {
+        let t = self.file.meant.tree
+        let chooses = [
+            parse_avra_rule_id_match_,
+            parse_avra_rule_id_when_,
+            parse_avra_rule_id_select_,
+            parse_avra_rule_id_catch_,
+        ]
+        let whole? = enclosing(t, a).find((n) -> chooses.any(it == t.rule_of(n))) else { return false }
+        if t.rule_of(whole) == parse_avra_rule_id_catch_ { self.around_dropped(whole) } else { self.goes_unread(whole) }
+    }
+
+    /// Whether nothing reads what the node around `n` answers.
+    fn around_dropped(n: int) -> bool {
+        let up? = self.file.meant.tree.around(n) else { return false }
+        self.goes_unread(up)
+    }
+}

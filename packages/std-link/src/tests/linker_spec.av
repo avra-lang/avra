@@ -1,0 +1,117 @@
+// The linker run by the words clang told once: the same file, octet by octet, as clang's own link makes.
+use @std.c.{CWay}
+use @std.c.clang.{Clang}
+use @std.engine.engine.{Engine, engine, in_force}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{EnginePath, disk_store}
+use @std.io.{make_dirs, read_bytes, removed_tree, this_process, write_text}
+use @std.path.{joined_path}
+use @std.process.{tool_at}
+use @std.test.{same}
+use @std.link.linker.{Linker, by_clang, linked_by, linker, ran, words_told}
+
+/// A directory of this process's own, gone once `act` is done, an engine in force over it.
+fn placed<T>(act: fn(string) -> T) -> T {
+    let at = "/tmp/avra-linker-${this_process()}"
+    let _ = make_dirs(at)
+    ctx engine = Engine.opened(disk_store(EnginePath(joined_path(at, "store"))), definitions())
+    let made = act(at)
+    let _ = removed_tree(at)
+    made
+}
+
+/// The object of the C `text`, at `at`.
+fn object(at: string, name: string, text: string) -> string {
+    let _ = write_text("${at}/${name}.c", text)
+    let _ = ran(
+        tool_at("clang", "/usr/bin/clang"),
+        ["-O2", "-fPIC", "-c", "${at}/${name}.c", "-o", "${at}/${name}.o"],
+    )
+    "${at}/${name}.o"
+}
+
+/// What a link by the told words and one by clang make of `own` and `words`: "the same", or how they fell apart.
+fn both(at: string, own: List<string>, words: List<string>) -> string {
+    let c = Clang.found(CWay {}) catch { return "no clang" }
+    let _ = linked_by("${at}/told", own, words) catch why -> { return "told: ${why}" }
+    let _ = by_clang(c, "${at}/asked", own, words) catch why -> { return "asked: ${why}" }
+    let told = read_bytes("${at}/told") catch { return "told: no file" }
+    let asked = read_bytes("${at}/asked") catch { return "asked: no file" }
+    if told.length > 0 && told == asked { "the same" } else { "they differ" }
+}
+
+/// An archive of one fn, `helper`, at `at` under `name`: a name of no kind, as a blob of the store has.
+fn archive(at: string, name: string) -> string {
+    let _ = ran(
+        tool_at("ar", "/usr/bin/ar"),
+        ["-rcs", "${at}/${name}", object(at, "helper", "int helper(int n) { return n + 1; }")],
+    )
+    "${at}/${name}"
+}
+
+const MAIN: string = "#include <stdio.h>\nint helper(int); int main(void) { printf(\"%d\\n\", helper(1)); return 0; }"
+
+spec "link/linker" {
+    then "a told command is read word by word, what a quote holds as it stands" {
+        same(
+            words_told(" \"/usr/bin/ld.lld\" \"-o\" \"a b\" \"-DN=\\\"x\\\"\" \"\\\$ORIGIN\"")
+                .join("|"),
+            "/usr/bin/ld.lld|-o|a b|-DN=\"x\"|\$ORIGIN",
+        )
+    }
+    then "each word a link alone gives stands where clang told it" {
+        same(
+            Linker {
+                path: "ld",
+                words: ["-o", "unnamed", "crt1.o", "-lunnamed", "-lc", "-lunnamed.0", "crtn.o"],
+            }
+                .given("out", ["@objects", "-soname=s"], ["/a.a"])
+                .join(" "),
+            "-o out crt1.o @objects -soname=s -lc /a.a crtn.o",
+        )
+    }
+    then "clang tells a linker for a program and for a library" {
+        placed((_at) -> linker(["-w"]) != null && linker(["-shared"]) != null)
+    }
+    then "a program over an archive is what clang links" {
+        same(
+            placed(
+                (at) -> both(at, [object(at, "main", MAIN)], ["-w", archive(at, "helper"), "-lm"]),
+            ),
+            "the same",
+        )
+    }
+    then "where a file lies asks clang nothing again" {
+        same(
+            placed(
+                (at) -> {
+                    let main = object(at, "main", MAIN)
+                    let made = [linked_by("${at}/${a}.out", [main], ["-w", archive(at, a)]) is .Ok for a in ["one", "two"]]
+                    let again = in_force().worked().filter(it.ends_with(":linker")).length > 1
+                    "linked: ${made.filter(it).length}, clang asked again: ${again}"
+                },
+            ),
+            "linked: 2, clang asked again: false",
+        )
+    }
+    then "a library is what clang links" {
+        same(
+            placed(
+                (at) -> both(
+                    at,
+                    [object(at, "helper", "int helper(int n) { return n; }")],
+                    ["-w", "-shared", "-lm"],
+                ),
+            ),
+            "the same",
+        )
+    }
+    then "a name nothing defines is refused by its own" {
+        placed(
+            (at) -> match linked_by("${at}/out", [object(at, "main", MAIN)], ["-w"]) {
+                .Ok(_) -> false,
+                .Err(why) -> why.contains("helper"),
+            },
+        )
+    }
+}

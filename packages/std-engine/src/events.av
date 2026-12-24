@@ -14,7 +14,42 @@ export enum EngineEvent {
     Found(question: EngineAsk)
 }
 
+/// Where a process that works long stands: the milliseconds since it was first watched, the questions it worked out by now,
+/// and the query of the one at work, or what it waits for; none between two.
+export type EngineBeat = { ms: int, worked: int, at: string? }
+
+/// Who hears where this process stands, at most once each `every` milliseconds, and when it last did.
+type EngineWatch = { every: int, heard: fn(EngineBeat), began: int, last: Cell<int> }
+
+/// What watches this process: none in a forked core, whose asker is watched.
+once fn watching() -> Cell<EngineWatch?> { Cell.new(null) }
+
+/// `heard` told where this process stands, at most once each `every` milliseconds, as a question or a step begins: silent for
+/// longer, it stands, or is inside one that long.
+export fn watched(every: int, heard: fn(EngineBeat)) {
+    let now = now_ns() / 1000000
+    watching().set(EngineWatch { every: every, heard: heard, began: now, last: Cell.new(now) })
+}
+
+/// Nobody told any more.
+export fn unwatched() { watching().set(null) }
+
 impl Engine {
+    /// Who watches told where this process stands, where it is time: `waits` is what it waits for, if it does.
+    fn beaten(waits: string? = null) {
+        let w? = watching().get() else { return }
+        let now = now_ns() / 1000000
+        if now - w.last.get() < w.every { return }
+        w.last.set(now)
+        (w.heard)(
+            EngineBeat {
+                ms: now - w.began,
+                worked: self.computed.get().length,
+                at: waits ?? self.frames.get().last()?.asking?.question?.query,
+            },
+        )
+    }
+
     /// `listen` told every event from now on.
     fn on_event(listen: fn(EngineEvent)) { self.listeners.push(listen) }
 
@@ -53,6 +88,7 @@ impl Engine {
 
     /// A question or a step begun: what was spent by now, and nothing yet inside it.
     fn begun() -> EngineSpan {
+        self.beaten()
         self.inner.push(NOTHING_SPENT)
         self.wall_opened()
         self.spent_here()

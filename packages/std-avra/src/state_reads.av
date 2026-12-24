@@ -29,16 +29,39 @@ export impl AvraLowering {
     fn path_found(e: int, root: int, steps: List<int>, v: Reg?) -> Reg? {
         let last? = steps.last() else { return v }
         if !self.read_type(last).nullable() { return v }
-        let d = if self.names_only(root) { self.read_in(root) } else { null }
-        let shared = d != null && self.shares(d!) ||
-            steps.any((s) -> self.state_step(steps, root, s))
-        if shared { self.still_there(e, v) } else { v }
+        if self.shared_along(root, steps) { self.still_there(e, v) } else { v }
     }
+
+    /// Whether the place the node `e` reads, along the steps `steps` from the root `root`, may be written through still, a test
+    /// having found it present: refused where it is reached through a `state` one and code that may have written it ran since.
+    fn found_stands(e: int, root: int, steps: List<int>) -> bool { !self.shared_along(root, steps) || !self.outrun(e, self.found_at(e)) }
 }
 
 impl AvraLowering {
     /// Whether the binding `d` stands in a box its readers share.
     fn shares(d: int) -> bool { self.state_of.has(d) || self.shared.get().has(d) }
+
+    /// Whether the place the steps `steps` reach from the root `root` is reached through a `state` one.
+    fn shared_along(root: int, steps: List<int>) -> bool {
+        let d = if self.names_only(root) { self.read_in(root) } else { null }
+        d != null && self.shares(d!) || steps.any((s) -> self.state_step(steps, root, s))
+    }
+
+    /// The tests that found what the node `e` reads present.
+    fn found_at(e: int) -> List<SyntaxFound> {
+        let tree = self.file.meant.tree
+        let here = tree.span_of(e)
+        [f for f in (self.found_present)() if f.reads.any((r) -> tree.span_of(r) == here)]
+    }
+
+    /// Whether each of the tests `found`, which found what `e` reads present, is followed by code that may have written it:
+    /// refused then.
+    fn outrun(e: int, found: List<SyntaxFound>) -> bool {
+        let runs = found.map((f) -> self.run_between(f.from, e))
+        if runs.is_empty() || runs.any((n) -> n == null) { return false }
+        let _ = self.refuse(e, self.others_may_write(e, runs[0] ?? e))
+        true
+    }
 
     /// Whether the step `s`, among `steps` from the root `root`, reads a `state` field.
     fn state_step(steps: List<int>, root: int, s: int) -> bool {
@@ -51,13 +74,9 @@ impl AvraLowering {
     /// code that may have written it, else asked again; as it is where no test found it.
     fn still_there(e: int, v: Reg?) -> Reg? {
         let held? = v else { return null }
-        let tree = self.file.meant.tree
-        let here = tree.span_of(e)
-        let found = [f for f in (self.found_present)() if f.reads.any((r) -> tree.span_of(r) == here)]
+        let found = self.found_at(e)
         if found.is_empty() { return held }
-        let runs = found.map((f) -> self.run_between(f.from, e))
-        let ran = runs.find((n) -> n != null)
-        if runs.all((n) -> n != null) { return self.refuse(e, self.others_may_write(e, ran! ?? e)) }
+        if self.outrun(e, found) { return null }
         self.void_unless(self.present(held, true), (cx) -> cx.trapped_at(e))
         held
     }

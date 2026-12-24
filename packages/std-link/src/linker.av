@@ -1,0 +1,141 @@
+//! THE SYSTEM'S LINKER, RUN STRAIGHT. Clang knows which linker links here and every word it is given: the machine it links
+//! for, the files a program starts by, where each library stands. Knowing it takes clang longer to start than a small link
+//! takes, so it is asked once, by a link it only tells, and the linker is run by what it told, each link's own words in
+//! their place.
+//!
+//! COST: one start of clang for each set of words a machine links by, kept until clang, a file it named or what it reads of
+//! the environment moves; then the linker's own run and nothing beside it.
+use @std.c.{CWay}
+use @std.c.clang.{Ask, Clang}
+use @std.engine.encoding.{Encoded}
+use @std.engine.engine.{engine, in_force, not_kept}
+use @std.engine.files.{EnginePlace, dir_entries, file_standing}
+use @std.engine.marks.{input, question, whole}
+use @std.engine.wall.{EngineWaited}
+use @std.io.{env}
+use @std.path.{dir_of, joined_path}
+use @std.process.{Output, Tool, cmd, tool_at}
+
+/// The linker clang runs for a link, and its words: what the link alone gives stands in them by name (`given`).
+@Encoded
+export type Linker = { path: string, words: List<string> }
+
+/// What the file a link makes is told as.
+const MADE: string = "unnamed"
+
+/// What the link's own words are told as: a library no machine has, since clang asks whether a file it is given stands.
+const OWN: string = "-l${MADE}"
+
+/// What the file at the place `i` is told as.
+fn file_word(i: int) -> string { "${OWN}.${i}" }
+
+/// Whether `word` is a file the link reads, an archive say: where it lies says nothing of how one links.
+fn is_file(word: string) -> bool { word.starts_with("/") }
+
+/// THE LINKER of a link clang reads `words` of, each file among them told by its place. It holds each file it is told
+/// of, and the directory beside each, where another toolchain would stand; none where clang tells no linker.
+@question
+@whole("clang is asked by all of them at once, and one that moves is another link")
+export fn linker(words: List<string>) -> Linker? {
+    let c = Clang.found(CWay {}) catch { return null }
+    for name in CLANG_READS { let _ = environment(name) }
+    let l? = linker_told(c, words) else {
+        not_kept()
+        return null
+    }
+    for f in [l.path].concat(l.words).filter(it.starts_with("/")) {
+        let _ = file_standing(EnginePlace.Machine.at(f))
+        let _ = dir_entries(EnginePlace.Machine.at(dir_of(dir_of(f))))
+    }
+    l
+}
+
+fn linker_told(c: Clang, words: List<string>) -> Linker? {
+    let asked = ["-###"].concat(fast_words(c)).concat([OWN, "-o", MADE]).concat(words)
+    let said = c.answer(Ask { words: asked }, MADE) catch { return null }
+    let told = words_told(said.err.trim().split("\n").last() ?? "")
+    if !told.contains(MADE) || !told.contains(OWN) { return null }
+    Linker { path: told[0], words: told.drop(1) }
+}
+
+/// The words of a command as clang tells one: each in quotes, and a quote, a dollar or a backslash in it after a backslash.
+export fn words_told(line: string) -> List<string> {
+    let bare = line.trim()
+    if bare.length < 2 { return [] }
+    bare
+        .substring(1, bare.length - 1)
+        .split("\" \"")
+        .map(it.replace("\\\"", "\"").replace("\\\$", "\$").replace("\\\\", "\\"))
+}
+
+impl Linker {
+    /// Its words where the link makes `out`, `own` are the link's own and `files` what it reads by place.
+    fn given(out: string, own: List<string>, files: List<string>) -> List<string> {
+        mut by: Map<string, List<string>> = {}
+        by.set(MADE, [out])
+        by.set(OWN, own)
+        for i, f in files { by.set(file_word(i), [f]) }
+        self.words.flat_map((w) -> by.get(w) ?? [w])
+    }
+
+    /// Its words but those that say what it makes, of what, and where.
+    fn standing_words() -> List<string> { self.words.filter((w) -> ![MADE, OWN, "-o", "-dylib"].contains(w)) }
+}
+
+/// The file `out` linked: `own` the linker's own words for this link alone, each file it reads among them, and `words` what
+/// clang is told of any link of its kind. By clang itself for Apple's systems, and where it tells no linker.
+export fn linked_by(out: string, own: List<string>, words: List<string>) -> Result<string, string> {
+    let c = clang_found()?
+    if c.apple { return by_clang(c, out, own, words) }
+    let files = words.filter(is_file)
+    let asked = words.map((w) -> if is_file(w) { file_word(files.index_of(w)) } else { w })
+    let l? = linker(asked) else { return by_clang(c, out, own, words) }
+    ran(tool_at("ld", l.path), l.given(out, own, files))
+}
+
+/// It by clang, handed the linker's own words one by one; a list of files it opens itself.
+fn by_clang(c: Clang, out: string, own: List<string>, words: List<string>) -> Result<string, string> {
+    let handed = own.flat_map((w) -> if w.starts_with("@/") { [w] } else { ["-Xlinker", w] })
+    ran(c.tool, fast_words(c).concat(handed).concat(["-o", out]).concat(words))
+}
+
+/// `words` run by clang.
+export fn clang(words: List<string>) -> Result<string, string> {
+    let c = clang_found()?
+    ran(c.tool, fast_words(c).concat(words))
+}
+
+fn clang_found() -> Result<Clang, string> { match Clang.found(CWay {}) { .Ok(c) -> .Ok(c), .Err(e) -> .Err(e.describe().message) } }
+
+/// What has clang run `ld.lld` where it stands beside clang — saving the system linker's slow walk over thousands of unit
+/// objects — and its own where none does (Apple's ld64 links its own).
+fn fast_words(c: Clang) -> List<string> {
+    if c.apple { return [] }
+    let lld = file_standing(EnginePlace.Machine.at(joined_path(dir_of(c.tool.path), "ld.lld")))
+    if lld == null { [] } else { ["-fuse-ld=lld"] }
+}
+
+/// What clang reads of the environment where it is asked for a link: where libraries and tools stand, and which of Apple's
+/// systems it links for.
+const CLANG_READS: List<string> = [
+    "LIBRARY_PATH",
+    "COMPILER_PATH",
+    "SDKROOT",
+    "MACOSX_DEPLOYMENT_TARGET",
+]
+
+/// What the environment sets `name` to.
+@input
+fn environment(name: string) -> string? { env(name) }
+
+/// What `tool` printed of `words`, or why it failed.
+export fn ran(tool: Tool, words: List<string>) -> Result<string, string> { .Ok((said(tool, words)?).stdout) }
+
+/// What `tool` said of `words`; where it failed, everything it said of why, since the names a link wants follow its first line.
+export fn said(tool: Tool, words: List<string>) -> Result<Output, string> {
+    match in_force().waited(EngineWaited.Tools, () -> cmd(tool, words).run()) {
+        .Ok(o) -> .Ok(o),
+        .Err(.Failed(_, o)) -> .Err(o.stderr.trim()),
+        .Err(e) -> .Err(e.describe().message),
+    }
+}

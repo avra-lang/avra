@@ -631,8 +631,17 @@ int64_t avra_io_compile_slot(void) {
     long n = (max && *max) ? strtol(max, NULL, 10) : 3;
     if (n <= 0) return -1;
     const char* dir = getenv(AVRA_SET_SLOT_DIR);
-    if (!dir || !*dir) dir = "/tmp/avra-slots";
-    mkdir(dir, 0777);
+    char own[64];
+    if (dir && *dir) {
+        mkdir(dir, 0777);
+    } else {
+        // the user's own: in one another made, no slot could be opened, and every compile would run unbounded
+        snprintf(own, sizeof own, "/tmp/avra-slots-%lld", (long long)geteuid());
+        int held = avra_dir_own(own);
+        if (held < 0) return -1;
+        close(held);
+        dir = own;
+    }
     int mine;
     char mine_path[1100], behind[1100];
     int counter = slot_join(dir, n, &mine, mine_path, behind, sizeof behind);

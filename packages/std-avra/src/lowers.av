@@ -67,7 +67,6 @@ use avra.{
     AvraPostfix,
     AvraSeat,
     AvraStep,
-    parse_avra_rule_id_led_head_written,
     AvraInstance,
 }
 use grammar.literal.{PINNED_ROLE}
@@ -91,7 +90,7 @@ use features.closures.lowers.{AvraLowering as ClosureLowering}
 use features.closures.voices.{caught_self_written, caught_written, no_fn}
 use features.collects.lowers.{AvraGathered, AvraLowering as CollectsLowering}
 use features.unwraps.lowers.{AvraLowering as UnwrapsLowering}
-use features.unwraps.places.{AvraLowering as HeldLowering, reaches_held}
+use features.unwraps.places.{AvraLowering as HeldLowering}
 use features.trailing_block.lowers.{
     arms_seat_of,
     filed_body,
@@ -125,6 +124,7 @@ use field_reads.{AvraLowering as FieldsLowering, fields_over}
 use lent.{AvraGiven as LentGiven}
 use fn_values.{AvraLowering as FnValuesLowering}
 use features.members.receivers.{AvraLowering as ReceiversLowering, AvraPathFrom, AvraReceiverPlace}
+use paths.{AvraLowering as PathsLowering, AvraPlacePath, reaches_held, stands_found, takes_held}
 use features.components.lowers.{AvraLowering as ComponentsLowering, AvraNamedMember, loose_in}
 use features.components.default_reads.{AvraDefaultRead}
 use voices.{UNLEARNED}
@@ -434,6 +434,8 @@ export type AvraLowering = {
     /// Whether the body a symbol names may leave at a cancel, and whether it reaches a wait of its own (unwinds.av).
     parks: fn(AvraSymbol) -> bool = (_s) -> true,
     waits: fn(AvraSymbol) -> bool = (_s) -> true,
+    /// Whether a call reaching a callee may do more than write what it is handed.
+    outward: fn(AvraCallee?) -> bool = (_c) -> true,
     /// Whether the program reaches a task or a deadline (a `spawn` or a `within`): only then can an unwind happen.
     armed: bool = false,
     /// The lambdas that carry the frame of contexts they were made under, by node: each whose body can read one.
@@ -477,9 +479,6 @@ export type AvraLowered = { ins: List<Ins>, layouts: List<Layout>, units: List<A
 /// the step begins.
 export type AvraSubject = { node: int, held: Reg?, late: AvraReceiverPlace? = null }
 
-/// A path from its root name node and its steps.
-export type AvraPlacePath = { root: int, steps: List<AvraStep> }
-
 /// Where a step is taken: the node it stands for, and whether an earlier step answered it.
 export type AvraStepAt = { node: int, held: bool }
 
@@ -494,8 +493,8 @@ impl AvraSubject {
 @Encoded
 export type AvraNameCalled = { symbol: AvraSymbol, unanswered: AvraSaid }
 
-/// What `text` lowers to: its tree, its first value lowered — `hosts` the fns other files leave to the host; no
-/// package is asked who waits, so no deferred body of it is refused for a call.
+/// What `text` lowers to: its tree, its first value lowered — `hosts` the fns other files leave to the host. It stands in no
+/// package: no deferred body of it is refused for a call that waits, and no call is told to do more than write what it is handed.
 export fn avra_lowered(
     text: string,
     hosts: List<string> = [],
@@ -509,6 +508,7 @@ export fn avra_lowered(
             hosts: hosts,
             known: (n) -> known.contains(n),
             waits: (_s) -> false,
+            outward: (_c) -> false,
         },
         on_call_none(),
     )
@@ -634,6 +634,8 @@ export type AvraPieceSeen = {
     /// Whether the body a symbol names may leave at a cancel, and whether it reaches a wait of its own.
     parks: fn(AvraSymbol) -> bool = (_s) -> true,
     waits: fn(AvraSymbol) -> bool = (_s) -> true,
+    /// Whether a call reaching a callee may do more than write what it is handed.
+    outward: fn(AvraCallee?) -> bool = (_c) -> true,
 }
 
 /// A converter a quote's hole is filled through: the seat it stands in, as the mark spells it; the type of value it
@@ -753,6 +755,7 @@ fn started_typed(
             structural: seen.structural,
             parks: seen.parks,
             waits: seen.waits,
+            outward: seen.outward,
             module_fns: seen.module_fns,
             package_fns: seen.package_fns,
             linked_fns: seen.linked_fns,
@@ -1745,9 +1748,9 @@ impl AvraLowering {
     /// The fn the argument `node` names, itself or as the fn it calls, where it names a declared fn of one signature: none
     /// for anything else.
     fn hashable(node: int) -> AvraSymbol? {
-        let p = self.postfix_of(self.argument_value(node))
-        let called = p != null && p!.step().length == 1 && p!.step()[0].called() != null
-        let name = self.text_of(if called { p!.primary()!.at } else { node })
+        let p = self.path_of(self.argument_value(node))
+        let called = p != null && p!.steps.length == 1 && p!.steps[0].called() != null
+        let name = self.text_of(if called { p!.root } else { node })
         let s? = self.signature(name) else { return null }
         if s.ty.head() != FN || s.ty.open() { return null }
         self.named(name)
@@ -2088,28 +2091,20 @@ impl AvraLowering {
     fn seat_handed(given: int) -> Reg? {
         let n = self.argument_value(given)
         let l? = self.layout_of(n) else { return self.lowered(n) }
-        let p = self.postfix_of(n)
-        if p != null && place_steps(p!) {
-            let root? = p!.primary() else { return self.lowered(n) }
-            let refusal = self.seat_unfilled(root.at, n)
-            if refusal != null { return self.refuse(n, refusal!) }
-            let place? = self.place_along(root.at, p!.step().map(it.at), true) else { return null }
-            if !l.pointer() { return self.place_value(n, place, l) }
-            return place.box ?? self.lowered(n)
-        }
-        if !self.stands_bound(n) { return self.refuse(n, unplaced_writing_seat(self.text_of(n))) }
-        let refusal = self.seat_unfilled(n, n)
+        let p? = self.path_read_of(n) else { return self.lowered(n) }
+        let refusal = self.seat_unfilled(p, n)
         if refusal != null { return self.refuse(n, refusal!) }
-        if l.pointer() { self.root_opened(n, true)?.box } else { self.lowered(n) }
+        if p.steps.is_empty() && !l.pointer() { return self.lowered(p.root) }
+        let place? = self.place_along(p.root, p.nodes(), true) else { return null }
+        if l.pointer() { place.box ?? self.lowered(n) } else { self.place_value(n, place, l) }
     }
 
-    /// The refusal the argument `n`, its path starting at the node `root`, earns filling a seat that writes through it:
-    /// none where a write along it may land.
-    fn seat_unfilled(root: int, n: int) -> AvraVoice? {
-        let p = self.postfix_of(n)
-        let steps = if p != null { p!.step().map(it.at) } else { [] }
-        let why? = self.root_unwritten(root, n, steps) else { return null }
-        if self.reads_receiver(root) || self.names_caught(root) { why } else { unplaced_writing_seat(self.text_of(n)) }
+    /// The refusal the argument `n`, the path `p`, earns filling a seat that writes through it: none where a write along it
+    /// may land.
+    fn seat_unfilled(p: AvraPlacePath, n: int) -> AvraVoice? {
+        let why = self.root_unwritten(p.root, n, p.nodes())
+        if why == null && p.placed() { return null }
+        if self.reads_receiver(p.root) || self.names_caught(p.root) { why } else { unplaced_writing_seat(self.text_of(n)) }
     }
 
     /// Whether the node `n` is a name of a binding the lambda lowered here caught, and nothing more.
@@ -2162,10 +2157,9 @@ impl AvraLowering {
     /// reuse: whether every read answered.
     fn primed(given: int) -> bool {
         let n = self.argument_value(given)
-        let p? = self.postfix_of(n) else { return self.root_primed(n) }
-        let root = p.primary()
-        if root == null || !place_steps(p) { return self.path_read(n) != null }
-        self.root_primed(root!.at) && self.indexes_read(p.step().map(it.at))
+        let p? = self.path_of(n) else { return self.root_primed(n) }
+        if !p.placed() { return self.path_read(n) != null }
+        self.root_primed(p.root) && self.indexes_read(p.nodes())
     }
 
     /// The root `n` of a place read as its opening waits on — a binding or `self` not at all, any other value read and
@@ -2342,10 +2336,11 @@ impl AvraLowering {
     /// Whether the node `p` is a path one of whose calls runs a fn and hands the binding `d`, or a place inside it, to a
     /// seat that writes through it.
     fn lends(p: int, d: int) -> bool {
-        let path = AvraPostfix { tree: self.file.meant.tree, at: p }
-        let first? = path.primary()?.at else { return false }
-        let steps = path.step().map(it.at)
-        self.taken(steps).any((t) -> self.step_lends(first, steps.take(t.from), t, d))
+        let written = AvraPostfix { tree: self.file.meant.tree, at: p }
+        let first? = written.primary()?.at else { return false }
+        let path = self.path_from(first, written.step())
+        let steps = path.nodes()
+        self.taken(steps).any((t) -> self.step_lends(path.root, steps.take(t.from), t, d))
     }
 
     /// Whether the taken step `t`, after the steps `before` from the root `first`, lends the binding `d`, as `lends` says.
@@ -2354,9 +2349,7 @@ impl AvraLowering {
         if !callee.runs() { return false }
         let at = before.last() ?? first
         let given = AvraStep { tree: self.file.meant.tree, at: t.node }.argument().map(it.at)
-        let owner = held_type(self.read_type(at))
-        let head = owner.head() ?? self.head(self.text_of(at))
-        let writes = if t.member == null { avra_seat_writes(owner) } else { self.received_seated(owner, head, t.member!, given).writes }
+        let writes = self.seats_lent(at, t, given)
         // an argument passed by its name may fill any seat
         let sent = if given.any((a) -> self.argument_name(a) != null) { given.map((_a) -> writes.contains(true)) } else { writes }
         let args = [self.reach_of(self.argument_value(a)) for i, a in given if sent.get(i) ?? false]
@@ -2409,16 +2402,15 @@ impl AvraLowering {
 
     /// The place the argument `n` reaches; none where it is no path of fields and elements from a binding or `self`.
     fn reach_of(n: int) -> AvraAccess? {
-        let p? = self.postfix_of(n) else { return self.reach_along(n, []) }
-        let root? = p.primary() else { return null }
-        self.reach_along(root.at, p.step().map(it.at))
+        let p? = self.path_of(n) else { return null }
+        self.reach_along(p.root, p.nodes())
     }
 
     /// The place the steps `steps` reach from the root node `root`, a `!` staying where it is: none where the root is no
     /// binding nor `self`, or a step is neither a field its record declares nor an element.
     fn reach_along(root: int, steps: List<int>) -> AvraAccess? {
         let start? = self.root_reached(root) else { return null }
-        let along = [self.reach_step(if i == 0 { root } else { steps[i - 1] }, n) for i, n in steps if AvraStep { tree: self.file.meant.tree, at: n }.forced() == null]
+        let along = [self.reach_step(if i == 0 { root } else { steps[i - 1] }, n) for i, n in steps if !takes_held(self.step_at(n))]
         if along.any(it == null) { null } else { AvraAccess { root: start, steps: along.map(it!) } }
     }
 
@@ -2478,7 +2470,6 @@ fn absent_const(i: Ins) -> bool {
 export fn hosts_in(t: SyntaxTree) -> List<string> {
     [f!.word()?.written() ?? "" for s in statements(t) for f in [s.decl()?.fn_()] if f != null && f!.block() == null]
 }
-
 
 /// Each fn `t` declares at its top, by its name's node — the definition a read of it resolves to: its name, and
 /// whether it takes type parameters.
@@ -4010,10 +4001,12 @@ fn seat(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
 /// what stands there once they are, its box opened along the way where the method writes its receiver.
 @lowering
 export fn apply(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
-    let first? = cx.nodes(args[0]).first() else { return cx.refuse(e, not_one(0)) }
+    let head? = cx.nodes(args[0]).first() else { return cx.refuse(e, not_one(0)) }
     let none: Map<int, Reg> = {}
     let walk = cx with { path_reads: Cell.new(none) }
-    let steps = walk.nodes(args[1])
+    let path = walk.path_run(head, walk.nodes(args[1]).map((n) -> walk.step_at(n)))
+    let first = path.root
+    let steps = path.nodes()
     let taken = walk.taken(steps)
     let start? = walk.path_start(first, taken) else { return null }
     mut at = start.on
@@ -4021,7 +4014,7 @@ export fn apply(cx: AvraLowering, e: int, args: List<SyntaxLowered>) -> Reg? {
     for t in taken.drop(start.along) {
         let prefix = AvraPrefix { root: from.root, steps: steps.slice(from.along, t.from), held: t.asked }
         let writing = walk.writes_through(at.node, t)
-        let refusal = if writing { walk.root_unwritten(from.root, from.root, prefix.steps) } else { null }
+        let refusal = if writing { walk.call_unwritten(e, prefix, path, t) } else { null }
         if refusal != null { return walk.refuse(t.node, refusal!) }
         if writing && !walk.root_primed(from.root) { return null }
         let subject = if writing && !t.asked { at with { late: AvraReceiverPlace { path: prefix, writes: true } } } else { at }
@@ -6074,7 +6067,6 @@ export enum AvraProbeKey {
     Literal(text: string)
 }
 
-
 impl AvraLowering {
     /// The layout of an element of the list the member call `c` is on; refused where it has none yet.
     fn element_of(c: AvraMemberCall) -> Layout? {
@@ -6085,8 +6077,6 @@ impl AvraLowering {
         elem
     }
 }
-
-
 
 /// Whether a value of layout `l` is a text.
 
@@ -6446,12 +6436,6 @@ export type AvraPlace = { box: Reg? = null, base: Reg? = null, at: int = 0, cell
 /// a nullable, holds.
 export type AvraPrefix = { root: int, steps: List<int>, held: bool = false }
 
-/// Whether every step of the postfix `p` is one a written place is reached along: a field read, an index, or a `!`.
-export fn place_steps(p: AvraPostfix) -> bool { p.step().all((s) -> place_step(s) || s.forced() != null) }
-
-/// Whether the step `s` is one a place is read along.
-export fn place_step(s: AvraStep) -> bool { s.named() != null && s.dot() != null || s.expr() != null }
-
 /// The seats a call's arguments fill, one per argument: the seat's name, and whether it writes through what it is handed.
 export type AvraSeated = { names: List<string>, writes: List<bool>, states: List<bool> = [] }
 
@@ -6537,50 +6521,28 @@ impl AvraLowering {
             let at? = place else { return null }
             if t.member != null { return walk.unplaced(t.node) }
             let s = AvraStep { tree: self.file.meant.tree, at: t.node }
+            if stands_found(s) && !walk.found_stands(t.node, root, steps.take(t.from)) { return null }
             place = if i >= ends { walk.held_whole(t.node, at, i == 0 && walk.handed_box(root, at)) } else { walk.stepped(at, s, opening || i < ends - 1) }
         }
         place
     }
 
-    /// The postfix the node `t` stands for: itself, or the one node its single children lead to.
-    fn postfix_of(t: int) -> AvraPostfix? {
-        let p = AvraPostfix { tree: self.file.meant.tree, at: t }
-        if p.primary() != null && !p.step().is_empty() { return p }
-        let kids = self.file.meant.tree.children(t)
-        if kids.length == 1 { self.postfix_of(kids[0]) } else { null }
-    }
-
-    /// A path from its root name and steps: a postfix, or the head path of a headed component instance.
-    fn path_of(t: int) -> AvraPlacePath? {
-        let tree = self.file.meant.tree
-        if tree.rule_of(t) == parse_avra_rule_id_led_head_written {
-            let call? = self.lowering_of(t) else { return null }
-            let root? = self.nodes(call.args[0]).first() else { return null }
-            let first = self.nodes(call.args[1]).concat(self.nodes(call.args[2]))
-            let steps = first.map((s) -> AvraStep { tree: tree, at: s })
-            return AvraPlacePath { root: root, steps: steps }
-        }
-        let p? = self.postfix_of(t) else { return null }
-        let root? = p.primary() else { return null }
-        AvraPlacePath { root: root.at, steps: p.step() }
-    }
-
     /// Where a path from the node `n` starts: the cell keeping a value held in registers — `self`'s, in a method that
     /// writes it, a `mut` binding's, or a value nothing holds — else a box: `self` and a seat as opened, a `mut` binding's
-    /// opened in its cell where `opening`, a `state` one's in the box it stands in, any other value written through, the
-    /// binary's own data copied first; a call's answer in a cell of its own.
+    /// opened in its cell where `opening`, a `state` one's in the box it stands in; a value no binding holds in a cell of its
+    /// own.
     fn root_opened(n: int, opening: bool) -> AvraPlace? {
         let t = self.type_of(n)
-        if self.is_step(n) { return self.answer_opened(n, t, opening) }
         if self.reads_receiver(n) {
             let kept = self.receiver_cell
             if kept != null { return AvraPlace { cell: kept, t: t } }
             let me? = self.me else { return self.unplaced(n) }
             return AvraPlace { box: me, t: t }
         }
-        let root = if self.names_only(n) { self.read_in(n) } else { null }
+        if !self.names_only(n) { return self.answer_opened(n, t, opening) }
+        let root = self.read_in(n)
         if root != null && self.state_of.has(root!) && self.state_shared(n, root!) == null { return null }
-        let box = if self.names_only(n) { self.shared_named(n) } else { null }
+        let box = self.shared_named(n)
         if box != null {
             self.unlent(root!, "reached")
             if !self.still_kept(n, root!) { return null }
@@ -6588,12 +6550,10 @@ impl AvraLowering {
             let at = AvraPlace { box: box, t: t, within: if l is .Maybe { l } else { null } }
             return if l.pointer() && (opening || !(self.laid(n)?).pointer()) { self.box_opened(at, l) } else { at }
         }
-        let cell = if self.names_only(n) { self.cell_named(n) } else { null }
+        let cell = self.cell_named(n)
         if cell == null {
             let v? = self.path_read(n) else { return null }
-            if !self.held_layout(v).pointer() { return AvraPlace { cell: self.stood(v), t: t } }
-            let box = if opening && !self.names_only(n) { self.minted(self.held_layout(v), (r) -> Ins.CallRt(r, "avra_box_thawed", [v])) } else { v }
-            return AvraPlace { box: box, t: t }
+            return if self.held_layout(v).pointer() { AvraPlace { box: v, t: t } } else { AvraPlace { cell: self.stood(v), t: t } }
         }
         let l = self.held_layout(cell!)
         if !l.pointer() { return AvraPlace { cell: cell, t: t } }
@@ -6605,7 +6565,7 @@ impl AvraLowering {
     /// nullable there holds — opened as a box of its own where `opening` and it is one.
     fn stepped(at: AvraPlace, s: AvraStep, opening: bool) -> AvraPlace? {
         let from = if reaches_held(s) { self.held_place(s.at, at, opening || s.asked() != null) } else { at }
-        if from == null || s.forced() != null { return from }
+        if from == null || takes_held(s) { return from }
         let reached? = self.step_reached(from!, s) else { return null }
         let l? = avra_layout(reached.t, self.laying) else {
             let _ = self.unlaid_at(s.at, reached.t)
@@ -6733,7 +6693,6 @@ impl AvraLowering {
         self.writes_receiver(head, member)
     }
 
-
     /// The place the receiver a call writes through is written back to where it rides in registers: where the call's
     /// path names, or where `r` says a value no path names stands; none where the receiver stands on neither.
     fn receiver_place(r: AvraReceived) -> AvraPlace? {
@@ -6798,10 +6757,9 @@ impl AvraLowering {
     /// such path.
     fn handed_place(given: int) -> AvraPlace? {
         let n = self.argument_value(given)
-        let p? = self.postfix_of(n) else { return if self.stands_bound(n) { self.root_opened(n, false) } else { null } }
-        let root? = p.primary() else { return null }
-        if !place_steps(p) || !self.stands_bound(root.at) { return null }
-        self.place_along(root.at, p.step().map(it.at), false)
+        let p? = self.path_read_of(n) else { return null }
+        if !p.placed() || !self.stands_bound(p.root) { return null }
+        self.place_along(p.root, p.nodes(), false)
     }
 
     /// Whether the node `n` reads a binding or `self`, and nothing more.
@@ -6903,11 +6861,12 @@ fn uncompared(l: string) -> AvraVoice {
 
 impl AvraLowering {
     /// The refusal a write along the path `path`, starting at the node `root`, earns: none where it starts where a
-    /// write may land — at `self` in a method that writes it, at a `mut` or a `state` binding, at a `mut` seat, at a
-    /// `state` field's cell along the path, or at a value no binding names.
+    /// write may land — at `self` in a method that writes it, at a `mut` or a `state` binding, at a `mut` seat, or at a
+    /// `state` field's cell along the path.
     fn root_unwritten(root: int, path: int, steps: List<int>) -> AvraVoice? {
         if self.path_stated(root, steps) { return null }
-        self.deferred_unwritten(root, path) ?? self.root_unowned(root, path)
+        self.unheld_written(root, steps) ?? self.deferred_unwritten(root, path) ?? self
+            .root_unowned(root, path)
     }
 
     /// Whether a step along `steps` from `root` is a `state` field, whose cell is written whatever its root.
@@ -6917,7 +6876,7 @@ impl AvraLowering {
             let step = AvraStep { tree: self.file.meant.tree, at: s }
             let named = step.named()
             t = self.stepped_from(t, step)
-            if step.forced() != null { continue }
+            if takes_held(step) { continue }
             if named != null && (step.dot() != null || step.asked() != null) {
                 let f? = self.field_at(t, named!.written())?.field else { return false }
                 if f.stated() { return true }
