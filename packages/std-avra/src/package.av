@@ -77,6 +77,7 @@ use features.ctxs.package.{AvraPackage as CtxsPackage}
 use features.asset.embed.{embed_read, embed_spot}
 use features.asset.voices.{EMBED_UNDECLARED}
 use features.sources.laws.{AvraPackage as SourcesPackage}
+use features.state.named.{AvraPackage as StatesPackage}
 use features.externs.hosts.{AvraPackage as HostsPackage}
 use package_names.{AvraPackageName, spelled_by_manifest, spelled_by_use}
 use features.manifest.package.{AvraPackage as ManifestPackage}
@@ -279,10 +280,6 @@ const VERBS: string = "verbs"
 /// A written file of a module.
 @Encoded
 export type AvraModuleFile = { module: string, file: AvraSourceFile }
-
-/// A module-level `state` binding: its name where it is declared, and its symbol.
-@Encoded
-type AvraStateNamed = { name: string, symbol: AvraSymbol }
 
 /// Fold a file's item structures by each item's own hash, one fixed-width value each, so no part's text can stand for a
 /// boundary between items.
@@ -1403,11 +1400,6 @@ impl AvraPackage {
         out
     }
 
-    /// What the file `file` sees declared of types — its package's, its imports' and the prelude's — read one head at
-    /// a time: each read a question of its own, so what is typed under them rests on exactly the heads it reads, and no
-    /// answer carries a copy of a layer.
-    fn file_layers(file: AvraSourceFile) -> AvraLayers { self.keyed(layer_keys(file)) }
-
     /// The layers `keys` names, nearest first, each read one head at a time, each fn written `Result<T, _>` failing as
     /// `failure_of` answers.
     fn keyed(keys: List<AvraLayerKey>) -> AvraLayers {
@@ -1454,7 +1446,7 @@ impl AvraPackage {
     /// Where the declarations of `h` in the index layer `key` stand: one answer a head, so a name come or gone beside it
     /// moves no reader of it.
     @question
-    fn head_sources(key: AvraLayerKey, h: SyntaxHead) -> AvraHeadSources? { self.layer_index(key)?.sources(h, self.reading_places(key.parts())) }
+    fn head_sources(key: AvraLayerKey, h: SyntaxHead) -> AvraHeadSources? { self.sources_in(key, h) }
 
     /// What the layer `key` declares of `h`, each read where `standing` says, and nothing where it says nowhere.
     fn entry_in(key: AvraLayerKey, h: SyntaxHead) -> AvraTypeEntry {
@@ -2274,62 +2266,6 @@ impl AvraPackage {
     fn brought(file: AvraSourceFile) -> List<string> {
         let s = self.surface(file)
         s.faces.flat_map(it.brings).concat(s.renamed.keys())
-    }
-
-    /// The symbol of each module-level `state` the file `file` sees, its module's or an import's, by the name it has there.
-    @question
-    @by_key
-    fn states_seen(file: AvraSourceFile) -> Map<string, AvraSymbol> {
-        mut out: Map<string, AvraSymbol> = {}
-        for face in self.surface(file).faces {
-            let i? = face.import else { continue }
-            for local in face.brings {
-                let symbol = self
-                    .module_states_at(i.path.join("."), i.package ?? self.name, i.original(local))
-                if symbol != null { out.set(local, symbol!) }
-            }
-        }
-        for s in self.states_homed(module_of(file.path(), self.source_root())) { out.set(s.name, s.symbol) }
-        for p in self.paired_with(file) {
-            if !self.placed(p).torn { continue }
-            for s in self.states_in(p) { out.set(s.name, s.symbol) }
-        }
-        out
-    }
-
-    /// Each `state` binding the files standing in the module `module` declare.
-    @question
-    fn states_homed(module: string) -> List<AvraStateNamed> { self.with_companions(self.homed_in(module)).flat_map(self.states_shared) }
-
-    /// Each `state` binding the file `file` declares for others to read: none of a file that does not parse, which only
-    /// itself reads.
-    @question
-    fn states_shared(file: AvraSourceFile) -> List<AvraStateNamed> {
-        let own = self.states_in(file)
-        if own.is_empty() || self.placed(file).torn { [] } else { own }
-    }
-
-    /// Each `state` binding the file `file` declares: a file with none is read by its faces alone.
-    fn states_in(file: AvraSourceFile) -> List<AvraStateNamed> {
-        if !self.faces(file).any(it.declared.kind == AvraItemKind.State) { return [] }
-        let s = self.placed(file)
-        [AvraStateNamed {
-            name: name!,
-            symbol: declared_symbols(f, s, self.verb_file_of(file), self.name).first() ?? AvraSymbol {
-                head: s.head(name!),
-                package: self.name,
-            },
-        } for f in s.faces if f.declared.kind == AvraItemKind.State for name in [f.declared.name] if name != null]
-    }
-
-    /// Each module-level `state` binding the module `module` of the package `package` declares, by name: its symbol.
-    @question
-    @by_key
-    fn module_states(module: string, package: string) -> Map<string, AvraSymbol> {
-        let p = AvraPackage { name: package }
-        mut out: Map<string, AvraSymbol> = {}
-        for s in p.module_files(module).flat_map(p.states_shared) { out.set(s.name, s.symbol) }
-        out
     }
 
     /// Each definition of the file `file` lowered.

@@ -1,0 +1,74 @@
+//! WHICH MODULE-LEVEL `state` A NAME IS: what each file declares for others to read, and what a file sees by its names there.
+//!
+//! COST: one question a file for what it declares, one a module for all of it, read by one name, so an edit that moves no
+//! `state` ends at the file's own.
+use @std.engine.encoding.{Encoded}
+use @std.engine.marks.{by_hand, by_key, question}
+use items.{AvraItemKind, AvraSourceFile, AvraSymbol}
+use package.{AvraPackage, declared_symbols}
+use types.{module_of}
+use verbs.{AvraPackage as VerbsPackage}
+
+/// A module-level `state` binding: its name where it is declared, and its symbol.
+@Encoded
+type AvraStateNamed = { name: string, symbol: AvraSymbol }
+
+export impl AvraPackage {
+    /// The symbol of each module-level `state` the file `file` sees, its module's or an import's, by the name it has there.
+    @question
+    @by_key
+    @by_hand("a file and its companions: as many as the file has, never the package's")
+    fn states_seen(file: AvraSourceFile) -> Map<string, AvraSymbol> {
+        mut out: Map<string, AvraSymbol> = {}
+        for face in self.surface(file).faces {
+            let i? = face.import else { continue }
+            for local in face.brings {
+                let symbol = self
+                    .module_states_at(i.path.join("."), i.package ?? self.name, i.original(local))
+                if symbol != null { out.set(local, symbol!) }
+            }
+        }
+        for s in self.states_homed(module_of(file.path(), self.source_root())) { out.set(s.name, s.symbol) }
+        for p in self.paired_with(file) {
+            if !self.placed(p).torn { continue }
+            for s in self.states_in(p) { out.set(s.name, s.symbol) }
+        }
+        out
+    }
+
+    /// Each `state` binding the files standing in the module `module` declare.
+    @question
+    fn states_homed(module: string) -> List<AvraStateNamed> { self.with_companions(self.homed_in(module)).flat_map(self.states_shared) }
+
+    /// Each `state` binding the file `file` declares for others to read: none of a file that does not parse, which only
+    /// itself reads.
+    @question
+    fn states_shared(file: AvraSourceFile) -> List<AvraStateNamed> {
+        let own = self.states_in(file)
+        if own.is_empty() || self.placed(file).torn { [] } else { own }
+    }
+
+    /// Each `state` binding the file `file` declares: a file with none is read by its faces alone.
+    fn states_in(file: AvraSourceFile) -> List<AvraStateNamed> {
+        if !self.faces(file).any(it.declared.kind == AvraItemKind.State) { return [] }
+        let s = self.placed(file)
+        [AvraStateNamed {
+            name: name!,
+            symbol: declared_symbols(f, s, self.verb_file_of(file), self.name).first() ?? AvraSymbol {
+                head: s.head(name!),
+                package: self.name,
+            },
+        } for f in s.faces if f.declared.kind == AvraItemKind.State for name in [f.declared.name] if name != null]
+    }
+
+    /// Each module-level `state` binding the module `module` of the package `package` declares, by name: its symbol.
+    @question
+    @by_key
+    @by_hand("as many as the module has files, and worked again only where a file or a `state` of it comes, goes or moves")
+    fn module_states(module: string, package: string) -> Map<string, AvraSymbol> {
+        let p = AvraPackage { name: package }
+        mut out: Map<string, AvraSymbol> = {}
+        for s in p.module_files(module).flat_map(p.states_shared) { out.set(s.name, s.symbol) }
+        out
+    }
+}

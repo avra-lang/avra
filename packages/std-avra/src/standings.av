@@ -1,0 +1,123 @@
+//! WHAT A FILE'S LAYERS DECLARE OF A HEAD: one answer a file and head, each layer that declares it and what it says, so a
+//! reader asks once whatever the layers are, and a head none declares, a type parameter's or the language's own, costs
+//! that one ask. A head's members, its impls and its layout are asked apart, of the layers standing here.
+use @std.engine.encoding.{Encoded}
+use @std.engine.marks.{question}
+use @std.syntax.{SyntaxHead, SyntaxType}
+use features.failures.fill.{AvraTypeEntry as FailingEntry, failing_member}
+use items.{AvraSourceFile, AvraTypeMember}
+use layer_index.{AvraHeadSources, layer_keys}
+use package.{AvraPackage, AvraTypesAt}
+use types.{AvraLaidOut, AvraLayerKey, AvraLayers, AvraTypeEntry}
+
+/// The layer `layer` of a file declares a head, `entry` what it says of it: at `places`, or, where the layer is held whole,
+/// in it.
+@Encoded
+export type AvraHeadStanding = { layer: int, places: AvraHeadSources?, entry: AvraTypeEntry }
+
+/// Where the two layers only a file reads declare a head: what its imports take, and what they carry it to.
+@Encoded
+export type AvraHeadOwn = { taken: AvraHeadSources?, carried: AvraHeadSources? }
+
+/// The layers of one file as one stack reads them, `known` the heads asked so far.
+type AvraFileStack = { package: AvraPackage, file: AvraSourceFile, keys: List<AvraLayerKey>, known: Cell<Map<SyntaxHead, List<AvraHeadStanding>>> }
+
+impl AvraFileStack {
+    /// What layer `i` declares of `h`, none where it declares none.
+    fn at(i: int, h: SyntaxHead) -> AvraHeadStanding? {
+        let held = self.known.get().get(h)
+        if held != null { return held!.find(it.layer == i) }
+        let read = self.package.head_standings(self.file, h)
+        self.known.put(h, read)
+        read.find(it.layer == i)
+    }
+
+    /// Where layer `i` declares `h`, none where it declares none.
+    fn place(i: int, h: SyntaxHead) -> AvraTypesAt? {
+        let s? = self.at(i, h) else { return null }
+        let places? = s.places else { return AvraTypesAt.Layer(self.keys[i]) }
+        AvraTypesAt.Places(places, self.keys[i].parts())
+    }
+
+    fn entry(i: int, h: SyntaxHead) -> AvraTypeEntry {
+        let s? = self.at(i, h) else { return AvraTypeEntry {} }
+        s.entry.failing(h, self.package.failure_of)
+    }
+
+    fn named(i: int, h: SyntaxHead, n: string) -> List<AvraTypeMember> {
+        let at? = self.place(i, h) else { return [] }
+        self
+            .package
+            .layer_named(at, h, n)
+            .map((m) -> failing_member(m, h, n, self.package.failure_of))
+    }
+
+    fn membership(i: int, h: SyntaxHead) -> Map<string, List<AvraTypeMember>> {
+        let at? = self.place(i, h) else { return {} }
+        mut read: Map<string, List<AvraTypeMember>> = {}
+        for n, ms in self.package.layer_membership(at, h) { read.set(n, ms.map((m) -> failing_member(m, h, n, self.package.failure_of))) }
+        read
+    }
+
+    fn layout(i: int, h: SyntaxHead) -> AvraLaidOut {
+        let at? = self.place(i, h) else { return AvraLaidOut {} }
+        self.package.layer_layout(at, h)
+    }
+
+    /// The impls of the trait `of` layer `i` has for `h`: a layer held whole is asked itself, since one that says nothing
+    /// of `h` but an impl stands nowhere here.
+    fn fills(i: int, h: SyntaxHead, of: SyntaxHead) -> List<SyntaxType> {
+        let at? = self.impls_at(i, h) else { return [] }
+        self.package.layer_fills(at, h, of)
+    }
+
+    fn filled(i: int, h: SyntaxHead) -> List<SyntaxHead> {
+        let at? = self.impls_at(i, h) else { return [] }
+        self.package.layer_filled(at, h)
+    }
+
+    fn impls_at(i: int, h: SyntaxHead) -> AvraTypesAt? { if self.keys[i].held_whole() { AvraTypesAt.Layer(self.keys[i]) } else { self.place(i, h) } }
+}
+
+export impl AvraPackage {
+    /// What the file `file` sees declared of types — its package's, its imports' and the prelude's — read one head at
+    /// a time: each read a question of its own, so what is typed under them rests on exactly the heads it reads, and no
+    /// answer carries a copy of a layer. What only an impl says of a head is asked of every layer: the layer's entry is none.
+    fn file_layers(file: AvraSourceFile) -> AvraLayers {
+        let keys = layer_keys(file)
+        let stack = AvraFileStack { package: self, file: file, keys: keys, known: Cell.new({}) }
+        self.keyed(keys) with { written: stack.entry, named: stack.named, membership: stack.membership, layout: stack.layout, fills: stack.fills, filled: stack.filled }
+    }
+
+    /// Where the layers only the file `file` reads declare `h`: one answer for both, apart from what they say of it, so an
+    /// index that moved beside `h` moves no reader of it.
+    @question
+    fn head_own(file: AvraSourceFile, h: SyntaxHead) -> AvraHeadOwn {
+        AvraHeadOwn { taken: self.sources_in(AvraLayerKey.Taken(file), h), carried: self.sources_in(AvraLayerKey.Carried(file), h) }
+    }
+
+    /// Where the layer `key` of a file declares `h`, as `standing` has it, `own` what the file's own two say.
+    fn standing_beside(key: AvraLayerKey, h: SyntaxHead, own: AvraHeadOwn) -> AvraTypesAt? {
+        let places = match key {
+            .Taken(_) -> own.taken,
+            .Carried(_) -> own.carried,
+            .Own(_) or .Directory(_) or .Beyond(_) or .Prelude or .Verbs -> { return self.standing(key, h) },
+        }
+        if places == null { null } else { AvraTypesAt.Places(places!, key.parts()) }
+    }
+
+    /// Where the declarations of `h` in the index layer `key` stand, none where it declares none.
+    fn sources_in(key: AvraLayerKey, h: SyntaxHead) -> AvraHeadSources? { self.layer_index(key)?.sources(h, self.reading_places(key.parts())) }
+
+    /// The layers of the file `file` that declare `h`, nearest first, and what each says of it.
+    @question
+    fn head_standings(file: AvraSourceFile, h: SyntaxHead) -> List<AvraHeadStanding> {
+        let own = self.head_own(file, h)
+        [AvraHeadStanding { layer: i, places: at!.apart(), entry: e } for i, k in layer_keys(file) for at in [self.standing_beside(k, h, own)] if at != null for e in [self.layer_entry(at!, h)] if at!.apart() != null || e != AvraTypeEntry {}]
+    }
+}
+
+export impl AvraTypesAt {
+    /// The places it reads from, none where it is a layer held whole.
+    fn apart() -> AvraHeadSources? { match self { .Layer(_) -> null, .Places(places, _) -> places } }
+}

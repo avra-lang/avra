@@ -1,0 +1,92 @@
+// What a file's layers declare of a head is one answer, read in place of asking each layer: it says what each layer asked
+// alone says, and an index that moved beside a head moves no reader of that head.
+use @std.engine.engine.{Engine, engine}
+use @std.engine.files.{EnginePlace}
+use @std.engine.marks.{definitions}
+use @std.engine.store.{memory_store}
+use @std.syntax.{SyntaxHead}
+use @std.test.{same}
+use items.{AvraSourceFile, SELF_TYPE}
+use layer_index.{layer_keys}
+use package.{AvraSources}
+use types.{AvraLayers}
+
+const STOOD_MAIN: AvraSourceFile = AvraSourceFile.Written("src/main.av")
+
+/// A module of types and traits, one of the traits asking nothing; `more` is written after them.
+fn stood_lib(more: string) -> string { "export type Box = { n: int, of: Inner }\n\nexport type Inner = { deep: int }\n\nexport enum Kind {\n    A\n    B(Box)\n}\n\nexport trait Tr {\n    fn seven() -> int { 7 }\n}\n\nexport trait Quiet {}\n${more}" }
+
+/// `app`, its library ending with `more`: an entry that takes a type and gives it a method and an impl of a trait that asks
+/// nothing, and a file beside it that fills a trait for a type of its own.
+fn stood_listed(more: string) {
+    let files = {
+        "src/lib.av": stood_lib(more),
+        "src/side.av": "use lib.{Tr}\n\nexport type Side = { m: int }\n\nexport impl Tr for Side {}\n",
+        "src/main.av": "use lib.{Box, Inner, Kind, Quiet}\nuse side.{Side}\n\nimpl Box {\n    fn twice() -> int { self.n * 2 }\n}\n\nimpl Quiet for Side {}\n\nfn told(k: Kind) -> int { match k { .A -> 0, .B(b) -> b.twice() } }\n\nlet _ = told(Kind.B(Box { n: 1, of: Inner { deep: 2 } })) + Side { m: 1 }.seven()\n",
+    }
+    for path, text in files { ctx.engine.buffered(EnginePlace.Package("app").at(path), text) }
+    APP.list(AvraSources { root: "src", paths: files.keys() })
+}
+
+/// The heads asked of the entry: its own, its imports', what they are carried to, a type of the language, and one declared
+/// nowhere.
+fn stood_heads() -> List<SyntaxHead> {
+    ["Box", "Inner", "Kind", "Side", "Tr", "Quiet", "List", "Nowhere"]
+        .map((n) -> APP.head_in(STOOD_MAIN, n))
+        .concat([SELF_TYPE])
+}
+
+/// What `l` says of `h` in layer `i`, a line for each way of asking.
+fn stood_told(l: AvraLayers, i: int, h: SyntaxHead, traits: List<SyntaxHead>) -> string {
+    let members = (l.membership)(i, h)
+    let entry = (l.written)(i, h)
+    let layout = (l.layout)(i, h)
+    [
+        "members ${members.keys().join(" ")}",
+        "named ${["n", "twice", "seven", "m", "none"].map((n) -> "${(l.named)(i, h, n).length}").join(" ")}",
+        "fills ${traits.map((t) -> "${(l.fills)(i, h, t).length}").join(" ")}",
+        "filled ${(l.filled)(i, h).map(it.name()).join(" ")}",
+        "lays ${entry.lays} ${entry.record} ${entry.hidden} ${layout.laid != null} ${layout.properties.keys().join(" ")}",
+    ]
+        .join(", ")
+}
+
+/// A head asked of a layer.
+type StoodAsk = { layer: int, head: SyntaxHead }
+
+/// Whether the layers said something of these heads more than five times, and each place where the one answer and the layer asked alone differ.
+fn stood_compared() -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    stood_listed("")
+    let together = APP.file_layers(STOOD_MAIN)
+    let alone = APP.keyed(layer_keys(STOOD_MAIN))
+    let traits = ["Tr", "Quiet"].map((n) -> APP.head_in(STOOD_MAIN, n))
+    let silent = stood_told(alone, 0, APP.head_in(STOOD_MAIN, "Nowhere"), traits)
+    let at = [StoodAsk { layer: i, head: h } for i in 0..alone.count for h in stood_heads()]
+    let differ = at
+        .filter(
+            (a) -> stood_told(together, a.layer, a.head, traits) != stood_told(alone, a.layer, a.head, traits) ||
+                (together.written)(a.layer, a.head) != (alone.written)(a.layer, a.head),
+        )
+        .map((a) -> "${a.head.name()} in ${a.layer}")
+    let said = at.filter((a) -> stood_told(alone, a.layer, a.head, traits) != silent).length
+    "${said > 5} ${together.count == alone.count} ${differ.join(", ")}"
+}
+
+/// After `more`, which is of `Inner`, is written at the library's end: whether where a head stands was worked again, how
+/// many times what a file's layers say of another head was, and what the program is refused.
+fn stood_beside(more: string) -> string {
+    ctx engine = Engine.opened(memory_store(), definitions())
+    stood_listed("")
+    let _ = APP.program("src/main.av")
+    let standing = ctx.engine.done.get().length
+    stood_listed(more)
+    let warm = APP.program("src/main.av")
+    let again = ctx.engine.done.get().drop(standing)
+    "${again.any(it.question.query.ends_with(".head_own"))} ${again.filter((q) -> q.question.query.ends_with(".head_standings") && !ctx.engine.named(q).contains("Inner")).length} ${warm.refused.map(it.voice.said).join(" / ")}"
+}
+
+spec "what a file's layers declare of a head" {
+    then "is what each layer asked alone says of it" { same(stood_compared(), "true true ") }
+    then "stands where an impl of another head came beside it" { same(stood_beside("\nexport impl Tr for Inner {}\n"), "true 0 ") }
+}
